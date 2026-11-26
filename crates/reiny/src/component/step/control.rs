@@ -7,12 +7,20 @@ use tokio::sync::{Notify, watch};
 
 use super::{CancelStatus, StepRunError, StepRunId};
 use crate::component::deadline::Deadline;
-use crate::step::{ClockPhase, ClockSnapshot, Commit, StepFailureKind, StepId, StepReceipt};
+use crate::step::{ClockPhase, ClockSnapshot, StepFailureKind, StepId, StepReceipt};
 
 mod admission;
+mod clock;
+pub(in crate::component) mod driver;
+pub(super) mod handles;
+mod resolution;
+
+pub(super) use resolution::ControlledCommit;
 
 #[cfg(test)]
 use super::StepStartError;
+#[cfg(test)]
+use crate::step::Commit;
 #[cfg(test)]
 use std::time::Duration;
 
@@ -27,7 +35,7 @@ pub(super) struct Run {
     pub tick: StepId,
     pub deadline: Deadline,
     cancelled: AtomicBool,
-    pub result: OnceLock<RunResult>,
+    result: OnceLock<RunResult>,
 }
 
 struct State {
@@ -47,7 +55,7 @@ pub(crate) struct Gate {
     state: Mutex<State>,
     clock_tx: watch::Sender<ClockSnapshot>,
     lost: AtomicBool,
-    pub(super) changed: Notify,
+    changed: Notify,
 }
 
 impl Gate {
@@ -116,77 +124,6 @@ impl Gate {
         self.publish();
     }
 
-    pub(super) fn clock(&self) -> ClockSnapshot {
-        let snapshot = self.snapshot();
-        if self.gone() {
-            self.changed.notify_waiters();
-        }
-        snapshot
-    }
-
-    fn snapshot(&self) -> ClockSnapshot {
-        let (clock, ready, stopped) = match self.state.lock() {
-            Ok(state) => (state.clock.clone(), state.ready, state.stopped),
-            Err(error) => {
-                let state = error.into_inner();
-                let clock = state.clock.clone();
-                drop(state);
-                self.lost.store(true, Ordering::Release);
-                (clock, false, true)
-            }
-        };
-        let mut clock = (*clock).clone();
-        if !matches!(clock.phase, ClockPhase::Faulted(_)) {
-            if stopped || self.gone() {
-                clock.phase = ClockPhase::Stopped;
-            } else if ready && clock.phase == ClockPhase::Starting {
-                clock.phase = ClockPhase::Ready;
-            }
-        }
-        clock
-    }
-
-    pub(super) fn subscribe(&self) -> watch::Receiver<ClockSnapshot> {
-        self.publish();
-        self.clock_tx.subscribe()
-    }
-
-    pub(super) fn publish(&self) {
-        // Serializing the sample with watch replacement prevents an older
-        // publisher from overwriting a newer phase. No adapter lock survives
-        // into watch's notification, including when a waker reenters this gate.
-        self.clock_tx.send_if_modified(|snapshot| {
-            let latest = self.snapshot();
-            if *snapshot == latest {
-                false
-            } else {
-                *snapshot = latest;
-                true
-            }
-        });
-        if self.gone() {
-            self.changed.notify_waiters();
-        }
-    }
-
-    pub(super) fn cancel(&self, run: &Run) -> CancelStatus {
-        let state = match self.lock() {
-            Ok(state) => state,
-            Err(_) if run.result.get().is_some() => return CancelStatus::Finished,
-            Err(_) => return CancelStatus::SupervisorGone,
-        };
-        let status = if run.result.get().is_some() {
-            CancelStatus::Finished
-        } else if run.cancelled.swap(true, Ordering::Relaxed) {
-            CancelStatus::AlreadyRequested
-        } else {
-            CancelStatus::Requested
-        };
-        drop(state);
-        self.changed.notify_waiters();
-        status
-    }
-
     fn reason(state: &State, run: &Run) -> Option<StepFailureKind> {
         if state.stopped {
             Some(StepFailureKind::HostStopped)
@@ -232,49 +169,10 @@ impl Gate {
             notified.await;
         }
     }
-
-    pub(super) fn finish(&self, run: &Run, result: RunResult, clock: ClockSnapshot) {
-        let clock = Arc::new(clock);
-        let Ok(mut state) = self.lock() else {
-            return;
-        };
-        let retired_clock = std::mem::replace(&mut state.clock, clock);
-        let retired_run = state.active.take();
-        let duplicate = run.result.set(result);
-        drop(state);
-        drop((retired_clock, retired_run, duplicate));
-        self.changed.notify_waiters();
-        self.publish();
-    }
 }
 
-pub(super) struct ControlledCommit<'a> {
-    pub gate: &'a Gate,
-    pub run: &'a Run,
-}
-
-impl Commit for ControlledCommit<'_> {
-    fn commit<T>(
-        &self,
-        receipt: &Arc<StepReceipt>,
-        clock: &Arc<ClockSnapshot>,
-        apply: impl FnOnce() -> T,
-    ) -> Result<T, StepFailureKind> {
-        let success = Ok(receipt.clone());
-        let ready = clock.clone();
-        let mut state = self.gate.lock()?;
-        // The monotonic deadline is checked at the actual linearization point.
-        if let Some(kind) = Gate::reason(&state, self.run) {
-            return Err(kind);
-        }
-        let retired = apply();
-        let retired_clock = std::mem::replace(&mut state.clock, ready);
-        let retired_run = state.active.take();
-        let duplicate = self.run.result.set(success);
-        drop(state);
-        drop((retired_clock, retired_run, duplicate));
-        self.gate.changed.notify_waiters();
-        self.gate.publish();
-        Ok(retired)
+impl crate::shutdown::StopHook for Gate {
+    fn mark_stop(&self) {
+        Gate::mark_stop(self);
     }
 }

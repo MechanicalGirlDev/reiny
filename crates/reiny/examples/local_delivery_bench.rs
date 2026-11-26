@@ -56,11 +56,11 @@ fn bindings(namespace: &str) -> ModuleBindings {
 }
 
 fn options(engine: &Arc<Local>, bindings: ModuleBindings) -> RuntimeOptions {
-    let mut options = RuntimeOptions::new(&bindings.namespace);
-    "local-delivery-bench".clone_into(&mut options.domain);
-    options.engine = Some(engine.clone());
-    options.module_bindings = Some(bindings);
-    options.module_report_path = None;
+    let mut options = RuntimeOptions::new(&bindings.namespace)
+        .with_engine(engine.clone())
+        .with_bindings(bindings)
+        .without_module_report();
+    options.configure_launch(Some("local-delivery-bench"), None);
     options
 }
 

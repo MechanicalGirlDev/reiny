@@ -8,7 +8,7 @@ use reiny_core::bindings::{
     Retention,
 };
 
-use super::{ManagedPort, Ports, Registration};
+use super::{Ports, Registration};
 use crate::engine::{Key, READY_CHUNK};
 use crate::{
     Durability, MessageType, ModuleContext, Publisher, Qos, Result, RpcClient, RpcServer, Service,
@@ -108,22 +108,18 @@ impl ModuleContext {
         let mut ports = self.lock_ports(name, true)?;
         let live = Arc::new(());
         let registration = Registration::of::<T>(contract, self.port_endpoint(name, true)?, &live)?;
-        let sources = &self
-            .module
-            .bindings
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing module bindings"))?
-            .inputs[name]
-            .sources;
-        let mut builder = self.subscriber::<T>().sources(sources);
-        if contract.replay == Replay::Last {
-            builder = builder.latched();
-        }
-        if let ReceiveBuffer::Latest(depth) = contract.buffer {
-            builder = builder.latest(depth);
-        }
-        let mut subscriber = builder.build_named(name)?;
-        subscriber.managed = Some(ManagedPort::new(self, live));
+        let sources = self.stream_sources(name, T::TYPE_NAME)?;
+        let key = Key::input(self.domain(), self.endpoint_namespace(), name, T::TYPE_NAME);
+        // Attach the lease after fallible declaration: its drop locks the port registry.
+        let subscriber = Subscriber::declare(
+            &self.engine,
+            self.shutdown_handle(),
+            &key,
+            sources,
+            contract.replay == Replay::Last,
+            latest_depth(contract).map(|depth| depth.max(1)),
+        )?
+        .retain_port_lease(Box::new(self.port_lease(live)));
         ports.inputs.insert(name.to_string(), registration);
         Ok(subscriber)
     }
@@ -150,7 +146,7 @@ impl ModuleContext {
             .into_iter()
             .map(|source| Key::module(&self.domain, Some(source), READY_CHUNK))
             .collect();
-        crate::RawPresence::many(self, &keys)
+        crate::RawPresence::many(self.engine.as_ref(), self.shutdown_handle(), &keys)
     }
 
     /// Open a stream output using the app's transport policy and retained history.
@@ -160,17 +156,9 @@ impl ModuleContext {
         let live = Arc::new(());
         let registration =
             Registration::of::<T>(contract, self.port_endpoint(name, false)?, &live)?;
-        let mut qos = match contract.qos {
-            QosProfile::Default => Qos::DEFAULT,
-            QosProfile::Command => Qos::COMMAND,
-            QosProfile::Sensor => Qos::SENSOR,
-        };
-        qos.durability = match contract.retention {
-            Retention::Volatile => Durability::Volatile,
-            Retention::Last => Durability::TransientLocal,
-        };
-        let mut publisher = self.publisher::<T>().qos(qos).build_named(name)?;
-        publisher.managed = Some(ManagedPort::new(self, live));
+        let key = Key::output(self.domain(), self.endpoint_namespace(), name, T::TYPE_NAME);
+        let publisher = Publisher::declare(self.engine.as_ref(), &key, &stream_qos(contract))?
+            .retain_port_lease(Box::new(self.port_lease(live)));
         ports.outputs.insert(name.to_string(), registration);
         Ok(publisher)
     }
@@ -182,16 +170,12 @@ impl ModuleContext {
         let live = Arc::new(());
         let registration =
             Registration::rpc::<S>(contract, self.port_endpoint(name, true)?, &live)?;
-        let sources = &self
-            .module
-            .bindings
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing module bindings"))?
-            .inputs[name]
-            .sources;
-        anyhow::ensure!(sources.len() == 1, "RPC requires exactly one target");
-        let mut caller = self.caller::<S>().target(&sources[0]).build_named();
-        caller.managed = Some(ManagedPort::new(self, live));
+        let key = self.rpc_target(name, S::TYPE_NAME)?;
+        let caller = RpcClient::declare(
+            Arc::clone(&self.engine),
+            key,
+            Box::new(self.port_lease(live)),
+        );
         ports.inputs.insert(name.to_string(), registration);
         Ok(caller)
     }
@@ -203,9 +187,67 @@ impl ModuleContext {
         let live = Arc::new(());
         let registration =
             Registration::rpc::<S>(contract, self.port_endpoint(name, false)?, &live)?;
-        let mut server = RpcServer::declare(self, name)?;
-        server.managed = Some(ManagedPort::new(self, live));
+        let key = Key::output(self.domain(), self.endpoint_namespace(), name, S::TYPE_NAME);
+        let server = RpcServer::declare(self.engine.as_ref(), self.shutdown_handle(), key)?
+            .retain_port_lease(Box::new(self.port_lease(live)));
         ports.outputs.insert(name.to_string(), registration);
         Ok(server)
+    }
+
+    fn sources(&self, name: &str) -> Result<&[EndpointAddress]> {
+        let bindings = self
+            .module
+            .bindings
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing module bindings"))?;
+        Ok(&bindings.inputs[name].sources)
+    }
+
+    pub(super) fn stream_sources(&self, name: &str, ty: &str) -> Result<Vec<Key>> {
+        self.sources(name)?
+            .iter()
+            .map(|source| {
+                reiny_core::bindings::validate_namespace(&source.namespace)?;
+                crate::validate_segment("source port", &source.port)?;
+                Ok(Key::output(
+                    self.domain(),
+                    &source.namespace,
+                    &source.port,
+                    ty,
+                ))
+            })
+            .collect()
+    }
+
+    pub(super) fn rpc_target(&self, name: &str, ty: &str) -> Result<Key> {
+        let [target] = self.sources(name)? else {
+            anyhow::bail!("RPC requires exactly one target");
+        };
+        Ok(Key::output(
+            self.domain(),
+            &target.namespace,
+            &target.port,
+            ty,
+        ))
+    }
+}
+
+pub(super) fn stream_qos(contract: &EndpointContract) -> Qos {
+    let mut qos = match contract.qos {
+        QosProfile::Default => Qos::DEFAULT,
+        QosProfile::Command => Qos::COMMAND,
+        QosProfile::Sensor => Qos::SENSOR,
+    };
+    qos.durability = match contract.retention {
+        Retention::Volatile => Durability::Volatile,
+        Retention::Last => Durability::TransientLocal,
+    };
+    qos
+}
+
+pub(super) fn latest_depth(contract: &EndpointContract) -> Option<usize> {
+    match contract.buffer {
+        ReceiveBuffer::Fifo => None,
+        ReceiveBuffer::Latest(depth) => Some(depth),
     }
 }

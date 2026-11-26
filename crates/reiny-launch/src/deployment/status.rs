@@ -1,6 +1,6 @@
-use super::{
-    BTreeMap, ComponentHostStatus, ComponentStatus, Deserialize, ModuleReport, PathBuf, Serialize,
-};
+use reiny_core::host_protocol::{HostFailure, HostOutcome, HostPhase};
+
+use super::{BTreeMap, Deserialize, ModuleReport, PathBuf, Serialize};
 
 /// Overall observed deployment state.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -77,5 +77,45 @@ pub struct DeploymentStatus {
     /// Managed resource addresses and paths.
     pub resources: BTreeMap<String, PathBuf>,
     /// Last deployment-level failure.
+    pub error: Option<String>,
+}
+
+/// One owned component-host process generation.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ComponentHostStatus {
+    /// Informational PID, not process-control authority.
+    pub pid: Option<u32>,
+    /// Monotonic child generation inside this owner.
+    pub generation: u64,
+    /// Whole-graph admission generation.
+    pub graph_generation: u64,
+    /// Verified frozen executable, transport and placement fingerprint.
+    pub desired_fingerprint: String,
+    /// Last acknowledged lifecycle stage or owner-observed failure.
+    pub phase: HostPhase,
+    /// First failure, retained through cleanup.
+    pub error: Option<String>,
+    /// First structured SDK failure; subsequent diagnostics cannot replace it.
+    pub failure: Option<HostFailure>,
+    /// Local task outcome, never a substitute for exact process reaping.
+    pub outcome: Option<HostOutcome>,
+    /// Actual process exit or enforced tree-termination result.
+    pub exit: Option<String>,
+    /// Additional cleanup or protocol failures.
+    pub cleanup_errors: Vec<String>,
+}
+
+/// One component instance; instances sharing a host are not independently killable.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ComponentStatus {
+    /// Exact root placement identity.
+    pub host: String,
+    /// Frozen component fingerprint.
+    pub desired_fingerprint: String,
+    /// Last acknowledged stage; unconfirmed cleanup stays unresponsive.
+    pub phase: HostPhase,
+    /// Exact compiled report from the current generation.
+    pub report: Option<ModuleReport>,
+    /// First observed host or instance failure.
     pub error: Option<String>,
 }

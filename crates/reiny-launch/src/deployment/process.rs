@@ -1,10 +1,109 @@
-use super::{Arc, ChildWrapper, Command, CommandWrap, Context, Instant, PathBuf, Result};
+use std::fs::File;
+use std::process::Stdio;
+
+use super::{
+    Arc, ChildWrapper, Command, CommandWrap, Context, Instant, PathBuf, PreparedModule, Result,
+    atomic_json,
+};
+
+/// Allocates one monotonic generation sequence for both process modes.
+pub(super) struct ProcessLauncher {
+    generation: u64,
+    directory: PathBuf,
+    runtime: Arc<tokio::runtime::Runtime>,
+}
+
+impl ProcessLauncher {
+    pub(super) fn new(directory: PathBuf) -> Result<Self> {
+        Ok(Self {
+            generation: 0,
+            directory,
+            runtime: Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?,
+            ),
+        })
+    }
+
+    pub(super) fn next_generation(&mut self) -> Option<u64> {
+        self.generation = self.generation.checked_add(1)?;
+        Some(self.generation)
+    }
+
+    pub(super) fn directory(&self, generation: u64) -> PathBuf {
+        self.directory.join(generation.to_string())
+    }
+
+    pub(super) fn launch_module(
+        &mut self,
+        node: &PreparedModule,
+        domain: &str,
+    ) -> Result<(u64, OwnedProcess)> {
+        let generation = self
+            .next_generation()
+            .context("process generation exhausted")?;
+        let directory = self.directory(generation);
+        std::fs::create_dir_all(&directory)?;
+        let bindings_path = directory.join("bindings.json");
+        let report_path = directory.join("report.json");
+        atomic_json(&bindings_path, &node.bindings)?;
+        let stdout = File::create(directory.join("stdout.log"))?;
+        let stderr = File::create(directory.join("stderr.log"))?;
+        let mut command = Command::new(&node.executable);
+        command
+            .current_dir(&node.module_dir)
+            .args(&node.run.args)
+            .arg("--name")
+            .arg(&node.namespace)
+            .arg("--domain")
+            .arg(domain)
+            .arg("--module-bindings")
+            .arg(&bindings_path)
+            .env("REINY_MODULE_REPORT", &report_path)
+            .env("REINY_BUNDLE_DIR", &node.bundle_dir)
+            .env_remove("REINY_CONFIG_DIR")
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr);
+        if let Some(directory) = &node.config_dir {
+            command.env("REINY_CONFIG_DIR", directory);
+        }
+        if let Some(config) = &node.run.config {
+            command.arg("--config").arg(config);
+        }
+        if let Some(config) = &node.provider.zenoh_config {
+            command.arg("--zenoh-config").arg(config);
+        }
+        for endpoint in &node.provider.connect {
+            command.arg("--connect").arg(endpoint);
+        }
+        let process = self
+            .spawn(
+                command,
+                ProcessObservation::Module {
+                    report_path,
+                    started: Instant::now(),
+                },
+            )
+            .with_context(|| format!("spawning module {}", node.namespace))?;
+        Ok((generation, process))
+    }
+
+    pub(super) fn spawn(
+        &self,
+        command: Command,
+        observation: ProcessObservation,
+    ) -> Result<OwnedProcess> {
+        OwnedProcess::spawn(command, observation, Arc::clone(&self.runtime))
+    }
+}
 
 pub(super) struct OwnedProcess {
-    pub(super) child: Box<dyn ChildWrapper>,
-    pub(super) observation: ProcessObservation,
-    pub(super) reaped: bool,
-    pub(super) runtime: Arc<tokio::runtime::Runtime>,
+    child: Box<dyn ChildWrapper>,
+    observation: ProcessObservation,
+    reaped: bool,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 pub(super) enum ProcessObservation {
@@ -16,7 +115,7 @@ pub(super) enum ProcessObservation {
 }
 
 impl OwnedProcess {
-    pub(super) fn spawn(
+    fn spawn(
         command: Command,
         observation: ProcessObservation,
         runtime: Arc<tokio::runtime::Runtime>,
@@ -40,6 +139,28 @@ impl OwnedProcess {
             reaped: false,
             runtime,
         })
+    }
+
+    pub(super) fn id(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub(super) fn poll_leader(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        // Bypass the completion and job wrappers: the process tree can outlive its leader.
+        // On Unix the native child returns itself at the second layer.
+        self.child.inner_mut().inner_mut().try_wait()
+    }
+
+    pub(super) fn module_readiness(&self) -> Result<(&std::path::Path, Instant)> {
+        match &self.observation {
+            ProcessObservation::Module {
+                report_path,
+                started,
+            } => Ok((report_path, *started)),
+            ProcessObservation::Hosted => {
+                anyhow::bail!("hosted process entered legacy observation")
+            }
+        }
     }
 
     pub(super) fn terminate(&mut self) -> Result<()> {

@@ -16,7 +16,6 @@ use std::sync::Arc;
 use crate::bindings::ModuleBindings;
 use crate::{MessageType, Publisher, RawPresence, RpcClient, RpcServer, Service, Subscriber};
 
-mod coordinator;
 mod deadline;
 mod handle;
 mod host;
@@ -25,7 +24,6 @@ pub mod process;
 mod staged;
 mod status;
 pub mod step;
-mod worker;
 
 pub use handle::HostHandle;
 pub use host::ComponentHost;
@@ -106,6 +104,12 @@ impl ComponentContext {
     #[must_use]
     pub fn config_table(&self) -> Option<&toml::Table> {
         self.inner.config_table()
+    }
+
+    /// Serialize the component configuration for language bindings.
+    /// Returns JSON null when the component has no configuration.
+    pub fn config_json(&self) -> serde_json::Result<serde_json::Value> {
+        self.inner.config_json()
     }
 
     /// Captured per-instance asset directory, never a process environment default.

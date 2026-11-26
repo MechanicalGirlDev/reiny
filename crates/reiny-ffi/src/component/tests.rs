@@ -73,13 +73,30 @@ fn copy_outputs_preserve_short_buffers_and_handle_uninitialized_scalars() -> Res
 #[test]
 fn borrowed_claims_and_reused_output_slots_do_not_revive_stale_handles() -> Result<()> {
     let borrowed = insert(Object::Buffer(vec![1]), true)?;
-    assert!(crate::c_api::remove(borrowed, false).is_err());
-    drop(crate::c_api::remove(borrowed, true).map_err(failure)?);
+    assert!(crate::handles::remove(borrowed, false).is_err());
+    crate::handles::remove(borrowed, true).map_err(failure)?;
     let reservation = Reservation::new()?;
     let replacement = reservation.publish(Object::Buffer(vec![2]))?;
     assert_ne!(replacement, borrowed);
     assert_eq!(object(borrowed).err().map(|e| e.code), Some(HANDLE));
-    drop(crate::c_api::remove(replacement, false).map_err(failure)?);
+    crate::handles::remove(replacement, false).map_err(failure)?;
+    Ok(())
+}
+
+#[test]
+fn c_facades_share_ids_but_executable_release_checks_the_kind() -> Result<()> {
+    let mut legacy = 0;
+    // SAFETY: [bounds/aliasing] legacy is a live, disjoint output value.
+    assert_eq!(
+        unsafe { crate::c_api::reiny_local_bus_new(&raw mut legacy) },
+        0
+    );
+    let executable = insert(Object::Buffer(vec![1]), false)?;
+    assert!(executable > legacy);
+    assert_eq!(super::abi::reiny_exec_release(legacy), super::KIND);
+    assert_eq!(crate::c_api::reiny_release(legacy), 0);
+    assert_eq!(crate::c_api::reiny_release(executable), 0);
+    assert_eq!(super::abi::reiny_exec_release(executable), HANDLE);
     Ok(())
 }
 

@@ -1,53 +1,36 @@
 use super::{
-    Arc, CALLBACK, CLOSED, Command, Context, Error, Factory, INVALID, Mutex, Object, Result,
-    failure, insert, lock, mpsc, object, variant, wrong,
+    Arc, CALLBACK, CLOSED, CallbackHandles, Command, Context, Error, Factory, INVALID, Result,
+    lock, mpsc,
 };
+use crate::component::foreign::Tick;
+use reiny::step::{StepInputs, StepOutputs, StepTick};
 use std::ffi::c_void;
 
 pub(super) struct Lane {
     pub(super) factory: Arc<Factory>,
+    pub(super) handles: &'static dyn CallbackHandles,
     pub(super) context: Arc<Context>,
     pub(super) id: u64,
     pub(super) instance: *mut c_void,
 }
 
 impl Lane {
-    pub(super) fn invoke(call: impl FnOnce(u64) -> i32) -> Result<()> {
-        let sink = insert(Object::ErrorSink(Mutex::new(None)), true)?;
-        let code = call(sink);
-        let value = object(sink)?;
-        let diagnostic = lock(variant!(value, ErrorSink))?.take();
-        drop(crate::c_api::remove(sink, true).map_err(failure)?);
-        if code == 0 {
-            return Ok(());
-        }
-        Err(diagnostic
-            .unwrap_or_else(|| Error::new(CALLBACK, format!("foreign callback returned {code}"))))
+    fn prepare(&mut self) -> Result<()> {
+        self.instance = self.factory.create_instance(self.handles, self.id)?;
+        self.factory
+            .prepare_instance(self.handles, self.instance, self.id)
     }
 
-    fn prepare(&mut self) -> Result<()> {
-        let mut instance = std::ptr::null_mut();
-        let table = self.factory.table;
-        let create = table
-            .create
-            .ok_or_else(|| Error::new(INVALID, "missing create"))?;
-        Self::invoke(|sink| {
-            // SAFETY: [FFI/lifetime] table was validated at registration, factory
-            // remains owned by this lane, and instance is a writable local slot.
-            unsafe { create(table.factory_data, self.id, &raw mut instance, sink) }
-        })?;
-        if instance.is_null() {
-            return Err(Error::new(CALLBACK, "create succeeded without an instance"));
+    fn step(&self, tick: StepTick, inputs: StepInputs) -> Result<StepOutputs> {
+        {
+            let mut phase = lock(&self.context.phase)?;
+            if *phase == 2 {
+                return Err(Error::new(CLOSED, "step context closed"));
+            }
+            *phase = 1;
         }
-        self.instance = instance;
-        let prepare = table
-            .prepare
-            .ok_or_else(|| Error::new(INVALID, "missing prepare"))?;
-        Self::invoke(|sink| {
-            // SAFETY: [FFI/lifetime] successful create transferred this instance;
-            // only this lane calls instance hooks and callbacks cannot unwind.
-            unsafe { prepare(self.instance, self.id, sink) }
-        })
+        self.factory
+            .step_instance(self.handles, self.instance, self.id, tick.into(), inputs)
     }
 
     pub(super) fn serve(&mut self, receiver: &mpsc::Receiver<Command>) {
@@ -76,23 +59,22 @@ impl Lane {
                             }
                             *phase = 1;
                         }
-                        let run = self
-                            .factory
-                            .table
-                            .run
-                            .ok_or_else(|| Error::new(INVALID, "missing run"))?;
-                        Self::invoke(|sink| {
-                            // SAFETY: [FFI/lifetime] same lane owns the created
-                            // instance; stop/destroy cannot run until this returns.
-                            unsafe { run(self.instance, self.id, sink) }
-                        })
+                        self.factory
+                            .run_instance(self.handles, self.instance, self.id)
                     })();
                     (result, reply)
                 }
                 Command::Stop(reason, reply) => {
-                    let result = if created { self.stop(reason) } else { Ok(()) };
+                    let result = if created {
+                        self.factory
+                            .stop_instance(self.handles, self.instance, self.id, reason)
+                    } else {
+                        Ok(())
+                    };
                     stopped = true;
-                    self.destroy(created);
+                    if created {
+                        self.factory.destroy_instance(&mut self.instance);
+                    }
                     if reply.send(result).is_err() {
                         tracing::debug!("stop observer cancelled");
                     }
@@ -105,34 +87,116 @@ impl Lane {
         }
         if !stopped {
             self.context.close();
-            if created && let Err(error) = self.stop(1) {
-                tracing::error!(%error, "detached foreign stop failed");
+            if created {
+                if let Err(error) =
+                    self.factory
+                        .stop_instance(self.handles, self.instance, self.id, 1)
+                {
+                    tracing::error!(%error, "detached foreign stop failed");
+                }
+                self.factory.destroy_instance(&mut self.instance);
             }
-            self.destroy(created);
         }
     }
+}
 
-    fn stop(&self, reason: u32) -> Result<()> {
-        let stop = self
-            .factory
+impl Factory {
+    fn create_instance(&self, handles: &dyn CallbackHandles, id: u64) -> Result<*mut c_void> {
+        let mut instance = std::ptr::null_mut();
+        let table = self.table;
+        let create = table
+            .create
+            .ok_or_else(|| Error::new(INVALID, "missing create"))?;
+        handles.invoke(&mut |sink| {
+            // SAFETY: [FFI/lifetime] table was validated at registration, factory
+            // remains owned by the lane, and instance is a writable local slot.
+            unsafe { create(table.factory_data, id, &raw mut instance, sink) }
+        })?;
+        if instance.is_null() {
+            return Err(Error::new(CALLBACK, "create succeeded without an instance"));
+        }
+        Ok(instance)
+    }
+
+    fn prepare_instance(
+        &self,
+        handles: &dyn CallbackHandles,
+        instance: *mut c_void,
+        id: u64,
+    ) -> Result<()> {
+        let prepare = self
             .table
-            .stop
-            .ok_or_else(|| Error::new(INVALID, "missing stop"))?;
-        Self::invoke(|sink| {
-            // SAFETY: [FFI/lifetime] this call follows the active callback on the
-            // same thread; the instance is retained until the following destroy.
-            unsafe { stop(self.instance, self.id, reason, sink) }
+            .prepare
+            .ok_or_else(|| Error::new(INVALID, "missing prepare"))?;
+        handles.invoke(&mut |sink| {
+            // SAFETY: [FFI/lifetime] successful create transferred this instance;
+            // only the owning lane calls its hooks and callbacks cannot unwind.
+            unsafe { prepare(instance, id, sink) }
         })
     }
 
-    fn destroy(&mut self, created: bool) {
-        if created && let Some(destroy) = self.factory.table.destroy_instance {
+    fn run_instance(
+        &self,
+        handles: &dyn CallbackHandles,
+        instance: *mut c_void,
+        id: u64,
+    ) -> Result<()> {
+        let run = self
+            .table
+            .run
+            .ok_or_else(|| Error::new(INVALID, "missing run"))?;
+        handles.invoke(&mut |sink| {
+            // SAFETY: [FFI/lifetime] this lane owns the created instance;
+            // stop/destroy cannot run until this callback returns.
+            unsafe { run(instance, id, sink) }
+        })
+    }
+
+    fn step_instance(
+        &self,
+        handles: &dyn CallbackHandles,
+        instance: *mut c_void,
+        id: u64,
+        tick: Tick,
+        inputs: StepInputs,
+    ) -> Result<StepOutputs> {
+        let registration = self
+            .step
+            .as_ref()
+            .ok_or_else(|| Error::new(INVALID, "not a step factory"))?;
+        handles.step(inputs, &mut |inputs, sink, errors| {
+            // SAFETY: [FFI/lifetime] instance is lane-confined; the table owner
+            // remains alive. The tick and borrowed handles live through the call.
+            unsafe { (registration.callback)(instance, id, &raw const tick, inputs, sink, errors) }
+        })
+    }
+
+    fn stop_instance(
+        &self,
+        handles: &dyn CallbackHandles,
+        instance: *mut c_void,
+        id: u64,
+        reason: u32,
+    ) -> Result<()> {
+        let stop = self
+            .table
+            .stop
+            .ok_or_else(|| Error::new(INVALID, "missing stop"))?;
+        handles.invoke(&mut |sink| {
+            // SAFETY: [FFI/lifetime] this call follows the active callback on the
+            // same thread; the instance is retained until the following destroy.
+            unsafe { stop(instance, id, reason, sink) }
+        })
+    }
+
+    fn destroy_instance(&self, instance: &mut *mut c_void) {
+        if let Some(destroy) = self.table.destroy_instance {
             // SAFETY: [double-free/lifetime] serve calls destroy exactly once
             // after all hooks return, never concurrently with another callback.
             unsafe {
-                destroy(self.instance);
+                destroy(*instance);
             }
-            self.instance = std::ptr::null_mut();
+            *instance = std::ptr::null_mut();
         }
     }
 }
@@ -140,7 +204,7 @@ impl Lane {
 impl Drop for Lane {
     fn drop(&mut self) {
         self.context.close();
-        if let Err(error) = crate::c_api::remove(self.id, true) {
+        if let Err(error) = crate::handles::remove(self.id, true) {
             tracing::error!(%error, "cannot release borrowed context");
         }
     }

@@ -10,7 +10,7 @@ use reiny_core::host_protocol::{
     StopReason, TransportSettings,
 };
 
-use super::{DeploymentPhase, Owner, START_GRACE, STOP_GRACE};
+use super::{DeploymentPhase, DeploymentStatus, OwnedProcess, START_GRACE, STOP_GRACE};
 
 mod assignment;
 mod channel;
@@ -20,8 +20,6 @@ mod shutdown;
 mod spawn;
 mod status;
 mod tick;
-
-pub use status::{ComponentHostStatus, ComponentStatus};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -63,68 +61,43 @@ struct Session {
 }
 
 pub(super) struct Hosted {
+    // Drop the processes before sessions: SSH verification readers wait for EOF.
+    children: BTreeMap<String, OwnedProcess>,
     sessions: BTreeMap<String, Session>,
+    graph_generation: u64,
     admission: Admission,
     deadline: Instant,
     digest: String,
 }
 
-impl Owner<'_> {
-    pub(super) fn start_hosted(&mut self) -> Result<()> {
-        self.graph_generation = self
-            .graph_generation
-            .checked_add(1)
-            .context("graph generation exhausted")?;
-        let hosted = Hosted {
+impl Hosted {
+    pub(super) fn new(prepared: &crate::PreparedDeployment, graph_generation: u64) -> Result<Self> {
+        Ok(Self {
+            children: BTreeMap::new(),
             sessions: BTreeMap::new(),
+            graph_generation,
             admission: Admission::Preparing,
             deadline: Instant::now() + START_GRACE,
-            digest: super::digest(&serde_json::to_vec(&self.desired)?),
-        };
-        self.hosted = Some(hosted);
-        self.with_hosted(|hosted, owner| hosted.spawn(owner))
-    }
-
-    pub(super) fn observe_hosted(&mut self) -> Result<()> {
-        self.with_hosted(|hosted, owner| hosted.tick(owner))
-    }
-
-    pub(super) fn stop_hosted(&mut self) -> Result<()> {
-        self.with_hosted(|hosted, owner| {
-            hosted.stop_all(owner, StopReason::Requested, DeploymentPhase::Stopped)?;
-            while !owner.children.is_empty() {
-                hosted.tick(owner)?;
-                owner.publish()?;
-                if !owner.children.is_empty() {
-                    std::thread::park_timeout(super::TICK);
-                }
-            }
-            Ok(())
+            digest: super::digest(&serde_json::to_vec(prepared)?),
         })
     }
 
-    fn with_hosted(
-        &mut self,
-        work: impl FnOnce(&mut Hosted, &mut Self) -> Result<()>,
-    ) -> Result<()> {
-        let mut hosted = self.hosted.take().context("missing hosted owner state")?;
-        let result = work(&mut hosted, self);
-        self.hosted = Some(hosted);
-        result
+    pub(super) fn drop_children(&mut self) {
+        self.children.clear();
     }
 
-    pub(super) fn identical_hosted(&self, prepared: &crate::PreparedDeployment) -> Result<bool> {
-        let digest = super::digest(&serde_json::to_vec(prepared)?);
-        Ok(self.hosted.as_ref().is_some_and(|hosted| {
-            matches!(
-                hosted.admission,
-                Admission::Preparing
-                    | Admission::Committing
-                    | Admission::Activating
-                    | Admission::Active
-            ) && self.status.error.is_none()
-                && hosted.digest == digest
-        }))
+    pub(super) fn has_children(&self) -> bool {
+        !self.children.is_empty()
+    }
+
+    pub(super) fn matches(&self, digest: &str) -> bool {
+        matches!(
+            self.admission,
+            Admission::Preparing
+                | Admission::Committing
+                | Admission::Activating
+                | Admission::Active
+        ) && self.digest == digest
     }
 }
 

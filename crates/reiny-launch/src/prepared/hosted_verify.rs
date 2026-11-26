@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::verify::contained_file;
+use super::containment::contained_file;
 use super::{
     Context, PathBuf, PreparedComponent, PreparedComponentHost, PreparedDeployment, Result,
-    artifacts, component_fingerprint, ensure, host_fingerprint, lexical_absolute,
+    artifacts, component_fingerprint, ensure, host_fingerprint,
 };
+use crate::artifacts::lexical_absolute;
 
 impl PreparedDeployment {
     pub(super) fn verify_hosted(&self, cancel: &crate::CancelToken) -> Result<()> {

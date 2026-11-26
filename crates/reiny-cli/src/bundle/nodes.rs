@@ -28,15 +28,12 @@ pub(super) fn bundle_nodes(
     for provider in providers.values_mut() {
         provider.bin_dir = PathBuf::from(".");
         if let Some(config) = &provider.zenoh_config {
-            let source = if config.is_absolute() {
-                config.clone()
-            } else {
-                plan.root.join(config)
-            };
+            let source = plan.workspace_path(config);
             provider.zenoh_config = Some(relocate(&source, origins)?);
         }
     }
 
+    let config_cache = plan.workspace_path(".reiny/config");
     for (index, node) in prepared.nodes.iter().enumerate() {
         let instance = instance_path(&node.namespace, &plan.deployment)?;
         let suffix = node
@@ -81,7 +78,7 @@ pub(super) fn bundle_nodes(
         provider.bin_dir = bin_dir;
         provider.kind = ProviderKind::Process;
         if let Some(config) = &provider.zenoh_config {
-            provider.zenoh_config = Some(bundle_config(config, &plan.root, out)?);
+            provider.zenoh_config = Some(bundle_config(config, &config_cache, out)?);
         }
         providers.insert(slot.clone(), provider);
         let manifest = manifests

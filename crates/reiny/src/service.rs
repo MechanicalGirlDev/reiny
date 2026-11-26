@@ -7,7 +7,7 @@
 //! ```
 //!
 //! It is the same key shape as publishing, so exact endpoint addressing and presence
-//! ([`ModuleContext::servers`] / [`ModuleContext::watch_servers`]) work through the same machinery as pub/sub.
+//! ([`crate::ModuleContext::servers`] / [`crate::ModuleContext::watch_servers`]) work through the same machinery as pub/sub.
 //! It can even share a key with a latched publisher (`pubsub.rs`) — they are told apart by **whether
 //! there is a payload**: a latched subscriber's `get` carries none, a service call always does.
 //!
@@ -21,16 +21,17 @@ use std::time::Duration;
 
 use prost::Message;
 
-use crate::engine::{Guard, Key, RawQuery};
-use crate::pubsub::declare_schema;
-use crate::{MessageType, ModuleContext, Result, Service};
+use crate::bus_metadata::declare_schema;
+use crate::engine::{Engine, Guard, Key, RawQuery};
+use crate::shutdown::Shutdown;
+use crate::{MessageType, Result, Service};
 
 mod raw;
 use raw::{ClientCore, ServerCore};
 pub use raw::{DeclaredRequest, DeclaredRpcClient, DeclaredRpcServer};
 
 /// The same as zenoh's `get` default.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How far behind our own deadline the engine's query deadline is put (so our timer fires first).
 const ENGINE_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// How many received requests are buffered. The same as zenoh's default queryable channel.
@@ -40,23 +41,23 @@ const QUERY_CAPACITY: usize = 256;
 // server
 // ---------------------------------------------------------------------------
 
-/// A typed server obtained from [`ModuleContext::rpc_server`].
+/// A typed server obtained from [`crate::ModuleContext::rpc_server`].
 ///
-/// Dropping it drops the liveliness token too, and [`ModuleContext::watch_servers`] reports a `Left`.
+/// Dropping it drops the liveliness token too, and [`crate::ModuleContext::watch_servers`] reports a `Left`.
 pub struct RpcServer<S> {
     core: ServerCore,
     /// The `@schema` queryable, declared only when the request / response have a `DESCRIPTOR` (merely held).
     _schema: Vec<Guard>,
     _marker: PhantomData<S>,
-    pub(crate) managed: Option<crate::managed::ManagedPort>,
+    _lease: Option<Guard>,
 }
 
 impl<S: Service> RpcServer<S> {
-    pub(crate) fn declare(cloudy: &ModuleContext, name: &str) -> Result<Self> {
+    pub(crate) fn declare(engine: &dyn Engine, shutdown: Shutdown, key: Key) -> Result<Self> {
         let core = ServerCore::declare(
-            cloudy,
-            name,
-            S::TYPE_NAME,
+            engine,
+            shutdown,
+            &key,
             S::SCHEMA_FINGERPRINT,
             S::Response::SCHEMA_FINGERPRINT,
         )?;
@@ -66,15 +67,20 @@ impl<S: Service> RpcServer<S> {
             .into_iter()
             .flatten()
         {
-            schema.push(declare_schema(cloudy, &core.key, descriptor)?);
+            schema.push(declare_schema(engine, &key, descriptor)?);
         }
-        tracing::debug!(key = %core.key, "service declared");
+        tracing::debug!(key = %key, "service declared");
         Ok(Self {
             core,
             _schema: schema,
             _marker: PhantomData,
-            managed: None,
+            _lease: None,
         })
+    }
+
+    pub(crate) fn retain_port_lease(mut self, lease: Guard) -> Self {
+        self._lease = Some(lease);
+        self
     }
 
     /// Wait for the next request. `None` on shutdown or once the channel ends.
@@ -138,96 +144,42 @@ impl<S: Service> Request<S> {
 // client
 // ---------------------------------------------------------------------------
 
-/// The builder [`ModuleContext::caller`] returns. With nothing set it is [`ModuleContext::call`].
-#[must_use = "a builder does nothing until .build()"]
-pub(crate) struct RpcClientBuilder<'a, S> {
-    cloudy: &'a ModuleContext,
-    to: Option<crate::bindings::EndpointAddress>,
-    timeout: Duration,
-    _marker: PhantomData<S>,
-}
-
-impl<'a, S> RpcClientBuilder<'a, S> {
-    pub(crate) fn new(cloudy: &'a ModuleContext) -> Self {
-        Self {
-            cloudy,
-            to: None,
-            timeout: DEFAULT_TIMEOUT,
-            _marker: PhantomData,
-        }
-    }
-
-    /// Fire only at one launch id's server. Unset, it fires at every server in the domain and
-    /// **takes the first reply** — with two or more servers around, pick here.
-    #[cfg(any(test, feature = "conformance"))]
-    pub(crate) fn to(mut self, id: impl Into<String>) -> Self {
-        self.to = Some(crate::bindings::EndpointAddress {
-            namespace: id.into(),
-            port: "test".into(),
-        });
-        self
-    }
-
-    pub(crate) fn target(mut self, endpoint: &crate::bindings::EndpointAddress) -> Self {
-        self.to = Some(endpoint.clone());
-        self
-    }
-
-    /// The limit on waiting for a reply (default 10 s, zenoh's own). Past it, [`CallError::Timeout`].
-    #[cfg(any(test, feature = "conformance"))]
-    pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Build a standalone caller. Managed code must use [`ModuleContext::rpc_client`].
-    #[cfg(any(test, feature = "conformance"))]
-    pub(crate) fn build(self) -> Result<RpcClient<S>>
-    where
-        S: Service,
-    {
-        self.cloudy.ensure_standalone()?;
-        if let Some(target) = &self.to {
-            crate::managed::config::validate_namespace(&target.namespace)?;
-        }
-        Ok(self.build_named())
-    }
-
-    pub(crate) fn build_named(self) -> RpcClient<S>
-    where
-        S: Service,
-    {
-        RpcClient {
-            core: ClientCore {
-                engine: Arc::clone(&self.cloudy.engine),
-                key: match self.to {
-                    Some(target) => Key::output(
-                        self.cloudy.domain(),
-                        &target.namespace,
-                        &target.port,
-                        S::TYPE_NAME,
-                    ),
-                    None => self.cloudy.key_for(None, S::TYPE_NAME),
-                },
-                request_schema: S::SCHEMA_FINGERPRINT,
-                response_schema: S::Response::SCHEMA_FINGERPRINT,
-            },
-            timeout: self.timeout,
-            _marker: PhantomData,
-            managed: None,
-        }
-    }
-}
-
-/// A typed client opened through [`ModuleContext::rpc_client`]. It borrows no `ModuleContext`, so it can live in a struct.
+/// A typed client opened through [`crate::ModuleContext::rpc_client`]. It borrows no `ModuleContext`, so it can live in a struct.
 pub struct RpcClient<S> {
     core: ClientCore,
     timeout: Duration,
+    exact_target: bool,
     _marker: PhantomData<S>,
-    pub(crate) managed: Option<crate::managed::ManagedPort>,
+    _lease: Option<Guard>,
 }
 
 impl<S: Service> RpcClient<S> {
+    pub(crate) fn declare(engine: Arc<dyn Engine>, key: Key, lease: Guard) -> Self {
+        let mut client = Self::new(engine, key, DEFAULT_TIMEOUT, true);
+        client._lease = Some(lease);
+        client
+    }
+
+    pub(crate) fn new(
+        engine: Arc<dyn Engine>,
+        key: Key,
+        timeout: Duration,
+        exact_target: bool,
+    ) -> Self {
+        Self {
+            core: ClientCore {
+                engine,
+                key,
+                request_schema: S::SCHEMA_FINGERPRINT,
+                response_schema: S::Response::SCHEMA_FINGERPRINT,
+            },
+            timeout,
+            exact_target,
+            _marker: PhantomData,
+            _lease: None,
+        }
+    }
+
     /// Send the request and wait for the reply.
     pub async fn call(&self, request: S) -> std::result::Result<S::Response, CallError> {
         self.call_with_timeout(request, self.timeout).await
@@ -242,7 +194,7 @@ impl<S: Service> RpcClient<S> {
     ) -> std::result::Result<S::Response, CallError> {
         let sample = self
             .core
-            .call(request.encode_to_vec(), timeout, self.managed.is_some())
+            .call(request.encode_to_vec(), timeout, self.exact_target)
             .await?;
         S::Response::decode(sample.payload.as_slice()).map_err(CallError::Decode)
     }

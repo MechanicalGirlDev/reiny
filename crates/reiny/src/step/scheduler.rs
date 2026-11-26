@@ -125,18 +125,15 @@ impl StepScheduler {
                 catch_node(async { executor.invoke(instance, request.tick, inputs).await }).await;
             let node_outputs = match result {
                 Ok(outputs) => outputs,
-                Err((kind, detail)) => {
-                    guard.failure.kind = kind;
-                    guard.failure.detail = detail;
-                    return Err(guard.fail());
-                }
+                Err((kind, detail)) => return Err(guard.fail(kind, detail, None)),
             };
             let schema = &self.plan.graph.nodes[instance].outputs;
             if let Some((port, detail)) = invalid_output(schema, &node_outputs) {
-                guard.failure.kind = StepFailureKind::InvalidOutputs;
-                guard.failure.port = Some(port.to_owned());
-                guard.failure.detail = detail.to_owned();
-                return Err(guard.fail());
+                return Err(guard.fail(
+                    StepFailureKind::InvalidOutputs,
+                    detail.to_owned(),
+                    Some(port.to_owned()),
+                ));
             }
             outputs.extend(node_outputs.into_iter().map(|(port, value)| {
                 (
@@ -147,7 +144,7 @@ impl StepScheduler {
                     value,
                 )
             }));
-            guard.failure.completed.push(instance.clone());
+            guard.complete_node(instance);
         }
         // Prepare the delayed store before changing any committed field. Only
         // declared delayed sources survive; fan-out retains a source once.
@@ -182,10 +179,11 @@ impl StepScheduler {
         }) {
             Ok(retired) => drop(retired),
             Err(kind) => {
-                guard.failure.kind = kind;
-                guard.failure.detail =
-                    "host rejected bookkeeping commit; effects may persist".into();
-                return Err(guard.fail());
+                return Err(guard.fail(
+                    kind,
+                    "host rejected bookkeeping commit; effects may persist".into(),
+                    None,
+                ));
             }
         }
         Ok(receipt)

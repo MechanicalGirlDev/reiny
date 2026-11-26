@@ -89,6 +89,6 @@ fn job_work_table_tokens_and_single_use_sink_preserve_owned_claims() -> Result<(
     );
     assert_eq!(cloned, 123);
     assert_eq!(abi::reiny_exec_release(sink), super::super::HANDLE);
-    drop(crate::c_api::remove(sink, true).map_err(failure)?);
+    crate::handles::remove(sink, true).map_err(failure)?;
     Ok(())
 }

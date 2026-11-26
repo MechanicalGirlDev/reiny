@@ -12,17 +12,18 @@ pub(super) fn instance_path(namespace: &str, deployment: &str) -> Result<PathBuf
 
 /// Stable origin IDs follow sorted canonical directories, not filesystem iteration.
 pub(super) fn source_origins(plan: &DeploymentPlan) -> Result<Vec<PathBuf>> {
-    let checkouts = plan.root.join(".reiny/cache/git/checkouts");
-    let mut roots = BTreeSet::from([plan.root.clone()]);
-    for dir in plan.module_sources.values() {
+    let root = plan.workspace_path("");
+    let checkouts = plan.workspace_path(".reiny/cache/git/checkouts");
+    let mut roots = BTreeSet::from([root.clone()]);
+    for (_, dir, _) in plan.module_instances() {
         if let Ok(relative) = dir.strip_prefix(&checkouts) {
             let hash = relative
                 .components()
                 .next()
                 .context("Git checkout has no origin")?;
             roots.insert(checkouts.join(hash.as_os_str()).canonicalize()?);
-        } else if !dir.starts_with(&plan.root) {
-            roots.insert(dir.clone());
+        } else if !dir.starts_with(&root) {
+            roots.insert(dir.to_owned());
         }
     }
     let roots: Vec<_> = roots.into_iter().collect();

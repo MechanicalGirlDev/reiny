@@ -55,32 +55,3 @@ fn describe_err(dir: &Path) -> String {
         Ok(_) => panic!("expected {} to fail resolution", dir.display()),
     }
 }
-
-#[cfg(all(feature = "compile", windows))]
-#[test]
-fn canonical_module_paths_compile_with_native_protoc() -> Result<()> {
-    let fixture = Fixture::new("verbatim-protoc");
-    fixture.write(
-        "proto/pulse.proto",
-        "syntax = \"proto3\"; package fixture; message Pulse { uint64 value = 1; }\n",
-    );
-    let proto_dir = fixture.path("proto");
-    let out_dir = fixture.path("out");
-    std::fs::create_dir_all(&out_dir)?;
-    let plan = CompilePlan {
-        entries: Vec::new(),
-        protos: vec![std::fs::canonicalize(fixture.path("proto/pulse.proto"))?],
-        includes: vec![std::fs::canonicalize(&proto_dir)?],
-        externs: Vec::new(),
-        own_names: Vec::new(),
-        emit_meta: None,
-    };
-    let descriptor = compile_protos(&plan, &out_dir, |_| {})?;
-    assert!(
-        descriptor
-            .file
-            .iter()
-            .any(|file| file.package.as_deref() == Some("fixture"))
-    );
-    Ok(())
-}

@@ -1,0 +1,927 @@
+//! Deployment lifecycle decisions and the authenticated owner event loop.
+
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::contracts::{validate_connections, validate_report};
+use super::{
+    Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
+    Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
+    ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, PathBuf, PreparedDeployment,
+    PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
+    STOP_GRACE, SshTarget, TICK, Waiter, atomic_json, authenticated, digest, ensure, hosted,
+    lock_file, nonce, private_directory, receive, remote, reply, validate_prepared,
+};
+
+/// Run one deployment owner until stop, cancellation, or an owner error.
+///
+/// `on_listening` runs after the lock and authenticated endpoint are published,
+/// before process startup. It may notify a parent rendezvous but must not make
+/// a synchronous request back to this event loop.
+pub fn serve(
+    prepared: PreparedDeployment,
+    observer: &dyn ModuleObserver,
+    stop: &AtomicBool,
+    on_listening: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    serve_remote(prepared, BTreeMap::new(), observer, stop, on_listening)
+}
+
+/// Run explicit SSH process hosts alongside ordinary local process hosts.
+///
+/// Remote assignments are immutable for this owner's lifetime. A changed apply
+/// is refused: stop, inspect Unknown ownership, reconcile exact generations, and
+/// create a new owner with explicit targets. The old `serve` API stays local.
+pub fn serve_remote(
+    prepared: PreparedDeployment,
+    targets: BTreeMap<String, SshTarget>,
+    observer: &dyn ModuleObserver,
+    stop: &AtomicBool,
+    on_listening: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    anyhow::ensure!(
+        targets
+            .keys()
+            .all(|name| prepared.component_hosts.contains_key(name)),
+        "SSH targets must name prepared component hosts"
+    );
+    Owner::new(prepared, observer, targets)?.serve(stop, on_listening)
+}
+
+struct Owner<'a> {
+    desired: PreparedDeployment,
+    observer: &'a dyn ModuleObserver,
+    status: DeploymentStatus,
+    published: Option<DeploymentStatus>,
+    control: Control,
+    cache: PathBuf,
+    listener: TcpListener,
+    // Locks outlive both the process handles and endpoint cleanup.
+    locks: Vec<FileLock>,
+    children: BTreeMap<String, OwnedProcess>,
+    retries: BTreeMap<String, Instant>,
+    attempts: BTreeMap<String, u32>,
+    graph_generation: u64,
+    hosted: Option<hosted::Hosted>,
+    remote: BTreeMap<String, remote::SshTarget>,
+    waiters: Vec<Waiter>,
+    launcher: ProcessLauncher,
+}
+
+impl Drop for Owner<'_> {
+    fn drop(&mut self) {
+        self.children.clear();
+        if let Some(hosted) = &mut self.hosted {
+            hosted.drop_children();
+        }
+        match std::fs::remove_file(self.cache.join("control.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => tracing::error!(%error, "could not remove owner endpoint"),
+        }
+        self.locks.clear();
+    }
+}
+
+impl<'a> Owner<'a> {
+    fn new(
+        mut desired: PreparedDeployment,
+        observer: &'a dyn ModuleObserver,
+        remote: BTreeMap<String, SshTarget>,
+    ) -> Result<Self> {
+        desired.root = std::fs::canonicalize(&desired.root)?;
+        validate_prepared(&desired)?;
+        let cache = desired.root.join(".reiny");
+        private_directory(&cache)?;
+        let root_lock = lock_file(&cache.join("owner.lock"))?;
+        super::remote::refuse_unresolved(&desired.root)?;
+        let global = std::env::temp_dir().join("reiny-deployment-owners-v1");
+        private_directory(&global)?;
+        let identity = digest(&serde_json::to_vec(&(
+            &desired.domain,
+            &desired.deployment,
+        ))?);
+        let global_lock = lock_file(&global.join(format!("{identity}.lock")))?;
+        let generation = nonce()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        listener.set_nonblocking(true)?;
+        let control = Control {
+            version: 1,
+            address: listener.local_addr()?,
+            token: nonce()?,
+            owner_generation: generation.clone(),
+        };
+        let status = DeploymentStatus {
+            version: STATUS_VERSION,
+            root: desired.root.clone(),
+            deployment: desired.deployment.clone(),
+            domain: desired.domain.clone(),
+            owner_generation: generation,
+            owner_pid: std::process::id(),
+            owner_alive: true,
+            revision: 0,
+            phase: DeploymentPhase::Starting,
+            modules: BTreeMap::new(),
+            component_hosts: BTreeMap::new(),
+            components: BTreeMap::new(),
+            resources: desired.resources.clone(),
+            error: None,
+        };
+        let launcher =
+            ProcessLauncher::new(cache.join("generations").join(&status.owner_generation))?;
+        let mut owner = Self {
+            desired,
+            observer,
+            status,
+            published: None,
+            control,
+            cache,
+            listener,
+            locks: vec![root_lock, global_lock],
+            children: BTreeMap::new(),
+            retries: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            graph_generation: 0,
+            hosted: None,
+            remote,
+            waiters: Vec::new(),
+            launcher,
+        };
+        owner.install_desired_status();
+        owner.publish()?;
+        atomic_json(&owner.cache.join("prepared.json"), &owner.desired)?;
+        atomic_json(&owner.cache.join("control.json"), &owner.control)?;
+        Ok(owner)
+    }
+
+    fn install_desired_status(&mut self) {
+        self.status.resources.clone_from(&self.desired.resources);
+        if !self.desired.components.is_empty() {
+            self.status.version = 3;
+            self.status.modules.clear();
+            hosted::install(&self.desired, &mut self.status);
+            return;
+        }
+        self.status.version = STATUS_VERSION;
+        self.status.components.clear();
+        self.status.component_hosts.clear();
+        let names: BTreeSet<_> = self
+            .desired
+            .nodes
+            .iter()
+            .map(|node| node.namespace.clone())
+            .collect();
+        self.status.modules.retain(|name, _| names.contains(name));
+        for node in &self.desired.nodes {
+            self.status
+                .modules
+                .entry(node.namespace.clone())
+                .and_modify(|status| {
+                    if status.desired_fingerprint != node.fingerprint
+                        && status.phase == DeploymentPhase::Completed
+                    {
+                        status.phase = DeploymentPhase::Starting;
+                    }
+                    status.desired_fingerprint.clone_from(&node.fingerprint);
+                })
+                .or_insert_with(|| ModuleStatus {
+                    namespace: node.namespace.clone(),
+                    desired_fingerprint: node.fingerprint.clone(),
+                    actual_fingerprint: None,
+                    pid: None,
+                    generation: 0,
+                    phase: DeploymentPhase::Starting,
+                    error: None,
+                    report: None,
+                });
+        }
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        if self.published.as_ref() == Some(&self.status) {
+            return Ok(());
+        }
+        self.status.revision = self
+            .status
+            .revision
+            .checked_add(1)
+            .context("state revision exhausted")?;
+        atomic_json(&self.cache.join("state.json"), &self.status)?;
+        self.published = Some(self.status.clone());
+        self.notify_waiters();
+        Ok(())
+    }
+}
+
+impl Owner<'_> {
+    fn serve(mut self, stop: &AtomicBool, on_listening: &dyn Fn() -> Result<()>) -> Result<()> {
+        let mut result = (|| {
+            on_listening()?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.observer.configure(&self.desired)?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            self.reconcile()?;
+            self.publish()?;
+            self.run(stop)
+        })();
+        if let Err(error) = self.stop_all() {
+            result = Err(match result {
+                Ok(()) => error,
+                Err(original) => original.context(format!("cleanup also failed: {error:#}")),
+            });
+        }
+        if let Err(error) = remote::refuse_unresolved(&self.desired.root) {
+            result = Err(match result {
+                Ok(()) => error,
+                Err(original) => original.context(format!("remote ownership retained: {error:#}")),
+            });
+        }
+        if let Err(error) = self.remove_endpoint() {
+            result = Err(match result {
+                Ok(()) => error,
+                Err(original) => {
+                    original.context(format!("endpoint cleanup also failed: {error:#}"))
+                }
+            });
+        }
+        self.status.owner_alive = false;
+        if let Err(error) = &result {
+            self.status.phase = DeploymentPhase::Failed;
+            self.status.error = Some(format!("{error:#}"));
+        } else {
+            self.status.phase = DeploymentPhase::Stopped;
+        }
+        if let Err(error) = self.publish() {
+            result = Err(match result {
+                Ok(()) => error.context("persisting final deployment status"),
+                Err(original) => {
+                    original.context(format!("final persistence also failed: {error:#}"))
+                }
+            });
+        }
+        for waiter in self.waiters.drain(..) {
+            let response = if matches!(waiter.action, Action::WaitStopped | Action::WaitTerminal)
+                && result.is_ok()
+            {
+                Ok(self.status.clone())
+            } else {
+                Err(anyhow::anyhow!(
+                    "deployment owner failed: {}",
+                    result.as_ref().err().map_or_else(
+                        || "owner stopped before the requested state".to_owned(),
+                        |error| format!("{error:#}")
+                    )
+                ))
+            };
+            reply(waiter.stream, response);
+        }
+        result
+    }
+
+    fn run(&mut self, stop: &AtomicBool) -> Result<()> {
+        let mut connections: Vec<Connection> = Vec::new();
+        while !stop.load(Ordering::Acquire) {
+            self.observe()?;
+            self.publish()?;
+            for _ in 0..MAX_CONNECTIONS {
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        if connections.len().saturating_add(self.waiters.len()) < MAX_CONNECTIONS {
+                            stream.set_nonblocking(true)?;
+                            connections.push(Connection {
+                                stream,
+                                bytes: Vec::new(),
+                                deadline: Instant::now() + IO_TIMEOUT,
+                            });
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let mut index = 0;
+            while index < connections.len() {
+                match receive(&mut connections[index]) {
+                    Ok(Some(request)) => {
+                        let connection = connections.swap_remove(index);
+                        if !authenticated(&self.control, &request) {
+                            reply(
+                                connection.stream,
+                                Err(anyhow::anyhow!("authentication failed")),
+                            );
+                            continue;
+                        }
+                        match request.action {
+                            Action::Status => reply(connection.stream, Ok(self.status.clone())),
+                            Action::Apply { prepared } => {
+                                let result = self.apply(*prepared).map(|()| self.status.clone());
+                                reply(connection.stream, result);
+                            }
+                            Action::Stop => {
+                                let result = (|| {
+                                    self.stop_all()?;
+                                    self.remove_endpoint()?;
+                                    self.status.phase = DeploymentPhase::Stopped;
+                                    self.status.owner_alive = false;
+                                    self.publish()
+                                })();
+                                if let Err(error) = result {
+                                    reply(connection.stream, Err(anyhow::anyhow!("{error:#}")));
+                                    return Err(error);
+                                }
+                                reply(connection.stream, Ok(self.status.clone()));
+                                return Ok(());
+                            }
+                            action @ (Action::WaitStopped | Action::WaitTerminal) => {
+                                reply(connection.stream.try_clone()?, Ok(self.status.clone()));
+                                self.waiters.push(Waiter {
+                                    stream: connection.stream,
+                                    action,
+                                    deadline: None,
+                                });
+                            }
+                            action @ (Action::WaitReady { timeout_ms }
+                            | Action::WaitRevision { timeout_ms, .. }) => {
+                                let timeout =
+                                    Duration::from_millis(timeout_ms).min(Duration::from_hours(1));
+                                self.waiters.push(Waiter {
+                                    stream: connection.stream,
+                                    action,
+                                    deadline: Some(Instant::now() + timeout),
+                                });
+                            }
+                        }
+                    }
+                    Ok(None) => index += 1,
+                    Err(error) => {
+                        tracing::debug!(%error, "discarding invalid owner request");
+                        connections.swap_remove(index);
+                    }
+                }
+            }
+            self.notify_waiters();
+            std::thread::park_timeout(TICK);
+        }
+        Ok(())
+    }
+
+    fn notify_waiters(&mut self) {
+        let mut index = 0;
+        while index < self.waiters.len() {
+            let outcome = self.wait_outcome(&self.waiters[index]);
+            if let Some(outcome) = outcome {
+                let waiter = self.waiters.swap_remove(index);
+                reply(waiter.stream, outcome);
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    fn wait_outcome(&self, waiter: &Waiter) -> Option<Result<DeploymentStatus>> {
+        match waiter.action {
+            Action::WaitReady { .. } => match self.status.phase {
+                DeploymentPhase::Ready | DeploymentPhase::Completed => {
+                    return Some(Ok(self.status.clone()));
+                }
+                DeploymentPhase::Failed
+                | DeploymentPhase::Suspended
+                | DeploymentPhase::Stopped
+                | DeploymentPhase::Stopping => {
+                    return Some(Err(anyhow::anyhow!(
+                        "deployment {:?}: {}",
+                        self.status.phase,
+                        self.status.error.as_deref().unwrap_or("not ready")
+                    )));
+                }
+                DeploymentPhase::Starting | DeploymentPhase::Degraded => {}
+            },
+            Action::WaitRevision { revision, .. } if self.status.revision > revision => {
+                return Some(Ok(self.status.clone()));
+            }
+            Action::WaitTerminal
+                if matches!(
+                    self.status.phase,
+                    DeploymentPhase::Stopped | DeploymentPhase::Completed
+                ) =>
+            {
+                return Some(Ok(self.status.clone()));
+            }
+            Action::WaitRevision { .. } | Action::WaitStopped | Action::WaitTerminal => {}
+            Action::Status | Action::Apply { .. } | Action::Stop => {
+                return Some(Err(anyhow::anyhow!("invalid wait request")));
+            }
+        }
+        waiter
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            .then(|| Err(anyhow::anyhow!("deployment wait timed out")))
+    }
+
+    fn remove_endpoint(&self) -> Result<()> {
+        match std::fs::remove_file(self.cache.join("control.json")) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "removing owner endpoint {}",
+                    self.cache.join("control.json").display()
+                )
+            }),
+        }
+    }
+
+    fn apply(&mut self, mut prepared: PreparedDeployment) -> Result<()> {
+        prepared.root = std::fs::canonicalize(&prepared.root)?;
+        validate_prepared(&prepared)?;
+        ensure!(
+            prepared.root == self.desired.root
+                && prepared.deployment == self.desired.deployment
+                && prepared.domain == self.desired.domain,
+            "apply cannot change owner root, deployment, or domain"
+        );
+        if self.hosted.is_some() || !prepared.components.is_empty() {
+            if self.identical_hosted(&prepared)? {
+                return Ok(());
+            }
+            ensure!(
+                self.remote.is_empty(),
+                "remote apply requires stopping and exact-generation reconciliation"
+            );
+            self.stop_all()?;
+            super::remote::refuse_unresolved(&self.desired.root)?;
+            self.hosted = None;
+        }
+        let removed: Vec<_> = self
+            .children
+            .keys()
+            .filter(|name| {
+                !prepared.nodes.iter().any(|node| {
+                    &node.namespace == *name
+                        && self
+                            .status
+                            .modules
+                            .get(*name)
+                            .and_then(|status| status.actual_fingerprint.as_ref())
+                            == Some(&node.fingerprint)
+                })
+            })
+            .cloned()
+            .collect();
+        self.stop_names(&removed)?;
+        // Stop with the old observer registry: removed namespaces and replaced
+        // providers may no longer be reachable through the new configuration.
+        self.observer.configure(&prepared)?;
+        atomic_json(&self.cache.join("prepared.json"), &prepared)?;
+        self.desired = prepared;
+        self.install_desired_status();
+        self.retries.clear();
+        self.attempts.clear();
+        self.status.error = None;
+        self.status.phase = DeploymentPhase::Starting;
+        self.reconcile()?;
+        self.observe()?;
+        self.publish()
+    }
+
+    fn reconcile(&mut self) -> Result<()> {
+        if !self.desired.components.is_empty() {
+            return self.start_hosted();
+        }
+        // Clone the small desired descriptions so spawning can mutate ownership.
+        let missing: Vec<_> = self
+            .desired
+            .nodes
+            .iter()
+            .filter(|node| {
+                !self.children.contains_key(&node.namespace)
+                    && !self
+                        .status
+                        .modules
+                        .get(&node.namespace)
+                        .is_some_and(|status| status.phase == DeploymentPhase::Completed)
+            })
+            .cloned()
+            .collect();
+        for node in missing {
+            if let Err(error) = self.spawn(&node) {
+                self.failed(&node.namespace, &format!("{error:#}"), false)?;
+                if self.status.phase == DeploymentPhase::Suspended {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_names(&mut self, names: &[String]) -> Result<()> {
+        let mut errors = Vec::new();
+        let stopping: Vec<_> = names
+            .iter()
+            .filter(|name| self.children.contains_key(*name))
+            .collect();
+        if !stopping.is_empty() {
+            self.status.phase = DeploymentPhase::Stopping;
+            for name in stopping {
+                let status = self
+                    .status
+                    .modules
+                    .get_mut(name)
+                    .context("missing stopping module status")?;
+                status.phase = DeploymentPhase::Stopping;
+            }
+            if let Err(error) = self.publish() {
+                errors.push(format!("persisting stopping state: {error:#}"));
+            }
+        }
+        for name in names {
+            if self.children.contains_key(name)
+                && let Err(error) = self.observer.request_stop(name)
+            {
+                tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
+            }
+        }
+        let deadline = Instant::now() + STOP_GRACE;
+        let mut pending: BTreeSet<_> = names
+            .iter()
+            .filter(|name| self.children.contains_key(*name))
+            .cloned()
+            .collect();
+        while !pending.is_empty() {
+            let mut done = Vec::new();
+            for name in &pending {
+                let process = self
+                    .children
+                    .get_mut(name)
+                    .context("missing stopping process")?;
+                match process.poll_leader() {
+                    Ok(exit) if exit.is_some() || Instant::now() >= deadline => {
+                        done.push(name.clone());
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        errors.push(format!("{name}: observing stopping process: {error}"));
+                        done.push(name.clone());
+                    }
+                }
+            }
+            for name in done {
+                let result = self
+                    .children
+                    .get_mut(&name)
+                    .context("missing stopping process")?
+                    .terminate();
+                pending.remove(&name);
+                if let Err(error) = result {
+                    let error = format!("{name}: {error:#}");
+                    if let Some(status) = self.status.modules.get_mut(&name) {
+                        status.phase = DeploymentPhase::Failed;
+                        status.error = Some(error.clone());
+                    }
+                    errors.push(error);
+                    continue;
+                }
+                self.children.remove(&name);
+                if let Some(status) = self.status.modules.get_mut(&name) {
+                    status.pid = None;
+                    status.actual_fingerprint = None;
+                    status.report = None;
+                    status.phase = DeploymentPhase::Stopped;
+                }
+            }
+            if !pending.is_empty() {
+                std::thread::park_timeout(TICK);
+            }
+        }
+        ensure!(
+            errors.is_empty(),
+            "owned process cleanup failed: {}",
+            errors.join("; ")
+        );
+        Ok(())
+    }
+
+    fn stop_all(&mut self) -> Result<()> {
+        if self.hosted.is_some() {
+            return self.stop_hosted();
+        }
+        self.retries.clear();
+        let names: Vec<_> = self.children.keys().cloned().collect();
+        self.stop_names(&names)
+    }
+
+    fn start_hosted(&mut self) -> Result<()> {
+        self.graph_generation = self
+            .graph_generation
+            .checked_add(1)
+            .context("graph generation exhausted")?;
+        let hosted = hosted::Hosted::new(&self.desired, self.graph_generation)?;
+        self.hosted.insert(hosted).spawn(
+            &self.desired,
+            &mut self.status,
+            &self.remote,
+            &mut self.launcher,
+        )
+    }
+
+    fn observe_hosted(&mut self) -> Result<()> {
+        self.hosted
+            .as_mut()
+            .context("missing hosted owner state")?
+            .tick(&self.desired, &mut self.status)
+    }
+
+    fn stop_hosted(&mut self) -> Result<()> {
+        self.hosted
+            .as_mut()
+            .context("missing hosted owner state")?
+            .stop_all(
+                &self.desired,
+                &mut self.status,
+                reiny_core::host_protocol::StopReason::Requested,
+                DeploymentPhase::Stopped,
+            )?;
+        while self
+            .hosted
+            .as_ref()
+            .is_some_and(hosted::Hosted::has_children)
+        {
+            self.observe_hosted()?;
+            self.publish()?;
+            if self
+                .hosted
+                .as_ref()
+                .is_some_and(hosted::Hosted::has_children)
+            {
+                std::thread::park_timeout(TICK);
+            }
+        }
+        Ok(())
+    }
+
+    fn identical_hosted(&self, prepared: &PreparedDeployment) -> Result<bool> {
+        let digest = digest(&serde_json::to_vec(prepared)?);
+        Ok(self.status.error.is_none()
+            && self
+                .hosted
+                .as_ref()
+                .is_some_and(|hosted| hosted.matches(&digest)))
+    }
+
+    fn spawn(&mut self, node: &PreparedModule) -> Result<()> {
+        let (generation, process) = self.launcher.launch_module(node, &self.desired.domain)?;
+        let pid = process.id().context("spawned child has no process ID")?;
+        self.children.insert(node.namespace.clone(), process);
+        let status = self
+            .status
+            .modules
+            .get_mut(&node.namespace)
+            .context("missing desired module status")?;
+        status.pid = Some(pid);
+        status.generation = generation;
+        status.actual_fingerprint = Some(node.fingerprint.clone());
+        status.phase = DeploymentPhase::Starting;
+        status.error = None;
+        status.report = None;
+        Ok(())
+    }
+
+    fn observe(&mut self) -> Result<()> {
+        if self.hosted.is_some() {
+            return self.observe_hosted();
+        }
+        match self.status.phase {
+            DeploymentPhase::Suspended
+            | DeploymentPhase::Stopping
+            | DeploymentPhase::Stopped
+            | DeploymentPhase::Completed
+            | DeploymentPhase::Failed => {
+                return Ok(());
+            }
+            DeploymentPhase::Starting | DeploymentPhase::Ready | DeploymentPhase::Degraded => {}
+        }
+        let names: Vec<_> = self.children.keys().cloned().collect();
+        for name in names {
+            self.observe_process(&name)?;
+            if self.status.phase == DeploymentPhase::Suspended {
+                return Ok(());
+            }
+        }
+        let due: Vec<_> = self
+            .retries
+            .iter()
+            .filter(|(_, deadline)| Instant::now() >= **deadline)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in due {
+            self.retries.remove(&name);
+            let node = self
+                .desired
+                .nodes
+                .iter()
+                .find(|node| node.namespace == name)
+                .context("missing restart module")?
+                .clone();
+            if let Err(error) = self.spawn(&node) {
+                self.failed(&name, &format!("{error:#}"), true)?;
+            }
+        }
+        let all_ready = self.status.modules.values().all(|status| {
+            matches!(
+                status.phase,
+                DeploymentPhase::Ready | DeploymentPhase::Completed
+            )
+        });
+        if all_ready {
+            if let Err(error) = validate_connections(&self.desired, &self.status) {
+                self.status.error = Some(format!("{error:#}"));
+                let suspend = self
+                    .desired
+                    .nodes
+                    .iter()
+                    .any(|node| node.run.on_failure == FailurePolicy::SuspendDeployment);
+                self.stop_all()?;
+                self.status.phase = if suspend {
+                    DeploymentPhase::Suspended
+                } else {
+                    DeploymentPhase::Failed
+                };
+            } else {
+                self.status.phase = if !self.status.modules.is_empty()
+                    && self
+                        .status
+                        .modules
+                        .values()
+                        .all(|status| status.phase == DeploymentPhase::Completed)
+                {
+                    DeploymentPhase::Completed
+                } else {
+                    DeploymentPhase::Ready
+                };
+            }
+        } else if self
+            .status
+            .modules
+            .values()
+            .any(|status| status.phase == DeploymentPhase::Failed)
+        {
+            if self.retries.is_empty()
+                && self.status.modules.values().all(|status| {
+                    matches!(
+                        status.phase,
+                        DeploymentPhase::Failed | DeploymentPhase::Completed
+                    )
+                })
+            {
+                self.status.phase = DeploymentPhase::Failed;
+                self.status.error = self
+                    .status
+                    .modules
+                    .values()
+                    .find_map(|status| status.error.clone());
+            } else {
+                self.status.phase = DeploymentPhase::Degraded;
+            }
+        } else {
+            self.status.phase = DeploymentPhase::Starting;
+        }
+        Ok(())
+    }
+
+    fn observe_process(&mut self, name: &str) -> Result<()> {
+        let process = self
+            .children
+            .get_mut(name)
+            .context("missing owned process")?;
+        if let Some(exit) = process.poll_leader()? {
+            let success = exit.success();
+            process.terminate()?;
+            self.children.remove(name);
+            let node = self
+                .desired
+                .nodes
+                .iter()
+                .find(|node| node.namespace == name)
+                .context("missing desired module")?;
+            if node.run.kind == RunKind::Task && success {
+                let status = self
+                    .status
+                    .modules
+                    .get_mut(name)
+                    .context("missing task status")?;
+                status.phase = DeploymentPhase::Completed;
+                status.pid = None;
+                status.actual_fingerprint = None;
+                status.error = None;
+                return Ok(());
+            }
+            let restart = match node.run.restart {
+                RestartPolicy::Manual => false,
+                RestartPolicy::OnFailure | RestartPolicy::Always => true,
+            };
+            return self.failed(name, &format!("process exited: {exit}"), restart);
+        }
+        let (path, started) = process.module_readiness()?;
+        let ready = self.observer.ready(name)?;
+        let report = match std::fs::read(path) {
+            Ok(bytes) => Some(
+                serde_json::from_slice::<ModuleReport>(&bytes)
+                    .context("invalid module readiness report"),
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(report) = report {
+            let node = self
+                .desired
+                .nodes
+                .iter()
+                .find(|node| node.namespace == name)
+                .context("missing desired module")?;
+            match report.and_then(|report| {
+                validate_report(node, &report)?;
+                Ok(report)
+            }) {
+                Ok(report) => {
+                    let status = self
+                        .status
+                        .modules
+                        .get_mut(name)
+                        .context("missing module status")?;
+                    status.report = Some(report);
+                    status.phase = if ready {
+                        DeploymentPhase::Ready
+                    } else {
+                        DeploymentPhase::Starting
+                    };
+                    if started.elapsed() >= Duration::from_mins(1) {
+                        self.attempts.remove(name);
+                    }
+                }
+                Err(error) => {
+                    self.stop_names(&[name.to_owned()])?;
+                    return self.failed(name, &format!("{error:#}"), false);
+                }
+            }
+        } else if started.elapsed() >= START_GRACE {
+            self.stop_names(&[name.to_owned()])?;
+            return self.failed(name, "application readiness report timed out", false);
+        }
+        if started.elapsed() >= START_GRACE
+            && self
+                .status
+                .modules
+                .get(name)
+                .is_some_and(|status| status.phase == DeploymentPhase::Starting)
+        {
+            self.stop_names(&[name.to_owned()])?;
+            self.failed(name, "application readiness timed out", false)?;
+        }
+        Ok(())
+    }
+    fn failed(&mut self, name: &str, error: &str, restart: bool) -> Result<()> {
+        let status = self
+            .status
+            .modules
+            .get_mut(name)
+            .context("missing failed module status")?;
+        status.phase = DeploymentPhase::Failed;
+        status.pid = None;
+        status.actual_fingerprint = None;
+        status.report = None;
+        status.error = Some(error.to_owned());
+        let policy = self
+            .desired
+            .nodes
+            .iter()
+            .find(|node| node.namespace == name)
+            .context("missing failed desired module")?
+            .run
+            .on_failure;
+        match policy {
+            FailurePolicy::SuspendDeployment => {
+                self.status.error = Some(format!("{name}: {error}"));
+                self.retries.clear();
+                self.stop_all()?;
+                self.status.phase = DeploymentPhase::Suspended;
+            }
+            FailurePolicy::Report => {
+                if restart {
+                    let attempt = self.attempts.entry(name.to_owned()).or_default();
+                    let delay =
+                        Duration::from_millis(200_u64.saturating_mul(1_u64 << (*attempt).min(7)));
+                    *attempt = attempt.saturating_add(1);
+                    self.retries.insert(name.to_owned(), Instant::now() + delay);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -5,15 +5,15 @@ use std::{ffi::c_char, sync::Arc};
 mod arguments;
 mod objects;
 use arguments::{ERROR, boundary, bytes, optional_text, output, text};
-pub(crate) use objects::{Object, get, insert, remove, replace_reserved};
+use objects::{Object, insert};
 
 type Result<T> = std::result::Result<T, String>;
 
 macro_rules! typed {
     ($name:ident, $variant:ident, $ty:ty) => {
         fn $name(id: u64) -> Result<Arc<$ty>> {
-            match get(id)? {
-                Object::$variant(value) => Ok(value),
+            match crate::handles::get::<Object>(id)?.as_deref() {
+                Some(Object::$variant(value)) => Ok(value.clone()),
                 _ => Err(concat!("wrong handle type: expected ", stringify!($variant)).into()),
             }
         }
@@ -36,12 +36,7 @@ pub extern "C" fn reiny_last_error() -> *const c_char {
 /// Release one owned handle. Released and unknown handles are errors.
 #[unsafe(no_mangle)]
 pub extern "C" fn reiny_release(handle: u64) -> i32 {
-    boundary(|| {
-        let object = remove(handle, false)?;
-        // Drop outside the registry lock: destructors may block or panic.
-        drop(object);
-        Ok(())
-    })
+    boundary(|| crate::handles::remove(handle, false))
 }
 
 // All exported pointer-taking functions are unsafe in Rust: callers must obey

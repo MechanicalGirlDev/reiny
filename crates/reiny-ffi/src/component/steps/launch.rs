@@ -1,7 +1,7 @@
 use super::{
-    Arc, Bytes, Error, Factory, FactoryV1, Host, INVALID, Lanes, Object, Registration, Reservation,
-    STATE, StepCallback, Time, abi, boundary, budget, callbacks, export, failure, lock, object,
-    ordinary, output, runtime, variant, wrong,
+    Arc, Bytes, Error, Factory, FactoryV1, Host, INVALID, Lanes, Object, Reservation, STATE,
+    StepCallback, Time, abi, boundary, budget, export, failure, lock, object, ordinary, output,
+    runtime, variant, wrong,
 };
 use reiny::component::{ComponentHost, ComponentInstanceSpec, ComponentRegistry, HostOptions};
 use std::ffi::c_void;
@@ -96,7 +96,7 @@ unsafe fn register(
             )
             .map_err(|_| Error::new(STATE, "factory release token already bound"))?;
     }
-    let mut factory = Factory::new(
+    let factory = Factory::stepped(
         FactoryV1 {
             struct_size: table.struct_size,
             abi_major: 1,
@@ -112,8 +112,9 @@ unsafe fn register(
         },
         revision,
         released,
+        callback,
+        schema,
     );
-    factory.step = Some(Registration { callback, schema });
     registry.factories.insert(name, Arc::new(factory));
     Ok(())
 }
@@ -146,12 +147,10 @@ export!(reiny_step_host_launch_local(registry: u64, graph: u64, steps: u64, init
     let lanes = Arc::new(Lanes::default());
     let mut registry = ComponentRegistry::new();
     for (id, factory) in factories {
-        let schema = factory.step.as_ref().map(|step| step.schema.clone());
-        let registered = Arc::new(callbacks::Registered::new(factory, lanes.clone())?);
-        match schema {
-            Some(schema) => registry.register_step(id, schema, registered).map_err(failure)?,
-            None => registry.register(id, registered).map_err(failure)?,
-        }
+        let adapter = Arc::new(crate::component::callbacks::Registered::new(
+            factory.clone(), lanes.clone(), &crate::component::callback_handles::ExecutableHandles
+        )?);
+        factory.register_local(id, adapter, &mut registry)?;
     }
     let options = HostOptions {
         domain: graph.domain.clone(), engine: Arc::new(reiny::engine::Local::new()),

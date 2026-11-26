@@ -1,72 +1,13 @@
+pub(super) use super::foreign::FactoryV1;
+pub(super) use super::foreign::{Create, Destroy, Hook, Stop};
 use super::{
     Arc, BUFFER, ERROR, Error, Factory, HANDLE, INVALID, Mutex, Object, PANIC, Registry, Result,
-    SCHEMA, STATE, Stored, UNSUPPORTED, boundary, export, failure, insert, lock, object, variant,
-    wait, wrong,
+    SCHEMA, STATE, boundary, export, failure, insert, lock, object, variant, wait, wrong,
 };
-use std::ffi::c_void;
 
 mod bytes;
 pub(crate) use bytes::Bytes;
 pub(super) use bytes::{copy_out, output};
-
-pub(super) type Create = unsafe extern "C" fn(*mut c_void, u64, *mut *mut c_void, u64) -> i32;
-pub(super) type Hook = unsafe extern "C" fn(*mut c_void, u64, u64) -> i32;
-pub(super) type Stop = unsafe extern "C" fn(*mut c_void, u64, u32, u64) -> i32;
-pub(super) type Destroy = unsafe extern "C" fn(*mut c_void);
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct FactoryV1 {
-    pub(crate) struct_size: u32,
-    pub(crate) abi_major: u32,
-    pub(crate) flags: u32,
-    pub(crate) mode: u32,
-    pub(crate) factory_data: *mut c_void,
-    pub(crate) create: Option<Create>,
-    pub(crate) prepare: Option<Hook>,
-    pub(crate) run: Option<Hook>,
-    pub(crate) stop: Option<Stop>,
-    pub(crate) destroy_instance: Option<Destroy>,
-    pub(crate) release_factory: Option<Destroy>,
-}
-
-// SAFETY: [Send/Sync] registration requires factory_data to support concurrent
-// creates on separate instance lanes. The table is immutable and callback code
-// lives until the last registration/lane claim is gone. Instance pointers never
-// enter this table and are confined to one lane.
-unsafe impl Send for FactoryV1 {}
-// SAFETY: [Send/Sync] the same registration contract synchronizes factory_data;
-// sharing this immutable copied table introduces no additional mutation.
-unsafe impl Sync for FactoryV1 {}
-
-impl FactoryV1 {
-    pub(super) fn validate(&self) -> Result<()> {
-        if usize::try_from(self.struct_size).ok() != Some(std::mem::size_of::<Self>())
-            || self.abi_major != 1
-            || self.flags != 0
-        {
-            return Err(Error::new(
-                INVALID,
-                "invalid factory ABI size, version or flags",
-            ));
-        }
-        if self.mode != 1 {
-            return Err(Error::new(
-                UNSUPPORTED,
-                "only service factories are supported",
-            ));
-        }
-        if self.create.is_none()
-            || self.prepare.is_none()
-            || self.run.is_none()
-            || self.stop.is_none()
-            || self.destroy_instance.is_none()
-        {
-            return Err(Error::new(INVALID, "missing service callback"));
-        }
-        Ok(())
-    }
-}
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn reiny_exec_abi_version() -> u32 {
@@ -99,8 +40,7 @@ pub(crate) unsafe extern "C" fn reiny_exec_last_error_copy(
 pub(crate) extern "C" fn reiny_exec_release(handle: u64) -> i32 {
     boundary(|| {
         object(handle)?;
-        drop(crate::c_api::remove(handle, false).map_err(|e| Error::new(HANDLE, e))?);
-        Ok(())
+        crate::handles::remove(handle, false).map_err(|e| Error::new(HANDLE, e))
     })
 }
 
@@ -110,7 +50,7 @@ export!(reiny_exec_clone(handle: u64, out: *mut u64) {
     if matches!(value.as_ref(), Object::ErrorSink(_) | Object::StepSink(_) | Object::JobSink(_)) {
         return Err(Error::new(STATE, "callback error sink cannot be retained"));
     }
-    let id = crate::c_api::insert(crate::c_api::Object::Executable(Stored { object: value, borrowed: false })).map_err(failure)?;
+    let id = crate::handles::insert(value, false).map_err(failure)?;
     out.write(id);
     Ok(())
 });
@@ -243,7 +183,7 @@ export!(reiny_exec_context_info(handle: u64, out: *mut u64) {
     let context = variant!(value, Context);
     let json = serde_json::json!({
         "id": context.inner.id(), "domain": context.inner.domain(),
-        "config": context.inner.config_table(), "config_origin": context.inner.config_dir()
+        "config": context.inner.config_json().map_err(failure)?, "config_origin": context.inner.config_dir()
     });
     out.write(insert(Object::Buffer(serde_json::to_vec(&json).map_err(failure)?), false)?);
     Ok(())

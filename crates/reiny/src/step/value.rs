@@ -1,3 +1,5 @@
+//! Exact step schemas and immutable protobuf snapshots, independent of scheduling.
+
 use std::{collections::BTreeMap, fmt};
 
 use crate::{
@@ -233,9 +235,23 @@ impl fmt::Display for StepValueError {
 impl std::error::Error for StepValueError {}
 
 #[cfg(test)]
+pub(crate) use tests::Number;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::step::tests::Number;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub(crate) struct Number {
+        #[prost(sint64, tag = "1")]
+        pub(crate) value: i64,
+    }
+
+    impl MessageType for Number {
+        const TYPE_NAME: &'static str = "step.Number";
+        const SCHEMA_FINGERPRINT: u64 = 1;
+        const DESCRIPTOR: Option<crate::Descriptor> = None;
+    }
 
     const NUMBER_TYPE: StepType = StepType::of::<Number>();
     static STATIC_NUMBER_TYPE: StepType = StepType::of::<Number>();

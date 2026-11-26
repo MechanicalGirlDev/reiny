@@ -34,11 +34,7 @@ fn factories(id: u64) -> Result<std::collections::BTreeMap<String, Arc<Factory>>
     if !registry.sealed {
         return Err(Error::new(STATE, "registry must be sealed"));
     }
-    if registry
-        .factories
-        .values()
-        .any(|factory| factory.step.is_some())
-    {
+    if registry.factories.values().any(|factory| factory.is_step()) {
         return Err(Error::new(
             UNSUPPORTED,
             "step factories require Local step launch",
@@ -113,7 +109,7 @@ export!(reiny_exec_host_launch_local(registry: u64, graph: u64, out: *mut u64) {
     let lanes = Arc::new(Lanes::default());
     let mut registry = ComponentRegistry::new();
     for (id, factory) in factories {
-        registry.register(id, Arc::new(callbacks::Registered::new(factory, lanes.clone())?)).map_err(failure)?;
+        registry.register(id, Arc::new(callbacks::Registered::new(factory, lanes.clone(), &super::callback_handles::ExecutableHandles)?)).map_err(failure)?;
     }
     let options = HostOptions {
         domain: graph.domain.clone(),
@@ -223,7 +219,7 @@ export!(reiny_exec_process_host_run(registry: u64, startup_ns: u64, stop_ns: u64
     for (id, factory) in factories {
         registry.register(reiny::component::process::protocol::FactoryRegistration {
             factory: id, revision: factory.revision.clone(),
-        }, Arc::new(callbacks::Registered::new(factory, lanes.clone())?)).map_err(failure)?;
+        }, Arc::new(callbacks::Registered::new(factory, lanes.clone(), &super::callback_handles::ExecutableHandles)?)).map_err(failure)?;
     }
     let limits = reiny::component::process::ProcessLimits {
         startup: budget(startup_ns)?, shutdown: budget(stop_ns)?, frame: budget(frame_ns)?, instances: max_instances,

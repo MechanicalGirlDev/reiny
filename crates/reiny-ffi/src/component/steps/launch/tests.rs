@@ -1,7 +1,7 @@
 use super::*;
 mod notified;
 use crate::component::steps::{
-    Sink, StepSchema, Tick, reiny_step_output_set, reiny_step_value_copy, reiny_step_value_new,
+    StepSchema, Tick, reiny_step_output_set, reiny_step_value_copy, reiny_step_value_new,
 };
 use crate::component::{CALLBACK, HANDLE, Mutex, Result, insert};
 
@@ -70,11 +70,7 @@ fn step_table_prefix_and_copied_registration_are_safe() -> Result<()> {
     table.step = None;
     assert!(table.step.is_none());
     let registry_value = object(registry)?;
-    assert!(
-        lock(variant!(registry_value, Registry))?.factories["step"]
-            .step
-            .is_some()
-    );
+    assert!(lock(variant!(registry_value, Registry))?.factories["step"].is_step());
     assert_eq!(abi::reiny_exec_release(schema), 0);
     assert_eq!(abi::reiny_exec_release(registry), 0);
     Ok(())
@@ -118,10 +114,7 @@ fn immutable_step_bytes_and_borrowed_output_sink_preserve_ownership() -> Result<
     }
     assert_eq!(copy, bytes);
     let sink = insert(
-        Object::StepSink(Mutex::new(Sink {
-            owner: std::thread::current().id(),
-            outputs: std::collections::BTreeMap::new(),
-        })),
+        Object::StepSink(Arc::new(Mutex::new(crate::component::foreign::Sink::new()))),
         true,
     )?;
     let name = Bytes {
@@ -137,7 +130,7 @@ fn immutable_step_bytes_and_borrowed_output_sink_preserve_ownership() -> Result<
     }
     assert_eq!(cloned, 123);
     assert_eq!(abi::reiny_exec_release(sink), HANDLE);
-    drop(crate::c_api::remove(sink, true).map_err(failure)?);
+    crate::handles::remove(sink, true).map_err(failure)?;
     assert_eq!(abi::reiny_exec_release(value), 0);
     assert_eq!(abi::reiny_exec_release(schema), 0);
     assert!(

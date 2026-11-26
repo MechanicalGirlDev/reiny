@@ -6,11 +6,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::handles;
 use reiny::component::{ComponentContext, HostHandle};
 use tokio::sync::watch;
 
 mod abi;
+mod callback_handles;
 mod callbacks;
+mod foreign;
 mod host;
 mod jobs;
 mod ports;
@@ -24,14 +27,9 @@ use support::{
 #[cfg(test)]
 mod tests;
 
-pub(crate) use abi::{Bytes, FactoryV1};
+pub(crate) use abi::Bytes;
 use callbacks::{Factory, Lanes};
-
-#[derive(Clone)]
-pub(crate) struct Stored {
-    object: Arc<Object>,
-    pub(crate) borrowed: bool,
-}
+pub(crate) use foreign::FactoryV1;
 
 type OperationResult = std::result::Result<Vec<u8>, (i32, String)>;
 
@@ -48,7 +46,7 @@ enum Object {
     StepGraph(reiny::step::StepGraph),
     StepValue(reiny::step::StepValue),
     StepInputs(reiny::step::StepInputs),
-    StepSink(Mutex<steps::Sink>),
+    StepSink(Arc<Mutex<foreign::Sink>>),
     StepRequest(reiny::step::StepRequest),
     StepHandle(reiny::component::StepHandle),
     StepRun(reiny::component::StepRun),
@@ -150,49 +148,24 @@ struct Endpoint<T> {
 }
 
 fn object(id: u64) -> Result<Arc<Object>> {
-    match crate::c_api::get(id).map_err(|e| Error::new(HANDLE, e))? {
-        crate::c_api::Object::Executable(value) => Ok(value.object),
-        _ => Err(Error::new(KIND, "not an executable handle")),
-    }
+    handles::get(id)
+        .map_err(|e| Error::new(HANDLE, e))?
+        .ok_or_else(|| Error::new(KIND, "not an executable handle"))
 }
 
 fn insert(value: Object, borrowed: bool) -> Result<u64> {
-    crate::c_api::insert(crate::c_api::Object::Executable(Stored {
-        object: Arc::new(value),
-        borrowed,
-    }))
-    .map_err(failure)
+    handles::insert(Arc::new(value), borrowed).map_err(failure)
 }
 
-struct Reservation(u64);
+struct Reservation(handles::Reservation);
 
 impl Reservation {
     fn new() -> Result<Self> {
-        crate::c_api::insert(crate::c_api::Object::Reserved)
-            .map(Self)
-            .map_err(failure)
+        handles::Reservation::new().map(Self).map_err(failure)
     }
 
     fn publish(self, object: Object) -> Result<u64> {
-        crate::c_api::replace_reserved(
-            self.0,
-            crate::c_api::Object::Executable(Stored {
-                object: Arc::new(object),
-                borrowed: false,
-            }),
-        )
-        .map_err(failure)?;
-        let id = self.0;
-        std::mem::forget(self);
-        Ok(id)
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if let Err(error) = crate::c_api::remove(self.0, true) {
-            tracing::error!(%error, "cannot remove executable result reservation");
-        }
+        self.0.publish(object).map_err(failure)
     }
 }
 

@@ -8,8 +8,8 @@ use std::sync::{Mutex, mpsc};
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use reiny_launch::{
-    BuildSpec, DeploymentPlan, PrepareError, PrepareEvent, PrepareObserver, PrepareOptions,
-    PreparePhase, PrepareStatus, PreparedDeployment,
+    DeploymentPlan, PrepareError, PrepareEvent, PrepareObserver, PreparePhase, PrepareStatus,
+    PreparedDeployment,
 };
 use serde::Serialize;
 
@@ -104,7 +104,7 @@ pub(crate) fn materialize(
     control: &Control,
     protocol: &Protocol,
 ) -> Result<PreparedDeployment> {
-    let logs = plan.root.join(".reiny/logs");
+    let logs = plan.workspace_path(".reiny/logs");
     std::fs::create_dir_all(&logs)?;
     let (mut log, log_path) = tempfile::Builder::new()
         .prefix("prepare-")
@@ -148,12 +148,12 @@ pub(crate) fn materialize(
             }
             result
         });
-        let result = plan.prepare_with(&PrepareOptions {
-            cancel: control.cancel.clone(),
-            observer: Some(&observer),
-            jobs: options.jobs.map_or(1, NonZeroUsize::get),
-            build_cache: options.build_cache.clone(),
-        });
+        let result = control.prepare_deployment(
+            plan,
+            &observer,
+            options.jobs.map_or(1, NonZeroUsize::get),
+            options.build_cache.clone(),
+        );
         drop(observer);
         writer
             .join()

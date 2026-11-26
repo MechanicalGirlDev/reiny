@@ -6,14 +6,18 @@ use tokio::task::JoinSet;
 
 use crate::managed::HostedOptions;
 
-use super::coordinator::Coordinator;
 use super::options::HostConfiguration;
 use super::staged::HostControl;
-use super::worker::{Command, Worker};
 use super::{
     ComponentInstanceSpec, ComponentPhase, ComponentRegistry, ComponentStatus, HostError,
     HostErrorCode, HostHandle, HostOptions, HostPhase, HostStatus,
 };
+use coordinator::Coordinator;
+use worker::{Command, Worker};
+
+mod coordinator;
+mod steps;
+mod worker;
 
 /// Launches a closed graph from explicitly registered in-process factories.
 pub struct ComponentHost;

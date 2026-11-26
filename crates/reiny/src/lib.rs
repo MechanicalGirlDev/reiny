@@ -45,42 +45,61 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Tests may express failure by panicking.
 pub mod bridge;
+#[path = "pubsub/metadata.rs"]
+mod bus_metadata;
 pub mod component;
+#[path = "managed/config.rs"]
+mod contract_io;
 #[cfg(all(test, feature = "zenoh"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "sdk_tests/e2e.rs"]
 mod e2e;
 pub mod encoded;
 pub mod engine;
+#[path = "engine/contract.rs"]
+mod engine_contract;
+#[path = "engine/delivery.rs"]
+mod engine_delivery;
+#[path = "engine/key.rs"]
+mod engine_key;
 pub mod job;
 mod managed;
 mod pubsub;
 #[cfg(all(test, feature = "zenoh"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "sdk_tests/rpc_e2e.rs"]
 mod rpc_e2e;
 mod runtime;
+#[cfg(any(test, feature = "conformance"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "sdk_tests/conformance.rs"]
+mod sdk_conformance;
 mod service;
 mod shutdown;
+#[cfg(any(test, feature = "conformance"))]
+#[path = "sdk_tests/standalone.rs"]
+mod standalone;
 pub mod step;
+#[path = "step/value.rs"]
+mod step_value;
 
 use engine::{Engine, Guard, Key, QueryParams, SCHEMA_CHUNK, SERVICE_CHUNK, SUB_CHUNK};
 use shutdown::Shutdown;
 
+pub use bus_metadata::{Presence, PresenceEvent, RawDescriptor, RawPresence};
 pub use managed::DeclaredPublisher;
 pub use managed::{BUNDLE_DIR_ENV, CONFIG_DIR_ENV, MODULE_REPORT_ENV, OwnedChild};
-#[cfg(any(test, feature = "conformance"))]
-use pubsub::RawSubscriberBuilder;
-pub use pubsub::{
-    Envelope, Presence, PresenceEvent, Publisher, RawDescriptor, RawEnvelope, RawPresence,
-    RawSubscriber, Subscriber, SubscriberStats,
-};
-use pubsub::{PublisherBuilder, SubscriberBuilder};
+pub use pubsub::{Envelope, Publisher, RawEnvelope, RawSubscriber, Subscriber, SubscriberStats};
 pub use reiny_core::bindings;
 #[cfg(feature = "zenoh")]
 pub use runtime::ZenohSource;
 pub use runtime::{DOMAIN_ENV, RuntimeOptions, run_with};
-use service::RpcClientBuilder;
 pub use service::{
     CallError, DeclaredRequest, DeclaredRpcClient, DeclaredRpcServer, Request, RpcClient, RpcServer,
+};
+#[cfg(any(test, feature = "conformance"))]
+use standalone::{
+    PublisherBuilder, RawSubscriberBuilder, RpcClientBuilder, StandaloneBus, SubscriberBuilder,
 };
 
 /// The type vocabulary lives in `reiny-core` (`no_std`), so that places where zenoh does not run
@@ -178,6 +197,37 @@ pub struct ModuleContext {
 }
 
 impl ModuleContext {
+    pub(crate) fn endpoint_namespace(&self) -> &str {
+        self.module
+            .bindings
+            .as_ref()
+            .map_or(&self.id, |bindings| &bindings.endpoint_namespace)
+    }
+
+    #[cfg(any(test, feature = "conformance"))]
+    pub(crate) fn ensure_standalone(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.module.bindings.is_none(),
+            "modules must use declared named endpoints"
+        );
+        Ok(())
+    }
+
+    fn config_json(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::to_value(&self.config)
+    }
+
+    fn bridge_contract(&self) -> Result<&bindings::ModuleBindings> {
+        self.module
+            .bindings
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("bridge requires module bindings"))
+    }
+
+    fn bridge_transport(&self) -> bridge::RelayTransport {
+        bridge::RelayTransport::new(Arc::clone(&self.engine))
+    }
+
     /// Build on top of an engine. Declares the `@launch` token and warns when a launch with the same
     /// id is already there (it is not an error — impersonation such as `bag play --as` is deliberate).
     async fn new(
@@ -241,13 +291,26 @@ impl ModuleContext {
     }
 
     /// A publisher builder for the type `T`. Stack `.latched()` and friends, then `.build()`.
+    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn publisher<T>(&self) -> PublisherBuilder<'_, T> {
-        PublisherBuilder::new(self)
+        PublisherBuilder::new(self.standalone_bus())
     }
 
     /// A subscriber builder for the type `T`. Stack `.from(id)` / `.latched()`, then `.build()`.
+    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn subscriber<T>(&self) -> SubscriberBuilder<'_, T> {
-        SubscriberBuilder::new(self)
+        SubscriberBuilder::new(self.standalone_bus())
+    }
+
+    #[cfg(any(test, feature = "conformance"))]
+    fn standalone_bus(&self) -> Result<StandaloneBus<'_>> {
+        self.ensure_standalone()?;
+        Ok(StandaloneBus::new(
+            &self.engine,
+            &self.shutdown,
+            self.domain(),
+            self.endpoint_namespace(),
+        ))
     }
 
     /// The exact endpoints currently publishing `T`, sorted by namespace and port.
@@ -307,7 +370,7 @@ impl ModuleContext {
 
     /// The join / leave stream for the liveliness key `key` (existing declarations arrive as `Joined`).
     pub(crate) fn watch_key<T>(&self, key: &Key) -> Result<Presence<T>> {
-        Presence::new(self, key)
+        Presence::new(self.engine.as_ref(), self.shutdown_handle(), key)
     }
 
     /// Stand up a server for the request type `S`. It puts a queryable on
@@ -315,12 +378,19 @@ impl ModuleContext {
     #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn serve<S: Service>(&self) -> Result<RpcServer<S>> {
         self.ensure_standalone()?;
-        RpcServer::declare(self, "test")
+        let key = Key::output(
+            self.domain(),
+            self.endpoint_namespace(),
+            "test",
+            S::TYPE_NAME,
+        );
+        RpcServer::declare(self.engine.as_ref(), self.shutdown_handle(), key)
     }
 
     /// A caller builder for the request type `S`. Stack `.to(id)` / `.timeout(d)`, then `.build()`.
+    #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn caller<S: Service>(&self) -> RpcClientBuilder<'_, S> {
-        RpcClientBuilder::new(self)
+        RpcClientBuilder::new(self.standalone_bus())
     }
 
     /// Call `S` once (any server in the domain, at the default timeout).
@@ -353,7 +423,7 @@ impl ModuleContext {
     /// unchecked; see [`RawSubscriber`]. A launch names its types and uses [`ModuleContext::subscriber`].
     #[cfg(any(test, feature = "conformance"))]
     pub(crate) fn raw_subscriber(&self, ty: impl Into<String>) -> RawSubscriberBuilder<'_> {
-        RawSubscriberBuilder::new(self, ty.into())
+        RawSubscriberBuilder::new(self.standalone_bus(), ty.into())
     }
 
     /// Join / leave events, whole keys included, for every presence token matching the pattern `key` —
@@ -364,7 +434,11 @@ impl ModuleContext {
     /// / `.with_chunk(`[`engine::SERVICE_CHUNK`]`)` are the subscribers / servers, and
     /// [`Key::launch`]`(domain, None)` is the launches. The one-shot list is `engine().alive(&key, timeout)`.
     pub fn watch_keys(&self, key: &Key) -> Result<RawPresence> {
-        RawPresence::new(self, key)
+        RawPresence::many(
+            self.engine.as_ref(),
+            self.shutdown_handle(),
+            std::slice::from_ref(key),
+        )
     }
 
     /// The descriptors live launches announce at `@schema` for the type **named** `ty`: one per
@@ -408,11 +482,6 @@ impl ModuleContext {
         }
         found.sort();
         Ok(found)
-    }
-
-    /// The engine underneath. Reach another engine's own features through `engine().as_any().downcast_ref::<E>()`.
-    pub(crate) fn engine(&self) -> &Arc<dyn Engine> {
-        &self.engine
     }
 
     /// A second `ModuleContext` on **another engine**, sharing this one's id / domain / shutdown / config.

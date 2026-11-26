@@ -11,7 +11,10 @@ pub(super) fn write_manifests(
     manifests: &mut BTreeMap<String, ModuleManifest>,
     providers: &BTreeMap<String, ProviderSpec>,
 ) -> Result<()> {
-    for (namespace, manifest) in manifests {
+    for (namespace, source, _) in plan.module_instances() {
+        let manifest = manifests
+            .get_mut(namespace)
+            .context("instance manifest missing")?;
         let instance = instance_path(namespace, &plan.deployment)?;
         manifest.build = None;
         for (name, call) in &mut manifest.modules {
@@ -21,10 +24,6 @@ pub(super) fn write_manifests(
             call.config = None;
             call.args = None;
         }
-        let source = plan
-            .module_sources
-            .get(namespace)
-            .context("instance source missing")?;
         for resource in manifest.resources.values_mut() {
             let path = if resource.source.is_absolute() {
                 resource.source.clone()
@@ -33,7 +32,7 @@ pub(super) fn write_manifests(
             };
             resource.source = relative_path(&instance, &relocate(&path, origins)?);
         }
-        if namespace == &plan.deployment {
+        if namespace == plan.deployment {
             manifest.providers = providers.clone();
         }
         let path = out.join(&instance).join("main.yaml");
@@ -50,10 +49,9 @@ pub(super) fn write_manifests(
     Ok(())
 }
 
-pub(super) fn bundle_config(config: &Path, root: &Path, out: &Path) -> Result<PathBuf> {
-    let cache = root.join(".reiny/config");
+pub(super) fn bundle_config(config: &Path, cache: &Path, out: &Path) -> Result<PathBuf> {
     let relative = config
-        .strip_prefix(&cache)
+        .strip_prefix(cache)
         .context("prepared config is outside the immutable config cache")?;
     let bundle = relative
         .components()
@@ -73,24 +71,11 @@ pub(super) fn finalize_bundle(
 ) -> Result<()> {
     let bundled = DeploymentPlan::load(out, false).context("checking bundled main.yaml")?;
     ensure!(
-        plan.nodes
-            .iter()
-            .map(|node| (&node.namespace, &node.bindings))
-            .eq(bundled
-                .nodes
-                .iter()
-                .map(|node| (&node.namespace, &node.bindings))),
+        plan.same_runtime_bindings(&bundled),
         "bundle changed module namespaces or runtime bindings"
     );
-    for node in &bundled.nodes {
-        ensure!(
-            node.provider
-                .bin_dir
-                .join(format!("{}{}", node.run.bin, std::env::consts::EXE_SUFFIX))
-                .is_file(),
-            "bundled executable missing for {}",
-            node.namespace
-        );
+    if let Some(namespace) = bundled.missing_installed_binary() {
+        anyhow::bail!("bundled executable missing for {namespace}");
     }
     bundled
         .prepare()

@@ -9,19 +9,14 @@ use super::protocol::{
     Authenticate, Compatibility, FailureCode, HostMessage, HostOutcome, HostPhase, OwnerMessage,
     Sequence,
 };
-use super::{Bootstrap, ProcessError, ProcessLimits, ProcessRegistry, preparation, terminal};
+use super::{Bootstrap, ProcessError, ProcessRegistry, SessionResources, preparation, terminal};
 use crate::component::staged::HostControl;
 use crate::component::{ComponentHost, HostHandle};
-
-pub(super) struct Resources {
-    pub limits: ProcessLimits,
-    pub workers: tokio::runtime::Handle,
-}
 
 pub(super) async fn serve(
     bootstrap: Bootstrap,
     registry: ProcessRegistry,
-    resources: Resources,
+    resources: SessionResources,
 ) -> Result<HostOutcome, ProcessError> {
     let deadline = Instant::now() + resources.limits.startup;
     let stream = timeout_at(deadline, TcpStream::connect(bootstrap.address))
@@ -51,7 +46,8 @@ pub(super) async fn serve(
     let mut local = None;
     if !registry.steps.is_empty() {
         let result =
-            super::steps::serve(bootstrap.nonce, registry, &resources, &mut io, &mut local).await;
+            super::stepping::serve(bootstrap.nonce, registry, &resources, &mut io, &mut local)
+                .await;
         return terminal::finish(local, result.err(), &mut io).await;
     }
     let result = async {

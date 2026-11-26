@@ -367,6 +367,19 @@ impl ReportError {
         self.port = Some(String::from(port));
         self
     }
+
+    fn on_input_edge(
+        code: ReportErrorCode,
+        module: &str,
+        input: &str,
+        source: &EndpointAddress,
+        detail: &str,
+    ) -> Self {
+        let mut error =
+            Self::new(code, Some(module), detail.into()).at(ReportPortSide::Input, input);
+        error.source = Some(Box::new(source.clone()));
+        error
+    }
 }
 
 impl core::fmt::Display for ReportError {
@@ -461,6 +474,11 @@ impl EndpointContract {
     pub fn validate(&self, input: bool) -> Result<(), BindingError> {
         validate_semantics(&self.semantics)?;
         require(type_name(&self.type_name), "invalid endpoint type")?;
+        self.validate_direction_policy(input)?;
+        self.validate_kind()
+    }
+
+    fn validate_direction_policy(&self, input: bool) -> Result<(), BindingError> {
         require(
             self.buffer != ReceiveBuffer::Latest(0),
             "latest buffer depth must be positive",
@@ -472,7 +490,10 @@ impl EndpointContract {
         require(
             input || (self.replay == Replay::Live && self.buffer == ReceiveBuffer::Fifo),
             "replay and buffer belong to inputs",
-        )?;
+        )
+    }
+
+    fn validate_kind(&self) -> Result<(), BindingError> {
         match self.kind {
             PortKind::Stream => {
                 require(self.response.is_none(), "stream cannot declare a response")
@@ -499,6 +520,17 @@ impl ModuleBindings {
     ///
     /// Transport-specific domain and executable identity checks belong to callers.
     pub fn validate(&self) -> Result<(), BindingError> {
+        self.validate_identity()?;
+        self.validate_executables()?;
+        self.validate_inputs()?;
+        for (name, port) in &self.outputs {
+            validate_port_name(name)?;
+            port.contract.validate(false)?;
+        }
+        self.validate_delegations()
+    }
+
+    fn validate_identity(&self) -> Result<(), BindingError> {
         require(
             self.version == MODULE_BINDINGS_VERSION,
             "unsupported module bindings version",
@@ -516,7 +548,10 @@ impl ModuleBindings {
         require(
             self.namespace == self.endpoint_namespace || self.children.is_empty(),
             "owned children cannot delegate endpoints",
-        )?;
+        )
+    }
+
+    fn validate_executables(&self) -> Result<(), BindingError> {
         let mut executables = BTreeSet::new();
         for executable in &self.executables {
             require(
@@ -526,6 +561,10 @@ impl ModuleBindings {
                 "invalid or duplicate executable",
             )?;
         }
+        Ok(())
+    }
+
+    fn validate_inputs(&self) -> Result<(), BindingError> {
         let mut addresses = BTreeMap::new();
         for (name, port) in &self.inputs {
             validate_port_name(name)?;
@@ -553,11 +592,7 @@ impl ModuleBindings {
                 }
             }
         }
-        for (name, port) in &self.outputs {
-            validate_port_name(name)?;
-            port.contract.validate(false)?;
-        }
-        self.validate_delegations()
+        Ok(())
     }
 
     fn validate_delegations(&self) -> Result<(), BindingError> {

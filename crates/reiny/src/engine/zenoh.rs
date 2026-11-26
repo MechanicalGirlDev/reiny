@@ -11,10 +11,12 @@ use zenoh::query::{ConsolidationMode, Query, Reply};
 use zenoh::sample::{Sample as ZSample, SampleKind};
 use zenoh::{Session, Wait};
 
-use super::{
-    BoxFuture, Callback, Caps, Engine, Guard, Key, Presence, QueryCallback, QueryParams,
-    RawPublisher, RawQuery, RawReplies, ReplyResult, Sample,
+use crate::engine_contract::{
+    BoxFuture, Callback, Caps, Engine, Guard, Presence, QueryCallback, QueryParams, RawPublisher,
+    RawQuery, RawReplies, ReplyResult,
 };
+use crate::engine_delivery::Sample;
+use crate::engine_key::Key;
 use crate::{CongestionControl, Priority, Qos, Result};
 
 /// A zenoh session as an [`Engine`].

@@ -1,19 +1,8 @@
 use super::{
     Connection, Context, Control, DeploymentStatus, ErrorKind, FileLock, IO_TIMEOUT, Instant,
-    MAX_FRAME, ModuleReport, OpenOptions, Path, PreparedModule, Read, Request, Response, Result,
-    Serialize, TcpStream, Write, bail, digest, ensure,
+    MAX_FRAME, OpenOptions, Path, Read, Request, Response, Result, Serialize, TcpStream, Write,
+    bail, digest, ensure,
 };
-
-pub(super) fn validate_report(node: &PreparedModule, report: &ModuleReport) -> Result<()> {
-    for binding in node.bindings.inputs.values() {
-        crate::modules::validate_contract(&node.namespace, &binding.contract, true)?;
-    }
-    for binding in node.bindings.outputs.values() {
-        crate::modules::validate_contract(&node.namespace, &binding.contract, false)?;
-    }
-    reiny_core::bindings::validate_report(&node.bindings, report)
-        .with_context(|| format!("invalid readiness report for {}", node.namespace))
-}
 
 pub(super) fn private_directory(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)?;

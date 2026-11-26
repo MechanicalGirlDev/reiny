@@ -1,20 +1,20 @@
 use crate::prepared::{PreparedComponent, PreparedComponentHost};
 
 use super::{
-    BTreeMap, Context, DeploymentPlan, Group, Member, Output, PathBuf, PreparedDeployment, Result,
-    Work, prepared,
+    BTreeMap, Completed, Context, Inputs, Member, Output, PathBuf, PreparedDeployment, Result,
+    prepared,
 };
 
-pub(super) fn assemble<'a>(
-    plan: &DeploymentPlan,
+pub(super) fn assemble(
+    inputs: &Inputs<'_>,
     root: PathBuf,
-    outputs: impl Iterator<Item = (&'a Group, Output)>,
+    outputs: Vec<Completed<'_>>,
 ) -> Result<PreparedDeployment> {
-    let mut hosts: BTreeMap<_, _> = plan
+    let mut hosts: BTreeMap<_, _> = inputs
         .component_hosts
         .iter()
         .map(|(name, host)| {
-            let mut instances: Vec<_> = plan
+            let mut instances: Vec<_> = inputs
                 .components
                 .iter()
                 .filter(|component| &component.host == name)
@@ -35,7 +35,7 @@ pub(super) fn assemble<'a>(
             )
         })
         .collect();
-    let mut components: Vec<_> = plan
+    let mut components: Vec<_> = inputs
         .components
         .iter()
         .map(|component| PreparedComponent {
@@ -50,10 +50,10 @@ pub(super) fn assemble<'a>(
         })
         .collect();
     let mut resources = BTreeMap::new();
-    for (group, output) in outputs {
+    for Completed { members, output } in outputs {
         match output {
             Output::Build(built) => {
-                for member in &group.members {
+                for member in members {
                     let Member::Host(name) = member else {
                         anyhow::bail!("non-host build in hosted assembly");
                     };
@@ -67,8 +67,8 @@ pub(super) fn assemble<'a>(
                     host.provider.bin_dir = host.bundle_dir.clone();
                 }
             }
-            Output::Config(path, bundle) => {
-                for member in &group.members {
+            Output::Config { path, bundle, .. } => {
+                for member in members {
                     match member {
                         Member::Host(name) => {
                             let host = hosts.get_mut(name).context("unknown config host")?;
@@ -85,25 +85,23 @@ pub(super) fn assemble<'a>(
                     }
                 }
             }
-            Output::Resource(path) => {
-                if let Work::Resource(index) = group.work {
-                    resources.insert(plan.resources[index].address.clone(), path);
-                }
+            Output::Resource { address, path } => {
+                resources.insert(address, path);
             }
         }
     }
     for (name, host) in &mut hosts {
-        host.fingerprint = prepared::host_fingerprint(name, host, &plan.domain)?;
+        host.fingerprint = prepared::host_fingerprint(name, host, inputs.domain)?;
     }
     for component in &mut components {
         let host = hosts.get(&component.host).context("unassigned component")?;
         component.fingerprint =
-            prepared::component_fingerprint(component, &host.fingerprint, &plan.domain)?;
+            prepared::component_fingerprint(component, &host.fingerprint, inputs.domain)?;
     }
     Ok(PreparedDeployment {
         root,
-        deployment: plan.deployment.clone(),
-        domain: plan.domain.clone(),
+        deployment: inputs.deployment.to_owned(),
+        domain: inputs.domain.to_owned(),
         nodes: Vec::new(),
         components,
         component_hosts: hosts,

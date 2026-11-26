@@ -2,7 +2,7 @@ use std::{fs, path::Path};
 
 use anyhow::{Context, Result};
 
-use super::{DeploymentPlan, Events, PrepareOptions, PreparedDeployment, transaction};
+use super::{DeploymentPlan, PrepareOptions, PreparedDeployment};
 
 #[cfg(unix)]
 mod builds;
@@ -75,16 +75,11 @@ in: {state: {type: robot.State, replay: last}}
     Ok((root, plan))
 }
 
-// Exercise the same freezing transaction as public preparation.
 fn stage(plan: &DeploymentPlan) -> Result<PreparedDeployment> {
-    Ok(transaction(
-        plan,
-        &PrepareOptions {
-            build_cache: Some(plan.root.join(".private-build")),
-            ..PrepareOptions::default()
-        },
-        &Events::new(None),
-    )?)
+    Ok(plan.prepare_with(&PrepareOptions {
+        build_cache: Some(plan.root.join(".private-build")),
+        ..PrepareOptions::default()
+    })?)
 }
 
 #[test]

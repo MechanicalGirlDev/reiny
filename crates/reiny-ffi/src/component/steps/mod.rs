@@ -1,76 +1,17 @@
 //! Additive immutable encoded values and managed Local step capabilities.
+use super::foreign::{StepCallback, Tick, Time};
 use super::{
     Arc, Bytes, Duration, Error, Factory, FactoryV1, Host, INVALID, Lanes, Object, Reservation,
-    Result, SCHEMA, STATE, UNSUPPORTED, abi, boundary, budget, callbacks, export, failure, insert,
-    lock, object, ordinary, runtime, variant, wait, wrong,
+    Result, SCHEMA, STATE, UNSUPPORTED, abi, boundary, budget, export, failure, insert, lock,
+    object, ordinary, runtime, variant, wait, wrong,
 };
 use abi::output;
-use reiny::step::{StepOutputs, StepSchema, StepTick};
+use reiny::step::StepSchema;
 use serde::Deserialize;
 
 mod import;
 mod launch;
 mod results;
-
-pub(super) struct Sink {
-    pub(super) owner: std::thread::ThreadId,
-    pub(super) outputs: StepOutputs,
-}
-
-pub(super) struct Registration {
-    pub(super) callback: StepCallback,
-    pub(super) schema: StepSchema,
-}
-
-type StepCallback =
-    unsafe extern "C" fn(*mut std::ffi::c_void, u64, *const Tick, u64, u64, u64) -> i32;
-
-#[repr(C)]
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Time {
-    secs: u64,
-    nanos: u32,
-}
-
-impl Time {
-    fn duration(self) -> Result<Duration> {
-        if self.nanos >= 1_000_000_000 {
-            return Err(Error::new(INVALID, "nanoseconds must be normalized"));
-        }
-        Ok(Duration::new(self.secs, self.nanos))
-    }
-}
-
-impl From<Duration> for Time {
-    fn from(time: Duration) -> Self {
-        Self {
-            secs: time.as_secs(),
-            nanos: time.subsec_nanos(),
-        }
-    }
-}
-
-#[repr(C)]
-pub(crate) struct Tick {
-    epoch: u64,
-    index: u64,
-    start: Time,
-    dt: Time,
-    end: Time,
-}
-
-impl From<StepTick> for Tick {
-    fn from(tick: StepTick) -> Self {
-        Self {
-            epoch: tick.id.epoch.get(),
-            index: tick.id.index,
-            start: tick.start.into(),
-            dt: tick.dt.into(),
-            end: tick.end.into(),
-        }
-    }
-}
 
 export!(reiny_step_value_new(schema: u64, bytes: Bytes, out: *mut u64) {
     output(out)?;
@@ -124,13 +65,5 @@ export!(reiny_step_output_set(sink: u64, port: Bytes, value: u64) {
     let value = object(value)?;
     let value = variant!(value, StepValue).clone();
     let sink = object(sink)?;
-    let mut sink = lock(variant!(sink, StepSink))?;
-    if sink.owner != std::thread::current().id() {
-        return Err(Error::new(STATE, "step outputs require the callback lane"));
-    }
-    if sink.outputs.contains_key(&port) {
-        return Err(Error::new(STATE, "duplicate step output"));
-    }
-    sink.outputs.insert(port, value);
-    Ok(())
+    lock(variant!(sink, StepSink))?.set(port, value)
 });

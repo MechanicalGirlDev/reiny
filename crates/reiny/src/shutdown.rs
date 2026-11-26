@@ -5,7 +5,16 @@ use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Notify, watch};
 
-use crate::managed::HostedEvent;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HostedEvent {
+    StopRequested,
+    ReadinessLost,
+}
+
+/// Synchronous revocation to run before publishing a hosted stop/loss event.
+pub(crate) trait StopHook: Send + Sync {
+    fn mark_stop(&self);
+}
 
 /// A cloneable shared shutdown signal.
 #[derive(Clone, Default)]
@@ -18,7 +27,7 @@ struct Inner {
     flag: AtomicBool,
     notify: Notify,
     hosted: Option<watch::Sender<Option<HostedEvent>>>,
-    step_gate: OnceLock<Arc<crate::component::step::control::Gate>>,
+    stop_hook: OnceLock<Arc<dyn StopHook>>,
 }
 
 impl Shutdown {
@@ -37,8 +46,8 @@ impl Shutdown {
     }
 
     pub(crate) fn hosted_event(&self, event: HostedEvent) {
-        if let Some(gate) = self.inner.step_gate.get() {
-            gate.mark_stop();
+        if let Some(hook) = self.inner.stop_hook.get() {
+            hook.mark_stop();
         }
         if let Some(sender) = &self.inner.hosted {
             sender.send_if_modified(|current| {
@@ -51,19 +60,19 @@ impl Shutdown {
         }
     }
 
-    pub(crate) fn attach_step_gate(&self, gate: Arc<crate::component::step::control::Gate>) {
-        let _ = self.inner.step_gate.set(gate);
-        // Context opening can already have received a transport stop. No step
-        // can be admitted until after this attachment and managed activation.
+    pub(crate) fn attach_step_gate(&self, hook: Arc<dyn StopHook>) {
+        let _ = self.inner.stop_hook.set(hook);
+        // Context opening can already have received a transport stop. Managed
+        // activation follows this attachment.
         if (self.is_triggered()
             || self
                 .inner
                 .hosted
                 .as_ref()
                 .is_some_and(|events| events.borrow().is_some()))
-            && let Some(gate) = self.inner.step_gate.get()
+            && let Some(hook) = self.inner.stop_hook.get()
         {
-            gate.mark_stop();
+            hook.mark_stop();
         }
     }
 

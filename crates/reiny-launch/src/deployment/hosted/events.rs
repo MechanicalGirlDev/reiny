@@ -1,13 +1,20 @@
+use std::path::Path;
+
 use protocol::{Compatibility, Milliseconds, Prepare};
 use reiny_core::bindings::validate_report;
 
 use super::{
-    BTreeSet, Context, HostMessage, HostPhase, Instant, Owner, OwnerMessage, Phase, Result,
-    Session, ensure, protocol, status,
+    BTreeSet, Context, DeploymentStatus, HostMessage, HostPhase, Instant, OwnerMessage, Phase,
+    Result, Session, ensure, protocol, status,
 };
 
 impl Session {
-    pub(super) fn message(&mut self, owner: &mut Owner<'_>, message: HostMessage) -> Result<()> {
+    pub(super) fn message(
+        &mut self,
+        root: &Path,
+        deployment: &mut DeploymentStatus,
+        message: HostMessage,
+    ) -> Result<()> {
         let name = self.identity.host_id.0.clone();
         if self.phase == Phase::Authenticating {
             ensure!(
@@ -30,8 +37,7 @@ impl Session {
                 );
                 validate_report(&expected.bindings, &report)?;
                 self.reports.insert(report.namespace.clone());
-                let instance = owner
-                    .status
+                let instance = deployment
                     .components
                     .get_mut(&report.namespace)
                     .context("unknown report namespace")?;
@@ -73,8 +79,7 @@ impl Session {
                     "host status namespace mismatch"
                 );
                 for (namespace, instance) in snapshot.instances {
-                    let known = owner
-                        .status
+                    let known = deployment
                         .components
                         .get(&namespace)
                         .context("unknown status namespace")?;
@@ -84,16 +89,16 @@ impl Session {
                     );
                 }
             }
-            HostMessage::Failure(failure) => self.record_failure(owner, failure)?,
-            HostMessage::Outcome(outcome) => self.outcome(owner, outcome)?,
+            HostMessage::Failure(failure) => self.record_failure(deployment, failure)?,
+            HostMessage::Outcome(outcome) => self.outcome(root, deployment, outcome)?,
         }
-        status::phase(owner, &name, self.observed_phase());
+        status::phase(deployment, &name, self.observed_phase());
         Ok(())
     }
 
     fn record_failure(
         &mut self,
-        owner: &mut Owner<'_>,
+        deployment: &mut DeploymentStatus,
         failure: protocol::HostFailure,
     ) -> Result<()> {
         ensure!(
@@ -115,8 +120,7 @@ impl Session {
                 format!("host failure {:?} in {:?}", failure.code, failure.phase)
             });
         }
-        let status = owner
-            .status
+        let status = deployment
             .component_hosts
             .get_mut(&self.identity.host_id.0)
             .context("missing failed host status")?;

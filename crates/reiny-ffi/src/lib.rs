@@ -10,6 +10,7 @@ use tokio::runtime::{Builder, Handle, Runtime};
 /// Ergonomic C ABI shared by C, C++, JavaScript, and C#.
 pub mod c_api;
 mod component;
+mod handles;
 #[cfg(test)]
 mod tests;
 uniffi::setup_scaffolding!();
@@ -99,10 +100,10 @@ impl LocalBus {
         domain: String,
         module_bindings_path: String,
     ) -> Result<Arc<Session>, FfiError> {
-        let mut options = RuntimeOptions::new(id);
-        options.domain = domain;
-        options.engine = Some(self.engine.clone());
-        options.module_bindings_path = Some(bindings_path(module_bindings_path)?);
+        let mut options = RuntimeOptions::new(id)
+            .with_engine(self.engine.clone())
+            .with_bindings_file(bindings_path(module_bindings_path)?);
+        options.configure_launch(Some(&domain), None);
         Session::start(options)
     }
 }
@@ -115,15 +116,14 @@ pub struct Session {
 }
 
 impl Session {
-    fn start(mut options: RuntimeOptions) -> Result<Arc<Self>, FfiError> {
+    fn start(options: RuntimeOptions) -> Result<Arc<Self>, FfiError> {
         ordinary_thread()?;
-        options.install_tracing = false;
         let runtime = Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(failure)?;
         let cloudy = runtime
-            .block_on(ModuleContext::open(options))
+            .block_on(ModuleContext::open(options.without_tracing()))
             .map_err(failure)?;
         Ok(Arc::new(Self { cloudy, runtime }))
     }
@@ -147,12 +147,9 @@ impl Session {
         let path = bindings_path(module_bindings_path)?;
         #[cfg(feature = "zenoh")]
         {
-            let mut options = RuntimeOptions::new(id);
-            options.domain = domain;
-            options.module_bindings_path = Some(path);
-            if let Some(config) = zenoh_config {
-                options.zenoh = reiny::ZenohSource::File(config.into());
-            }
+            let mut options = RuntimeOptions::new(id).with_bindings_file(path);
+            options.configure_launch(Some(&domain), None);
+            options.use_zenoh_file(zenoh_config.map(Into::into));
             Self::start(options)
         }
         #[cfg(not(feature = "zenoh"))]

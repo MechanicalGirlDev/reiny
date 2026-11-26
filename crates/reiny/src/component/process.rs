@@ -36,20 +36,12 @@ mod error;
 mod placement;
 mod preparation;
 mod session;
-mod step_budget;
-mod step_client;
-mod step_owner;
-mod step_plan;
-mod step_replay;
-pub use step_client::{ProcessStepClient, ProcessStepStartError};
-pub use step_plan::{ProcessStepPlan, ProcessStepSeed, ProcessStepSource};
-mod step_wire;
-mod steps;
+mod stepping;
 mod terminal;
-pub use step_owner::{ProcessStepOwner, ProcessStepPeer};
-
-#[cfg(test)]
-mod step_tests;
+pub use stepping::{
+    ProcessStepClient, ProcessStepOwner, ProcessStepPeer, ProcessStepPlan, ProcessStepSeed,
+    ProcessStepSource, ProcessStepStartError,
+};
 #[cfg(test)]
 mod tests;
 
@@ -155,7 +147,7 @@ impl ProcessRegistry {
         {
             return Err(ProcessError::new(protocol::FailureCode::Factory));
         }
-        step_wire::import_schema(step_wire::export_schema(&schema))?;
+        stepping::validate_schema(&schema)?;
         self.revisions
             .insert(implementation.factory.clone(), implementation.revision);
         self.steps.insert(implementation.factory, (schema, factory));
@@ -237,7 +229,7 @@ impl ProcessHost {
         let result = control.block_on(session::serve(
             bootstrap,
             registry,
-            session::Resources {
+            SessionResources {
                 limits,
                 workers: workers.handle().clone(),
             },
@@ -247,4 +239,9 @@ impl ProcessHost {
         workers.shutdown_background();
         result
     }
+}
+
+struct SessionResources {
+    limits: ProcessLimits,
+    workers: tokio::runtime::Handle,
 }

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "compile")]
+use crate::protobuf::{compile_plan, compile_protos, scan_descriptors};
 
 #[test]
 fn one_named_schema_part_assigns_ownership_and_compiles_its_protos() {

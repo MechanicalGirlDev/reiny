@@ -33,15 +33,15 @@ mod status;
 pub mod step;
 
 pub use assignment::{
-    Compatibility, ComponentAssignment, ConfigOrigin, FactoryRegistration, Milliseconds, Prepare,
-    TransportSettings,
+    Authenticate, Compatibility, ComponentAssignment, ConfigOrigin, FactoryRegistration,
+    Milliseconds, Prepare, TransportSettings,
 };
 pub use framing::{FrameError, MAX_FRAME_BYTES, frame_header, frame_payload, payload_length};
 pub use identity::{
     Envelope, EnvelopeError, GraphGeneration, HostGeneration, HostId, Nonce, OwnerGeneration,
     PreparedDigest, ProtocolVersion, Sequence, SessionIdentity,
 };
-pub use message::{Authenticate, HostMessage, OwnerMessage, StopReason};
+pub use message::{HostMessage, OwnerMessage, StopReason};
 pub use status::{FailureCode, HostFailure, HostOutcome, HostPhase, HostStatus, InstanceStatus};
 
 #[cfg(test)]

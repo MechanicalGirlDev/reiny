@@ -2,25 +2,10 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Compatibility, FactoryRegistration, HostFailure, HostOutcome, HostStatus, Milliseconds, Nonce,
-    Prepare,
+    Authenticate, Compatibility, FactoryRegistration, HostFailure, HostOutcome, HostStatus,
+    Milliseconds, Prepare,
 };
 use crate::bindings::ModuleReport;
-
-/// Initial host proof of bootstrap-secret possession and linked contracts.
-///
-/// The owner verifies identity/digests, exact compatibility, one-use nonce and
-/// every required factory/revision. Extra registrations grant no assignments.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Authenticate {
-    /// Secret inherited through stdin, never argv or persisted status.
-    pub nonce: Nonce,
-    /// Actual linked release and wire versions.
-    pub compatibility: Compatibility,
-    /// Available allowlisted implementations, sorted and unique.
-    pub registrations: Vec<FactoryRegistration>,
-}
 
 /// Owner-to-host commands; the receiver enforces legal lifecycle transitions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

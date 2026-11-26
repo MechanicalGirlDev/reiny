@@ -1,15 +1,18 @@
 //! One latched cancellation source for signals, control input and publication.
 
 use std::io::{BufRead, Read};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use reiny_launch::{CancelToken, PrepareError};
+use reiny_launch::{
+    CancelToken, DeploymentPlan, PrepareError, PrepareObserver, PrepareOptions, PreparedDeployment,
+};
 use serde::Deserialize;
 
 #[derive(Clone, Default)]
 pub(crate) struct Control {
-    pub(crate) cancel: CancelToken,
+    cancel: CancelToken,
     state: Arc<Mutex<State>>,
     changed: Arc<tokio::sync::Notify>,
 }
@@ -123,6 +126,26 @@ impl Control {
             return Err(PrepareError::Cancelled.into());
         }
         Ok(())
+    }
+
+    pub(crate) fn resolve_deployment(&self, path: &Path) -> Result<DeploymentPlan> {
+        self.check()?;
+        Ok(DeploymentPlan::load_with(path, false, &self.cancel)?)
+    }
+
+    pub(crate) fn prepare_deployment(
+        &self,
+        plan: &DeploymentPlan,
+        observer: &dyn PrepareObserver,
+        jobs: usize,
+        build_cache: Option<PathBuf>,
+    ) -> Result<PreparedDeployment, PrepareError> {
+        plan.prepare_with(&PrepareOptions {
+            cancel: self.cancel.clone(),
+            observer: Some(observer),
+            jobs,
+            build_cache,
+        })
     }
 
     pub(crate) async fn cancelled(&self) {

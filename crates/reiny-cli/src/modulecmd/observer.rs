@@ -1,6 +1,6 @@
 use super::{
     BTreeMap, Context, Duration, KEY_ROOT, ModuleObserver, PreparedDeployment, Result,
-    RuntimeOptions, RwLock, Wait, ZenohSource, zenoh,
+    RuntimeOptions, RwLock, Wait, zenoh,
 };
 
 pub(super) struct BusObserver {
@@ -34,15 +34,13 @@ impl BusObserver {
                 continue;
             }
             let mut options = RuntimeOptions::new("module-owner");
-            options.domain.clone_from(&prepared.domain);
-            if let Some(config) = &node.provider.zenoh_config {
-                options.zenoh = ZenohSource::File(config.clone());
-            }
+            options.configure_launch(Some(&prepared.domain), None);
+            options.use_zenoh_file(node.provider.zenoh_config.clone());
             if !node.provider.connect.is_empty() {
-                options.zenoh_overrides.push((
-                    "connect/endpoints".into(),
+                options.override_zenoh(
+                    "connect/endpoints",
                     serde_json::to_string(&node.provider.connect)?,
-                ));
+                );
             }
             let session = zenoh::open(options.zenoh_config()?)
                 .wait()

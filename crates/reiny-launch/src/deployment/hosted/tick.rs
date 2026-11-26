@@ -1,24 +1,31 @@
 use std::io::ErrorKind;
+use std::path::Path;
+
+use super::super::PreparedDeployment;
 
 use reiny_core::bindings::{ReportEntry, validate_graph};
 
 use super::{
-    Admission, Context, DeploymentPhase, Hosted, Instant, Owner, OwnerMessage, Phase, Result,
-    Session, channel, ensure,
+    Admission, Context, DeploymentPhase, DeploymentStatus, Hosted, Instant, OwnerMessage, Phase,
+    Result, Session, channel, ensure,
 };
 
 impl Hosted {
-    pub(super) fn tick(&mut self, owner: &mut Owner<'_>) -> Result<()> {
+    pub(in crate::deployment) fn tick(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+    ) -> Result<()> {
         let names: Vec<_> = self.sessions.keys().cloned().collect();
         for name in names {
-            if !owner.children.contains_key(&name) {
+            if !self.children.contains_key(&name) {
                 continue;
             }
             let session = self
                 .sessions
                 .get_mut(&name)
                 .context("missing host session")?;
-            let result = session.poll(owner);
+            let result = session.poll(&desired.root, deployment);
             if let Some(error) = self
                 .sessions
                 .get_mut(&name)
@@ -26,16 +33,16 @@ impl Hosted {
                 .failure
                 .take()
             {
-                self.fail(owner, &name, &error)?;
+                self.fail(desired, deployment, &name, &error)?;
             }
             if let Err(error) = result {
                 self.sessions
                     .get_mut(&name)
                     .context("missing host session")?
                     .channel = None;
-                self.fail(owner, &name, &format!("{error:#}"))?;
+                self.fail(desired, deployment, &name, &format!("{error:#}"))?;
             }
-            self.observe_exit(owner, &name)?;
+            self.observe_exit(desired, deployment, &name)?;
         }
         match self.admission {
             Admission::Preparing | Admission::Committing | Admission::Activating => {
@@ -46,27 +53,32 @@ impl Hosted {
                         .next()
                         .cloned()
                         .context("empty hosted admission")?;
-                    self.fail(owner, &name, "whole hosted admission timed out")?;
-                } else if let Err(error) = self.advance(owner) {
+                    self.fail(
+                        desired,
+                        deployment,
+                        &name,
+                        "whole hosted admission timed out",
+                    )?;
+                } else if let Err(error) = self.advance(desired, deployment) {
                     let name = self
                         .sessions
                         .keys()
                         .next()
                         .cloned()
                         .context("empty hosted admission")?;
-                    self.fail(owner, &name, &format!("{error:#}"))?;
+                    self.fail(desired, deployment, &name, &format!("{error:#}"))?;
                 }
             }
-            Admission::Aborting(final_phase) if owner.children.is_empty() => {
+            Admission::Aborting(final_phase) if self.children.is_empty() => {
                 if self
                     .sessions
                     .values()
                     .any(|session| session.remote.is_some())
                 {
-                    owner.status.phase = DeploymentPhase::Failed;
-                    owner.status.error.get_or_insert_with(|| "remote tree cleanup Unknown; exact-generation operator reconciliation required".to_owned());
+                    deployment.phase = DeploymentPhase::Failed;
+                    deployment.error.get_or_insert_with(|| "remote tree cleanup Unknown; exact-generation operator reconciliation required".to_owned());
                 } else {
-                    owner.status.phase = final_phase;
+                    deployment.phase = final_phase;
                 }
                 self.admission = Admission::Finished;
             }
@@ -75,7 +87,11 @@ impl Hosted {
         Ok(())
     }
 
-    fn advance(&mut self, owner: &mut Owner<'_>) -> Result<()> {
+    fn advance(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+    ) -> Result<()> {
         ensure!(!self.sessions.is_empty(), "empty hosted deployment");
         match self.admission {
             Admission::Preparing
@@ -85,18 +101,16 @@ impl Hosted {
                     .all(|host| host.phase == Phase::Prepared) =>
             {
                 ensure!(
-                    self.sessions.len() == owner.desired.component_hosts.len(),
+                    self.sessions.len() == desired.component_hosts.len(),
                     "incomplete host set"
                 );
-                let entries = owner
-                    .desired
+                let entries = desired
                     .components
                     .iter()
                     .map(|component| {
                         Ok(ReportEntry {
                             bindings: &component.bindings,
-                            report: owner
-                                .status
+                            report: deployment
                                 .components
                                 .get(&component.namespace)
                                 .and_then(|status| status.report.as_ref())
@@ -132,7 +146,7 @@ impl Hosted {
                     .all(|host| host.phase == Phase::Running) =>
             {
                 self.admission = Admission::Active;
-                owner.status.phase = DeploymentPhase::Ready;
+                deployment.phase = DeploymentPhase::Ready;
             }
             Admission::Preparing
             | Admission::Committing
@@ -157,7 +171,7 @@ impl Hosted {
 }
 
 impl Session {
-    fn poll(&mut self, owner: &mut Owner<'_>) -> Result<()> {
+    fn poll(&mut self, root: &Path, deployment: &mut DeploymentStatus) -> Result<()> {
         if self.phase == Phase::Authenticating
             && let Some(gate) = &mut self.gate
         {
@@ -190,7 +204,7 @@ impl Session {
             else {
                 break;
             };
-            self.message(owner, message)?;
+            self.message(root, deployment, message)?;
             if self.phase == Phase::Terminal {
                 break;
             }

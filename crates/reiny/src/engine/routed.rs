@@ -10,10 +10,13 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use super::{
-    BoxFuture, Callback, Caps, Delivery, DeliveryResult, Engine, Guard, Key, Local, Payload,
-    Presence, QueryCallback, QueryParams, RawPublisher, RawReplies, ReplyResult, Sample, Zenoh,
+use super::{local::Local, zenoh::Zenoh};
+use crate::engine_contract::{
+    BoxFuture, Callback, Caps, DeliveryResult, Engine, Guard, Presence, QueryCallback, QueryParams,
+    RawPublisher, RawReplies, ReplyResult,
 };
+use crate::engine_delivery::{Delivery, Payload, Sample};
+use crate::engine_key::Key;
 use crate::{Qos, Result};
 
 /// One host's Local fast path plus its Zenoh transport.

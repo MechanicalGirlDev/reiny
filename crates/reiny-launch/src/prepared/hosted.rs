@@ -1,4 +1,5 @@
-use super::{BTreeMap, ModuleBindings, PathBuf, Result, digest};
+use super::{BTreeMap, ModuleBindings, PathBuf, Result};
+use crate::artifacts::integrity::digest;
 use crate::{ComponentHostSpec, ComponentSpec, ProviderSpec};
 use serde::{Deserialize, Serialize};
 

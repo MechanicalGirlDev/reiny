@@ -1,20 +1,16 @@
 //! Module deployment, typed bus inspection and build-time schema tools.
 
 mod applycmd;
-mod bagcmd;
 mod bridgecmd;
-mod buildcmd;
 mod bundle;
 mod bus;
-mod checkcmd;
 mod codec;
 mod control;
+mod data;
 mod flowart;
 mod modulecmd;
 mod preparecmd;
-mod scaffold;
-mod servicecmd;
-mod topiccmd;
+mod project;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -152,13 +148,13 @@ enum Command {
         include_system: bool,
     },
     /// Record, replay or inspect typed MCAP data.
-    Bag(bagcmd::BagArgs),
+    Bag(data::BagArgs),
     /// Inspect or publish typed topics, including nested module namespaces.
-    Topic(topiccmd::TopicArgs),
+    Topic(data::TopicArgs),
     /// Inspect live executable namespaces.
-    Node(topiccmd::NodeArgs),
+    Node(data::NodeArgs),
     /// Inspect and call typed services.
-    Service(servicecmd::ServiceArgs),
+    Service(data::ServiceArgs),
     /// Bridge communication engines.
     Bridge(bridgecmd::BridgeArgs),
     /// Internal authenticated deployment owner.
@@ -187,7 +183,7 @@ fn run() -> Result<()> {
     let arguments: Vec<String> = std::env::args().collect();
     if let Some(path) = positional_module(&arguments) {
         init_tracing("info");
-        return modulecmd::apply(&path, false, None, 30.0);
+        return applycmd::apply_path(&path, false, None, 30.0);
     }
     if arguments.len() == 1 {
         let exe = std::env::current_exe().context("resolving executable")?;
@@ -196,7 +192,7 @@ fn run() -> Result<()> {
             && dir.join("main.yaml").is_file()
         {
             init_tracing("info");
-            return modulecmd::apply(dir, false, None, 30.0);
+            return applycmd::apply_path(dir, false, None, 30.0);
         }
     }
     dispatch(Cli::parse().command)
@@ -208,14 +204,14 @@ fn dispatch(command: Command) -> Result<()> {
             path,
             publish,
             name,
-        } => scaffold::new(&path, publish.as_deref(), name.as_deref()),
+        } => project::new(&path, publish.as_deref(), name.as_deref()),
         Command::Init {
             path,
             publish,
             name,
-        } => scaffold::init(path.as_deref(), publish.as_deref(), name.as_deref()),
-        Command::Add { path } => scaffold::add(&path),
-        Command::Check { path } => checkcmd::check(path.as_deref()),
+        } => project::init(path.as_deref(), publish.as_deref(), name.as_deref()),
+        Command::Add { path } => project::add(&path),
+        Command::Check { path } => project::check(path.as_deref()),
         Command::Capabilities { json } => capabilities(json),
         Command::Prepare {
             path,
@@ -239,12 +235,12 @@ fn dispatch(command: Command) -> Result<()> {
             release,
             events,
             args,
-        } => buildcmd::build(release, events, &args),
+        } => project::build(release, events, &args),
         Command::Plan { path, json } => modulecmd::plan(&path, false, json),
         Command::Update { path, json } => modulecmd::plan(&path, true, json),
         Command::Apply(args) | Command::Run(args) => {
             init_tracing(&args.log_level);
-            modulecmd::apply_args(args)
+            applycmd::apply_args(args)
         }
         Command::Status { path, json } => modulecmd::status(&path, json),
         Command::Stop { path, json } => modulecmd::stop(&path, json),
@@ -269,19 +265,19 @@ fn dispatch(command: Command) -> Result<()> {
         }
         Command::Bag(args) => {
             init_tracing("info");
-            bagcmd::run(args)
+            data::run_bag(args)
         }
         Command::Topic(args) => {
             init_tracing("info");
-            topiccmd::run_topic(args)
+            data::run_topic(args)
         }
         Command::Node(args) => {
             init_tracing("info");
-            topiccmd::run_node(args)
+            data::run_node(args)
         }
         Command::Service(args) => {
             init_tracing("info");
-            servicecmd::run(args)
+            data::run_service(args)
         }
         Command::Bridge(args) => {
             init_tracing("info");

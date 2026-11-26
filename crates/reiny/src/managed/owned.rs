@@ -10,8 +10,9 @@ use anyhow::Context;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
-use super::{BUNDLE_DIR_ENV, CONFIG_DIR_ENV, MODULE_REPORT_ENV, Ports, config};
+use super::{BUNDLE_DIR_ENV, CONFIG_DIR_ENV, MODULE_REPORT_ENV, Ports};
 use crate::bindings::{MODULE_BINDINGS_VERSION, ModuleBindings, ModuleReport};
+use crate::contract_io as config;
 use crate::engine::{Engine, Guard, Key, Presence, QueryParams, READY_CHUNK, STOP_CHUNK};
 use crate::{ModuleContext, Result};
 
@@ -339,7 +340,18 @@ impl ModuleContext {
             },
         );
         drop(ports);
-        supervise_child(&handle, self, name, process, kills, process_tx);
+        ChildMonitor {
+            ports: Arc::downgrade(&self.module.ports),
+            name: name.to_owned(),
+            shutdown: self.shutdown.clone(),
+            engine: Arc::clone(&self.engine),
+            stop_key: Key::module(
+                &self.domain,
+                Some(&format!("{}/owned/{name}", self.id)),
+                STOP_CHUNK,
+            ),
+        }
+        .start(&handle, process, kills, process_tx);
         Ok(OwnedChild {
             name: name.to_string(),
             pid,
@@ -385,44 +397,51 @@ impl ModuleContext {
     }
 }
 
-fn supervise_child(
-    handle: &tokio::runtime::Handle,
-    cloudy: &ModuleContext,
-    name: &str,
-    mut process: Child,
-    mut kills: mpsc::UnboundedReceiver<()>,
-    process_tx: watch::Sender<ProcessState>,
-) {
-    let process_ports = Arc::downgrade(&cloudy.module.ports);
-    let process_name = name.to_string();
-    let shutdown = cloudy.shutdown.clone();
-    let engine = Arc::clone(&cloudy.engine);
-    let stop_key = Key::module(
-        &cloudy.domain,
-        Some(&format!("{}/owned/{name}", cloudy.id)),
-        STOP_CHUNK,
-    );
-    handle.spawn(async move {
-        let status = tokio::select! {
-            result = process.wait() => result,
-            _ = kills.recv() => kill_and_reap(&mut process).await,
-            () = shutdown.wait() => stop_and_reap(&mut process, &engine, &stop_key).await,
-        };
-        if let Some(ports) = process_ports.upgrade() {
-            let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(child) = ports.children.get_mut(&process_name) {
-                child.exited = true;
-                child.ready = false;
-                child.report = None;
+struct ChildMonitor {
+    ports: std::sync::Weak<Mutex<Ports>>,
+    name: String,
+    shutdown: crate::shutdown::Shutdown,
+    engine: Arc<dyn Engine>,
+    stop_key: Key,
+}
+
+impl ChildMonitor {
+    fn start(
+        self,
+        handle: &tokio::runtime::Handle,
+        mut process: Child,
+        mut kills: mpsc::UnboundedReceiver<()>,
+        process_tx: watch::Sender<ProcessState>,
+    ) {
+        handle.spawn(async move {
+            let Self {
+                ports: process_ports,
+                name,
+                shutdown,
+                engine,
+                stop_key,
+            } = self;
+            let status = tokio::select! {
+                result = process.wait() => result,
+                _ = kills.recv() => kill_and_reap(&mut process).await,
+                () = shutdown.wait() => stop_and_reap(&mut process, &engine, &stop_key).await,
+            };
+            if let Some(ports) = process_ports.upgrade() {
+                let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(child) = ports.children.get_mut(&name) {
+                    child.exited = true;
+                    child.ready = false;
+                    child.report = None;
+                }
+                ports.ready = None;
             }
-            ports.ready = None;
-        }
-        shutdown.trigger();
-        process_tx.send_replace(match status {
-            Ok(status) => ProcessState::Exited(status),
-            Err(error) => ProcessState::Failed(error.to_string()),
+            shutdown.trigger();
+            process_tx.send_replace(match status {
+                Ok(status) => ProcessState::Exited(status),
+                Err(error) => ProcessState::Failed(error.to_string()),
+            });
         });
-    });
+    }
 }
 
 async fn kill_and_reap(process: &mut Child) -> std::io::Result<ExitStatus> {

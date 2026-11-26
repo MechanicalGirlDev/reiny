@@ -12,12 +12,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
+use reiny::RuntimeOptions;
 use reiny::bindings::{
     EndpointAddress, EndpointContract, MODULE_REPORT_VERSION, ModuleBindings, ModuleReport,
     PortEndpoint, PortKind, PortReport, ReceiveBuffer, Replay,
 };
 use reiny::zenoh::{self, Wait};
-use reiny::{RuntimeOptions, ZenohSource};
 
 /// The key prefix and the side chunk names. Kept in step with reiny proper (verbatim, so `*` never sees them).
 pub(crate) const KEY_ROOT: &str = "reiny/v3";
@@ -62,11 +62,12 @@ impl BusArgs {
         std::sync::Arc<reiny::ModuleContext>,
     )> {
         let runtime = tokio::runtime::Runtime::new()?;
-        let mut options = self.runtime_options(&bindings.namespace);
-        options.module_bindings = Some(bindings);
-        options.engine = Some(std::sync::Arc::new(reiny::engine::Zenoh::from_session(
-            session,
-        )));
+        let options = self
+            .runtime_options(&bindings.namespace)
+            .with_bindings(bindings)
+            .with_engine(std::sync::Arc::new(reiny::engine::Zenoh::from_session(
+                session,
+            )));
         let cloudy = runtime.block_on(reiny::ModuleContext::open(options))?;
         Ok((runtime, std::sync::Arc::new(cloudy)))
     }
@@ -93,15 +94,9 @@ impl BusArgs {
     /// Map the fabric arguments onto the same `RuntimeOptions` a launch uses (so the defaults,
     /// `REINY_DOMAIN` and the json5-ification of `--connect` all take a launch's path). tracing is off:
     pub(crate) fn runtime_options(&self, id: &str) -> RuntimeOptions {
-        let mut opts = RuntimeOptions::new(id);
-        opts.install_tracing = false;
-        opts.config_path.clone_from(&self.config);
-        if let Some(d) = &self.domain {
-            opts.domain.clone_from(d);
-        }
-        if let Some(f) = &self.zenoh_config {
-            opts.zenoh = ZenohSource::File(f.clone());
-        }
+        let mut opts = RuntimeOptions::new(id).without_tracing();
+        opts.configure_launch(self.domain.as_deref(), self.config.clone());
+        opts.use_zenoh_file(self.zenoh_config.clone());
         if !self.connect.is_empty() {
             let list = self
                 .connect
@@ -109,12 +104,10 @@ impl BusArgs {
                 .map(|e| format!("\"{e}\""))
                 .collect::<Vec<_>>()
                 .join(",");
-            opts.zenoh_overrides
-                .push(("connect/endpoints".to_string(), format!("[{list}]")));
+            opts.override_zenoh("connect/endpoints", format!("[{list}]"));
         }
         if let Some(m) = &self.zenoh_mode {
-            opts.zenoh_overrides
-                .push(("mode".to_string(), format!("\"{m}\"")));
+            opts.override_zenoh("mode", format!("\"{m}\""));
         }
         opts
     }

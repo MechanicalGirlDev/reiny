@@ -4,7 +4,7 @@ use super::{
 
 pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
     let plan = DeploymentPlan::load(path, update)?;
-    let current = DeploymentClient::find(&plan.root)?
+    let current = DeploymentClient::find(&plan.workspace_path(""))?
         .map(|client| client.status())
         .transpose()?;
     if let Some(current) = &current {
@@ -21,21 +21,16 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
         })?;
     } else {
         println!("deployment {} (domain {})", plan.deployment, plan.domain);
-        for node in &plan.nodes {
-            let preparation = if node.build.is_some() {
+        for (namespace, binary, builds, bindings) in plan.native_processes() {
+            let preparation = if builds {
                 "check declared build"
             } else {
                 "verify installed binary"
             };
-            println!("  {}: {} — {preparation}", node.namespace, node.run.bin);
-            for (port, input) in &node.bindings.inputs {
+            println!("  {namespace}: {binary} — {preparation}");
+            for (port, input) in &bindings.inputs {
                 let routes = plan
-                    .connections
-                    .iter()
-                    .filter(|route| {
-                        route.destination.namespace == node.namespace
-                            && route.destination.name == *port
-                    })
+                    .routes_to(namespace, port)
                     .map(|route| {
                         let via = route
                             .via
@@ -55,31 +50,21 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
                     routes.join(", ")
                 );
             }
-            for (port, output) in &node.bindings.outputs {
+            for (port, output) in &bindings.outputs {
                 println!(
                     "    out.{port}: {} {:?}",
                     output.contract.type_name, output.contract.kind
                 );
             }
         }
-        for resource in &plan.resources {
-            println!(
-                "  artifact {} ← {}",
-                resource.address,
-                resource.source.display()
-            );
+        for (address, source) in plan.resource_origins() {
+            println!("  artifact {address} ← {}", source.display());
         }
-        for (name, host) in &plan.component_hosts {
-            println!("  host {name}: {}", host.spec.bin);
+        for (name, binary) in plan.host_executables() {
+            println!("  host {name}: {binary}");
         }
-        for component in &plan.components {
-            println!(
-                "  {}: {}@{} on {}",
-                component.namespace,
-                component.component.factory,
-                component.component.factory_revision,
-                component.host
-            );
+        for (namespace, factory, revision, host) in plan.component_placements() {
+            println!("  {namespace}: {factory}@{revision} on {host}");
         }
         for change in &changes {
             println!("  {}: {}", change.action, change.namespace);
@@ -94,28 +79,28 @@ fn planned_changes(
     current: Option<&reiny_launch::DeploymentStatus>,
 ) -> Vec<PlannedChange> {
     let mut changes = Vec::new();
-    for node in &plan.nodes {
+    for (namespace, _, builds, _) in plan.native_processes() {
         let active = current
-            .and_then(|state| state.modules.get(&node.namespace))
+            .and_then(|state| state.modules.get(namespace))
             .is_some_and(|module| module.pid.is_some());
         changes.push(PlannedChange {
-            namespace: node.namespace.clone(),
+            namespace: namespace.to_owned(),
             action: if !active {
                 "create"
-            } else if node.build.is_some() {
+            } else if builds {
                 "prepare_and_compare"
             } else {
                 "verify_and_compare"
             },
         });
     }
-    for component in &plan.components {
+    for (namespace, _, _, _) in plan.component_placements() {
         let active = current
-            .and_then(|state| state.components.get(&component.namespace))
+            .and_then(|state| state.components.get(namespace))
             .and_then(|instance| current?.component_hosts.get(&instance.host))
             .is_some_and(|host| host.pid.is_some());
         changes.push(PlannedChange {
-            namespace: component.namespace.clone(),
+            namespace: namespace.to_owned(),
             action: if active {
                 "prepare_and_compare"
             } else {
@@ -125,7 +110,11 @@ fn planned_changes(
     }
     if let Some(current) = current {
         for (namespace, module) in &current.modules {
-            if module.pid.is_some() && !plan.nodes.iter().any(|node| &node.namespace == namespace) {
+            if module.pid.is_some()
+                && !plan
+                    .native_processes()
+                    .any(|(planned, ..)| planned == namespace)
+            {
                 changes.push(PlannedChange {
                     namespace: namespace.clone(),
                     action: "remove",
@@ -134,9 +123,8 @@ fn planned_changes(
         }
         for namespace in current.components.keys() {
             if !plan
-                .components
-                .iter()
-                .any(|component| &component.namespace == namespace)
+                .component_placements()
+                .any(|(planned, ..)| planned == namespace)
             {
                 changes.push(PlannedChange {
                     namespace: namespace.clone(),
@@ -150,14 +138,9 @@ fn planned_changes(
 
 fn print_flow(plan: &DeploymentPlan) {
     let namespaces: Vec<_> = plan
-        .nodes
-        .iter()
-        .map(|node| node.namespace.as_str())
-        .chain(
-            plan.components
-                .iter()
-                .map(|component| component.namespace.as_str()),
-        )
+        .native_processes()
+        .map(|(namespace, ..)| namespace)
+        .chain(plan.component_placements().map(|(namespace, ..)| namespace))
         .collect();
     let indices: BTreeMap<_, _> = namespaces
         .iter()
@@ -166,14 +149,14 @@ fn print_flow(plan: &DeploymentPlan) {
         .collect();
     let mut connections: BTreeMap<(String, String, String, Option<String>), Vec<usize>> =
         BTreeMap::new();
-    for route in &plan.connections {
-        let index = indices[route.destination.namespace.as_str()];
+    for (source, contract, destination) in plan.module_flows() {
+        let index = indices[destination];
         let subscribers = connections
             .entry((
-                route.source.namespace.clone(),
-                route.source.name.clone(),
-                route.contract.type_name.clone(),
-                route.contract.response.clone(),
+                source.namespace.clone(),
+                source.name.clone(),
+                contract.type_name.clone(),
+                contract.response.clone(),
             ))
             .or_default();
         if !subscribers.contains(&index) {

@@ -3,16 +3,16 @@
 use std::sync::Arc;
 
 use reiny_core::bindings::{
-    EndpointContract, PortEndpoint, PortKind, PortReport, QosProfile, ReceiveBuffer, Replay,
-    ResponseReport, Retention,
+    EndpointContract, PortEndpoint, PortKind, PortReport, Replay, ResponseReport,
 };
 
+use super::ports::{latest_depth, stream_qos};
 use super::{ManagedPort, Registration};
 use crate::encoded::EncodedType;
-use crate::engine::{Key, SUB_CHUNK};
-use crate::pubsub::{Core, PublisherCore};
+use crate::engine::Key;
+use crate::pubsub::PublisherCore;
 use crate::service::{DeclaredRpcClient, DeclaredRpcServer};
-use crate::{Durability, ModuleContext, Qos, RawSubscriber, Result, validate_segment};
+use crate::{ModuleContext, RawSubscriber, Result, validate_segment};
 
 /// An owned, declared publisher of encoded protobuf messages.
 pub struct DeclaredPublisher {
@@ -72,16 +72,14 @@ impl ModuleContext {
             self.port_endpoint(name, true)?,
             &live,
         )?;
-        let sources = &self
-            .module
-            .bindings
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing module bindings"))?
-            .inputs[name]
-            .sources;
-        anyhow::ensure!(sources.len() == 1, "RPC requires exactly one target");
-        let mut client = DeclaredRpcClient::declare(self, &sources[0], request, response);
-        client.managed = Some(ManagedPort::new(self, live));
+        let key = self.rpc_target(name, request.type_name())?;
+        let client = DeclaredRpcClient::declare(
+            Arc::clone(&self.engine),
+            key,
+            request.fingerprint(),
+            response.fingerprint(),
+            Box::new(self.port_lease(live)),
+        );
         ports.inputs.insert(name.to_owned(), registration);
         Ok(client)
     }
@@ -103,8 +101,20 @@ impl ModuleContext {
             self.port_endpoint(name, false)?,
             &live,
         )?;
-        let mut server = DeclaredRpcServer::declare(self, name, request, response)?;
-        server.managed = Some(ManagedPort::new(self, live));
+        let key = Key::output(
+            self.domain(),
+            self.endpoint_namespace(),
+            name,
+            request.type_name(),
+        );
+        let server = DeclaredRpcServer::declare(
+            self.engine.as_ref(),
+            self.shutdown_handle(),
+            key,
+            request.fingerprint(),
+            response.fingerprint(),
+        )?
+        .retain_port_lease(Box::new(self.port_lease(live)));
         ports.outputs.insert(name.to_owned(), registration);
         Ok(server)
     }
@@ -121,41 +131,22 @@ impl ModuleContext {
             self.port_endpoint(name, true)?,
             &live,
         )?;
-        let sources = self
-            .module
-            .bindings
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing module bindings"))?
-            .inputs[name]
-            .sources
-            .iter()
-            .cloned()
-            .map(Some)
-            .collect::<Vec<_>>();
-        let latest = match contract.buffer {
-            ReceiveBuffer::Fifo => None,
-            ReceiveBuffer::Latest(depth) => Some(depth),
-        };
-        let core = Core::declare(
-            self,
-            &registration.transport_type,
-            &sources,
-            contract.replay == Replay::Last,
-            latest,
-        )?;
         let key = Key::input(
             self.domain(),
             self.endpoint_namespace(),
             name,
             &registration.transport_type,
         );
-        let presence = self.engine.declare_alive(&key.with_chunk(SUB_CHUNK))?;
-        let subscriber = RawSubscriber {
-            core,
-            expected_schema: Some(schema),
-            _managed: Some(ManagedPort::new(self, live)),
-            _presence: Some(presence),
-        };
+        let subscriber = RawSubscriber::declare(
+            &self.engine,
+            self.shutdown_handle(),
+            &registration.transport_type,
+            self.stream_sources(name, &registration.transport_type)?,
+            contract.replay == Replay::Last,
+            latest_depth(contract),
+            Some((&key, schema)),
+        )?
+        .retain_port_lease(Box::new(self.port_lease(live)));
         ports.inputs.insert(name.to_owned(), registration);
         Ok(subscriber)
     }
@@ -177,27 +168,17 @@ impl ModuleContext {
             self.port_endpoint(name, false)?,
             &live,
         )?;
-        let mut qos = match contract.qos {
-            QosProfile::Default => Qos::DEFAULT,
-            QosProfile::Command => Qos::COMMAND,
-            QosProfile::Sensor => Qos::SENSOR,
-        };
-        let retained = contract.retention == Retention::Last;
-        qos.durability = if retained {
-            Durability::TransientLocal
-        } else {
-            Durability::Volatile
-        };
         let key = Key::output(
             self.domain(),
             self.endpoint_namespace(),
             name,
             &registration.transport_type,
         );
-        let core = PublisherCore::declare(self, &key, &qos, schema)?;
+        let core =
+            PublisherCore::declare(self.engine.as_ref(), &key, &stream_qos(contract), schema)?;
         let publisher = DeclaredPublisher {
             core,
-            _managed: ManagedPort::new(self, live),
+            _managed: self.port_lease(live),
         };
         ports.outputs.insert(name.to_owned(), registration);
         Ok(publisher)

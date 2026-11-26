@@ -15,7 +15,7 @@ pub(crate) fn bundle_with_control(
     let plan = crate::preparecmd::load(config, &options, control)
         .with_context(|| format!("loading deployment {}", config.display()))?;
     ensure!(
-        plan.components.is_empty() && plan.component_hosts.is_empty(),
+        !plan.has_hosted_components(),
         "hosted component bundle export is not supported; use the verified prepared deployment"
     );
     let launcher_name = launcher.unwrap_or("reiny");
@@ -41,7 +41,7 @@ pub(crate) fn bundle_with_control(
     std::fs::create_dir_all(out)?;
     let out = out.canonicalize()?;
     ensure!(
-        out != plan.root,
+        out != plan.workspace_path(""),
         "bundle output cannot be the deployment root"
     );
     let prepared = crate::preparecmd::materialize(
@@ -53,14 +53,11 @@ pub(crate) fn bundle_with_control(
     .context("preparing deployment artifacts")?;
 
     let mut manifests = BTreeMap::new();
-    for namespace in plan.module_sources.keys() {
+    for (namespace, _, path) in plan.module_instances() {
         control.check()?;
-        let path = plan
-            .manifest_path(namespace)
-            .context("instance source missing")?;
         let manifest: ModuleManifest = serde_yaml::from_slice(&std::fs::read(&path)?)
             .with_context(|| format!("reading {}", path.display()))?;
-        manifests.insert(namespace.clone(), manifest);
+        manifests.insert(namespace.to_owned(), manifest);
     }
     let origins = source_origins(&plan)?;
     for (index, origin) in origins.iter().enumerate() {
@@ -75,7 +72,7 @@ pub(crate) fn bundle_with_control(
 
     // Instance directories retain module-local working-directory assets. Config files
     // instead point into complete origin trees, preserving their relative includes.
-    for (namespace, source) in &plan.module_sources {
+    for (namespace, source, _) in plan.module_instances() {
         control.check()?;
         if manifests
             .get(namespace)
@@ -86,7 +83,7 @@ pub(crate) fn bundle_with_control(
             continue;
         }
         let destination = out.join(instance_path(namespace, &plan.deployment)?);
-        if namespace == &plan.deployment {
+        if namespace == plan.deployment {
             copy_tree(source, &out, &out, true)?;
         } else {
             copy_tree(source, &destination, &out, true)?;

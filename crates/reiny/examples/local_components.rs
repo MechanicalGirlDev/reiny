@@ -48,13 +48,12 @@ fn bindings(namespace: &str) -> ModuleBindings {
 }
 
 fn options(engine: Arc<Local>, bindings: ModuleBindings) -> RuntimeOptions {
-    let mut options = RuntimeOptions::new(&bindings.namespace);
-    "local-components".clone_into(&mut options.domain);
-    options.engine = Some(engine);
-    options.module_bindings = Some(bindings);
+    let mut options = RuntimeOptions::new(&bindings.namespace)
+        .with_engine(engine)
+        .with_bindings(bindings);
+    options.configure_launch(Some("local-components"), None);
     // This standalone example does not write a managed deployment report.
-    options.module_report_path = None;
-    options
+    options.without_module_report()
 }
 
 #[tokio::main]

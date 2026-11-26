@@ -41,6 +41,6 @@ impl ModuleContext {
             &mut ports.outputs
         };
         registrations.insert(name.to_string(), registration);
-        Ok(ManagedPort::new(self, live))
+        Ok(self.port_lease(live))
     }
 }

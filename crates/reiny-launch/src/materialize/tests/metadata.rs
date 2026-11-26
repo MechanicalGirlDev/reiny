@@ -92,7 +92,8 @@ fn prepared_envelope_rejects_forged_revision_and_hosted_version_downgrade() -> R
     let mut forged = envelope.clone();
     forged["deployment"] = serde_json::to_value(&changed)?;
     // Even someone recomputing the outer checksum cannot bypass inner fingerprints.
-    forged["payload_sha256"] = crate::prepared::digest(&serde_json::to_vec(&changed)?).into();
+    forged["payload_sha256"] =
+        crate::artifacts::integrity::digest(&serde_json::to_vec(&changed)?).into();
     fs::write(&path, serde_json::to_vec(&forged)?)?;
 
     let error = PreparedDeployment::load_file(&path)

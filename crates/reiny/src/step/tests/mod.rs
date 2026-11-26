@@ -1,5 +1,6 @@
 use std::{collections::BTreeMap, time::Duration};
 
+use crate::step_value::Number;
 use crate::{Descriptor, MessageType};
 
 use super::{
@@ -13,18 +14,6 @@ mod planning;
 mod requests;
 mod routing;
 mod semantics;
-
-#[derive(Clone, PartialEq, prost::Message)]
-pub(super) struct Number {
-    #[prost(sint64, tag = "1")]
-    pub(super) value: i64,
-}
-
-impl MessageType for Number {
-    const TYPE_NAME: &'static str = "step.Number";
-    const SCHEMA_FINGERPRINT: u64 = 1;
-    const DESCRIPTOR: Option<Descriptor> = None;
-}
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct OtherNumber {

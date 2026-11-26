@@ -8,7 +8,7 @@ use super::{NodeError, SchedulerError, StepFailure, StepFailureKind, StepId, Ste
 
 pub(super) struct AdvanceGuard<'a> {
     fault: &'a mut Option<StepFailure>,
-    pub(super) failure: StepFailure,
+    failure: StepFailure,
     armed: bool,
 }
 
@@ -35,7 +35,19 @@ impl<'a> AdvanceGuard<'a> {
         self.armed = true;
     }
 
-    pub(super) fn fail(mut self) -> SchedulerError {
+    pub(super) fn complete_node(&mut self, instance: &str) {
+        self.failure.completed.push(instance.to_owned());
+    }
+
+    pub(super) fn fail(
+        mut self,
+        kind: StepFailureKind,
+        detail: String,
+        port: Option<String>,
+    ) -> SchedulerError {
+        self.failure.kind = kind;
+        self.failure.detail = detail;
+        self.failure.port = port;
         *self.fault = Some(self.failure.clone());
         self.armed = false;
         SchedulerError::Failed(Box::new(self.failure.clone()))

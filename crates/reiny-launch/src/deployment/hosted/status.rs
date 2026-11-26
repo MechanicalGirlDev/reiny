@@ -2,53 +2,15 @@
 
 use std::collections::BTreeMap;
 
-use reiny_core::bindings::ModuleReport;
-use reiny_core::host_protocol::{HostFailure, HostOutcome, HostPhase};
-use serde::{Deserialize, Serialize};
+use reiny_core::host_protocol::HostPhase;
 
-/// One owned component-host process generation.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ComponentHostStatus {
-    /// Informational PID, not process-control authority.
-    pub pid: Option<u32>,
-    /// Monotonic child generation inside this owner.
-    pub generation: u64,
-    /// Whole-graph admission generation.
-    pub graph_generation: u64,
-    /// Verified frozen executable, transport and placement fingerprint.
-    pub desired_fingerprint: String,
-    /// Last acknowledged lifecycle stage or owner-observed failure.
-    pub phase: HostPhase,
-    /// First failure, retained through cleanup.
-    pub error: Option<String>,
-    /// First structured SDK failure; subsequent diagnostics cannot replace it.
-    pub failure: Option<HostFailure>,
-    /// Local task outcome, never a substitute for exact process reaping.
-    pub outcome: Option<HostOutcome>,
-    /// Actual process exit or enforced tree-termination result.
-    pub exit: Option<String>,
-    /// Additional cleanup or protocol failures.
-    pub cleanup_errors: Vec<String>,
-}
+use super::super::{ComponentHostStatus, ComponentStatus, DeploymentStatus, PreparedDeployment};
 
-/// One component instance; instances sharing a host are not independently killable.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ComponentStatus {
-    /// Exact root placement identity.
-    pub host: String,
-    /// Frozen component fingerprint.
-    pub desired_fingerprint: String,
-    /// Last acknowledged stage; unconfirmed cleanup stays unresponsive.
-    pub phase: HostPhase,
-    /// Exact compiled report from the current generation.
-    pub report: Option<ModuleReport>,
-    /// First observed host or instance failure.
-    pub error: Option<String>,
-}
-
-pub(in crate::deployment) fn install(owner: &mut super::super::Owner<'_>) {
-    owner.status.component_hosts = owner
-        .desired
+pub(in crate::deployment) fn install(
+    desired: &PreparedDeployment,
+    deployment: &mut DeploymentStatus,
+) {
+    deployment.component_hosts = desired
         .component_hosts
         .iter()
         .map(|(name, host)| {
@@ -69,8 +31,7 @@ pub(in crate::deployment) fn install(owner: &mut super::super::Owner<'_>) {
             )
         })
         .collect::<BTreeMap<_, _>>();
-    owner.status.components = owner
-        .desired
+    deployment.components = desired
         .components
         .iter()
         .map(|component| {
@@ -88,12 +49,11 @@ pub(in crate::deployment) fn install(owner: &mut super::super::Owner<'_>) {
         .collect();
 }
 
-pub(super) fn phase(owner: &mut super::super::Owner<'_>, host: &str, phase: HostPhase) {
-    if let Some(status) = owner.status.component_hosts.get_mut(host) {
+pub(super) fn phase(deployment: &mut DeploymentStatus, host: &str, phase: HostPhase) {
+    if let Some(status) = deployment.component_hosts.get_mut(host) {
         status.phase = phase;
     }
-    for status in owner
-        .status
+    for status in deployment
         .components
         .values_mut()
         .filter(|status| status.host == host)

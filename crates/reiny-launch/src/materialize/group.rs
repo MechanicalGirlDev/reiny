@@ -1,35 +1,72 @@
+use crate::CancelToken;
+
 use super::{
-    BTreeMap, Built, Context, DeploymentPlan, Events, Group, GroupState, Member, Output, Path,
-    PathBuf, PrepareEvent, PrepareOptions, Result, Work, artifacts, ensure, prepared,
+    BTreeMap, BTreeSet, Built, Completed, Context, Events, Group, GroupKind, GroupState, Member,
+    Output, Path, PathBuf, PrepareEvent, Result, Work, artifacts, ensure,
 };
 
 impl Group {
-    pub(super) fn event(&self, plan: &DeploymentPlan, events: &Events<'_>, state: GroupState) {
+    pub(super) fn new(id: String, kind: GroupKind, work: Work) -> Self {
+        Self {
+            id,
+            kind,
+            members: Vec::new(),
+            nodes: Vec::new(),
+            bins: BTreeSet::new(),
+            work,
+        }
+    }
+
+    pub(super) fn builds_executables(&self) -> bool {
+        matches!(self.work, Work::Build(_) | Work::Prebuilt(_))
+    }
+
+    pub(super) fn add_member(&mut self, member: Member, node: &str) {
+        self.members.push(member);
+        self.nodes.push(node.to_owned());
+    }
+
+    pub(super) fn add_bins(&mut self, bins: impl IntoIterator<Item = String>) {
+        self.bins.extend(bins);
+    }
+
+    pub(super) fn event(&self, events: &Events<'_>, state: GroupState) {
         events.emit(PrepareEvent::Group {
             id: self.id.clone(),
             kind: self.kind,
             state,
-            nodes: self
-                .members
-                .iter()
-                .map(|member| match member {
-                    Member::Module(index) => plan.nodes[*index].namespace.clone(),
-                    Member::Host(name) => name.clone(),
-                    Member::Component(index) => plan.components[*index].namespace.clone(),
-                })
-                .collect(),
+            nodes: self.nodes.clone(),
             bins: self.bins.iter().cloned().collect(),
         });
     }
 
     pub(super) fn execute(
         &self,
-        plan: &DeploymentPlan,
         cache: &Path,
-        options: &PrepareOptions<'_>,
+        cancel: &CancelToken,
+        events: &Events<'_>,
+    ) -> Result<Completed<'_>> {
+        let output = self.execute_work(cache, cancel, events)?;
+        self.event(
+            events,
+            if matches!(&output, Output::Build(built) if built.fresh) {
+                GroupState::Cached
+            } else {
+                GroupState::Done
+            },
+        );
+        Ok(Completed {
+            members: &self.members,
+            output,
+        })
+    }
+
+    fn execute_work(
+        &self,
+        cache: &Path,
+        cancel: &CancelToken,
         events: &Events<'_>,
     ) -> Result<Output> {
-        let cancel = &options.cancel;
         cancel.check()?;
         match &self.work {
             Work::Build(build) => Ok(Output::Build(build.execute(
@@ -63,26 +100,36 @@ impl Group {
                     fresh: true,
                 }))
             }
-            Work::Config { files, entry, .. } => {
+            Work::Config {
+                files,
+                entry,
+                zenoh,
+            } => {
                 let (path, bundle) =
-                    prepared::freeze_config(files, entry, &cache.join("config"), cancel)?;
-                Ok(Output::Config(path, bundle))
+                    super::config::freeze_config(files, entry, &cache.join("config"), cancel)?;
+                Ok(Output::Config {
+                    path,
+                    bundle,
+                    zenoh: *zenoh,
+                })
             }
-            Work::Resource(index) => {
-                let resource = &plan.resources[*index];
+            Work::Resource(resource) => {
                 let name = PathBuf::from(resource.source.file_name().context("resource filename")?);
                 let files = BTreeMap::from([(name.clone(), resource.source.clone())]);
                 let path =
                     artifacts::stage_files_with(&files, &cache.join("artifacts"), &name, cancel)?;
                 if let Some(expected) = &resource.sha256 {
-                    let found = prepared::digest_file(&path)?;
+                    let found = artifacts::integrity::digest_file(&path)?;
                     ensure!(
                         &found == expected,
                         "artifact {} SHA-256 mismatch: expected {expected}, found {found}",
                         resource.address,
                     );
                 }
-                Ok(Output::Resource(path))
+                Ok(Output::Resource {
+                    address: resource.address.clone(),
+                    path,
+                })
             }
         }
     }

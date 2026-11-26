@@ -1,14 +1,15 @@
 //! Context-bound admission leases; all transitions share the port registry lock.
 
-use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use reiny_core::bindings::{ModuleBindings, ModuleReport};
 use tokio::sync::watch;
 
-use super::Ports;
-use crate::ModuleContext;
+use super::{AdmissionError, HostedEvent, Ports};
+use crate::contract_io as config;
 use crate::engine::{Key, READY_CHUNK};
+use crate::shutdown::{Shutdown, StopHook};
+use crate::{ModuleContext, validate_segment};
 
 pub(crate) struct HostedOptions {
     pub domain: String,
@@ -16,55 +17,6 @@ pub(crate) struct HostedOptions {
     pub config: Option<toml::Table>,
     pub engine: Arc<dyn crate::engine::Engine>,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum HostedEvent {
-    StopRequested,
-    ReadinessLost,
-}
-
-#[derive(Debug)]
-pub(crate) enum AdmissionError {
-    InvalidIdentity(String),
-    InvalidBindings(String),
-    UnsupportedHostedBindings,
-    MissingBindings,
-    ShuttingDown,
-    AlreadyPrepared,
-    AlreadyReady,
-    PortUnavailable { input: bool, name: String },
-    NoLiveliness,
-    ForeignTicket,
-    StaleTicket,
-    Transport(String),
-}
-
-impl fmt::Display for AdmissionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidIdentity(detail) => write!(f, "invalid hosted identity: {detail}"),
-            Self::InvalidBindings(detail) => write!(f, "invalid hosted bindings: {detail}"),
-            Self::UnsupportedHostedBindings => {
-                f.write_str("hosted children and executables are unsupported")
-            }
-            Self::MissingBindings => f.write_str("module bindings are required"),
-            Self::ShuttingDown => f.write_str("module is shutting down"),
-            Self::AlreadyPrepared => f.write_str("module admission is already prepared"),
-            Self::AlreadyReady => f.write_str("module is already ready"),
-            Self::PortUnavailable { input, name } => write!(
-                f,
-                "declared {} port '{name}' has no live handle",
-                if *input { "input" } else { "output" }
-            ),
-            Self::NoLiveliness => f.write_str("admission requires liveliness"),
-            Self::ForeignTicket => f.write_str("admission ticket belongs to another context"),
-            Self::StaleTicket => f.write_str("admission ticket is no longer current"),
-            Self::Transport(detail) => write!(f, "admission transport: {detail}"),
-        }
-    }
-}
-
-impl std::error::Error for AdmissionError {}
 
 pub(crate) struct PreparedAdmission {
     ports: Weak<Mutex<Ports>>,
@@ -99,7 +51,39 @@ pub(crate) struct ReadyAdmission {
 }
 
 impl ModuleContext {
-    pub(crate) fn attach_step_gate(&self, gate: Arc<crate::component::step::control::Gate>) {
+    pub(crate) async fn open_hosted(options: HostedOptions) -> Result<Self, AdmissionError> {
+        validate_segment("hosted domain", &options.domain)
+            .map_err(|error| AdmissionError::InvalidIdentity(error.to_string()))?;
+        config::validate_namespace(&options.bindings.namespace)
+            .map_err(|error| AdmissionError::InvalidIdentity(error.to_string()))?;
+        options
+            .bindings
+            .validate()
+            .map_err(|error| AdmissionError::InvalidBindings(error.to_string()))?;
+        if !options.bindings.children.is_empty() || !options.bindings.executables.is_empty() {
+            return Err(AdmissionError::UnsupportedHostedBindings);
+        }
+        if !options.engine.caps().liveliness {
+            return Err(AdmissionError::NoLiveliness);
+        }
+        let mut context = Self::new(
+            options.engine,
+            options.bindings.namespace.clone(),
+            options.domain,
+            Shutdown::hosted(),
+            options.config,
+            Vec::new(),
+        )
+        .await
+        .map_err(|error| AdmissionError::Transport(error.to_string()))?;
+        context
+            .install_stop_handler()
+            .map_err(|error| AdmissionError::Transport(error.to_string()))?;
+        context.module.bindings = Some(options.bindings);
+        Ok(context)
+    }
+
+    pub(crate) fn attach_step_gate(&self, gate: Arc<dyn StopHook>) {
         self.shutdown.attach_step_gate(gate);
     }
 

@@ -1,14 +1,21 @@
+use std::path::Path;
+
+use super::super::PreparedDeployment;
 use protocol::{HostOutcome, Milliseconds};
 
 use super::{
-    Admission, BTreeSet, Context, DeploymentPhase, HostPhase, Hosted, Instant, Owner, OwnerMessage,
-    Phase, Result, STOP_GRACE, Session, StopReason, ensure, protocol, status,
+    Admission, BTreeSet, Context, DeploymentPhase, DeploymentStatus, HostPhase, Hosted, Instant,
+    OwnerMessage, Phase, Result, STOP_GRACE, Session, StopReason, ensure, protocol, status,
 };
 
 impl Session {
-    pub(super) fn outcome(&mut self, owner: &mut Owner<'_>, outcome: HostOutcome) -> Result<()> {
-        let status = owner
-            .status
+    pub(super) fn outcome(
+        &mut self,
+        root: &Path,
+        deployment: &mut DeploymentStatus,
+        outcome: HostOutcome,
+    ) -> Result<()> {
+        let status = deployment
             .component_hosts
             .get_mut(&self.identity.host_id.0)
             .context("missing host status")?;
@@ -30,7 +37,7 @@ impl Session {
         status.outcome = Some(outcome.clone());
         if let Some(record) = &mut self.remote {
             record.cooperative_outcome = Some(outcome);
-            super::super::remote::persist(&owner.desired.root, record, false)?;
+            super::super::remote::persist(root, record, false)?;
         }
         let stopping = self.phase == Phase::Stopping;
         self.phase = Phase::Terminal;
@@ -51,9 +58,14 @@ impl Session {
 }
 
 impl Hosted {
-    pub(super) fn fail(&mut self, owner: &mut Owner<'_>, name: &str, error: &str) -> Result<()> {
-        let status = owner
-            .status
+    pub(super) fn fail(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+        name: &str,
+        error: &str,
+    ) -> Result<()> {
+        let status = deployment
             .component_hosts
             .get_mut(name)
             .context("failed host status missing")?;
@@ -66,25 +78,25 @@ impl Hosted {
         {
             status.cleanup_errors.push(error.to_owned());
         }
-        for instance in owner
-            .status
+        for instance in deployment
             .components
             .values_mut()
             .filter(|instance| instance.host == name)
         {
             instance.error.get_or_insert_with(|| error.to_owned());
         }
-        owner
-            .status
+        deployment
             .error
             .get_or_insert_with(|| format!("{name}: {error}"));
         match self.admission {
-            Admission::Preparing | Admission::Committing | Admission::Activating => {
-                self.stop_all(owner, StopReason::AdmissionAborted, DeploymentPhase::Failed)
-            }
+            Admission::Preparing | Admission::Committing | Admission::Activating => self.stop_all(
+                desired,
+                deployment,
+                StopReason::AdmissionAborted,
+                DeploymentPhase::Failed,
+            ),
             Admission::Active => {
-                let policy = owner
-                    .desired
+                let policy = desired
                     .component_hosts
                     .get(name)
                     .context("failed host missing")?
@@ -92,11 +104,12 @@ impl Hosted {
                     .on_failure;
                 match policy {
                     crate::FailurePolicy::Report => {
-                        owner.status.phase = DeploymentPhase::Degraded;
-                        self.stop_one(owner, name)
+                        deployment.phase = DeploymentPhase::Degraded;
+                        self.stop_one(deployment, name)
                     }
                     crate::FailurePolicy::SuspendDeployment => self.stop_all(
-                        owner,
+                        desired,
+                        deployment,
                         StopReason::DeploymentFailure,
                         DeploymentPhase::Suspended,
                     ),
@@ -106,25 +119,26 @@ impl Hosted {
         }
     }
 
-    pub(super) fn stop_all(
+    pub(in crate::deployment) fn stop_all(
         &mut self,
-        owner: &mut Owner<'_>,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
         reason: StopReason,
         final_phase: DeploymentPhase,
     ) -> Result<()> {
         self.admission = Admission::Aborting(final_phase);
-        owner.status.phase = DeploymentPhase::Stopping;
+        deployment.phase = DeploymentPhase::Stopping;
         let deadline = Instant::now() + STOP_GRACE;
-        let names: Vec<_> = owner.desired.component_hosts.keys().cloned().collect();
+        let names: Vec<_> = desired.component_hosts.keys().cloned().collect();
         for name in names {
-            self.request_stop(owner, &name, (reason, deadline))?;
+            self.request_stop(deployment, &name, (reason, deadline))?;
         }
         Ok(())
     }
 
-    fn stop_one(&mut self, owner: &mut Owner<'_>, name: &str) -> Result<()> {
+    fn stop_one(&mut self, deployment: &mut DeploymentStatus, name: &str) -> Result<()> {
         self.request_stop(
-            owner,
+            deployment,
             name,
             (StopReason::DeploymentFailure, Instant::now() + STOP_GRACE),
         )
@@ -132,12 +146,12 @@ impl Hosted {
 
     fn request_stop(
         &mut self,
-        owner: &mut Owner<'_>,
+        deployment: &mut DeploymentStatus,
         name: &str,
         stop: (StopReason, Instant),
     ) -> Result<()> {
         let Some(session) = self.sessions.get_mut(name) else {
-            status::phase(owner, name, HostPhase::Stopped);
+            status::phase(deployment, name, HostPhase::Stopped);
             return Ok(());
         };
         if session.stop_deadline.is_some() {
@@ -147,7 +161,7 @@ impl Hosted {
         session.listener = None;
         session.nonce = None;
         session.phase = Phase::Stopping;
-        status::phase(owner, name, HostPhase::Stopping);
+        status::phase(deployment, name, HostPhase::Stopping);
         if let Some(channel) = &mut session.channel {
             let result = channel.queue(OwnerMessage::Stop {
                 reason: stop.0,
@@ -156,8 +170,7 @@ impl Hosted {
                 )?),
             });
             if let Err(error) = result {
-                owner
-                    .status
+                deployment
                     .component_hosts
                     .get_mut(name)
                     .context("stopping host status missing")?
@@ -171,10 +184,15 @@ impl Hosted {
         Ok(())
     }
 
-    pub(super) fn observe_exit(&mut self, owner: &mut Owner<'_>, name: &str) -> Result<()> {
+    pub(super) fn observe_exit(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+        name: &str,
+    ) -> Result<()> {
         let session = self.sessions.get(name).context("missing host session")?;
-        let process = owner.children.get_mut(name).context("missing owned host")?;
-        let exit = process.child.inner_mut().inner_mut().try_wait()?;
+        let process = self.children.get_mut(name).context("missing owned host")?;
+        let exit = process.poll_leader()?;
         let expired = session
             .stop_deadline
             .is_some_and(|deadline| Instant::now() >= deadline);
@@ -190,7 +208,7 @@ impl Hosted {
         );
         // Always terminate/reap the tree, even when the process leader exited.
         process.terminate()?;
-        owner.children.remove(name);
+        self.children.remove(name);
         if let Some(record) = self
             .sessions
             .get_mut(name)
@@ -200,13 +218,12 @@ impl Hosted {
             record.remote_command_exit = exit
                 .and_then(|exit| exit.code())
                 .filter(|code| verified && *code != 255);
-            super::super::remote::persist(&owner.desired.root, record, false)?;
+            super::super::remote::persist(&desired.root, record, false)?;
         }
         if unexpected {
-            self.fail(owner, name, &description)?;
+            self.fail(desired, deployment, name, &description)?;
         }
-        let status = owner
-            .status
+        let status = deployment
             .component_hosts
             .get_mut(name)
             .context("missing exited host status")?;
@@ -240,7 +257,7 @@ impl Hosted {
             );
         }
         status::phase(
-            owner,
+            deployment,
             name,
             if remote {
                 HostPhase::Unresponsive

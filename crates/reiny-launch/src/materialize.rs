@@ -11,7 +11,9 @@ use anyhow::{Context, Result, ensure};
 
 use crate::artifacts::{self, BuildRequest, Built, Environment};
 use crate::file_lock::FileLock;
-use crate::modules::DeploymentPlan;
+use crate::modules::{
+    ArtifactResource, ComponentHost, ComponentModule, DeploymentPlan, ExecutableModule,
+};
 use crate::prepared::{self, PreparedDeployment, PreparedModule};
 use crate::progress::{
     Events, GroupKind, GroupState, PrepareError, PrepareEvent, PrepareOptions, PreparePhase,
@@ -22,6 +24,7 @@ struct Group {
     id: String,
     kind: GroupKind,
     members: Vec<Member>,
+    nodes: Vec<String>,
     bins: BTreeSet<String>,
     work: Work,
 }
@@ -41,16 +44,39 @@ enum Work {
         entry: PathBuf,
         zenoh: bool,
     },
-    Resource(usize),
+    Resource(ArtifactResource),
 }
 
 enum Output {
     Build(Built),
-    Config(PathBuf, PathBuf),
-    Resource(PathBuf),
+    Config {
+        path: PathBuf,
+        bundle: PathBuf,
+        zenoh: bool,
+    },
+    Resource {
+        address: String,
+        path: PathBuf,
+    },
+}
+
+struct Completed<'a> {
+    members: &'a [Member],
+    output: Output,
+}
+
+struct Inputs<'a> {
+    root: &'a Path,
+    deployment: &'a str,
+    domain: &'a str,
+    nodes: &'a [ExecutableModule],
+    components: &'a [ComponentModule],
+    component_hosts: &'a BTreeMap<String, ComponentHost>,
+    resources: &'a [ArtifactResource],
 }
 
 mod assembly;
+mod config;
 mod execution;
 mod group;
 mod hosted;
@@ -63,8 +89,36 @@ use planning::plan_groups;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn prepare(
-    plan: &DeploymentPlan,
+impl DeploymentPlan {
+    /// Prepare files and Cargo artifacts. Never spawn application processes.
+    pub fn prepare(&self) -> Result<PreparedDeployment> {
+        self.prepare_with(&PrepareOptions::default())
+            .map_err(Into::into)
+    }
+
+    /// Materialize exact compatible groups with progress and cancellation.
+    /// All subprocess trees are reaped before this method returns.
+    pub fn prepare_with(
+        &self,
+        options: &PrepareOptions<'_>,
+    ) -> Result<PreparedDeployment, PrepareError> {
+        prepare(
+            &Inputs {
+                root: &self.root,
+                deployment: &self.deployment,
+                domain: &self.domain,
+                nodes: &self.nodes,
+                components: &self.components,
+                component_hosts: &self.component_hosts,
+                resources: &self.resources,
+            },
+            options,
+        )
+    }
+}
+
+fn prepare(
+    inputs: &Inputs<'_>,
     options: &PrepareOptions<'_>,
 ) -> Result<PreparedDeployment, PrepareError> {
     let events = Events::new(options.observer);
@@ -75,7 +129,7 @@ pub(crate) fn prepare(
     let result = options
         .cancel
         .check()
-        .and_then(|()| transaction(plan, options, &events));
+        .and_then(|()| transaction(inputs, options, &events));
     let (status, error) = match &result {
         Ok(_) => (PrepareStatus::Success, None),
         Err(PrepareError::Cancelled) => (
@@ -89,15 +143,15 @@ pub(crate) fn prepare(
 }
 
 fn transaction(
-    plan: &DeploymentPlan,
+    inputs: &Inputs<'_>,
     options: &PrepareOptions<'_>,
     events: &Events<'_>,
 ) -> Result<PreparedDeployment, PrepareError> {
     options.cancel.check()?;
     let result = (|| -> Result<PreparedDeployment> {
-        hosted::validate_plan(plan)?;
+        hosted::validate_plan(inputs)?;
         ensure!(options.jobs > 0, "prepare jobs must be positive");
-        let root = plan
+        let root = inputs
             .root
             .canonicalize()
             .context("canonicalize preparation root")?;
@@ -129,35 +183,36 @@ fn transaction(
             .unwrap_or_else(|| cache.join("build"));
         std::fs::create_dir_all(&build_base)?;
         let build_base = build_base.canonicalize()?;
-        let groups = plan_groups(plan, &build_base, &environment)?;
+        let groups = plan_groups(inputs, &build_base, &environment)?;
         // Failure stops sibling builders without turning a build failure into
         // caller cancellation. Parent cancellation still propagates immediately.
-        let work_options = PrepareOptions {
-            cancel: options.cancel.child(),
-            observer: options.observer,
-            jobs: options.jobs,
-            build_cache: options.build_cache.clone(),
-        };
+        let work_cancel = options.cancel.child();
         events.emit(PrepareEvent::Planned {
             total_groups: groups.len(),
         });
         for group in &groups {
-            group.event(plan, events, GroupState::Queued);
+            group.event(events, GroupState::Queued);
         }
         let mut outputs = Vec::with_capacity(groups.len());
         let build_count = groups
             .iter()
-            .take_while(|group| matches!(group.work, Work::Build(_) | Work::Prebuilt(_)))
+            .take_while(|group| group.builds_executables())
             .count();
         events.emit(PrepareEvent::Phase {
             phase: PreparePhase::Building,
         });
-        let builds = execute_groups(&groups[..build_count], plan, &cache, &work_options, events);
+        let builds = execute_groups(
+            &groups[..build_count],
+            &cache,
+            options.jobs,
+            &work_cancel,
+            events,
+        );
         match builds {
             Ok(built) => outputs.extend(built),
             Err(error) => {
                 for group in &groups[build_count..] {
-                    group.event(plan, events, GroupState::Cancelled);
+                    group.event(events, GroupState::Cancelled);
                 }
                 return Err(error);
             }
@@ -167,12 +222,12 @@ fn transaction(
         });
         outputs.extend(execute_groups(
             &groups[build_count..],
-            plan,
             &cache,
-            &work_options,
+            options.jobs,
+            &work_cancel,
             events,
         )?);
-        let prepared = assemble(plan, root, groups.iter().zip(outputs))?;
+        let prepared = assemble(inputs, root, outputs)?;
         prepared.verify_with(&options.cancel)?;
         events.emit(PrepareEvent::Phase {
             phase: PreparePhase::Writing,

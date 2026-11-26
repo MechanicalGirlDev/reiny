@@ -1,59 +1,51 @@
+use crate::CancelToken;
+
 use super::{
-    AtomicUsize, BTreeMap, DeploymentPlan, Events, Group, GroupState, Mutex, Ordering, Output,
-    Path, PrepareError, PrepareOptions, Result,
+    AtomicUsize, BTreeMap, Completed, Events, Group, GroupState, Mutex, Ordering, Path,
+    PrepareError, Result,
 };
 
-pub(super) fn execute_groups(
-    groups: &[Group],
-    plan: &DeploymentPlan,
+pub(super) fn execute_groups<'a>(
+    groups: &'a [Group],
     cache: &Path,
-    options: &PrepareOptions<'_>,
+    jobs: usize,
+    cancel: &CancelToken,
     events: &Events<'_>,
-) -> Result<Vec<Output>> {
+) -> Result<Vec<Completed<'a>>> {
     let next = AtomicUsize::new(0);
     let outputs = Mutex::new(BTreeMap::new());
     let failure = Mutex::new(None);
     std::thread::scope(|scope| {
-        for _ in 0..options.jobs.min(groups.len()) {
+        for _ in 0..jobs.min(groups.len()) {
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(group) = groups.get(index) else {
                         break;
                     };
-                    if options.cancel.is_cancelled()
+                    if cancel.is_cancelled()
                         || failure
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .is_some()
                     {
-                        group.event(plan, events, GroupState::Cancelled);
+                        group.event(events, GroupState::Cancelled);
                         continue;
                     }
-                    group.event(plan, events, GroupState::Running);
-                    let result = group.execute(plan, cache, options, events);
+                    group.event(events, GroupState::Running);
+                    let result = group.execute(cache, cancel, events);
                     match result {
-                        Ok(output) => {
-                            group.event(
-                                plan,
-                                events,
-                                if matches!(&output, Output::Build(built) if built.fresh) {
-                                    GroupState::Cached
-                                } else {
-                                    GroupState::Done
-                                },
-                            );
+                        Ok(completed) => {
                             outputs
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(index, output);
+                                .insert(index, completed);
                         }
                         Err(error) => {
                             let cancelled = error
                                 .downcast_ref::<PrepareError>()
                                 .is_some_and(|error| matches!(error, PrepareError::Cancelled));
                             group.event(
-                                plan,
                                 events,
                                 if cancelled {
                                     GroupState::Cancelled
@@ -67,7 +59,7 @@ pub(super) fn execute_groups(
                             if failure.is_none() {
                                 *failure = Some(error);
                             }
-                            options.cancel.cancel();
+                            cancel.cancel();
                         }
                     }
                 }
@@ -80,7 +72,7 @@ pub(super) fn execute_groups(
     {
         return Err(error);
     }
-    options.cancel.check()?;
+    cancel.check()?;
     Ok(outputs
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -1,5 +1,6 @@
 use super::{
-    BTreeMap, DeploymentPlan, Loader, ModuleError, ModuleManifest, Path, PathBuf, SourceResolver,
+    BTreeMap, BuildSpec, DeploymentPlan, EndpointContract, Loader, ModuleBindings, ModuleError,
+    ModuleManifest, Path, PathBuf, PortAddress, ProviderSpec, ResolvedConnection, SourceResolver,
     absolute, invalid, manifest_path, read_manifest, validate_definition, validate_name,
 };
 
@@ -135,12 +136,161 @@ impl DeploymentPlan {
     /// Unknown namespaces return `None`. [`Self::module_sources`] remains directories.
     #[must_use]
     pub fn manifest_path(&self, namespace: &str) -> Option<PathBuf> {
-        self.module_sources.get(namespace).map(|directory| {
-            if namespace == self.deployment {
-                self.root_manifest.clone()
-            } else {
-                directory.join("main.yaml")
+        self.module_sources
+            .get(namespace)
+            .map(|directory| self.authored_manifest(namespace, directory))
+    }
+
+    fn authored_manifest(&self, namespace: &str, directory: &Path) -> PathBuf {
+        if namespace == self.deployment {
+            self.root_manifest.clone()
+        } else {
+            directory.join("main.yaml")
+        }
+    }
+
+    /// Iterate resolved instances as (namespace, source directory, authored manifest).
+    pub fn module_instances(&self) -> impl Iterator<Item = (&str, &Path, PathBuf)> {
+        self.module_sources.iter().map(|(namespace, directory)| {
+            (
+                namespace.as_str(),
+                directory.as_path(),
+                self.authored_manifest(namespace, directory),
+            )
+        })
+    }
+
+    /// Resolve workspace-relative paths against the deployment root.
+    #[must_use]
+    pub fn workspace_path(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.root.join(path)
+    }
+
+    /// Change the installed binary directory only for targets without a build,
+    /// and force the Cargo release profile only for targets with a Cargo build.
+    pub fn apply_build_overrides(&mut self, bin_dir: Option<&Path>, release: bool) {
+        fn configure(
+            provider: &mut ProviderSpec,
+            build: &mut Option<BuildSpec>,
+            bin_dir: Option<&Path>,
+            release: bool,
+        ) {
+            match build {
+                None => {
+                    if let Some(dir) = bin_dir {
+                        provider.bin_dir = dir.to_owned();
+                    }
+                }
+                Some(BuildSpec::Cargo(build)) if release => {
+                    "release".clone_into(&mut build.profile);
+                }
+                Some(_) => {}
             }
+        }
+        for node in &mut self.nodes {
+            configure(&mut node.provider, &mut node.build, bin_dir, release);
+        }
+        for host in self.component_hosts.values_mut() {
+            configure(&mut host.provider, &mut host.spec.build, bin_dir, release);
+        }
+    }
+
+    /// The deployment name and its counts of native executables and resolved resources.
+    #[must_use]
+    pub fn summary(&self) -> (&str, usize, usize) {
+        (&self.deployment, self.nodes.len(), self.resources.len())
+    }
+
+    /// Whether this plan declares component instances or process hosts.
+    #[must_use]
+    pub fn has_hosted_components(&self) -> bool {
+        !self.components.is_empty() || !self.component_hosts.is_empty()
+    }
+
+    /// Verify that relocation preserved native module namespaces and exact bindings.
+    #[must_use]
+    pub fn same_runtime_bindings(&self, other: &Self) -> bool {
+        self.nodes
+            .iter()
+            .map(|node| (&node.namespace, &node.bindings))
+            .eq(other
+                .nodes
+                .iter()
+                .map(|node| (&node.namespace, &node.bindings)))
+    }
+
+    /// Report the first native module whose provider does not contain its executable.
+    #[must_use]
+    pub fn missing_installed_binary(&self) -> Option<&str> {
+        self.nodes.iter().find_map(|node| {
+            let binary = node.provider.bin_dir.join(format!(
+                "{}{}",
+                node.run.bin,
+                std::env::consts::EXE_SUFFIX
+            ));
+            (!binary.is_file()).then_some(node.namespace.as_str())
+        })
+    }
+
+    /// Describe native processes as (namespace, binary, requires build, bindings).
+    pub fn native_processes(&self) -> impl Iterator<Item = (&str, &str, bool, &ModuleBindings)> {
+        self.nodes.iter().map(|node| {
+            (
+                node.namespace.as_str(),
+                node.run.bin.as_str(),
+                node.build.is_some(),
+                &node.bindings,
+            )
+        })
+    }
+
+    /// Describe the root-owned hosts by name and declared binary.
+    pub fn host_executables(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.component_hosts
+            .iter()
+            .map(|(name, host)| (name.as_str(), host.spec.bin.as_str()))
+    }
+
+    /// Describe hosted instances as (namespace, factory, factory revision, host name).
+    pub fn component_placements(&self) -> impl Iterator<Item = (&str, &str, &str, &str)> {
+        self.components.iter().map(|component| {
+            (
+                component.namespace.as_str(),
+                component.component.factory.as_str(),
+                component.component.factory_revision.as_str(),
+                component.host.as_str(),
+            )
+        })
+    }
+
+    /// Describe the file to materialize at each resource address.
+    pub fn resource_origins(&self) -> impl Iterator<Item = (&str, &Path)> {
+        self.resources
+            .iter()
+            .map(|resource| (resource.address.as_str(), resource.source.as_path()))
+    }
+
+    /// The concrete sources and alias hops for an input, in declared fan-in order.
+    pub fn routes_to<'a>(
+        &'a self,
+        namespace: &'a str,
+        port: &'a str,
+    ) -> impl Iterator<Item = &'a ResolvedConnection> + 'a {
+        self.connections.iter().filter(move |route| {
+            route.destination.namespace == namespace && route.destination.name == port
+        })
+    }
+
+    /// Project the connection graph onto modules for flow diagrams.
+    ///
+    /// Alias hops and the receiving input names are deliberately omitted here.
+    pub fn module_flows(&self) -> impl Iterator<Item = (&PortAddress, &EndpointContract, &str)> {
+        self.connections.iter().map(|route| {
+            (
+                &route.source,
+                &route.contract,
+                route.destination.namespace.as_str(),
+            )
         })
     }
 }

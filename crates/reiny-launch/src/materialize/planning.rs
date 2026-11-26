@@ -1,16 +1,16 @@
 use super::{
-    BTreeMap, BTreeSet, BuildRequest, Context, DeploymentPlan, Environment, Group, GroupKind,
-    Member, Path, Result, Work, artifacts, ensure, prepared,
+    BTreeMap, BTreeSet, BuildRequest, Context, Environment, Group, GroupKind, Inputs, Member, Path,
+    Result, Work, artifacts, ensure,
 };
 
 pub(super) fn plan_groups(
-    plan: &DeploymentPlan,
+    inputs: &Inputs<'_>,
     base: &Path,
     environment: &Environment,
 ) -> Result<Vec<Group>> {
     let mut builds: BTreeMap<String, Group> = BTreeMap::new();
     let mut frozen = Vec::new();
-    for (index, node) in plan.nodes.iter().enumerate() {
+    for (index, node) in inputs.nodes.iter().enumerate() {
         node.run.validate(&node.namespace)?;
         let mut bins = BTreeSet::new();
         for bin in std::iter::once(&node.run.bin).chain(&node.run.companions) {
@@ -19,14 +19,12 @@ pub(super) fn plan_groups(
         }
         let (id, kind, work) = if let Some(spec) = &node.build {
             let build = BuildRequest::new(spec, &node.module_dir, base, environment)?;
-            if let artifacts::BuildSpec::Command(command) = &build.spec {
-                for bin in &bins {
-                    ensure!(
-                        command.outputs.contains_key(bin),
-                        "{}: command outputs does not declare {bin}",
-                        node.namespace
-                    );
-                }
+            for bin in &bins {
+                ensure!(
+                    build.declares_output(bin),
+                    "{}: command outputs does not declare {bin}",
+                    node.namespace
+                );
             }
             (
                 format!("build-{}", build.key),
@@ -47,40 +45,34 @@ pub(super) fn plan_groups(
             (
                 format!(
                     "prebuilt-{}",
-                    prepared::digest(&serde_json::to_vec(&directory)?)
+                    artifacts::integrity::digest(&serde_json::to_vec(&directory)?)
                 ),
                 GroupKind::Prebuilt,
                 Work::Prebuilt(directory),
             )
         };
-        let group = builds.entry(id.clone()).or_insert_with(|| Group {
-            id,
-            kind,
-            members: Vec::new(),
-            bins: BTreeSet::new(),
-            work,
-        });
-        group.members.push(Member::Module(index));
-        group.bins.extend(bins);
+        let group = builds
+            .entry(id.clone())
+            .or_insert_with(|| Group::new(id, kind, work));
+        group.add_member(Member::Module(index), &node.namespace);
+        group.add_bins(bins);
         frozen.extend(plan_configs(node, index)?);
     }
-    let (host_builds, host_configs) = super::hosted::groups(plan, base, environment)?;
+    let (host_builds, host_configs) = super::hosted::groups(inputs, base, environment)?;
     builds.extend(host_builds);
     frozen.extend(host_configs);
-    for (index, resource) in plan.resources.iter().enumerate() {
+    for resource in inputs.resources {
         ensure!(
             resource.source.is_file(),
             "artifact {} source not found: {}",
             resource.address,
             resource.source.display()
         );
-        frozen.push(Group {
-            id: format!("resource-{}", resource.address),
-            kind: GroupKind::Resource,
-            members: Vec::new(),
-            bins: BTreeSet::new(),
-            work: Work::Resource(index),
-        });
+        frozen.push(Group::new(
+            format!("resource-{}", resource.address),
+            GroupKind::Resource,
+            Work::Resource(resource.clone()),
+        ));
     }
     Ok(builds.into_values().chain(frozen).collect())
 }
@@ -101,30 +93,31 @@ fn plan_configs(node: &crate::modules::ExecutableModule, index: usize) -> Result
         (node.provider.zenoh_config.as_ref(), [].as_slice(), true),
     ] {
         if let Some(config) = config {
-            let (files, entry) = prepared::config_files(config, assets).with_context(|| {
+            let (files, entry) =
+                super::config::config_files(config, assets).with_context(|| {
+                    format!(
+                        "{}: module {}; selected config {}; declared assets {:?}",
+                        node.namespace,
+                        node.module_dir.display(),
+                        config.display(),
+                        assets
+                    )
+                })?;
+            let mut group = Group::new(
                 format!(
-                    "{}: module {}; selected config {}; declared assets {:?}",
-                    node.namespace,
-                    node.module_dir.display(),
-                    config.display(),
-                    assets
-                )
-            })?;
-            frozen.push(Group {
-                id: format!(
                     "config-{}-{}",
                     node.namespace,
                     if zenoh { "zenoh" } else { "app" }
                 ),
-                kind: GroupKind::Config,
-                members: vec![Member::Module(index)],
-                bins: BTreeSet::new(),
-                work: Work::Config {
+                GroupKind::Config,
+                Work::Config {
                     files,
                     entry,
                     zenoh,
                 },
-            });
+            );
+            group.add_member(Member::Module(index), &node.namespace);
+            frozen.push(group);
         }
     }
     Ok(frozen)

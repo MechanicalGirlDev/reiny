@@ -38,11 +38,11 @@ fn connect(bus: &LocalBus, id: &str, source: &str, domain: &str) -> Arc<Session>
 }
 fn native(session: &Session, bus: &LocalBus) -> ModuleContext {
     let bindings = prepared("rust", "foreign");
-    let mut options = RuntimeOptions::new("rust");
-    options.domain = "test".into();
-    options.engine = Some(bus.engine.clone());
-    options.module_bindings_path = Some(bindings.path().to_owned());
-    options.install_tracing = false;
+    let mut options = RuntimeOptions::new("rust")
+        .with_bindings_file(bindings.path().to_owned())
+        .with_engine(bus.engine.clone())
+        .without_tracing();
+    options.configure_launch(Some("test"), None);
     session
         .runtime
         .block_on(ModuleContext::open(options))

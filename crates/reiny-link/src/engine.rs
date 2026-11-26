@@ -150,6 +150,12 @@ impl LinkEngine {
         &self.host
     }
 
+    /// The connected peer's namespace and negotiated ports, if its Hello has arrived.
+    #[must_use]
+    pub fn peer(&self) -> Option<(String, Vec<PeerType>)> {
+        self.host.peer()
+    }
+
     fn guard(&self, slot: Slot, id: u64) -> Guard {
         Box::new(LinkGuard {
             state: Arc::clone(&self.state),

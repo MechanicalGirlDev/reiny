@@ -1,6 +1,6 @@
-use super::{
-    Context, Path, PreparedDeployment, Result, artifacts, ensure, fingerprint, lexical_absolute,
-};
+use super::containment::contained_file;
+use super::{Context, PreparedDeployment, Result, artifacts, ensure, fingerprint};
+use crate::artifacts::lexical_absolute;
 
 impl PreparedDeployment {
     /// Validate metadata, runtime contracts, paths, fingerprints and frozen bytes.
@@ -14,7 +14,7 @@ impl PreparedDeployment {
     pub(crate) fn verify_with(&self, cancel: &crate::CancelToken) -> Result<()> {
         cancel.check()?;
         if self.components.is_empty() && self.component_hosts.is_empty() {
-            crate::deployment::validate_prepared(self)?;
+            super::validate_legacy(&self.deployment, &self.domain, &self.nodes)?;
         } else {
             self.verify_hosted(cancel)?;
         }
@@ -112,20 +112,4 @@ impl PreparedDeployment {
         }
         Ok(())
     }
-}
-
-pub(super) fn contained_file(directory: &Path, path: &Path) -> Result<()> {
-    ensure!(
-        directory.is_absolute() && path.is_absolute() && path.is_file(),
-        "missing absolute prepared file: {}",
-        path.display()
-    );
-    let canonical_directory = directory.canonicalize()?;
-    let canonical_path = path.canonicalize()?;
-    ensure!(
-        path.starts_with(directory) && canonical_path.starts_with(&canonical_directory),
-        "prepared file escapes bundle: {}",
-        path.display()
-    );
-    Ok(())
 }

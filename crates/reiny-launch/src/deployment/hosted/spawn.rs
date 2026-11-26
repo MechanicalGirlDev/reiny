@@ -1,15 +1,16 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 
 use serde::Serialize;
 
-use super::super::{OwnedProcess, ProcessObservation};
+use super::super::{PreparedDeployment, ProcessLauncher, ProcessObservation, SshTarget};
 use super::{
-    BTreeSet, Context, Hosted, Owner, Phase, Result, Session, SessionIdentity, TcpListener,
-    assignment, codec, ensure, protocol,
+    BTreeSet, Context, DeploymentStatus, Hosted, Phase, Result, Session, SessionIdentity,
+    TcpListener, assignment, codec, ensure, protocol,
 };
 
 // This engine-neutral shape is the SDK ProcessHost's inherited Bootstrap.
@@ -21,38 +22,53 @@ struct Bootstrap<'a> {
 }
 
 impl Hosted {
-    pub(super) fn spawn(&mut self, owner: &mut Owner<'_>) -> Result<()> {
-        let names: Vec<_> = owner.desired.component_hosts.keys().cloned().collect();
-        for name in names {
-            if let Err(error) = self.spawn_one(owner, &name) {
-                self.fail(owner, &name, &format!("{error:#}"))?;
+    pub(in crate::deployment) fn spawn(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+        targets: &BTreeMap<String, SshTarget>,
+        launcher: &mut ProcessLauncher,
+    ) -> Result<()> {
+        for name in desired.component_hosts.keys() {
+            if let Err(error) =
+                self.spawn_one(desired, deployment, launcher, name, targets.get(name))
+            {
+                self.fail(desired, deployment, name, &format!("{error:#}"))?;
                 break;
             }
         }
         Ok(())
     }
 
-    fn spawn_one(&mut self, owner: &mut Owner<'_>, name: &str) -> Result<()> {
-        let host = owner
-            .desired
+    fn spawn_one(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+        launcher: &mut ProcessLauncher,
+        name: &str,
+        target: Option<&SshTarget>,
+    ) -> Result<()> {
+        let host = desired
             .component_hosts
             .get(name)
             .context("missing prepared host")?;
-        let mut assignments = owner
-            .desired
+        let mut assignments = desired
             .components
             .iter()
             .filter(|component| component.host == name)
             .map(assignment::instance)
             .collect::<Result<Vec<_>>>()?;
         assignments.sort_by(|left, right| left.bindings.namespace.cmp(&right.bindings.namespace));
-        let transport = assignment::transport(host, &owner.desired)?;
-        owner.next_generation = owner
-            .next_generation
-            .checked_add(1)
+        let transport = assignment::transport(host, desired)?;
+        let generation = launcher
+            .next_generation()
             .context("host generation exhausted")?;
-        let generation = owner.next_generation;
-        let identity = self.identity(owner, name, generation)?;
+        let identity = self.identity(
+            &deployment.owner_generation,
+            name,
+            generation,
+            &host.fingerprint,
+        )?;
         let mut secret = [0; 32];
         getrandom::fill(&mut secret)
             .map_err(|_| anyhow::anyhow!("host nonce entropy unavailable"))?;
@@ -61,24 +77,21 @@ impl Hosted {
         listener.set_nonblocking(true)?;
         let bootstrap = bootstrap(
             listener.local_addr()?,
-            owner.remote.get(name).map(|target| target.control_port),
+            target.map(|target| target.control_port),
             &identity,
             &nonce,
         )?;
         let (reader, writer) = std::io::pipe()?;
-        let directory = owner
-            .cache
-            .join("generations")
-            .join(&owner.status.owner_generation)
-            .join(generation.to_string());
+        let directory = launcher.directory(generation);
         std::fs::create_dir_all(&directory)?;
         let Launch {
             mut command,
             remote,
             stdout_reader,
         } = launch(
-            owner,
-            name,
+            desired,
+            host,
+            target,
             &mut assignments,
             &identity,
             &directory,
@@ -87,14 +100,11 @@ impl Hosted {
         command
             .stdin(Stdio::from(reader))
             .stderr(File::create(directory.join("stderr.log"))?);
-        let process = OwnedProcess::spawn(
-            command,
-            ProcessObservation::Hosted,
-            Arc::clone(&owner.runtime),
-        )
-        .with_context(|| format!("spawning component host {name}"))?;
-        let pid = process.child.id().context("spawned host has no PID")?;
-        owner.children.insert(name.to_owned(), process);
+        let process = launcher
+            .spawn(command, ProcessObservation::Hosted)
+            .with_context(|| format!("spawning component host {name}"))?;
+        let pid = process.id().context("spawned host has no PID")?;
+        self.children.insert(name.to_owned(), process);
         let mut local_bootstrap = None;
         let gate = if let Some(stdout) = stdout_reader {
             Some(super::super::remote::Gate::new(stdout, writer, bootstrap))
@@ -121,37 +131,38 @@ impl Hosted {
                 gate,
             },
         );
-        let status = owner
-            .status
+        let status = deployment
             .component_hosts
             .get_mut(name)
             .context("missing host status")?;
         status.pid = Some(pid);
         status.generation = generation;
-        status.graph_generation = owner.graph_generation;
+        status.graph_generation = self.graph_generation;
         if let Some((mut writer, bootstrap)) = local_bootstrap {
             writer.write_all(&bootstrap)?;
         }
         Ok(())
     }
 
-    fn identity(&self, owner: &Owner<'_>, name: &str, generation: u64) -> Result<SessionIdentity> {
+    fn identity(
+        &self,
+        owner_generation: &str,
+        name: &str,
+        generation: u64,
+        fingerprint: &str,
+    ) -> Result<SessionIdentity> {
         Ok(SessionIdentity {
             owner_generation: protocol::OwnerGeneration(u64::from_str_radix(
-                owner
-                    .status
-                    .owner_generation
+                owner_generation
                     .get(..16)
                     .context("invalid owner generation")?,
                 16,
             )?),
-            graph_generation: protocol::GraphGeneration(owner.graph_generation),
+            graph_generation: protocol::GraphGeneration(self.graph_generation),
             host_id: protocol::HostId(name.to_owned()),
             host_generation: protocol::HostGeneration(generation),
             graph_digest: protocol::PreparedDigest(self.digest.clone()),
-            bundle_digest: protocol::PreparedDigest(
-                owner.desired.component_hosts[name].fingerprint.clone(),
-            ),
+            bundle_digest: protocol::PreparedDigest(fingerprint.to_owned()),
         })
     }
 }
@@ -182,20 +193,19 @@ fn bootstrap(
 }
 
 fn launch(
-    owner: &Owner<'_>,
-    name: &str,
+    desired: &PreparedDeployment,
+    host: &crate::PreparedComponentHost,
+    target: Option<&SshTarget>,
     assignments: &mut [protocol::ComponentAssignment],
     identity: &SessionIdentity,
-    directory: &std::path::Path,
+    directory: &Path,
     local_port: u16,
 ) -> Result<Launch> {
-    let host = &owner.desired.component_hosts[name];
-    let target = owner.remote.get(name);
     let mut remote = None;
     let mut stdout_reader = None;
     let command = if let Some(target) = target {
         let (mut command, target_digest) =
-            target.command(host, &owner.desired, assignments, directory, local_port)?;
+            target.command(host, desired, assignments, directory, local_port)?;
         let record = super::super::remote::RemoteOwnership {
             identity: identity.clone(),
             target_digest,
@@ -207,7 +217,7 @@ fn launch(
         };
         // A crash after this reservation can only leave Unknown, never erase
         // the remote execution obligation. No SSH effects precede this fsync.
-        super::super::remote::persist(&owner.desired.root, &record, true)?;
+        super::super::remote::persist(&desired.root, &record, true)?;
         remote = Some(record);
         let (read, write) = std::io::pipe()?;
         stdout_reader = Some(read);

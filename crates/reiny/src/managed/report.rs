@@ -5,7 +5,8 @@ use std::sync::PoisonError;
 
 use reiny_core::bindings::{MODULE_REPORT_VERSION, ModuleReport};
 
-use super::{AdmissionError, Ports, config};
+use super::{AdmissionError, Ports};
+use crate::contract_io as config;
 use crate::engine::{Key, READY_CHUNK};
 use crate::{ModuleContext, Result};
 

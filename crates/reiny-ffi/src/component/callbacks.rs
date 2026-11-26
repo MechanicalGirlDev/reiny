@@ -1,8 +1,12 @@
+use super::foreign::StepCallback;
 use super::{
-    Arc, CALLBACK, CLOSED, ComponentContext, Context, Error, FactoryV1, INVALID, Mutex, Object,
-    Result, failure, insert, lock, object, variant, wrong,
+    Arc, CALLBACK, CLOSED, ComponentContext, Context, Error, FactoryV1, INVALID, Mutex, Result,
+    failure, lock,
 };
-use reiny::component::{Component, ComponentFactory, ComponentFuture, StopReason};
+use reiny::component::{
+    Component, ComponentFactory, ComponentFuture, StepComponentFactory, StopReason,
+};
+use reiny::step::{StepInputs, StepOutputs, StepSchema};
 use std::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -10,11 +14,28 @@ mod lane;
 mod step;
 use lane::Lane;
 
+/// Handle services for an ordinary callback lane, independent of the ABI object store.
+pub(super) trait CallbackHandles: Send + Sync {
+    fn context(&self, context: Arc<Context>) -> Result<u64>;
+    /// Invoke once with a fresh diagnostic handle, if allocating it succeeds.
+    fn invoke(&self, call: &mut dyn FnMut(u64) -> i32) -> Result<()>;
+    fn step(
+        &self,
+        inputs: StepInputs,
+        call: &mut dyn FnMut(u64, u64, u64) -> i32,
+    ) -> Result<StepOutputs>;
+}
+
 pub(super) struct Factory {
     table: FactoryV1,
     pub(super) revision: String,
     released: Option<Arc<std::sync::atomic::AtomicU8>>,
-    pub(super) step: Option<super::steps::Registration>,
+    step: Option<StepRegistration>,
+}
+
+struct StepRegistration {
+    callback: StepCallback,
+    schema: StepSchema,
 }
 
 impl Factory {
@@ -29,6 +50,39 @@ impl Factory {
             released,
             step: None,
         }
+    }
+
+    pub(super) fn stepped(
+        table: FactoryV1,
+        revision: String,
+        released: Option<Arc<std::sync::atomic::AtomicU8>>,
+        callback: StepCallback,
+        schema: StepSchema,
+    ) -> Self {
+        Self {
+            table,
+            revision,
+            released,
+            step: Some(StepRegistration { callback, schema }),
+        }
+    }
+
+    pub(super) fn is_step(&self) -> bool {
+        self.step.is_some()
+    }
+
+    pub(super) fn register_local(
+        &self,
+        id: String,
+        adapter: Arc<impl ComponentFactory + StepComponentFactory + 'static>,
+        registry: &mut reiny::component::ComponentRegistry,
+    ) -> Result<()> {
+        let schema = self.step.as_ref().map(|step| step.schema.clone());
+        match schema {
+            Some(schema) => registry.register_step(id, schema, adapter),
+            None => registry.register(id, adapter),
+        }
+        .map_err(failure)
     }
 }
 
@@ -90,16 +144,22 @@ impl Drop for LaneClaim {
 pub(super) struct Registered {
     factory: Arc<Factory>,
     lanes: Arc<Lanes>,
+    handles: &'static dyn CallbackHandles,
     // Field order matters: factory finalization precedes this quiescence claim.
     _claim: LaneClaim,
 }
 
 impl Registered {
-    pub(super) fn new(factory: Arc<Factory>, lanes: Arc<Lanes>) -> Result<Self> {
+    pub(super) fn new(
+        factory: Arc<Factory>,
+        lanes: Arc<Lanes>,
+        handles: &'static dyn CallbackHandles,
+    ) -> Result<Self> {
         let claim = lanes.add()?;
         Ok(Self {
             factory,
             lanes,
+            handles,
             _claim: claim,
         })
     }
@@ -110,6 +170,7 @@ impl ComponentFactory for Registered {
         Ok(Box::new(Adapter {
             factory: self.factory.clone(),
             lanes: self.lanes.clone(),
+            handles: self.handles,
             sender: None,
             context: None,
             _claim: self.lanes.add()?,
@@ -131,6 +192,7 @@ enum Command {
 struct Adapter {
     factory: Arc<Factory>,
     lanes: Arc<Lanes>,
+    handles: &'static dyn CallbackHandles,
     sender: Option<mpsc::Sender<Command>>,
     context: Option<Arc<Context>>,
     // Also cover adapter drops after the host has published Unresponsive.
@@ -141,15 +203,17 @@ impl Adapter {
     fn start(&mut self, context: &ComponentContext) -> Result<()> {
         let context = Arc::new(Context::new(context.clone()));
         let claim = self.lanes.add()?;
-        let id = insert(Object::Context(context.clone()), true)?;
+        let id = self.handles.context(context.clone())?;
         let (sender, receiver) = mpsc::channel();
         let factory = self.factory.clone();
+        let handles = self.handles;
         let thread_context = context.clone();
         match std::thread::Builder::new()
             .name("reiny-component".into())
             .spawn(move || {
                 let mut lane = Lane {
                     factory,
+                    handles,
                     context: thread_context,
                     id,
                     instance: std::ptr::null_mut(),
@@ -160,7 +224,7 @@ impl Adapter {
             }) {
             Ok(join) => drop(join),
             Err(error) => {
-                drop(crate::c_api::remove(id, true).map_err(failure)?);
+                crate::handles::remove(id, true).map_err(failure)?;
                 return Err(failure(error));
             }
         }
@@ -184,25 +248,15 @@ impl Adapter {
             .map_err(|_| anyhow::anyhow!("component lane terminated"))??;
         Ok(())
     }
-}
 
-impl Component for Adapter {
-    fn prepare<'a>(&'a mut self, context: &'a ComponentContext) -> ComponentFuture<'a> {
+    fn prepare_lane<'a>(&'a mut self, context: &'a ComponentContext) -> ComponentFuture<'a> {
         Box::pin(async move {
             self.start(context)?;
             self.command(Command::Prepare).await
         })
     }
 
-    fn run<'a>(&'a mut self, _context: &'a ComponentContext) -> ComponentFuture<'a> {
-        Box::pin(async move { self.command(Command::Run).await })
-    }
-
-    fn stop<'a>(
-        &'a mut self,
-        _context: &'a ComponentContext,
-        reason: StopReason,
-    ) -> ComponentFuture<'a> {
+    fn stop_lane(&mut self, reason: StopReason) -> ComponentFuture<'_> {
         if let Some(context) = &self.context {
             context.close();
         }
@@ -217,6 +271,24 @@ impl Component for Adapter {
             };
             self.command(|reply| Command::Stop(reason, reply)).await
         })
+    }
+}
+
+impl Component for Adapter {
+    fn prepare<'a>(&'a mut self, context: &'a ComponentContext) -> ComponentFuture<'a> {
+        self.prepare_lane(context)
+    }
+
+    fn run<'a>(&'a mut self, _context: &'a ComponentContext) -> ComponentFuture<'a> {
+        Box::pin(async move { self.command(Command::Run).await })
+    }
+
+    fn stop<'a>(
+        &'a mut self,
+        _context: &'a ComponentContext,
+        reason: StopReason,
+    ) -> ComponentFuture<'a> {
+        self.stop_lane(reason)
     }
 }
 

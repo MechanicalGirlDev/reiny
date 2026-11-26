@@ -56,8 +56,10 @@ pub(crate) fn run(args: BridgeArgs) -> Result<()> {
     let id = bindings.namespace.clone();
     let rt = tokio::runtime::Runtime::new().context("starting tokio")?;
     rt.block_on(async move {
-        let mut opts = args.bus.runtime_options(&id);
-        opts.module_bindings = Some(bindings.clone());
+        let opts = args
+            .bus
+            .runtime_options(&id)
+            .with_bindings(bindings.clone());
         let domain = opts.domain.clone();
         let zenoh_side = ModuleContext::open(opts)
             .await
@@ -94,7 +96,7 @@ pub(crate) fn run(args: BridgeArgs) -> Result<()> {
             Some(
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
-                        if let Some(peer) = link.host().peer() {
+                        if let Some(peer) = link.peer() {
                             return Ok::<_, anyhow::Error>(peer);
                         }
                         presence

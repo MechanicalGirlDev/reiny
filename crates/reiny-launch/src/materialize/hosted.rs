@@ -1,35 +1,36 @@
 use super::{
-    BTreeMap, BTreeSet, BuildRequest, Context, DeploymentPlan, Environment, Group, GroupKind,
-    Member, Path, PathBuf, Result, Work, artifacts, ensure, prepared,
+    BTreeMap, BTreeSet, BuildRequest, Context, Environment, Group, GroupKind, Inputs, Member, Path,
+    PathBuf, Result, Work, artifacts, ensure,
 };
 
-pub(super) fn validate_plan(plan: &DeploymentPlan) -> Result<()> {
+pub(super) fn validate_plan(inputs: &Inputs<'_>) -> Result<()> {
     ensure!(
-        plan.nodes.is_empty() || (plan.components.is_empty() && plan.component_hosts.is_empty()),
+        inputs.nodes.is_empty()
+            || (inputs.components.is_empty() && inputs.component_hosts.is_empty()),
         "mixed hosted and legacy deployment"
     );
     ensure!(
-        plan.components.is_empty() == plan.component_hosts.is_empty(),
+        inputs.components.is_empty() == inputs.component_hosts.is_empty(),
         "incomplete hosted deployment"
     );
     let mut names = BTreeSet::new();
     let mut hosts = BTreeSet::new();
-    for component in &plan.components {
+    for component in inputs.components {
         ensure!(
             names.insert(&component.namespace),
             "duplicate component placement"
         );
         ensure!(
-            plan.component_hosts.contains_key(&component.host),
+            inputs.component_hosts.contains_key(&component.host),
             "unknown component host"
         );
         hosts.insert(&component.host);
     }
     ensure!(
-        hosts.len() == plan.component_hosts.len(),
+        hosts.len() == inputs.component_hosts.len(),
         "unused component host"
     );
-    for host in plan.component_hosts.values() {
+    for host in inputs.component_hosts.values() {
         ensure!(
             host.spec.restart == crate::RestartPolicy::Manual
                 && host.provider.kind == crate::ProviderKind::Process,
@@ -40,24 +41,21 @@ pub(super) fn validate_plan(plan: &DeploymentPlan) -> Result<()> {
 }
 
 pub(super) fn groups(
-    plan: &DeploymentPlan,
+    inputs: &Inputs<'_>,
     base: &Path,
     environment: &Environment,
 ) -> Result<(BTreeMap<String, Group>, Vec<Group>)> {
     let mut builds: BTreeMap<String, Group> = BTreeMap::new();
     let mut configs = Vec::new();
-    for (name, host) in &plan.component_hosts {
+    for (name, host) in inputs.component_hosts {
         artifacts::validate_executable_name(&host.spec.bin)?;
         let (id, kind, work) = if let Some(spec) = &host.spec.build {
             let request = BuildRequest::new(spec, &host.module_dir, base, environment)?;
-            match &request.spec {
-                artifacts::BuildSpec::Command(command) => ensure!(
-                    command.outputs.contains_key(&host.spec.bin),
-                    "host {name}: command output does not declare {}",
-                    host.spec.bin
-                ),
-                artifacts::BuildSpec::Cargo(_) => {}
-            }
+            ensure!(
+                request.declares_output(&host.spec.bin),
+                "host {name}: command output does not declare {}",
+                host.spec.bin
+            );
             (
                 format!("host-build-{}", request.key),
                 request.kind(),
@@ -78,30 +76,28 @@ pub(super) fn groups(
             (
                 format!(
                     "host-prebuilt-{}",
-                    prepared::digest(&serde_json::to_vec(&directory)?)
+                    artifacts::integrity::digest(&serde_json::to_vec(&directory)?)
                 ),
                 GroupKind::Prebuilt,
                 Work::Prebuilt(directory),
             )
         };
-        let group = builds.entry(id.clone()).or_insert_with(|| Group {
-            id,
-            kind,
-            members: Vec::new(),
-            bins: BTreeSet::new(),
-            work,
-        });
-        group.members.push(Member::Host(name.clone()));
-        group.bins.insert(host.spec.bin.clone());
+        let group = builds
+            .entry(id.clone())
+            .or_insert_with(|| Group::new(id, kind, work));
+        group.add_member(Member::Host(name.clone()), name);
+        group.add_bins([host.spec.bin.clone()]);
         if let Some(config) = &host.provider.zenoh_config {
             configs.push(config_group(
                 config,
                 &[],
-                (format!("host-config-{name}"), Member::Host(name.clone())),
+                format!("host-config-{name}"),
+                Member::Host(name.clone()),
+                name,
             )?);
         }
     }
-    for (index, component) in plan.components.iter().enumerate() {
+    for (index, component) in inputs.components.iter().enumerate() {
         ensure!(
             component.component.config.is_some() || component.component.config_assets.is_empty(),
             "component config assets require a selected config"
@@ -110,27 +106,32 @@ pub(super) fn groups(
             configs.push(config_group(
                 config,
                 &component.component.config_assets,
-                (
-                    format!("component-config-{}", component.namespace),
-                    Member::Component(index),
-                ),
+                format!("component-config-{}", component.namespace),
+                Member::Component(index),
+                &component.namespace,
             )?);
         }
     }
     Ok((builds, configs))
 }
 
-fn config_group(config: &Path, assets: &[PathBuf], identity: (String, Member)) -> Result<Group> {
-    let (files, entry) = prepared::config_files(config, assets)?;
-    Ok(Group {
-        id: identity.0,
-        kind: GroupKind::Config,
-        members: vec![identity.1],
-        bins: BTreeSet::new(),
-        work: Work::Config {
+fn config_group(
+    config: &Path,
+    assets: &[PathBuf],
+    id: String,
+    member: Member,
+    node: &str,
+) -> Result<Group> {
+    let (files, entry) = super::config::config_files(config, assets)?;
+    let mut group = Group::new(
+        id,
+        GroupKind::Config,
+        Work::Config {
             files,
             entry,
             zenoh: false,
         },
-    })
+    );
+    group.add_member(member, node);
+    Ok(group)
 }

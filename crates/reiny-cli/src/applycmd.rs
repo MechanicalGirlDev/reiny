@@ -1,7 +1,7 @@
 //! Foreground owner lifetime, including bootstrap and its authenticated lease.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -15,18 +15,75 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::control::Control;
 use crate::modulecmd::{OwnerReady, Rendezvous};
-use crate::preparecmd::Protocol;
+use crate::preparecmd::{self, BuildOptions, Protocol};
 
 const STOP_DEADLINE: Duration = Duration::from_secs(30);
 
-pub(crate) fn failed(protocol: &Protocol, error: anyhow::Error) -> Result<()> {
+pub(crate) fn apply_path(
+    path: &Path,
+    detach: bool,
+    bin_dir: Option<PathBuf>,
+    ready_timeout: f64,
+) -> Result<()> {
+    apply_args(crate::StartArgs {
+        path: Some(path.to_owned()),
+        prepared: None,
+        detach,
+        build: BuildOptions {
+            bin_dir,
+            ..Default::default()
+        },
+        events: None,
+        control_stdin: false,
+        log_level: "info".into(),
+        ready_timeout,
+    })
+}
+
+pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
+    let control = Control::install(args.control_stdin)?;
+    let protocol = Protocol::new(args.events);
+    let timeout = Duration::try_from_secs_f64(args.ready_timeout)
+        .context("invalid readiness deadline")
+        .and_then(|timeout| {
+            anyhow::ensure!(!timeout.is_zero(), "managed readiness cannot be disabled");
+            Ok(timeout)
+        });
+    let timeout = match timeout {
+        Ok(timeout) => timeout,
+        Err(error) => return failed(&protocol, error),
+    };
+    let prepared = (|| {
+        if let Some(path) = args.prepared {
+            PreparedDeployment::load_file(&path)
+        } else {
+            let path = args.path.as_deref().unwrap_or(Path::new("."));
+            let plan = preparecmd::load(path, &args.build, &control)?;
+            preparecmd::materialize(&plan, &args.build, &control, &Protocol::new(None))
+        }
+    })();
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return failed(&protocol, control.failure(error)),
+    };
+    apply(
+        &prepared,
+        args.detach,
+        args.control_stdin,
+        timeout,
+        &control,
+        &protocol,
+    )
+}
+
+fn failed(protocol: &Protocol, error: anyhow::Error) -> Result<()> {
     protocol.emit(&ApplyEvent::ApplyStarted {
         deployment: String::new(),
     })?;
     finish(protocol, Err(error))
 }
 
-pub(crate) fn apply(
+fn apply(
     prepared: &PreparedDeployment,
     detach: bool,
     controlled: bool,

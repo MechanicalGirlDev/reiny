@@ -8,7 +8,7 @@ struct Borrowed(u64);
 
 impl Drop for Borrowed {
     fn drop(&mut self) {
-        if let Err(error) = crate::c_api::remove(self.0, true) {
+        if let Err(error) = crate::handles::remove(self.0, true) {
             tracing::error!(%error, "cannot release job callback handle");
         }
     }

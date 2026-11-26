@@ -3,6 +3,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::bindings::{MODULE_BINDINGS_VERSION, MODULE_REPORT_VERSION, ModuleBindings};
 
+/// Initial host proof of bootstrap-secret possession and linked contracts.
+///
+/// The owner verifies identity/digests, exact compatibility, one-use nonce and
+/// every required factory/revision. Extra registrations grant no assignments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Authenticate {
+    /// Secret inherited through stdin, never argv or persisted status.
+    pub nonce: super::identity::Nonce,
+    /// Actual linked release and wire versions.
+    pub compatibility: Compatibility,
+    /// Available allowlisted implementations, sorted and unique.
+    pub registrations: Vec<FactoryRegistration>,
+}
+
 /// Linked wire contracts; callers require exact equality during authentication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -6,7 +6,20 @@ use std::sync::{Arc, OnceLock};
 
 use prost::Message;
 
-use super::{Key, Sample};
+use crate::engine_key::Key;
+
+/// One item an engine delivers. A published sample and a reply to a query take the same shape.
+#[derive(Clone, Debug)]
+pub struct Sample {
+    /// The key it arrived on (a publisher's / responder's concrete key, so `source` is `Some`).
+    pub key: Key,
+    /// The encoded message itself.
+    pub payload: Vec<u8>,
+    /// reiny's fingerprint (8 bytes LE), or somebody else's attachment.
+    pub attachment: Option<Vec<u8>>,
+    /// The send time (unix ns). `None` when the engine has none.
+    pub timestamp: Option<u64>,
+}
 
 /// A wire payload or an explicitly immutable shared protobuf value.
 ///

@@ -99,7 +99,7 @@ async fn named_rpc_uses_exact_target_and_reports_both_compiled_schemas() {
                     .reply(
                         &reply_key,
                         Probe { value: 99 }.encode_to_vec(),
-                        crate::pubsub::fingerprint(Some(Probe::SCHEMA_FINGERPRINT)),
+                        crate::bus_metadata::fingerprint(Some(Probe::SCHEMA_FINGERPRINT)),
                     )
                     .expect("other reply");
             }),
@@ -166,7 +166,7 @@ async fn server_rejects_unstamped_malformed_and_mismatching_requests() {
         for attachment in [
             None,
             Some(vec![1]),
-            crate::pubsub::fingerprint(Some(0xffff)),
+            crate::bus_metadata::fingerprint(Some(0xffff)),
         ] {
             let mut replies = bus
                 .query(
@@ -240,8 +240,8 @@ async fn caller_rejects_unstamped_malformed_and_mismatching_responses() {
                     let attachment = match count.fetch_add(1, Ordering::SeqCst) {
                         0 => None,
                         1 => Some(vec![1]),
-                        2 => crate::pubsub::fingerprint(Some(0xffff)),
-                        _ => crate::pubsub::fingerprint(Some(Probe::SCHEMA_FINGERPRINT)),
+                        2 => crate::bus_metadata::fingerprint(Some(0xffff)),
+                        _ => crate::bus_metadata::fingerprint(Some(Probe::SCHEMA_FINGERPRINT)),
                     };
                     query
                         .reply(&reply_key, Probe { value: 3 }.encode_to_vec(), attachment)
@@ -415,7 +415,7 @@ async fn named_caller_rejects_a_reply_from_another_port_in_the_same_namespace() 
                     .reply(
                         &foreign,
                         Probe { value: 99 }.encode_to_vec(),
-                        crate::pubsub::fingerprint(Some(Probe::SCHEMA_FINGERPRINT)),
+                        crate::bus_metadata::fingerprint(Some(Probe::SCHEMA_FINGERPRINT)),
                     )
                     .expect("foreign reply");
             }),

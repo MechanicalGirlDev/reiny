@@ -1,4 +1,4 @@
-use super::{Context, Events, PrepareOptions, Result, fixture, fs, stage, transaction};
+use super::{Context, PrepareOptions, Result, fixture, fs, stage};
 use crate::{BuildSpec, CommandBuild, GroupState, PrepareEvent, PrepareObserver, PreparePhase};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -82,7 +82,8 @@ fn first_snapshot_failure_cancels_remaining_groups_and_cleans_staging() -> Resul
         ..PrepareOptions::default()
     };
 
-    let error = transaction(&plan, &options, &Events::new(Some(&observer)))
+    let error = plan
+        .prepare_with(&options)
         .err()
         .context("source disappears after planning")?;
 

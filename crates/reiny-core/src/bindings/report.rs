@@ -1,10 +1,11 @@
 //! Compiled report admission and closed, exact-address graph validation.
 
 use super::{
-    MODULE_REPORT_VERSION, ModuleBindings, ModuleReport, PortEndpoint, PortKind, Replay,
-    ReportEntry, ReportError, ReportErrorCode as Code, ReportPortSide, Retention,
+    EndpointAddress, EndpointContract, MODULE_REPORT_VERSION, ModuleBindings, ModuleReport,
+    PortEndpoint, PortKind, PortReport, Replay, ReportEntry, ReportError, ReportErrorCode as Code,
+    ReportPortSide, Retention,
 };
-use alloc::{boxed::Box, collections::BTreeMap, format};
+use alloc::{collections::BTreeMap, format};
 
 /// Validate a compiled report against its resolved bindings, including owned children.
 ///
@@ -19,6 +20,13 @@ pub fn validate_report(
     bindings: &ModuleBindings,
     report: &ModuleReport,
 ) -> Result<(), ReportError> {
+    validate_identity(bindings, report)?;
+    let entry = ReportEntry { bindings, report };
+    validate_ports(&entry, ReportPortSide::Input)?;
+    validate_ports(&entry, ReportPortSide::Output)
+}
+
+fn validate_identity(bindings: &ModuleBindings, report: &ModuleReport) -> Result<(), ReportError> {
     let error = |code, detail| ReportError::new(code, Some(&bindings.namespace), detail);
     bindings
         .validate()
@@ -49,9 +57,7 @@ pub fn validate_report(
             return Err(error(code, detail.into()));
         }
     }
-    let entry = ReportEntry { bindings, report };
-    validate_ports(&entry, ReportPortSide::Input)?;
-    validate_ports(&entry, ReportPortSide::Output)
+    Ok(())
 }
 
 fn validate_ports(entry: &ReportEntry<'_>, side: ReportPortSide) -> Result<(), ReportError> {
@@ -91,51 +97,53 @@ fn validate_ports(entry: &ReportEntry<'_>, side: ReportPortSide) -> Result<(), R
     }
     for (name, contract, sources) in declared {
         let port = &actual[name];
-        let endpoint_matches = match (&port.endpoint, sources) {
-            (PortEndpoint::Input { sources: actual }, Some(expected)) => actual == expected,
-            (PortEndpoint::Output { address }, None) => {
-                address.namespace == bindings.endpoint_namespace && address.port == *name
-            }
-            (PortEndpoint::Input { .. }, None) | (PortEndpoint::Output { .. }, Some(_)) => false,
-        };
-        if !endpoint_matches {
-            return Err(error(
-                Code::Endpoint,
-                name,
-                "compiled endpoint differs from its binding",
-            ));
-        }
-        if port.contract != *contract {
-            return Err(error(
-                Code::Contract,
-                name,
-                "effective contract differs from its declaration",
-            ));
-        }
-        if port.type_name != contract.type_name {
-            return Err(error(
-                Code::Type,
-                name,
-                "compiled message or request name differs",
-            ));
-        }
-        match (
-            contract.kind,
-            contract.response.as_ref(),
-            port.response.as_ref(),
-        ) {
-            (PortKind::Stream, None, None) => {}
-            (PortKind::Rpc, Some(expected), Some(response)) if *expected == response.type_name => {}
-            (PortKind::Stream | PortKind::Rpc, _, _) => {
-                return Err(error(
-                    Code::Response,
-                    name,
-                    "compiled response shape or name differs",
-                ));
-            }
-        }
+        validate_port(port, contract, sources, &bindings.endpoint_namespace, name)
+            .map_err(|(code, detail)| error(code, name, detail))?;
     }
     Ok(())
+}
+
+type Mismatch = (Code, &'static str);
+
+fn validate_port(
+    port: &PortReport,
+    contract: &EndpointContract,
+    sources: Option<&[EndpointAddress]>,
+    namespace: &str,
+    name: &str,
+) -> Result<(), Mismatch> {
+    let endpoint_matches = match (&port.endpoint, sources) {
+        (PortEndpoint::Input { sources: actual }, Some(expected)) => actual == expected,
+        (PortEndpoint::Output { address }, None) => {
+            address.namespace == namespace && address.port == name
+        }
+        (PortEndpoint::Input { .. }, None) | (PortEndpoint::Output { .. }, Some(_)) => false,
+    };
+    if !endpoint_matches {
+        return Err((Code::Endpoint, "compiled endpoint differs from its binding"));
+    }
+    if port.contract != *contract {
+        return Err((
+            Code::Contract,
+            "effective contract differs from its declaration",
+        ));
+    }
+    if port.type_name != contract.type_name {
+        return Err((Code::Type, "compiled message or request name differs"));
+    }
+    match (
+        contract.kind,
+        contract.response.as_ref(),
+        port.response.as_ref(),
+    ) {
+        (PortKind::Stream, None, None) => Ok(()),
+        (PortKind::Rpc, Some(expected), Some(response)) if *expected == response.type_name => {
+            Ok(())
+        }
+        (PortKind::Stream | PortKind::Rpc, _, _) => {
+            Err((Code::Response, "compiled response shape or name differs"))
+        }
+    }
 }
 
 /// Validate a closed graph of top-level, aggregated compiled module reports.
@@ -159,6 +167,16 @@ pub fn validate_graph(entries: &[ReportEntry<'_>]) -> Result<(), ReportError> {
     for entry in entries {
         validate_report(entry.bindings, entry.report)?;
     }
+    let modules = index_members(entries)?;
+    for entry in entries {
+        validate_sources(entry, &modules)?;
+    }
+    Ok(())
+}
+
+fn index_members<'a>(
+    entries: &[ReportEntry<'a>],
+) -> Result<BTreeMap<&'a str, &'a ModuleReport>, ReportError> {
     let mut modules = BTreeMap::new();
     for entry in entries {
         let bindings = entry.bindings;
@@ -169,74 +187,83 @@ pub fn validate_graph(entries: &[ReportEntry<'_>]) -> Result<(), ReportError> {
                 "aggregate an owned child's report into its parent".into(),
             ));
         }
-        if modules.insert(&bindings.namespace, entry.report).is_some() {
+        if modules
+            .insert(bindings.namespace.as_str(), entry.report)
+            .is_some()
+        {
             return Err(error(
                 Code::DuplicateNamespace,
                 "module namespace is repeated".into(),
             ));
         }
     }
-    for entry in entries {
-        for (name, binding) in &entry.bindings.inputs {
-            let input = &entry.report.inputs[name];
-            for address in &binding.sources {
-                let error = |code, detail: &str| {
-                    let mut error =
-                        ReportError::new(code, Some(&entry.bindings.namespace), detail.into())
-                            .at(ReportPortSide::Input, name);
-                    error.source = Some(Box::new(address.clone()));
-                    error
-                };
-                let source = modules
-                    .get(&address.namespace)
-                    .ok_or_else(|| error(Code::MissingSourceModule, "source module is absent"))?;
-                let output = source
-                    .outputs
-                    .get(&address.port)
-                    .ok_or_else(|| error(Code::MissingSourcePort, "source output is absent"))?;
-                if input.type_name != output.type_name {
-                    return Err(error(Code::Type, "source message or request name differs"));
-                }
-                if input.schema != output.schema {
-                    return Err(error(
-                        Code::Schema,
-                        "source message or request fingerprint differs",
-                    ));
-                }
-                if input.contract.kind != output.contract.kind {
-                    return Err(error(Code::Policy, "source endpoint kind differs"));
-                }
-                if input.contract.semantics != output.contract.semantics {
-                    return Err(error(Code::Semantics, "source semantic assertions differ"));
-                }
-                match (&input.response, &output.response) {
-                    (None, None) => {}
-                    (Some(expected), Some(actual)) => {
-                        if expected.type_name != actual.type_name {
-                            return Err(error(Code::Response, "source response name differs"));
-                        }
-                        if expected.schema != actual.schema {
-                            return Err(error(Code::Schema, "source response fingerprint differs"));
-                        }
-                    }
-                    (None, Some(_)) | (Some(_), None) => {
-                        return Err(error(Code::Response, "source response shape differs"));
-                    }
-                }
-                match (input.contract.replay, output.contract.retention) {
-                    (Replay::Last, Retention::Volatile) => {
-                        return Err(error(
-                            Code::Policy,
-                            "source does not retain replayable samples",
-                        ));
-                    }
-                    (Replay::Live, Retention::Volatile | Retention::Last)
-                    | (Replay::Last, Retention::Last) => {}
-                }
-            }
+    Ok(modules)
+}
+
+fn validate_sources(
+    entry: &ReportEntry<'_>,
+    modules: &BTreeMap<&str, &ModuleReport>,
+) -> Result<(), ReportError> {
+    for (name, binding) in &entry.bindings.inputs {
+        let input = &entry.report.inputs[name];
+        for address in &binding.sources {
+            let error = |(code, detail)| {
+                ReportError::on_input_edge(code, &entry.bindings.namespace, name, address, detail)
+            };
+            let source = modules
+                .get(address.namespace.as_str())
+                .ok_or_else(|| error((Code::MissingSourceModule, "source module is absent")))?;
+            let output = source
+                .outputs
+                .get(&address.port)
+                .ok_or_else(|| error((Code::MissingSourcePort, "source output is absent")))?;
+            validate_edge(input, output).map_err(error)?;
         }
     }
     Ok(())
+}
+
+fn validate_edge(input: &PortReport, output: &PortReport) -> Result<(), Mismatch> {
+    if input.type_name != output.type_name {
+        return Err((Code::Type, "source message or request name differs"));
+    }
+    if input.schema != output.schema {
+        return Err((
+            Code::Schema,
+            "source message or request fingerprint differs",
+        ));
+    }
+    if input.contract.kind != output.contract.kind {
+        return Err((Code::Policy, "source endpoint kind differs"));
+    }
+    if input.contract.semantics != output.contract.semantics {
+        return Err((Code::Semantics, "source semantic assertions differ"));
+    }
+    validate_edge_response(input, output)?;
+    match (input.contract.replay, output.contract.retention) {
+        (Replay::Last, Retention::Volatile) => {
+            Err((Code::Policy, "source does not retain replayable samples"))
+        }
+        (Replay::Live, Retention::Volatile | Retention::Last) | (Replay::Last, Retention::Last) => {
+            Ok(())
+        }
+    }
+}
+
+fn validate_edge_response(input: &PortReport, output: &PortReport) -> Result<(), Mismatch> {
+    match (&input.response, &output.response) {
+        (None, None) => Ok(()),
+        (Some(expected), Some(actual)) => {
+            if expected.type_name != actual.type_name {
+                return Err((Code::Response, "source response name differs"));
+            }
+            if expected.schema != actual.schema {
+                return Err((Code::Schema, "source response fingerprint differs"));
+            }
+            Ok(())
+        }
+        (None, Some(_)) | (Some(_), None) => Err((Code::Response, "source response shape differs")),
+    }
 }
 
 #[cfg(test)]

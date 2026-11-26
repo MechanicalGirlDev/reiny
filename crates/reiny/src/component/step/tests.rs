@@ -16,8 +16,8 @@ use crate::{
         HostPhase,
     },
     step::{
-        ClockPhase, NodeError, StepFailureKind, StepGraph, StepInput, StepOutput, StepSchema,
-        StepSource, StepType, StepValue,
+        ClockPhase, NodeError, StepFailureKind, StepGraph, StepInput, StepOutput, StepReceipt,
+        StepRequest, StepSchema, StepSource, StepType, StepValue,
     },
 };
 

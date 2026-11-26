@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,6 +16,61 @@ use crate::runner::{self, Stream};
 
 #[path = "runtime_libraries.rs"]
 mod runtime_libraries;
+
+/// SHA-256 for individual artifacts and serialized metadata.
+pub(crate) mod integrity {
+    use super::{Digest, Path, Result, Sha256, fs};
+
+    /// Hash bytes as lowercase hexadecimal SHA-256.
+    pub(crate) fn digest(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    /// Hash the bytes of a single file.
+    pub(crate) fn digest_file(path: &Path) -> Result<String> {
+        Ok(digest(&fs::read(path)?))
+    }
+}
+
+/// Normalize a config path without following symlinks or requiring it to exist.
+pub(crate) fn lexical_absolute(path: &Path) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => ensure!(
+                normalized.pop(),
+                "config path traverses beyond filesystem root: {}",
+                path.display()
+            ),
+        }
+    }
+    ensure!(normalized.is_absolute(), "config source is not absolute");
+    Ok(normalized)
+}
+
+#[test]
+fn file_digest_uses_lexically_normalized_path() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let directory = scratch.path().canonicalize()?;
+    let file = directory.join("config");
+    fs::write(&file, b"abc")?;
+    let normalized = lexical_absolute(&directory.join("missing/../config"))?;
+    assert_eq!(normalized, file);
+    assert_eq!(
+        integrity::digest_file(&normalized)?,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    Ok(())
+}
 
 /// Supported module build engines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -175,7 +230,7 @@ pub(crate) type Environment = BTreeMap<std::ffi::OsString, std::ffi::OsString>;
 
 pub(crate) struct BuildRequest {
     pub(crate) key: String,
-    pub(crate) spec: BuildSpec,
+    spec: BuildSpec,
     environment: Environment,
     target: PathBuf,
 }
@@ -262,10 +317,11 @@ impl BuildRequest {
             })
             .filter(|(key, _)| *key != "CARGO_TARGET_DIR")
             .collect();
-        let key = format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&(&spec, base, format!("{relevant:?}")))?)
-        );
+        let key = integrity::digest(&serde_json::to_vec(&(
+            &spec,
+            base,
+            format!("{relevant:?}"),
+        ))?);
         // Keep native linker object paths short, especially for build scripts.
         // Group identity retains the full digest. Any directory-prefix collision
         // shares the target lock, never merges groups, and Cargo still validates
@@ -277,6 +333,13 @@ impl BuildRequest {
             environment,
             target,
         })
+    }
+
+    pub(crate) fn declares_output(&self, bin: &str) -> bool {
+        match &self.spec {
+            BuildSpec::Cargo(_) => true,
+            BuildSpec::Command(build) => build.outputs.contains_key(bin),
+        }
     }
 
     pub(crate) const fn kind(&self) -> GroupKind {
@@ -300,7 +363,7 @@ impl BuildRequest {
             BuildSpec::Command(build) => {
                 for bin in bins {
                     ensure!(
-                        build.outputs.contains_key(bin),
+                        self.declares_output(bin),
                         "command outputs does not declare executable {bin}"
                     );
                 }

@@ -1,11 +1,10 @@
 //! Shared encoded query machinery for declared raw and typed services.
 
 use super::{CallError, DEFAULT_TIMEOUT, ENGINE_TIMEOUT_MARGIN, QUERY_CAPACITY, reply_err};
+use crate::Result;
+use crate::bus_metadata::{attachment_fingerprint, fingerprint};
 use crate::engine::{Engine, Guard, Key, QueryParams, RawQuery, SERVICE_CHUNK, Sample};
-use crate::managed::ManagedPort;
-use crate::pubsub::{attachment_fingerprint, fingerprint};
 use crate::shutdown::Shutdown;
-use crate::{ModuleContext, Result};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,7 +67,7 @@ pub(super) struct ServerCore {
     rx: flume::Receiver<Box<dyn RawQuery>>,
     _guard: Guard,
     _token: Guard,
-    pub(super) key: Key,
+    key: Key,
     shutdown: Shutdown,
     request_schema: u64,
     response_schema: u64,
@@ -76,27 +75,21 @@ pub(super) struct ServerCore {
 
 impl ServerCore {
     pub(super) fn declare(
-        context: &ModuleContext,
-        name: &str,
-        request_type: &str,
+        engine: &dyn Engine,
+        shutdown: Shutdown,
+        key: &Key,
         request_schema: u64,
         response_schema: u64,
     ) -> Result<Self> {
-        let engine = &context.engine;
         let caps = engine.caps();
         anyhow::ensure!(
             caps.query && caps.liveliness,
-            "server of {request_type}: this engine has no query / liveliness, which services need"
-        );
-        let key = Key::output(
-            context.domain(),
-            context.endpoint_namespace(),
-            name,
-            request_type,
+            "server of {}: this engine has no query / liveliness, which services need",
+            key.ty.as_deref().unwrap_or_default()
         );
         let (tx, rx) = flume::bounded(QUERY_CAPACITY);
         let guard = engine.respond(
-            &key,
+            key,
             Box::new(move |query| {
                 let _ = tx.send(query);
             }),
@@ -106,8 +99,8 @@ impl ServerCore {
             rx,
             _guard: guard,
             _token: token,
-            key,
-            shutdown: context.shutdown_handle(),
+            key: key.clone(),
+            shutdown,
             request_schema,
             response_schema,
         })
@@ -142,29 +135,25 @@ impl ServerCore {
 /// A declared encoded RPC caller with one exact configured server.
 pub struct DeclaredRpcClient {
     pub(super) core: ClientCore,
-    pub(crate) managed: Option<ManagedPort>,
+    _lease: Guard,
 }
 
 impl DeclaredRpcClient {
     pub(crate) fn declare(
-        context: &ModuleContext,
-        target: &crate::bindings::EndpointAddress,
-        request: &crate::encoded::EncodedType,
-        response: &crate::encoded::EncodedType,
+        engine: Arc<dyn Engine>,
+        key: Key,
+        request_schema: u64,
+        response_schema: u64,
+        lease: Guard,
     ) -> Self {
         Self {
             core: ClientCore {
-                engine: Arc::clone(&context.engine),
-                key: Key::output(
-                    context.domain(),
-                    &target.namespace,
-                    &target.port,
-                    request.type_name(),
-                ),
-                request_schema: request.fingerprint(),
-                response_schema: response.fingerprint(),
+                engine,
+                key,
+                request_schema,
+                response_schema,
             },
-            managed: None,
+            _lease: lease,
         }
     }
 
@@ -192,26 +181,26 @@ impl DeclaredRpcClient {
 /// A declared RPC server receiving opaque protobuf request bytes.
 pub struct DeclaredRpcServer {
     core: ServerCore,
-    pub(crate) managed: Option<ManagedPort>,
+    _lease: Option<Guard>,
 }
 
 impl DeclaredRpcServer {
     pub(crate) fn declare(
-        context: &ModuleContext,
-        name: &str,
-        request: &crate::encoded::EncodedType,
-        response: &crate::encoded::EncodedType,
+        engine: &dyn Engine,
+        shutdown: Shutdown,
+        key: Key,
+        request_schema: u64,
+        response_schema: u64,
     ) -> Result<Self> {
         Ok(Self {
-            core: ServerCore::declare(
-                context,
-                name,
-                request.type_name(),
-                request.fingerprint(),
-                response.fingerprint(),
-            )?,
-            managed: None,
+            core: ServerCore::declare(engine, shutdown, &key, request_schema, response_schema)?,
+            _lease: None,
         })
+    }
+
+    pub(crate) fn retain_port_lease(mut self, lease: Guard) -> Self {
+        self._lease = Some(lease);
+        self
     }
 
     /// Receive a fingerprint-checked request, or `None` after shutdown.

@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use super::{
-    ClockSnapshot, StepId, StepInput, StepSource, StepTick, StepType, StepValue, plan::Plan,
+    ClockSnapshot, StepId, StepInput, StepRequestError, StepSource, StepTick, StepValue, plan::Plan,
 };
 
 /// Caller-supplied duration and values for external inputs only.
@@ -12,38 +12,6 @@ pub struct StepRequest {
     /// Exactly the external routes declared in the graph.
     pub inputs: BTreeMap<StepInput, StepValue>,
 }
-
-/// A request rejected before dispatching any node.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StepRequestError {
-    /// Logical duration must be positive.
-    ZeroDt,
-    /// Logical end time cannot be represented.
-    TimeOverflow,
-    /// The next tick index cannot be represented.
-    TickOverflow,
-    /// A required external value is absent.
-    MissingInput(StepInput),
-    /// A supplied value has no external route.
-    UnexpectedInput(StepInput),
-    /// An external value has a different exact schema.
-    TypeMismatch {
-        /// External input address.
-        input: StepInput,
-        /// Declared schema.
-        expected: StepType,
-        /// Supplied schema.
-        actual: StepType,
-    },
-}
-
-impl fmt::Display for StepRequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid step request: {self:?}")
-    }
-}
-
-impl std::error::Error for StepRequestError {}
 
 pub(crate) struct ValidatedRequest {
     pub(super) tick: StepTick,

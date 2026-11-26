@@ -1,83 +1,41 @@
 //! Parse startup contracts before opening the engine.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use crate::managed::{AdmissionError, HostedOptions};
-use crate::managed::{MODULE_REPORT_ENV, config as managed_config};
+use crate::bindings::ModuleBindings;
+use crate::contract_io as managed_config;
+use crate::engine::Engine;
+use crate::managed::MODULE_REPORT_ENV;
 use crate::shutdown::Shutdown;
 use crate::{ModuleContext, Result, RuntimeOptions, validate_segment};
 
-impl ModuleContext {
-    pub(crate) async fn open_hosted(
-        options: HostedOptions,
-    ) -> std::result::Result<Self, AdmissionError> {
-        validate_segment("hosted domain", &options.domain)
-            .map_err(|error| AdmissionError::InvalidIdentity(error.to_string()))?;
-        managed_config::validate_namespace(&options.bindings.namespace)
-            .map_err(|error| AdmissionError::InvalidIdentity(error.to_string()))?;
-        options
-            .bindings
-            .validate()
-            .map_err(|error| AdmissionError::InvalidBindings(error.to_string()))?;
-        if !options.bindings.children.is_empty() || !options.bindings.executables.is_empty() {
-            return Err(AdmissionError::UnsupportedHostedBindings);
-        }
-        if !options.engine.caps().liveliness {
-            return Err(AdmissionError::NoLiveliness);
-        }
-        let mut context = Self::new(
-            options.engine,
-            options.bindings.namespace.clone(),
-            options.domain,
-            Shutdown::hosted(),
-            options.config,
-            Vec::new(),
-        )
-        .await
-        .map_err(|error| AdmissionError::Transport(error.to_string()))?;
-        context
-            .install_stop_handler()
-            .map_err(|error| AdmissionError::Transport(error.to_string()))?;
-        context.module.bindings = Some(options.bindings);
-        Ok(context)
-    }
+struct LaunchInputs {
+    engine: Arc<dyn Engine>,
+    id: String,
+    domain: String,
+    config: Option<toml::Table>,
+    extra_args: Vec<String>,
+    bindings: ModuleBindings,
+    report_path: Option<PathBuf>,
+    #[cfg(feature = "zenoh")]
+    child_zenoh_config: Option<String>,
+}
 
-    /// Open the engine from the options (or take `opts.engine`) and build a `ModuleContext`.
-    ///
-    /// Call it inside a tokio runtime. It watches no signals — it is the entry point for slotting
-    /// [`crate::engine::Local`] into a `#[tokio::test]` and running a launch, and the one a bridge uses
-    /// to open its second `ModuleContext`. The process's entry point is [`crate::run_with`].
-    pub async fn open(mut opts: RuntimeOptions) -> Result<Self> {
-        managed_config::validate_namespace(&opts.id)?;
-        validate_segment("--domain", &opts.domain)?;
-        anyhow::ensure!(
-            opts.argument_errors.is_empty(),
-            "{}",
-            opts.argument_errors.join("; ")
-        );
-        anyhow::ensure!(
-            !(opts.module_bindings.is_some() && opts.module_bindings_path.is_some()),
-            "supply module bindings either directly or by path, not both"
-        );
-        let bindings = match opts.module_bindings.take() {
-            Some(bindings) => Some(bindings),
-            None => opts
-                .module_bindings_path
-                .as_deref()
-                .map(managed_config::read_bindings)
-                .transpose()?,
-        };
-        let bindings = bindings.ok_or_else(|| {
-            anyhow::anyhow!("module bindings are required; launch through reiny apply/run with explicit YAML ports")
-        })?;
-        managed_config::validate_bindings(&bindings, &opts.id)?;
-        if let Some(path) = &opts.module_report_path {
+impl RuntimeOptions {
+    async fn resolve(mut self) -> Result<LaunchInputs> {
+        managed_config::validate_namespace(&self.id)?;
+        validate_segment("--domain", &self.domain)?;
+        self.validate_arguments()?;
+        let bindings = self.take_resolved_bindings()?;
+        managed_config::validate_bindings(&bindings, &self.id)?;
+        if let Some(path) = &self.module_report_path {
             anyhow::ensure!(
                 path.is_absolute(),
                 "{MODULE_REPORT_ENV} requires an absolute path"
             );
         }
-        let config = opts
+        let config = self
             .config_path
             .as_deref()
             .map(|path| {
@@ -88,26 +46,43 @@ impl ModuleContext {
             })
             .transpose()?;
         #[cfg(feature = "zenoh")]
-        let child_zenoh_config = if opts.engine.is_none() {
-            Some(crate::managed::child_zenoh_config(opts.zenoh_config()?)?)
-        } else {
-            None
-        };
-        let engine = opts.take_engine().await?;
-        tracing::info!(id = %opts.id, domain = %opts.domain, "reiny launch up");
-        let mut cloudy = Self::new(
+        let child_zenoh_config = self.child_zenoh_config()?;
+        let engine = self.take_engine().await?;
+        Ok(LaunchInputs {
             engine,
-            opts.id,
-            opts.domain,
-            Shutdown::new(),
+            id: self.id,
+            domain: self.domain,
             config,
-            opts.extra_args,
+            extra_args: self.extra_args,
+            bindings,
+            report_path: self.module_report_path,
+            #[cfg(feature = "zenoh")]
+            child_zenoh_config,
+        })
+    }
+}
+
+impl ModuleContext {
+    /// Open a launch from its resolved contract and configured transport.
+    ///
+    /// Call inside a Tokio runtime. This entry point does not watch process signals;
+    /// use [`crate::run_with`] to own the runtime and signal handling.
+    pub async fn open(opts: RuntimeOptions) -> Result<Self> {
+        let inputs = opts.resolve().await?;
+        tracing::info!(id = %inputs.id, domain = %inputs.domain, "reiny launch up");
+        let mut cloudy = ModuleContext::new(
+            inputs.engine,
+            inputs.id,
+            inputs.domain,
+            Shutdown::new(),
+            inputs.config,
+            inputs.extra_args,
         )
         .await?;
-        cloudy.configure_module(Some(bindings), opts.module_report_path)?;
+        cloudy.configure_module(Some(inputs.bindings), inputs.report_path)?;
         #[cfg(feature = "zenoh")]
         {
-            cloudy.module.child_zenoh_config = child_zenoh_config;
+            cloudy.module.child_zenoh_config = inputs.child_zenoh_config;
         }
         Ok(cloudy)
     }

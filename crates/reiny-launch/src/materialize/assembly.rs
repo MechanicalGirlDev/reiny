@@ -1,18 +1,18 @@
 use super::{
-    BTreeMap, Context, DeploymentPlan, Group, Member, Output, PathBuf, PreparedDeployment,
-    PreparedModule, Result, Work, prepared,
+    BTreeMap, Completed, Context, Inputs, Member, Output, PathBuf, PreparedDeployment,
+    PreparedModule, Result, prepared,
 };
 
-pub(super) fn assemble<'a>(
-    plan: &DeploymentPlan,
+pub(super) fn assemble(
+    inputs: &Inputs<'_>,
     root: PathBuf,
-    outputs: impl Iterator<Item = (&'a Group, Output)>,
+    outputs: Vec<Completed<'_>>,
 ) -> Result<PreparedDeployment> {
-    if !plan.components.is_empty() {
-        return super::hosted_assembly::assemble(plan, root, outputs);
+    if !inputs.components.is_empty() {
+        return super::hosted_assembly::assemble(inputs, root, outputs);
     }
-    let mut nodes = Vec::with_capacity(plan.nodes.len());
-    for node in &plan.nodes {
+    let mut nodes = Vec::with_capacity(inputs.nodes.len());
+    for node in inputs.nodes {
         nodes.push(PreparedModule {
             namespace: node.namespace.clone(),
             module_dir: node.module_dir.clone(),
@@ -27,10 +27,10 @@ pub(super) fn assemble<'a>(
         });
     }
     let mut resources = BTreeMap::new();
-    for (group, output) in outputs {
+    for Completed { members, output } in outputs {
         match output {
             Output::Build(built) => {
-                for member in &group.members {
+                for member in members {
                     let Member::Module(index) = member else {
                         anyhow::bail!("hosted artifact in legacy assembly");
                     };
@@ -47,13 +47,17 @@ pub(super) fn assemble<'a>(
                         .to_owned();
                 }
             }
-            Output::Config(path, bundle) => {
-                for member in &group.members {
+            Output::Config {
+                path,
+                bundle,
+                zenoh,
+            } => {
+                for member in members {
                     let Member::Module(index) = member else {
                         anyhow::bail!("hosted config in legacy assembly");
                     };
                     let node = &mut nodes[*index];
-                    if matches!(group.work, Work::Config { zenoh: true, .. }) {
+                    if zenoh {
                         node.provider.zenoh_config = Some(path.clone());
                     } else {
                         node.run.config = Some(path.clone());
@@ -62,20 +66,18 @@ pub(super) fn assemble<'a>(
                     }
                 }
             }
-            Output::Resource(path) => {
-                if let Work::Resource(index) = group.work {
-                    resources.insert(plan.resources[index].address.clone(), path);
-                }
+            Output::Resource { address, path } => {
+                resources.insert(address, path);
             }
         }
     }
     for node in &mut nodes {
-        node.fingerprint = prepared::fingerprint(node, &plan.domain)?;
+        node.fingerprint = prepared::fingerprint(node, inputs.domain)?;
     }
     let prepared = PreparedDeployment {
         root,
-        deployment: plan.deployment.clone(),
-        domain: plan.domain.clone(),
+        deployment: inputs.deployment.to_owned(),
+        domain: inputs.domain.to_owned(),
         nodes,
         components: Vec::new(),
         component_hosts: BTreeMap::new(),

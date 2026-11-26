@@ -9,8 +9,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use reiny::RuntimeOptions;
 use reiny::zenoh::{self, Wait};
-use reiny::{RuntimeOptions, ZenohSource};
 use reiny_launch::{DeploymentClient, DeploymentPlan, ModuleObserver, PreparedDeployment};
 use serde::{Deserialize, Serialize};
 
@@ -20,68 +20,6 @@ mod observer;
 mod planning;
 use observer::BusObserver;
 pub(crate) use planning::plan;
-
-pub(crate) fn apply(
-    path: &Path,
-    detach: bool,
-    bin_dir: Option<PathBuf>,
-    ready_timeout: f64,
-) -> Result<()> {
-    apply_args(crate::StartArgs {
-        path: Some(path.to_owned()),
-        prepared: None,
-        detach,
-        build: crate::preparecmd::BuildOptions {
-            bin_dir,
-            ..Default::default()
-        },
-        events: None,
-        control_stdin: false,
-        log_level: "info".into(),
-        ready_timeout,
-    })
-}
-
-pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
-    let control = crate::control::Control::install(args.control_stdin)?;
-    let protocol = crate::preparecmd::Protocol::new(args.events);
-    let timeout = Duration::try_from_secs_f64(args.ready_timeout)
-        .context("invalid readiness deadline")
-        .and_then(|timeout| {
-            anyhow::ensure!(!timeout.is_zero(), "managed readiness cannot be disabled");
-            Ok(timeout)
-        });
-    let timeout = match timeout {
-        Ok(timeout) => timeout,
-        Err(error) => return crate::applycmd::failed(&protocol, error),
-    };
-    let prepared = (|| {
-        if let Some(path) = args.prepared {
-            PreparedDeployment::load_file(&path)
-        } else {
-            let path = args.path.as_deref().unwrap_or(Path::new("."));
-            let plan = crate::preparecmd::load(path, &args.build, &control)?;
-            crate::preparecmd::materialize(
-                &plan,
-                &args.build,
-                &control,
-                &crate::preparecmd::Protocol::new(None),
-            )
-        }
-    })();
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => return crate::applycmd::failed(&protocol, control.failure(error)),
-    };
-    crate::applycmd::apply(
-        &prepared,
-        args.detach,
-        args.control_stdin,
-        timeout,
-        &control,
-        &protocol,
-    )
-}
 
 pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
