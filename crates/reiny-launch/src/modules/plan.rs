@@ -178,7 +178,7 @@ impl DeploymentPlan {
             match build {
                 None => {
                     if let Some(dir) = bin_dir {
-                        provider.bin_dir = dir.to_owned();
+                        dir.clone_into(&mut provider.bin_dir);
                     }
                 }
                 Some(BuildSpec::Cargo(build)) if release => {

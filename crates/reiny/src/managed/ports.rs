@@ -188,7 +188,7 @@ impl ModuleContext {
         let registration =
             Registration::rpc::<S>(contract, self.port_endpoint(name, false)?, &live)?;
         let key = Key::output(self.domain(), self.endpoint_namespace(), name, S::TYPE_NAME);
-        let server = RpcServer::declare(self.engine.as_ref(), self.shutdown_handle(), key)?
+        let server = RpcServer::declare(self.engine.as_ref(), self.shutdown_handle(), &key)?
             .retain_port_lease(Box::new(self.port_lease(live)));
         ports.outputs.insert(name.to_string(), registration);
         Ok(server)

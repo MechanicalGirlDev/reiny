@@ -340,6 +340,21 @@ impl ModuleContext {
             },
         );
         drop(ports);
+        self.child_monitor(name)
+            .start(&handle, process, kills, process_tx);
+        Ok(OwnedChild {
+            name: name.to_string(),
+            pid,
+            bindings: child_bindings,
+            report_path,
+            ports: Arc::clone(&self.module.ports),
+            ready,
+            process: process_rx,
+            kill,
+        })
+    }
+
+    fn child_monitor(&self, name: &str) -> ChildMonitor {
         ChildMonitor {
             ports: Arc::downgrade(&self.module.ports),
             name: name.to_owned(),
@@ -351,17 +366,6 @@ impl ModuleContext {
                 STOP_CHUNK,
             ),
         }
-        .start(&handle, process, kills, process_tx);
-        Ok(OwnedChild {
-            name: name.to_string(),
-            pid,
-            bindings: child_bindings,
-            report_path,
-            ports: Arc::clone(&self.module.ports),
-            ready,
-            process: process_rx,
-            kill,
-        })
     }
 
     fn watch_owned_child(

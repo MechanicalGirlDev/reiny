@@ -87,10 +87,8 @@ fn borrowed_claims_and_reused_output_slots_do_not_revive_stale_handles() -> Resu
 fn c_facades_share_ids_but_executable_release_checks_the_kind() -> Result<()> {
     let mut legacy = 0;
     // SAFETY: [bounds/aliasing] legacy is a live, disjoint output value.
-    assert_eq!(
-        unsafe { crate::c_api::reiny_local_bus_new(&raw mut legacy) },
-        0
-    );
+    let status = unsafe { crate::c_api::reiny_local_bus_new(&raw mut legacy) };
+    assert_eq!(status, 0);
     let executable = insert(Object::Buffer(vec![1]), false)?;
     assert!(executable > legacy);
     assert_eq!(super::abi::reiny_exec_release(legacy), super::KIND);

@@ -114,9 +114,11 @@ impl<T: Message + MessageType> Publisher<T> {
         })
     }
 
-    pub(crate) fn retain_port_lease(mut self, lease: Guard) -> Self {
-        self._lease = Some(lease);
-        self
+    pub(crate) fn retain_port_lease(self, lease: Guard) -> Self {
+        Self {
+            _lease: Some(lease),
+            ..self
+        }
     }
 }
 
@@ -503,9 +505,11 @@ impl RawSubscriber {
         })
     }
 
-    pub(crate) fn retain_port_lease(mut self, lease: Guard) -> Self {
-        self._lease = Some(lease);
-        self
+    pub(crate) fn retain_port_lease(self, lease: Guard) -> Self {
+        Self {
+            _lease: Some(lease),
+            ..self
+        }
     }
 
     /// Receive the next sample. `None` once the channel is closed or shutdown was requested.

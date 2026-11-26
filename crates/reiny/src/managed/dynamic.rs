@@ -110,7 +110,7 @@ impl ModuleContext {
         let server = DeclaredRpcServer::declare(
             self.engine.as_ref(),
             self.shutdown_handle(),
-            key,
+            &key,
             request.fingerprint(),
             response.fingerprint(),
         )?

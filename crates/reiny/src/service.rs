@@ -53,11 +53,11 @@ pub struct RpcServer<S> {
 }
 
 impl<S: Service> RpcServer<S> {
-    pub(crate) fn declare(engine: &dyn Engine, shutdown: Shutdown, key: Key) -> Result<Self> {
+    pub(crate) fn declare(engine: &dyn Engine, shutdown: Shutdown, key: &Key) -> Result<Self> {
         let core = ServerCore::declare(
             engine,
             shutdown,
-            &key,
+            key,
             S::SCHEMA_FINGERPRINT,
             S::Response::SCHEMA_FINGERPRINT,
         )?;
@@ -67,7 +67,7 @@ impl<S: Service> RpcServer<S> {
             .into_iter()
             .flatten()
         {
-            schema.push(declare_schema(engine, &key, descriptor)?);
+            schema.push(declare_schema(engine, key, descriptor)?);
         }
         tracing::debug!(key = %key, "service declared");
         Ok(Self {
@@ -78,9 +78,11 @@ impl<S: Service> RpcServer<S> {
         })
     }
 
-    pub(crate) fn retain_port_lease(mut self, lease: Guard) -> Self {
-        self._lease = Some(lease);
-        self
+    pub(crate) fn retain_port_lease(self, lease: Guard) -> Self {
+        Self {
+            _lease: Some(lease),
+            ..self
+        }
     }
 
     /// Wait for the next request. `None` on shutdown or once the channel ends.
@@ -155,9 +157,10 @@ pub struct RpcClient<S> {
 
 impl<S: Service> RpcClient<S> {
     pub(crate) fn declare(engine: Arc<dyn Engine>, key: Key, lease: Guard) -> Self {
-        let mut client = Self::new(engine, key, DEFAULT_TIMEOUT, true);
-        client._lease = Some(lease);
-        client
+        Self {
+            _lease: Some(lease),
+            ..Self::new(engine, key, DEFAULT_TIMEOUT, true)
+        }
     }
 
     pub(crate) fn new(

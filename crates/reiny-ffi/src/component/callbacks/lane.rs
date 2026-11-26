@@ -30,7 +30,7 @@ impl Lane {
             *phase = 1;
         }
         self.factory
-            .step_instance(self.handles, self.instance, self.id, tick.into(), inputs)
+            .step_instance(self.handles, self.instance, self.id, &tick.into(), inputs)
     }
 
     pub(super) fn serve(&mut self, receiver: &mpsc::Receiver<Command>) {
@@ -157,7 +157,7 @@ impl Factory {
         handles: &dyn CallbackHandles,
         instance: *mut c_void,
         id: u64,
-        tick: Tick,
+        tick: &Tick,
         inputs: StepInputs,
     ) -> Result<StepOutputs> {
         let registration = self
@@ -167,7 +167,16 @@ impl Factory {
         handles.step(inputs, &mut |inputs, sink, errors| {
             // SAFETY: [FFI/lifetime] instance is lane-confined; the table owner
             // remains alive. The tick and borrowed handles live through the call.
-            unsafe { (registration.callback)(instance, id, &raw const tick, inputs, sink, errors) }
+            unsafe {
+                (registration.callback)(
+                    instance,
+                    id,
+                    std::ptr::from_ref(tick),
+                    inputs,
+                    sink,
+                    errors,
+                )
+            }
         })
     }
 

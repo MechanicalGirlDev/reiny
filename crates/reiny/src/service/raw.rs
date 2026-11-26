@@ -188,19 +188,21 @@ impl DeclaredRpcServer {
     pub(crate) fn declare(
         engine: &dyn Engine,
         shutdown: Shutdown,
-        key: Key,
+        key: &Key,
         request_schema: u64,
         response_schema: u64,
     ) -> Result<Self> {
         Ok(Self {
-            core: ServerCore::declare(engine, shutdown, &key, request_schema, response_schema)?,
+            core: ServerCore::declare(engine, shutdown, key, request_schema, response_schema)?,
             _lease: None,
         })
     }
 
-    pub(crate) fn retain_port_lease(mut self, lease: Guard) -> Self {
-        self._lease = Some(lease);
-        self
+    pub(crate) fn retain_port_lease(self, lease: Guard) -> Self {
+        Self {
+            _lease: Some(lease),
+            ..self
+        }
     }
 
     /// Receive a fingerprint-checked request, or `None` after shutdown.

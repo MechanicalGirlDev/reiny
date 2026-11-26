@@ -128,6 +128,13 @@ impl RuntimeOptions {
         self
     }
 
+    /// Set the launch domain, replacing the environment-derived default.
+    #[must_use]
+    pub fn with_domain(mut self, domain: String) -> Self {
+        self.domain = domain;
+        self
+    }
+
     /// Apply CLI and embedding options without duplicating startup's default resolution.
     pub fn configure_launch(&mut self, domain: Option<&str>, config_path: Option<PathBuf>) {
         if let Some(domain) = domain {

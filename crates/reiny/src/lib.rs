@@ -384,7 +384,7 @@ impl ModuleContext {
             "test",
             S::TYPE_NAME,
         );
-        RpcServer::declare(self.engine.as_ref(), self.shutdown_handle(), key)
+        RpcServer::declare(self.engine.as_ref(), self.shutdown_handle(), &key)
     }
 
     /// A caller builder for the request type `S`. Stack `.to(id)` / `.timeout(d)`, then `.build()`.
