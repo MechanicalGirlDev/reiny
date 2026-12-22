@@ -337,7 +337,7 @@ The module's namespace changes from `demo` to `demo/demo`, which shows in bus ke
 2. The selected file must have `deployment`.
 3. If both exist and both have `deployment`, it is an error that names the two files; pass one explicitly.
 
-Existing layouts whose root is `main.yaml` (character-engine, the examples) keep the name. AP already uses `deployment.yaml`. A child `source` directory always means its `main.yaml`. The same lookup replaces every place that assumes `main.yaml` for a root: `modules.rs:67`, `modules/plan.rs:148`, `project/check.rs:116` (each directory on the way up), `project/build.rs:19`, and the bundled launcher (`reiny-cli/src/main.rs:192`).
+Existing layouts whose root is `main.yaml` (character-engine, the examples) keep the name. AP already uses `deployment.yaml`. `reiny check` is not root-only: it walks up from where it is run and also checks leaves, composites and `schema.yaml` (`project/check.rs:14-45`, `107-125`). It applies only rules 1 and 3 at each directory level, falls back to `schema.yaml` as today, and checks a file without `deployment` as a leaf or composite. A child `source` directory always means its `main.yaml`. The same lookup replaces every place that assumes `main.yaml` for a root: `modules.rs:67`, `modules/plan.rs:148`, `project/check.rs:116` (each directory on the way up), `project/build.rs:19`, and the bundled launcher (`reiny-cli/src/main.rs:192`).
 
 **The cycle check must change.** It compares directories (`modules/load.rs:19`), so `source: .` is rejected today. v5 compares manifest files.
 
@@ -388,7 +388,7 @@ A fetched module must itself be `version: 5`. A pin that points at a version 3 c
 
 The loader therefore has to remember the checkout root of every instance, which it does not today.
 
-**A fetched manifest may not name a local Git repository.** `repository_url` (`acquire.rs:369-388`) accepts an absolute path, a path relative to the declaring manifest, and `file://`. In a manifest inside a checkout, only `https://`, `http://`, `ssh://`, `git://` and the `user@host:path` form are accepted; anything else is a load error (`<namespace>: a fetched manifest may not reference a local Git repository`). The root and other manifests of the deployment's own tree may name local repositories, as today.
+**A fetched manifest may not name a local Git repository.** `repository_url` (`acquire.rs:369-388`) accepts an absolute path, a path relative to the declaring manifest, and `file://`. In a manifest inside a checkout, only `https://`, `http://`, `ssh://`, `git://` and the `user@host:path` form are accepted; anything else is a load error (`<namespace>: a fetched manifest may not reference a local Git repository`). The root and other manifests of the deployment's own tree may name local repositories, as today. The refusal looks only at the form of the URL: hosts are not checked, so a loopback URL such as `ssh://localhost/...` can still reach a local repository.
 
 **What does not work today, or stops working in v5:**
 
@@ -566,7 +566,7 @@ This rule knows nothing about engines. Today a module that exits, under `on_fail
 It is an ordinary startup error.
 
 - With restart enabled the module starts up to 3 times. Reiny opens nothing in those runs; code that a hand-written `main` runs before `open` runs each time.
-- **Owned children.** `wait_ready` returns an error, and `ready()` refuses unless every declared child is ready and has a validated report (`managed/report.rs`), so the parent cannot deliver a report either: it is a failed start too. **A parent that enables hardware before its children are ready may enable it on every attempt. Do not enable hardware until every owned child is ready.** A parent that ignores the error stays not ready until the 30 s readiness timeout stops it; a `kind: task` parent that ignores it and exits 0 counts as completed.
+- **Owned children.** `wait_ready` returns an error, and `ready()` refuses unless every declared child is ready and has a validated report (`managed/report.rs`), so the parent cannot deliver a report either: it is a failed start too. **A parent that enables hardware before its children are ready may enable it on every attempt. Do not enable hardware until every owned child is ready.** The child's exit also makes its supervisor trigger the parent's shutdown (`managed/owned.rs:442`), so a parent that honours shutdown ends before the 30 s readiness timeout even if it ignores the error; only one that ignores both stays until the timeout stops it. A `kind: task` parent that ends with exit 0 counts as completed.
 - The launcher spawns every module before it looks at any of them (`deployment/owner.rs:491`), so other modules **have** started.
 - With `report` (not `suspend_deployment`) they keep running until `apply` gives up after `--ready-timeout` (default 30 s) and stops the deployment.
 
@@ -832,7 +832,7 @@ Decided by nop on 2026-12-22:
 1. Git sources are kept; local `source`s and the `schema.yaml` search inside a checkout do not leave it, and a fetched manifest may not name a local Git repository.
 2. `engine` at the root is required.
 3. A binary checks `--engine` itself; the readiness report carries the engine id, and a missing or different one is rejected without restart. No marker and no dedicated exit status.
-4. 3 consecutive failed starts end the restarting.
+4. Consecutive failed starts end the restarting (3 in this design; see below).
 5. Root and leaf are always two files; `new` / `init` write `deployment.yaml` and `main.yaml`.
 6. `provider` is allowed on a composite call and applies to all descendants. No component placement and no `config` below a composite until needed.
 7. `provider` may be omitted when there is exactly one.
@@ -841,7 +841,7 @@ Decided by nop on 2026-12-22:
 10. Deriving `services` and `projects.<pkg>.types` from leaves is a separate, later design.
 11. AP's unresolvable `deployment.yaml` files are left alone (if any is meant to run, it must be fixed already on v3).
 
-No question is open.
+Open: **the number of attempts (3) and their spacing (today's 200 ms, then 400 ms) are to be confirmed by nop before PR 0** (section 14).
 
 ## 12. Migration and effects
 
@@ -853,7 +853,7 @@ No question is open.
 | --- | --- |
 | `MODULE_MANIFEST_VERSION` (`reiny-core/src/bindings.rs:16`) | 3 to 5 (4 is a literal inside `reiny-launch`) |
 | module bindings, including hand-built and frozen ones | unchanged (version 3) |
-| module report, status | versions in section 8. A v5 binary under an older launcher is rejected, and the new CLI rejects a status file of version 2 or 3 |
+| module report, status | versions in section 8. A v5 binary under an older launcher is rejected, and the new CLI rejects a status file of version 2 or 3. **Stop running deployments with the old CLI before upgrading:** the new client rejects the old owner's status (`deployment/client.rs:218`), so it treats that owner as unavailable and `stop` reports no live owner while it keeps running |
 | `Engine` trait | new required method `id` (breaking for implementers outside this repository) |
 | restart behaviour | changes for every manifest version (section 8) |
 | `plan --json` | node `run.*` / `provider.type` / `bin_dir` / `bindings` / `connections` keep their names; `provider.zenoh_config` / `connect` disappear and nodes gain `engine_config` |
@@ -865,15 +865,15 @@ No question is open.
 
 ## 13. Implementation plan
 
-PR 0 is independent and can ship at once. The others need `refactor/engine-crates` merged first (PR 1 and 3 do not use it). No v5 tag until PR 4 is complete.
+PR 0 is independent and can ship once nop has confirmed the attempts and spacing. PR 2 and PR 4 depend on the `refactor/engine-crates` PR; PR 1 and 3 do not; PR 5 to 7 follow PR 4. No v5 tag until PR 4 is complete.
 
 | # | PR | Completion criteria / tests |
 | --- | --- | --- |
 | 0 | owner: the failed-start limit (section 8), with CHANGELOG and `docs/modules.md` | a module that always exits early is started exactly 3 times under `restart: on_failure` and `always`, also with exit 0; an accepted report resets the count; a crash after a report restarts as before; `apply` retries a given-up module; `manual`, `task` success, `suspend_deployment` and the timeouts behave as before; the status text names the log |
 | 1 | reiny-build: read v5 leaves and generate typed ports, `PortHost` | generated code compiles; RPC response mismatch, name collision and unknown type are errors; package with several bins; existing APIs unchanged |
-| 2 | SDK: `Engine::id`, `--engine` / `--engine-config`, the check before open | a mismatching binary returns the error naming both engines and opens no engine or port; hosts check before connecting; both arguments reach owned children; no report change yet |
+| 2 | SDK: `Engine::id`, `--engine` / `--engine-config`, the check before open | a mismatching binary returns the error naming both engines and opens no engine or port; hosts check before connecting; both arguments reach owned children; no report change yet; `--zenoh-config` stays, because the launcher still passes it |
 | 3 | reiny-launch and reiny-build: bin-to-package resolution and the checkout boundary (not wired) | same bin name in two workspaces told apart by leaf position; zero or several is an error; `bin_dir` never calls Cargo; a local `source`, a symlink, a local Git URL, the `Cargo.toml` search and the `schema.yaml` search cannot leave a checkout; a registry dependency still finds its own catalog; the nested-workspace failure names the `exclude` fix |
-| 4 | **switch**: v5 parser, remove 3 and 4, report field and versions, launcher and parent comparison, root lookup, prepare / bundle / CLI, all examples, docs | CI green for all examples; `version: 3` and old forms rejected; bindings identical to before conversion (golden comparison); a missing or different engine id is rejected with both names, without restart, by launcher and parent; the client accepts status 4 and 5 only, and `apply` works over an old status file; the root lookup cases and `source: .`; composite `provider` rules; each of `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args`, `engine_config`, `host` on a composite call fails to load; `hosts.*.provider` rules; every other error in section 5; bundles of a new project and of a composite load with the same bindings, and name collisions fail; `new` / `init` give a project with a lock file that applies; a Git source pins, reuses and updates as before; `plan` does not call Cargo |
+| 4 | **switch**: v5 parser, remove 3 and 4, report field and versions, launcher and parent comparison, the launcher passes `--engine-config` and `--zenoh-config` is removed in the same PR (an unknown argument is ignored, so zenoh would open with default settings), root lookup, prepare / bundle / CLI, all examples, docs | CI green for all examples; `version: 3` and old forms rejected; bindings identical to before conversion (golden comparison); a missing or different engine id is rejected with both names, without restart, by launcher and parent; the client accepts status 4 and 5 only, and `apply` works over an old status file; the root lookup cases and `source: .`; composite `provider` rules; each of `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args`, `engine_config`, `host` on a composite call fails to load; `hosts.*.provider` rules; every other error in section 5; bundles of a new project and of a composite load with the same bindings, and name collisions fail; `new` / `init` give a project with a lock file that applies; a Git source pins, reuses and updates as before; `plan` does not call Cargo |
 | 5 | cleanup of removals: `BuildSpec::Command`, resources | build and CHANGELOG |
 | 6 | `reiny generate ports --lang python` | send/receive test over UniFFI using the generated functions |
 | 7 | consumer upgrades: CE, HS | CE: `check-wiring.sh` passes with an unchanged jq program; `smoke-runtime.sh` expects report version 4. HS: fixtures and `check_layout.py` |
@@ -882,7 +882,7 @@ PR 0 is independent and can ship at once. The others need `refactor/engine-crate
 
 - **PR 4 is large.** Splitting it would require reading 3/4 and 5 in parallel. PRs 0 to 3 go first to shrink it.
 - **An old binary runs with default zenoh settings until it is rejected** and may reach peers it should not. Rebuild every binary of a deployment before switching it to v5.
-- **The limit can stop a module that needed more than 3 tries**, for example one that waits for a device by exiting. It has to report first, or be restarted with `apply`.
+- **The limit gives up quickly.** With today's 200 ms and 400 ms delays, a module that exits immediately is given up after about 0.6 s plus its start times. One that exits in order to wait for a device or a peer therefore stops being retried, also in version 3 deployments once PR 0 lands; it has to report first, or be restarted with `apply`. The number of attempts and their spacing are **to be confirmed by nop before PR 0**.
 - **Code is generated from one leaf per bin.** A drifting variant is noticed only at `ready()`, not at build time.
 - **The engine split API is not final.** The check before open needs the engine factory to give its id without opening. If `#[reiny::main(engine = ...)]` or the way engine settings are read changes, sections 7 and 8 need updating.
 - **Unsurveyed users of removed keys.** Only the scope of section 3 was surveyed.
