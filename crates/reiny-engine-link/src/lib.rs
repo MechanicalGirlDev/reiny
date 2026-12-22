@@ -2,7 +2,7 @@
 //!
 //! Across the link there is exactly one peer (an MCU). The types that peer declared in its Hello are
 //! the entire world this engine shows, and the `Link` is run in bridge mode
-//! ([`Host::bridge`](crate::Host::bridge)) — declaring no types of its own and mirroring the
+//! ([`Host::bridge`](reiny_link::Host::bridge)) — declaring no types of its own and mirroring the
 //! peer's declarations instead:
 //!
 //! | reiny | link |
@@ -22,17 +22,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use reiny::engine::{
+use reiny_core::{CongestionControl, Qos};
+use reiny_engine::{
     BoxFuture, Callback, Caps, EndpointSlot, Engine, Guard, Key, Presence, QueryCallback,
-    QueryParams, RawPublisher, RawQuery, RawReplies, ReplyResult, SERVICE_CHUNK, SUB_CHUNK, Sample,
-    now_unix_ns,
+    QueryParams, RawPublisher, RawQuery, RawReplies, ReplyResult, Result, SERVICE_CHUNK, SUB_CHUNK,
+    Sample, now_unix_ns,
 };
-use reiny::{CongestionControl, Qos, Result};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-use crate::host::{CallError, Host, HostEvent, PeerType};
-use crate::wire::{self, flags};
+use reiny_link::wire::{self, flags};
+use reiny_link::{CallError, Host, HostEvent, PeerType};
 
 /// The [`Engine`] on top of a [`Host`]. Wrap it in an `Arc` and hand it to
 /// `RuntimeOptions::engine`.

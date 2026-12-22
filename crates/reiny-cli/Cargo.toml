@@ -20,8 +20,9 @@ iceoryx2 = ["dep:reiny-engine-iceoryx2"]
 
 [dependencies]
 reiny-launch = { path = "../reiny-launch", version = "0.11.0" }
-# `reiny bridge serial|udp`(LinkEngine)と、その tokio runtime。
+# `reiny bridge serial|udp`(link と LinkEngine)と、その tokio runtime。
 reiny-link = { path = "../reiny-link", version = "0.11.0" }
+reiny-engine-link = { path = "../reiny-engine-link", version = "0.11.0" }
 reiny-engine-iceoryx2 = { path = "../reiny-engine-iceoryx2", version = "0.11.0", optional = true }
 tokio = { workspace = true }
 # main.yaml schema validation and topic derivation for check, plus descriptor

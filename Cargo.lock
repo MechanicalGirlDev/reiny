@@ -3296,6 +3296,7 @@ dependencies = [
  "reiny",
  "reiny-build",
  "reiny-engine-iceoryx2",
+ "reiny-engine-link",
  "reiny-launch",
  "reiny-link",
  "serde",
@@ -3344,6 +3345,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "reiny-engine-link"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "reiny-core",
+ "reiny-engine",
+ "reiny-link",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "reiny-ffi"
 version = "0.11.0"
 dependencies = [
@@ -3385,15 +3399,12 @@ dependencies = [
 name = "reiny-link"
 version = "0.11.0"
 dependencies = [
- "anyhow",
  "cobs 0.5.1",
  "crc",
  "prost",
- "reiny",
  "reiny-core",
  "tokio",
  "tokio-serial",
- "tracing",
 ]
 
 [[package]]

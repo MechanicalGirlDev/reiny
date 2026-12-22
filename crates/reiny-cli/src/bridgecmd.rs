@@ -14,8 +14,9 @@ use clap::{Args, Subcommand};
 use reiny::ModuleContext;
 use reiny::bindings::{EndpointAddress, EndpointContract, ModuleBindings, PortKind};
 use reiny::engine::Engine;
+use reiny_engine_link::LinkEngine;
 use reiny_link::transport::Udp;
-use reiny_link::{Host, LinkEngine, PeerType};
+use reiny_link::{Host, PeerType};
 
 use crate::bus::{BusArgs, schema_fingerprint, topic_type};
 

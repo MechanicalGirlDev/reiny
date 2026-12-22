@@ -194,7 +194,7 @@ pub struct Host {
 }
 
 impl Host {
-    /// Run the internal transport adapter used by `LinkEngine`.
+    /// Run the transport adapter used by `reiny-engine-link`.
     ///
     /// This host has no application ports; typed application operations are refused.
     pub fn bridge<T: Transport + 'static>(id: &str, transport: T) -> Result<Self, Error> {
@@ -243,8 +243,7 @@ impl Host {
     }
 
     /// The pre-encoded form of [`Host::send`] (type hash + prost bytes).
-    #[cfg(feature = "engine")]
-    pub(crate) fn send_raw(&self, hash: u32, payload: &[u8]) -> Result<bool, Error> {
+    pub fn send_raw(&self, hash: u32, payload: &[u8]) -> Result<bool, Error> {
         let sent = lock(&self.link).send_raw(hash, payload)?;
         self.wake.notify_one();
         Ok(sent)
@@ -268,7 +267,7 @@ impl Host {
     }
 
     /// The pre-encoded form of [`Host::call`]. Returns the response fingerprint and prost bytes.
-    pub(crate) async fn call_raw(
+    pub async fn call_raw(
         &self,
         hash: u32,
         payload: Vec<u8>,
@@ -326,14 +325,7 @@ impl Host {
     }
 
     /// The pre-encoded form of [`Host::reply`]. `hash` is the *request* type's.
-    #[cfg(feature = "engine")]
-    pub(crate) fn reply_raw(
-        &self,
-        seq: u8,
-        hash: u32,
-        schema: u64,
-        payload: &[u8],
-    ) -> Result<(), Error> {
+    pub fn reply_raw(&self, seq: u8, hash: u32, schema: u64, payload: &[u8]) -> Result<(), Error> {
         lock(&self.link).reply_raw(seq, hash, schema, payload)?;
         self.wake.notify_one();
         Ok(())
@@ -347,8 +339,7 @@ impl Host {
     }
 
     /// The type-hash form of [`Host::reply_err`].
-    #[cfg(feature = "engine")]
-    pub(crate) fn reply_err_raw(&self, seq: u8, hash: u32, message: &str) -> Result<(), Error> {
+    pub fn reply_err_raw(&self, seq: u8, hash: u32, message: &str) -> Result<(), Error> {
         lock(&self.link).reply_err_raw(seq, hash, message)?;
         self.wake.notify_one();
         Ok(())

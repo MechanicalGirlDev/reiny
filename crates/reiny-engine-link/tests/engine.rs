@@ -7,12 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
-use reiny::engine::{Engine, Guard, Key, Presence, QueryParams, SERVICE_CHUNK, SUB_CHUNK, Sample};
-use reiny::{MessageType, Service};
+use reiny_core::{MessageType, Service};
+use reiny_engine::{Engine, Guard, Key, Presence, QueryParams, SERVICE_CHUNK, SUB_CHUNK, Sample};
+use reiny_engine_link::LinkEngine;
 use reiny_link::transport::Stream;
-use reiny_link::{
-    Host, HostEvent, HostLink, LinkEngine, PortDirection, PortType, StaticPort, wire,
-};
+use reiny_link::{Host, HostEvent, HostLink, PortDirection, PortType, StaticPort, wire};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::timeout;
 
@@ -24,7 +23,7 @@ struct Pos {
 impl MessageType for Pos {
     const TYPE_NAME: &'static str = "EngPos";
     const SCHEMA_FINGERPRINT: u64 = 0x55;
-    const DESCRIPTOR: Option<reiny::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny_core::Descriptor> = None;
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -35,7 +34,7 @@ struct Cmd {
 impl MessageType for Cmd {
     const TYPE_NAME: &'static str = "EngCmd";
     const SCHEMA_FINGERPRINT: u64 = 0x66;
-    const DESCRIPTOR: Option<reiny::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny_core::Descriptor> = None;
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -48,7 +47,7 @@ struct Add {
 impl MessageType for Add {
     const TYPE_NAME: &'static str = "EngAdd";
     const SCHEMA_FINGERPRINT: u64 = 0x77;
-    const DESCRIPTOR: Option<reiny::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny_core::Descriptor> = None;
 }
 #[derive(Clone, PartialEq, prost::Message)]
 struct Sum {
@@ -58,7 +57,7 @@ struct Sum {
 impl MessageType for Sum {
     const TYPE_NAME: &'static str = "EngSum";
     const SCHEMA_FINGERPRINT: u64 = 0x88;
-    const DESCRIPTOR: Option<reiny::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny_core::Descriptor> = None;
 }
 impl Service for Add {
     type Response = Sum;
@@ -73,7 +72,7 @@ struct Echo {
 impl MessageType for Echo {
     const TYPE_NAME: &'static str = "EngEcho";
     const SCHEMA_FINGERPRINT: u64 = 0x99;
-    const DESCRIPTOR: Option<reiny::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny_core::Descriptor> = None;
 }
 impl Service for Echo {
     type Response = Echo;
@@ -192,7 +191,7 @@ async fn outgoing_data_and_requests_require_matching_fingerprints() {
     let (mcu, engine) = Box::pin(link_to_engine(link, "fingerprints")).await;
     assert!(engine.caps().attachment);
     assert!(!engine.caps().congestion_control);
-    for qos in [reiny::Qos::SENSOR, reiny::Qos::COMMAND] {
+    for qos in [reiny_core::Qos::SENSOR, reiny_core::Qos::COMMAND] {
         let error = engine
             .publisher(&Key::output("lab", "host", "command", Cmd::TYPE_NAME), &qos)
             .err()
@@ -208,7 +207,7 @@ async fn outgoing_data_and_requests_require_matching_fingerprints() {
     let publisher = engine
         .publisher(
             &Key::output("lab", "host", "command", Cmd::TYPE_NAME),
-            &reiny::Qos::default(),
+            &reiny_core::Qos::default(),
         )
         .unwrap();
     for attachment in [
@@ -306,7 +305,7 @@ async fn hierarchical_peer_namespace_keeps_type_identity_and_exact_routing() {
     let cmd = engine
         .publisher(
             &Key::output("lab", "host", "command", Cmd::TYPE_NAME),
-            &reiny::Qos::default(),
+            &reiny_core::Qos::default(),
         )
         .unwrap();
     cmd.put(Cmd { v: 11 }.encode_to_vec(), Some(fingerprint::<Cmd>()))
@@ -424,7 +423,7 @@ async fn engine_over_declared_ports() {
     let cmd = engine
         .publisher(
             &Key::output("lab", "host", "command", Cmd::TYPE_NAME),
-            &reiny::Qos::default(),
+            &reiny_core::Qos::default(),
         )
         .unwrap();
     cmd.put(Cmd { v: 7 }.encode_to_vec(), Some(fingerprint::<Cmd>()))

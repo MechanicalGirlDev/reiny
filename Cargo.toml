@@ -9,6 +9,7 @@ members = [
     "crates/reiny-engine",
     "crates/reiny-build",
     "crates/reiny-link",
+    "crates/reiny-engine-link",
     "crates/reiny-engine-iceoryx2",
     "crates/reiny-ros2",
     "crates/reiny-ffi",
