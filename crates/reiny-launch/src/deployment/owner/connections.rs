@@ -1,6 +1,6 @@
 //! What the owner does when connected modules cannot exchange what they declare.
 
-use super::super::contracts::{Mismatch, connection_mismatches};
+use super::super::contracts::{Mismatch, connection_mismatches, inputs_pass};
 use super::{BTreeSet, DeploymentPhase, FailurePolicy, Owner, Result};
 
 impl Owner<'_> {
@@ -14,8 +14,8 @@ impl Owner<'_> {
     }
 
     /// Remember which modules `apply` leaves as they were. Only a module that completed,
-    /// or whose report was accepted and that is running or about to be restarted,
-    /// counts; repeating `apply` must not turn a silent process into a proven one.
+    /// or that is proven and running or about to be restarted, counts; repeating
+    /// `apply` must not turn an unchecked process into a proven one.
     pub(super) fn keep_proven_modules(&mut self) {
         let kept: BTreeSet<String> = self
             .status
@@ -23,15 +23,31 @@ impl Owner<'_> {
             .iter()
             .filter(|(name, module)| {
                 module.phase == DeploymentPhase::Completed
-                    || (self.reported_fingerprints.get(*name) == Some(&module.desired_fingerprint)
+                    || (self.proven_fingerprints.get(*name) == Some(&module.desired_fingerprint)
                         && (self.children.contains_key(*name) || self.retries.contains_key(*name)))
             })
             .map(|(name, _)| name.clone())
             .collect();
-        // A module that is not kept has to report again before a later `apply` keeps it.
-        self.reported_fingerprints
+        // A module that is not kept has to prove itself again.
+        self.proven_fingerprints
             .retain(|name, _| kept.contains(name));
         self.kept_by_apply = Some(kept);
+    }
+
+    /// A proof holds for the fingerprint, so it outlasts a restart of the process and a
+    /// change at the source.
+    fn record_proven_modules(&mut self) {
+        for node in &self.desired.nodes {
+            let reported = self
+                .status
+                .modules
+                .get(&node.namespace)
+                .is_some_and(|status| status.report.is_some());
+            if reported && inputs_pass(node, &self.status) {
+                self.proven_fingerprints
+                    .insert(node.namespace.clone(), node.fingerprint.clone());
+            }
+        }
     }
 
     /// Act on mismatched connections and return whether that stopped the deployment.
@@ -40,6 +56,7 @@ impl Owner<'_> {
     /// them. After one, a module it added or changed is stopped alone, as soon as both
     /// ends have reported.
     pub(super) fn enforce_connections(&mut self) -> Result<bool> {
+        self.record_proven_modules();
         let all_ready = self.all_modules_ready();
         if !all_ready && self.kept_by_apply.is_none() {
             return Ok(false);

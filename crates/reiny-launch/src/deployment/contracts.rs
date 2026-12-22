@@ -51,6 +51,17 @@ pub(super) fn connection_mismatches(
     mismatches
 }
 
+/// Whether every input of `node` passes against the reports of its sources.
+pub(super) fn inputs_pass(node: &PreparedModule, deployment: &DeploymentStatus) -> bool {
+    node.bindings.inputs.iter().all(|(port, input)| {
+        !input.sources.is_empty()
+            && input
+                .sources
+                .iter()
+                .all(|address| check_connection(node, port, address, deployment).is_ok())
+    })
+}
+
 fn check_connection(
     node: &PreparedModule,
     port: &str,

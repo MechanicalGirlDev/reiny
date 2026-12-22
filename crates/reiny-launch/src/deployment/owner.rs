@@ -63,8 +63,8 @@ struct Owner<'a> {
     children: BTreeMap<String, OwnedProcess>,
     retries: BTreeMap<String, Instant>,
     attempts: BTreeMap<String, Attempts>,
-    /// The fingerprint each module had when its readiness report was last accepted.
-    reported_fingerprints: BTreeMap<String, String>,
+    /// The fingerprint each module had when it last had a report and every input passed.
+    proven_fingerprints: BTreeMap<String, String>,
     /// The modules that had proven themselves when the last `apply` left them as they
     /// were; `None` before any `apply`.
     kept_by_apply: Option<BTreeSet<String>>,
@@ -148,7 +148,7 @@ impl<'a> Owner<'a> {
             children: BTreeMap::new(),
             retries: BTreeMap::new(),
             attempts: BTreeMap::new(),
-            reported_fingerprints: BTreeMap::new(),
+            proven_fingerprints: BTreeMap::new(),
             kept_by_apply: None,
             graph_generation: 0,
             hosted: None,
@@ -895,8 +895,6 @@ impl Owner<'_> {
                         .get_mut(name)
                         .context("missing module status")?;
                     status.report = Some(report);
-                    self.reported_fingerprints
-                        .insert(name.to_owned(), node.fingerprint.clone());
                     status.phase = if ready {
                         DeploymentPhase::Ready
                     } else {

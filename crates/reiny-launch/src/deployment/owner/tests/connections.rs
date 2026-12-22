@@ -182,6 +182,42 @@ fn producing() -> Result<Graph> {
     Ok(graph)
 }
 
+/// `module` publishes and a `bystander` without connections runs beside it.
+fn producing_beside_a_bystander() -> Result<Graph> {
+    let mut graph = Graph::start(&["bystander"])?;
+    let mut plan = graph.0.owner.desired.clone();
+    graph.publishes(&mut plan, "module")?;
+    graph.0.owner.desired = plan;
+    graph.reports("module", 1)?;
+    graph.reports("bystander", 1)?;
+    assert_eq!(graph.0.owner.status.phase, DeploymentPhase::Ready);
+    Ok(graph)
+}
+
+/// `module` subscribes to `producer`, and both have been checked against each other.
+fn connected_to_a_producer() -> Result<Graph> {
+    let mut graph = Graph::start(&["producer", "bystander"])?;
+    let mut plan = graph.0.owner.desired.clone();
+    graph.publishes(&mut plan, "producer")?;
+    graph.subscribes(&mut plan, "module", "producer")?;
+    graph.0.owner.desired = plan;
+    graph.reports("producer", 1)?;
+    graph.reports("module", 1)?;
+    graph.reports("bystander", 1)?;
+    assert_eq!(graph.0.owner.status.phase, DeploymentPhase::Ready);
+    Ok(graph)
+}
+
+/// Apply a new version of `producer` whose report is still to come.
+fn change_producer(graph: &mut Graph) -> Result<()> {
+    let namespace = graph.namespace("producer");
+    let mut plan = graph.0.owner.desired.clone();
+    for node in plan.nodes.iter_mut().filter(|n| n.namespace == namespace) {
+        node.fingerprint = "changed".into();
+    }
+    graph.0.owner.apply(plan)
+}
+
 fn apply_consumers(graph: &mut Graph, consumers: &[&str]) -> Result<()> {
     for consumer in consumers {
         let mut plan = graph.plan_with(consumer);
@@ -344,10 +380,10 @@ fn a_mismatch_without_a_repeated_apply_stops_every_module() -> Result<()> {
     Ok(())
 }
 
-/// Both ends reported during the first desired state, which checks them only once
-/// every module is ready; `apply` then keeps both.
+/// Both ends report during the first desired state, which stops nothing before all
+/// are ready; a second `apply` then must not count the consumer as checked.
 #[test]
-fn a_mismatch_between_kept_modules_waits_until_all_are_ready() -> Result<()> {
+fn a_consumer_that_failed_the_check_is_stopped_alone_by_a_second_apply() -> Result<()> {
     let mut graph = Graph::start(&["consumer", "silent"])?;
     let mut plan = graph.0.owner.desired.clone();
     graph.publishes(&mut plan, "module")?;
@@ -355,26 +391,134 @@ fn a_mismatch_between_kept_modules_waits_until_all_are_ready() -> Result<()> {
     graph.0.owner.desired = plan;
     graph.reports("module", 1)?;
     graph.reports("consumer", 2)?;
-    let pids = [graph.pid("module"), graph.pid("consumer")];
+    let producer = graph.pid("module");
     graph.apply_again()?;
-    graph.0.owner.observe()?;
-    assert_eq!([graph.pid("module"), graph.pid("consumer")], pids);
-    assert_eq!(graph.0.owner.status.phase, DeploymentPhase::Starting);
-    assert_eq!(graph.0.owner.status.error, None);
-    graph.reports("silent", 1)?;
-    graph.assert_everything_stopped(DeploymentPhase::Failed);
-    let error = graph.0.owner.status.error.as_deref().unwrap_or_default();
-    assert!(error.contains("schema mismatch"), "{error}");
-    Ok(())
+    graph.assert_rejected("consumer")?;
+    assert_eq!(graph.pid("module"), producer);
+    assert!(graph.pid("silent").is_some());
+    graph.0.owner.stop_all()
 }
 
-/// A known limit: the consumer counts as kept although it was never checked.
 #[test]
-fn a_consumer_that_reported_while_its_source_restarted_is_kept_unchecked() -> Result<()> {
-    let mut graph = producing()?;
+fn a_consumer_never_checked_while_its_source_restarted_is_stopped_alone() -> Result<()> {
+    let mut graph = producing_beside_a_bystander()?;
+    let bystander = graph.pid("bystander");
     graph.crash("module")?;
     apply_consumers(&mut graph, &["consumer"])?;
     graph.reports("consumer", 2)?;
+    graph.apply_again()?;
+    let producer = graph.pid("module");
+    graph.reports("module", 1)?;
+    graph.assert_rejected("consumer")?;
+    assert_eq!(graph.pid("module"), producer);
+    assert_eq!(graph.pid("bystander"), bystander);
+    graph.0.owner.stop_all()
+}
+
+#[test]
+fn a_checked_consumer_stays_kept_when_it_restarts_beside_a_changed_producer() -> Result<()> {
+    let mut graph = connected_to_a_producer()?;
+    change_producer(&mut graph)?;
+    graph.crash("module")?;
+    graph.apply_again()?;
+    graph.reports("module", 1)?;
+    let consumer = graph.pid("module");
+    graph.apply_again()?;
+    graph.reports("producer", 2)?;
+    graph.assert_rejected("producer")?;
+    assert_eq!(graph.pid("module"), consumer);
+    graph.0.owner.stop_all()
+}
+
+#[test]
+fn a_consumer_is_checked_only_when_every_source_passed() -> Result<()> {
+    let mut graph = producing_beside_a_bystander()?;
+    let bystander = graph.pid("bystander");
+    let mut plan = graph.plan_with("second");
+    graph.publishes(&mut plan, "second")?;
+    graph.0.owner.apply(plan)?;
+    let mut plan = graph.plan_with("consumer");
+    graph.subscribes(&mut plan, "consumer", "module")?;
+    let second: reiny_core::bindings::EndpointAddress = serde_json::from_value(json!({
+        "namespace": graph.namespace("second"), "port": "value",
+    }))?;
+    let consumer = graph.namespace("consumer");
+    for node in plan.nodes.iter_mut().filter(|n| n.namespace == consumer) {
+        for input in node.bindings.inputs.values_mut() {
+            input.sources.push(second.clone());
+        }
+    }
+    graph.0.owner.apply(plan)?;
+    graph.reports("consumer", 1)?;
+    graph.apply_again()?;
+    graph.reports("second", 2)?;
+    graph.assert_rejected("second")?;
+    graph.assert_rejected("consumer")?;
+    assert_eq!(graph.pid("bystander"), bystander);
+    graph.0.owner.stop_all()
+}
+
+/// A module without inputs that was given up has to report again to be kept.
+#[test]
+fn a_producer_that_was_down_is_not_kept_by_repeating_apply() -> Result<()> {
+    let mut graph = producing_beside_a_bystander()?;
+    let bystander = graph.pid("bystander");
+    graph.0.owner.desired.nodes[0].run.restart = RestartPolicy::Manual;
+    graph.crash("module")?;
+    graph.apply_again()?;
+    apply_consumers_beside(&mut graph, "consumer")?;
+    graph.reports("consumer", 2)?;
+    graph.reports("module", 1)?;
+    graph.assert_rejected("module")?;
+    graph.assert_rejected("consumer")?;
+    assert_eq!(graph.pid("bystander"), bystander);
+    graph.0.owner.stop_all()
+}
+
+fn apply_consumers_beside(graph: &mut Graph, consumer: &str) -> Result<()> {
+    let mut plan = graph.plan_with(consumer);
+    graph.subscribes(&mut plan, consumer, "module")?;
+    graph.0.owner.apply(plan)
+}
+
+/// Both ends checked earlier, then one restarts with another schema.
+fn kept_modules_that_mismatch() -> Result<Graph> {
+    let mut graph = producing()?;
+    apply_consumers(&mut graph, &["consumer"])?;
+    graph.reports("consumer", 1)?;
+    let silent = graph.plan_with("silent");
+    graph.0.owner.apply(silent)?;
+    graph.crash("consumer")?;
+    graph.apply_again()?;
+    graph.reports("consumer", 2)?;
+    Ok(graph)
+}
+
+#[test]
+fn a_mismatch_between_kept_modules_waits_until_all_are_ready() -> Result<()> {
+    for on_failure in [FailurePolicy::Report, FailurePolicy::SuspendDeployment] {
+        let mut graph = kept_modules_that_mismatch()?;
+        graph.0.owner.desired.nodes[0].run.on_failure = on_failure;
+        let pids = [graph.pid("module"), graph.pid("consumer")];
+        graph.0.owner.observe()?;
+        assert_eq!([graph.pid("module"), graph.pid("consumer")], pids);
+        assert_eq!(graph.0.owner.status.error, None);
+        graph.reports("silent", 1)?;
+        graph.assert_everything_stopped(match on_failure {
+            FailurePolicy::Report => DeploymentPhase::Failed,
+            FailurePolicy::SuspendDeployment => DeploymentPhase::Suspended,
+        });
+    }
+    Ok(())
+}
+
+/// A known limit: a producer has nothing to check, so its report alone proves it.
+#[test]
+fn a_changed_producer_that_reports_while_its_consumer_restarts_is_kept() -> Result<()> {
+    let mut graph = connected_to_a_producer()?;
+    change_producer(&mut graph)?;
+    graph.crash("module")?;
+    graph.reports("producer", 2)?;
     graph.apply_again()?;
     graph.reports("module", 1)?;
     graph.assert_everything_stopped(DeploymentPhase::Failed);
