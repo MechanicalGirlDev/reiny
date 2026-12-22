@@ -11,6 +11,7 @@ use super::*;
 use crate::{FailurePolicy, ProviderKind, ProviderSpec, RunSpec};
 
 const EXIT_AT_ONCE: &str = "exit 7";
+const STAY_UP: &str = "exec sleep 60";
 const EXIT_WHEN_TOLD: &str = "while [ ! -e exit-code ]; do sleep 0.01; done; \
      read code < exit-code; rm exit-code; exit $code";
 /// How long a test waits for a script to exit.
@@ -18,7 +19,7 @@ const EXIT_PATIENCE: Duration = Duration::from_secs(10);
 /// Time one observation may take between scheduling a retry and the test reading it.
 const SCHEDULING_SLACK: Duration = Duration::from_secs(1);
 
-/// An owner with one running module.
+/// An owner of running modules; the helpers act on the one named `module`.
 struct Deployment {
     root: TempDir,
     owner: Owner<'static>,
@@ -33,6 +34,25 @@ impl Deployment {
     fn start_with(script: &str, configure: impl FnOnce(&mut RunSpec)) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let prepared = one_module(root.path(), script, configure)?;
+        Self::own(root, prepared)
+    }
+
+    /// Start `module` running `script` and one more module per `(name, script)`.
+    fn start_beside(script: &str, others: &[(&str, &str)]) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let mut prepared = one_module(root.path(), script, |_| {})?;
+        for (name, script) in others {
+            let mut node = prepared.nodes[0].clone();
+            node.namespace = format!("{}/{name}", prepared.deployment);
+            node.bindings.namespace.clone_from(&node.namespace);
+            node.bindings.endpoint_namespace.clone_from(&node.namespace);
+            node.run.args = vec!["-c".into(), (*script).into()];
+            prepared.nodes.push(node);
+        }
+        Self::own(root, prepared)
+    }
+
+    fn own(root: TempDir, prepared: PreparedDeployment) -> Result<Self> {
         let name = prepared.nodes[0].namespace.clone();
         let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
         owner.reconcile()?;
@@ -253,6 +273,54 @@ fn a_crash_after_a_report_keeps_restarting_with_the_backoff() -> Result<()> {
         deployment.retry_now()?;
     }
     Ok(())
+}
+
+/// Ask the owner for a readiness wait whose deadline has already passed.
+fn expired_wait_error(deployment: &Deployment) -> Result<String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let waiter = Waiter {
+        stream: TcpStream::connect(listener.local_addr()?)?,
+        action: Action::WaitReady { timeout_ms: 0 },
+        deadline: Some(Instant::now()),
+    };
+    match deployment.owner.wait_outcome(&waiter) {
+        Some(Err(error)) => Ok(error.to_string()),
+        outcome => anyhow::bail!("the wait did not time out: {outcome:?}"),
+    }
+}
+
+#[test]
+fn a_wait_timeout_names_every_failed_module() -> Result<()> {
+    let mut deployment =
+        Deployment::start_beside(EXIT_AT_ONCE, &[("camera", "exit 3"), ("healthy", STAY_UP)])?;
+    let camera = deployment.name.replace("/module", "/camera");
+    deployment.observe_exit()?;
+    let failed_by = Instant::now() + EXIT_PATIENCE;
+    while deployment.owner.children.contains_key(&camera) {
+        ensure!(Instant::now() < failed_by, "the camera did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+        deployment.owner.observe()?;
+    }
+    assert_eq!(
+        expired_wait_error(&deployment)?,
+        format!(
+            "deployment wait timed out; failed modules:\n  \
+             {camera}: process exited: exit status: 3\n  \
+             {}: process exited: exit status: 7",
+            deployment.name
+        )
+    );
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn a_wait_timeout_without_failed_modules_is_unchanged() -> Result<()> {
+    let mut deployment = Deployment::start(STAY_UP, RestartPolicy::OnFailure)?;
+    assert_eq!(
+        expired_wait_error(&deployment)?,
+        "deployment wait timed out"
+    );
+    deployment.owner.stop_all()
 }
 
 #[test]

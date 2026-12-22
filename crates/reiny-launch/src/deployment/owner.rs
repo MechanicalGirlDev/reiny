@@ -421,7 +421,23 @@ impl Owner<'_> {
         waiter
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
-            .then(|| Err(anyhow::anyhow!("deployment wait timed out")))
+            .then(|| Err(self.wait_timeout_error()))
+    }
+
+    /// The timeout, followed by one line per module that is `Failed` at this moment.
+    fn wait_timeout_error(&self) -> anyhow::Error {
+        let failed: String = self
+            .status
+            .modules
+            .iter()
+            .filter(|(_, module)| module.phase == DeploymentPhase::Failed)
+            .filter_map(|(name, module)| Some(format!("\n  {name}: {}", module.error.as_ref()?)))
+            .collect();
+        if failed.is_empty() {
+            anyhow::anyhow!("deployment wait timed out")
+        } else {
+            anyhow::anyhow!("deployment wait timed out; failed modules:{failed}")
+        }
     }
 
     fn remove_endpoint(&self) -> Result<()> {
