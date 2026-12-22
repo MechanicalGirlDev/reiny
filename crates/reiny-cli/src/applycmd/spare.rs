@@ -136,6 +136,16 @@ mod tests {
     }
 
     #[test]
+    fn a_deployment_whose_status_cannot_be_read_is_left_alone() {
+        let spared = spare(
+            || Err(anyhow::anyhow!("owner did not answer")),
+            &Control::default(),
+            Path::new("/d"),
+        );
+        assert!(spared.is_some_and(|spared| spared.note.is_none()));
+    }
+
+    #[test]
     fn cancellation_while_reading_the_status_stops_the_deployment() -> Result<()> {
         let control = Control::default();
         let status = status("degraded", Some(7), None)?;
