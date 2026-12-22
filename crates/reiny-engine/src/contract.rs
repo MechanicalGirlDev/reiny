@@ -105,7 +105,7 @@ pub trait Engine: Send + Sync + 'static {
     /// Fire a query at every responder matching `key` (a pattern).
     fn query(&self, key: &Key, params: QueryParams) -> Result<Box<dyn RawReplies>>;
 
-    /// The downcast door. `cloudy.engine().as_any().downcast_ref::<Zenoh>()`.
+    /// The downcast door. `cloudy.engine().as_any().downcast_ref::<Local>()`.
     fn as_any(&self) -> &dyn Any;
 }
 

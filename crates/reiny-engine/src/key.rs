@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn key_round_trips_through_the_zenoh_form() {
+    fn key_round_trips_through_the_wire_text_form() {
         for text in [
             "reiny/v3/lab/ctrl/@out/state/RobotState",
             "reiny/v3/lab/**/@out/*/RobotState",

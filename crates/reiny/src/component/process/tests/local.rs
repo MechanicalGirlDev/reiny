@@ -23,7 +23,7 @@ fn request() -> Prepare {
 }
 
 #[tokio::test]
-async fn local_process_host_runs_and_cleans_up_without_zenoh() -> crate::Result<()> {
+async fn local_process_host_runs_and_cleans_up_without_an_engine_source() -> crate::Result<()> {
     let mut fixture = Fixture::start(Behavior::Idle).await?;
     fixture.authenticate().await?;
     fixture.send(OwnerMessage::Prepare(request())).await?;
