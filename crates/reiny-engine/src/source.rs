@@ -40,7 +40,7 @@ pub trait EngineSource: Send + Sync {
 }
 
 /// An engine `#[reiny::main(engine = ...)]` can name.
-pub trait LaunchEngine: Engine {
+pub trait MainEngine: Engine {
     /// The configuration a launch of this engine starts from.
     type Source: EngineSource + Default + 'static;
 }

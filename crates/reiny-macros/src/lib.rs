@@ -100,7 +100,7 @@ fn try_expand(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream
 
             let mut __opts = ::reiny::RuntimeOptions::from_args(env!("CARGO_PKG_NAME"));
             __opts.install_tracing = #install_tracing;
-            let __opts = __opts.with_engine_source(<<#engine as ::reiny::engine::LaunchEngine>::Source
+            let __opts = __opts.with_engine_source(<<#engine as ::reiny::engine::MainEngine>::Source
                 as ::core::default::Default>::default());
             ::reiny::run_with(__opts, __reiny_user_main)
         }
@@ -231,7 +231,7 @@ mod tests {
     fn engine_option_names_the_engine_source() {
         let out = expand_str(&TokenStream2::new(), user_main());
         assert!(
-            out.contains("my :: Engine as :: reiny :: engine :: LaunchEngine"),
+            out.contains("my :: Engine as :: reiny :: engine :: MainEngine"),
             "{out}"
         );
         assert!(out.contains("with_engine_source"), "{out}");

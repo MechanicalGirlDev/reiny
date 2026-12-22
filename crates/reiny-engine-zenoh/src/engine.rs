@@ -17,7 +17,7 @@ use reiny_engine::{
     BoxFuture, Callback, Caps, Engine, Guard, Presence, QueryCallback, QueryParams, RawPublisher,
     RawQuery, RawReplies, ReplyResult,
 };
-use reiny_engine::{Key, LaunchEngine, Result, Sample};
+use reiny_engine::{Key, MainEngine, Result, Sample};
 
 /// A zenoh session as an [`Engine`].
 pub struct Zenoh {
@@ -44,7 +44,7 @@ impl Zenoh {
     }
 }
 
-impl LaunchEngine for Zenoh {
+impl MainEngine for Zenoh {
     type Source = ZenohOptions;
 }
 
