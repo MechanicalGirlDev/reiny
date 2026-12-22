@@ -549,17 +549,17 @@ The engine is compared before the general validation, so the module error reads:
 
 ### Failed starts
 
-This rule knows nothing about engines. Today a module that exits, under `on_failure: report` with `restart: on_failure` or `always`, is restarted without limit, with a delay doubling from 200 ms to 25.6 s (`deployment/owner.rs:886-923`).
+This rule knows nothing about engines and is implemented for today's version 3 deployments (PR 0). Before it, a module that exited, under `on_failure: report` with `restart: on_failure` or `always`, was restarted without limit, with a delay doubling from 200 ms to 25.6 s (`deployment/owner.rs:886-923`).
 
-**Rule: a start fails when the process ends before the owner has accepted a valid readiness report from it. After 3 consecutive failed starts the owner stops restarting the module.** That is three starts in total, not three restarts.
+**Rule: a start fails when the process ends before the owner has accepted a valid readiness report from it. After 3 consecutive failed starts the owner stops restarting the module.** That is three starts in total, not three restarts. The owner waits 2 s after the first failed start and 8 s after the second.
 
-- **State.** The map `attempts` (`owner.rs:143`) keeps its single entry per module, which now holds two numbers: the backoff exponent (today's value) and the consecutive failed starts. They differ: the first is forgotten after a report plus one minute of uptime (`owner.rs:861-863`, unchanged), the second as soon as a report is accepted (`owner.rs:855`).
+- **State.** The map `attempts` (`owner.rs:143`) keeps its single entry per module, which now holds two numbers: the backoff exponent (today's value) and the consecutive failed starts. They differ: the first is forgotten after a report plus one minute of uptime (`owner.rs:861-863`, unchanged), the second as soon as a report is accepted (`owner.rs:855`). Every scheduled restart advances the exponent, as before; a failed start only replaces the exponential delay with 2 s or 8 s. A crash after two failed starts and an accepted report therefore waits 800 ms.
 - **Counting.** In `failed()`, when a restart was requested and this attempt has no accepted report (read `status.report` before it is cleared). A spawn error during a retry counts. At 3 no retry is scheduled. "Accepted" means read while the process runs: one that writes its report and exits within the same 20 ms tick counts as failed.
 - **Reset.** An accepted report; any `apply`, which already clears `attempts` for every module and spawns the failed ones again (`owner.rs:481-486`), whether or not fingerprints changed; a new owner. There is no per-module restart command (`deployment/contracts.rs`).
 - **A crash after a valid report**, even before one minute, resets the count. Such a loop is restarted without limit, as today.
 - **Exit status does not matter** for a service: both restart policies also restart an exit 0 (`owner.rs:822-826`), so a service that exits 0 before reporting is a failed start. A `kind: task` that exits 0 is `Completed` with or without a report (`owner.rs:810-820`) and is not counted.
 - **Unchanged:** `on_failure: suspend_deployment` suspends on the first failure; the report and readiness timeouts and invalid reports never restart (`owner.rs:865-883`); the first spawn never retries (`owner.rs:512`); hosts and components only allow `manual`.
-- **Status.** The module stays `Failed` with `<exit or spawn error>; gave up after 3 starts without a readiness report; see <log path>`. The owner does not see the program's own message, only its exit status, so the text names the `stderr.log` of the last attempt. The deployment is `Degraded` while other modules run and `Failed` when all have failed or completed (`owner.rs:766-788`). `apply` prints the failed modules' errors.
+- **Status.** The module stays `Failed` with `<exit or spawn error>; gave up after 3 starts without a readiness report; see <log path>`. The owner does not see the program's own message, only its exit status, so the text names the `stderr.log` of the last process that ran. The deployment is `Degraded` while other modules run and `Failed` when all have failed or completed (`owner.rs:766-788`). What `apply` prints depends on that phase. When no module is left running or waiting to restart, the deployment is `Failed` and `apply` fails at once with `deployment Failed: <error>`, the error of one failed module (the first by namespace). While other modules run, it stays `Degraded`: `apply` fails only after the ready timeout, with `deployment wait timed out` followed by the name and error of every `Failed` module.
 
 ### What an engine mismatch does
 
@@ -832,7 +832,7 @@ Decided by nop on 2026-12-22:
 1. Git sources are kept; local `source`s and the `schema.yaml` search inside a checkout do not leave it, and a fetched manifest may not name a local Git repository.
 2. `engine` at the root is required.
 3. A binary checks `--engine` itself; the readiness report carries the engine id, and a missing or different one is rejected without restart. No marker and no dedicated exit status.
-4. Consecutive failed starts end the restarting (3 in this design; see below).
+4. Consecutive failed starts end the restarting: 3 starts in total, 2 s after the first and 8 s after the second (section 8).
 5. Root and leaf are always two files; `new` / `init` write `deployment.yaml` and `main.yaml`.
 6. `provider` is allowed on a composite call and applies to all descendants. No component placement and no `config` below a composite until needed.
 7. `provider` may be omitted when there is exactly one.
@@ -840,8 +840,6 @@ Decided by nop on 2026-12-22:
 9. RPC is expressed by the presence of `response`.
 10. Deriving `services` and `projects.<pkg>.types` from leaves is a separate, later design.
 11. AP's unresolvable `deployment.yaml` files are left alone (if any is meant to run, it must be fixed already on v3).
-
-Open: **the number of attempts (3) and their spacing (today's 200 ms, then 400 ms) are to be confirmed by nop before PR 0** (section 14).
 
 ## 12. Migration and effects
 
@@ -865,7 +863,7 @@ Open: **the number of attempts (3) and their spacing (today's 200 ms, then 400 m
 
 ## 13. Implementation plan
 
-PR 0 is independent and can ship once nop has confirmed the attempts and spacing. PR 2 and PR 4 depend on the `refactor/engine-crates` PR; PR 1 and 3 do not; PR 5 to 7 follow PR 4. No v5 tag until PR 4 is complete.
+PR 0 is independent. PR 2 and PR 4 depend on the `refactor/engine-crates` PR; PR 1 and 3 do not; PR 5 to 7 follow PR 4. No v5 tag until PR 4 is complete.
 
 | # | PR | Completion criteria / tests |
 | --- | --- | --- |
@@ -882,7 +880,7 @@ PR 0 is independent and can ship once nop has confirmed the attempts and spacing
 
 - **PR 4 is large.** Splitting it would require reading 3/4 and 5 in parallel. PRs 0 to 3 go first to shrink it.
 - **An old binary runs with default zenoh settings until it is rejected** and may reach peers it should not. Rebuild every binary of a deployment before switching it to v5.
-- **The limit gives up quickly.** With today's 200 ms and 400 ms delays, a module that exits immediately is given up after about 0.6 s plus its start times. One that exits in order to wait for a device or a peer therefore stops being retried, also in version 3 deployments once PR 0 lands; it has to report first, or be restarted with `apply`. The number of attempts and their spacing are **to be confirmed by nop before PR 0**.
+- **The limit gives up quickly.** With delays of 2 s and 8 s, a module that exits immediately is given up after about 10 s plus its start times, and recovery from a single early failure takes 2 s instead of 200 ms. One that exits in order to wait for a device or a peer therefore stops being retried, also in version 3 deployments since PR 0; it has to report first, or be restarted with `apply`.
 - **Code is generated from one leaf per bin.** A drifting variant is noticed only at `ready()`, not at build time.
 - **The engine split API is not final.** The check before open needs the engine factory to give its id without opening. If `#[reiny::main(engine = ...)]` or the way engine settings are read changes, sections 7 and 8 need updating.
 - **Unsurveyed users of removed keys.** Only the scope of section 3 was surveyed.

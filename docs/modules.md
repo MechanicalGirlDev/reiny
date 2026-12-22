@@ -697,6 +697,31 @@ and reaped; the owner remains available for later `apply`. Task completion
 does not restart even with `restart: always`. Failed tasks and unexpected
 service exits obey the restart policy.
 
+A start fails when the process ends before the owner has accepted a valid
+readiness report from it, whatever its exit status. Under `restart: on_failure`
+or `always`, a module is started 3 times in total: the owner waits 2 s after the
+first failed start and 8 s after the second, and gives up after the third. The
+module then stays `Failed`; its status error shows the exit status, that the
+owner gave up after 3 starts, and the path of `stderr.log`. A module that exits
+at once is therefore given up after about 10 s plus its start times, including
+one that exits on purpose to wait for a device or a peer. To keep waiting, it
+has to call `ready()` first.
+
+An accepted report resets the count. A module that ends after an accepted report
+is restarted without limit, with a delay that doubles from 200 ms to 25.6 s.
+Every earlier restart, including one after a failed start, counts toward that
+doubling, which starts over once a reported process has run for a minute. `apply`
+resets both, even when nothing changed, and so does a new owner.
+`on_failure: suspend_deployment` acts on the first failure. A readiness or
+report timeout and a rejected report never restart. A spawn error on the very
+first start is not retried, as before.
+
+A module given up during `apply` makes `apply` fail, which stops the whole
+deployment, as it already did for any module that does not become ready. If
+other modules are still running, this happens after the ready timeout and the
+error lists every `Failed` module with its reason. If none are, `apply` fails at
+once with the error of one of them.
+
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
 deployment, and `apply` keeps the existing process (and pid) of a module whose
