@@ -203,7 +203,7 @@ fn next_id() -> u64 {
 // engine
 // ---------------------------------------------------------------------------
 
-/// The [`Engine`] on top of iceoryx2. Wrap it in an `Arc` and hand it to `RuntimeOptions::engine`.
+/// The [`Engine`] on top of iceoryx2. Wrap it in an `Arc` and pass it to `RuntimeOptions::new`.
 pub struct Iceoryx2 {
     node: Arc<Mutex<Node<S>>>,
     config: Config,

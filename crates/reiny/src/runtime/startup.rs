@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::bindings::ModuleBindings;
 use crate::contract_io as managed_config;
-use crate::engine::{ChildEngineConfig, Engine};
+use crate::engine::{ChildEngineConfig, Engine, EngineChoice};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::shutdown::Shutdown;
 use crate::{ModuleContext, Result, RuntimeOptions, validate_segment};
@@ -45,7 +45,10 @@ impl RuntimeOptions {
             })
             .transpose()?;
         let child_engine_config = self.child_engine_config()?;
-        let engine = self.take_engine().await?;
+        let engine = match self.engine {
+            EngineChoice::Built(engine) => engine,
+            EngineChoice::Source(source) => source.open().await?,
+        };
         Ok(LaunchInputs {
             engine,
             id: self.id,

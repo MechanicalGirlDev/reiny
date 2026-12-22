@@ -12,7 +12,8 @@
 //!    `async fn main(cloudy: ModuleContext) -> reiny::Result<()>`, delegating the tokio runtime, the engine
 //!    and signal shutdown to `reiny::run_with`.
 //!
-//! `engine = <type>` is required: the engine the launch runs on, from a `reiny-engine-*` crate.
+//! `engine = <type>` is required: the engine the launch runs on, a type implementing
+//! `reiny::engine::MainEngine`. Today only `reiny_engine_zenoh::Zenoh` does.
 //! `tracing = false` stops reiny from installing a global `tracing_subscriber` (for launches that
 //! bring their own).
 
@@ -25,6 +26,8 @@ use syn::{ItemFn, LitBool, Type};
 /// A launch's entry point. Put it on `async fn main(cloudy: ModuleContext) -> reiny::Result<()>`.
 ///
 /// `#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]` names the engine; there is no default.
+/// Today `Zenoh` is the only engine that implements `MainEngine`; other engines are passed to
+/// `RuntimeOptions::from_args` by a hand-written `main`.
 ///
 /// `tracing = false` suppresses reiny's `tracing_subscriber` installation.
 /// `tracing_subscriber::try_init` **does not take precedence when it runs later**, so this is the
@@ -98,10 +101,12 @@ fn try_expand(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream
             #(#attrs)*
             async fn __reiny_user_main(#inputs) #output #body
 
-            let mut __opts = ::reiny::RuntimeOptions::from_args(env!("CARGO_PKG_NAME"));
+            let mut __opts = ::reiny::RuntimeOptions::from_args(
+                env!("CARGO_PKG_NAME"),
+                <<#engine as ::reiny::engine::MainEngine>::Source
+                    as ::core::default::Default>::default(),
+            );
             __opts.install_tracing = #install_tracing;
-            let __opts = __opts.with_engine_source(<<#engine as ::reiny::engine::MainEngine>::Source
-                as ::core::default::Default>::default());
             ::reiny::run_with(__opts, __reiny_user_main)
         }
     })
@@ -234,6 +239,6 @@ mod tests {
             out.contains("my :: Engine as :: reiny :: engine :: MainEngine"),
             "{out}"
         );
-        assert!(out.contains("with_engine_source"), "{out}");
+        assert!(out.contains("RuntimeOptions :: from_args"), "{out}");
     }
 }

@@ -9,8 +9,8 @@ talk over shared memory instead of the network. Same `ModuleContext`, same types
 use std::sync::Arc;
 use reiny::{ModuleContext, RuntimeOptions};
 
-let mut opts = RuntimeOptions::from_args("motor");
-opts.engine = Some(Arc::new(reiny_engine_iceoryx2::Iceoryx2::new()?));
+let engine = Arc::new(reiny_engine_iceoryx2::Iceoryx2::new()?);
+let opts = RuntimeOptions::from_args("motor", engine);
 reiny::run_with(opts, |cloudy: ModuleContext| async move { /* … */ Ok(()) })
 ```
 
@@ -38,5 +38,8 @@ iceoryx2 is single-host. To see these launches from another machine (or from
   `libclang.dll` / `libclang.dylib`. The crate is excluded from the workspace's
   `default-members` for this reason; build it explicitly with
   `cargo test -p reiny-engine-iceoryx2`.
+
+`#[reiny::main(engine = ...)]` accepts only zenoh today, so an application writes the `main`
+above. `Iceoryx2` would implement `reiny_engine::MainEngine` when a user needs the macro.
 
 License: MIT

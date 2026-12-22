@@ -44,10 +44,6 @@ fn bag_sdk_publisher_fixture() -> Result<()> {
     control.set_read_timeout(Some(DEADLINE))?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        let mut options = reiny::RuntimeOptions::new("producer");
-        options.domain = domain;
-        options.module_bindings = Some(publisher_bindings()?);
-        options.install_tracing = false;
         let zenoh = reiny_engine_zenoh::ZenohOptions {
             overrides: vec![
                 ("connect/endpoints".into(), format!("[\"{endpoint}\"]")),
@@ -56,7 +52,10 @@ fn bag_sdk_publisher_fixture() -> Result<()> {
             ],
             ..Default::default()
         };
-        let options = options.with_engine_source(zenoh);
+        let mut options = reiny::RuntimeOptions::new("producer", zenoh);
+        options.domain = domain;
+        options.module_bindings = Some(publisher_bindings()?);
+        options.install_tracing = false;
         let context = reiny::ModuleContext::open(options).await?;
         let first = context.output::<Probe>("first")?;
         let wrong = context.output::<Probe>("wrong")?;

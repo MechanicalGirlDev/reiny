@@ -82,10 +82,6 @@ async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listen
         .insert_json5("scouting/multicast/enabled", "false")
         .expect("no multicast");
     let binding = host_bindings();
-    let mut opts = RuntimeOptions::new(SENDER);
-    opts.domain = DOMAIN.into();
-    opts.module_report_path = None;
-    opts.module_bindings = Some(binding.clone());
     let options = ZenohOptions {
         source: ZenohSource::Config(Box::new(config)),
         ..ZenohOptions::default()
@@ -98,9 +94,11 @@ async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listen
     assert_eq!(child_config.file_name, "zenoh.json");
     let child_config = &child_config.contents;
     let bus = options.open().await.expect("host engine");
-    let _host = ModuleContext::open(opts.with_engine(bus.clone()))
-        .await
-        .expect("listening host");
+    let mut opts = RuntimeOptions::new(SENDER, bus.clone());
+    opts.domain = DOMAIN.into();
+    opts.module_report_path = None;
+    opts.module_bindings = Some(binding.clone());
+    let _host = ModuleContext::open(opts).await.expect("listening host");
     let parsed: serde_json::Value = serde_json::from_str(child_config).expect("config JSON");
     assert_eq!(parsed["listen"]["endpoints"], serde_json::json!([]));
     assert_eq!(
@@ -121,17 +119,17 @@ async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listen
             }),
         )
         .expect("watch before child");
-    let mut opts = RuntimeOptions::new(&child_binding.namespace);
-    opts.domain = DOMAIN.into();
-    opts.module_report_path = None;
-    opts.module_bindings = Some(child_binding);
     let options = ZenohOptions {
         source: ZenohSource::Config(Box::new(
             zenoh::Config::from_json5(child_config).expect("child config"),
         )),
         ..ZenohOptions::default()
     };
-    let child = ModuleContext::open(opts.with_engine_source(options))
+    let mut opts = RuntimeOptions::new(&child_binding.namespace, options);
+    opts.domain = DOMAIN.into();
+    opts.module_report_path = None;
+    opts.module_bindings = Some(child_binding);
+    let child = ModuleContext::open(opts)
         .await
         .expect("child opens without listener collision");
     let _input = child.input::<Probe>("incoming").expect("child input");

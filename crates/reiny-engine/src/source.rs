@@ -39,7 +39,36 @@ pub trait EngineSource: Send + Sync {
     ) -> BoxFuture<'a, std::result::Result<Arc<dyn Engine>, FailureCode>>;
 }
 
-/// An engine `#[reiny::main(engine = ...)]` can name.
+/// What a launch runs on. `reiny::RuntimeOptions::new` and `from_args` require it and take
+/// either form directly: an [`EngineSource`] value, or an `Arc` of a built engine.
+pub enum EngineChoice {
+    /// Open the engine at launch. The source takes its own flags out of the launch's arguments.
+    Source(Box<dyn EngineSource>),
+    /// Run on an engine that already exists (a shared bus, or `Local` in tests). No flags are
+    /// interpreted and owned children receive no engine configuration.
+    Built(Arc<dyn Engine>),
+}
+
+impl<S: EngineSource + 'static> From<S> for EngineChoice {
+    fn from(source: S) -> Self {
+        Self::Source(Box::new(source))
+    }
+}
+
+impl<E: Engine> From<Arc<E>> for EngineChoice {
+    fn from(engine: Arc<E>) -> Self {
+        Self::Built(engine)
+    }
+}
+
+impl From<Arc<dyn Engine>> for EngineChoice {
+    fn from(engine: Arc<dyn Engine>) -> Self {
+        Self::Built(engine)
+    }
+}
+
+/// An engine `#[reiny::main(engine = ...)]` can name. Today only `reiny_engine_zenoh::Zenoh`
+/// implements it; another engine crate implements it when a launch needs that.
 pub trait MainEngine: Engine {
     /// The configuration a launch of this engine starts from.
     type Source: EngineSource + Default + 'static;

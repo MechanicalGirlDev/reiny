@@ -7,7 +7,7 @@ use reiny_engine_zenoh::ZenohOptions;
 #[tokio::main]
 async fn main() -> reiny::Result<()> {
     let cloudy = ModuleContext::open(
-        RuntimeOptions::from_args("probe").with_engine_source(ZenohOptions::default()),
+        RuntimeOptions::from_args("probe", ZenohOptions::default()),
     )
     .await?;
     let endpoint = "owned-child-example/host";

@@ -38,7 +38,7 @@
 //! [`ModuleContext`] reaches the bus through an [`engine::Engine`]. reiny carries no transport of its
 //! own: the application depends on a `reiny-engine-*` crate and names it,
 //! `#[reiny::main(engine = ...)]`. [`engine::Local`] is an in-process bus, so a launch can be
-//! tested with no network at all; hand it to [`ModuleContext::open`] through `RuntimeOptions::engine`.
+//! tested with no network at all: `RuntimeOptions::new(id, Arc::new(Local::new()))`.
 //!
 
 use std::sync::Arc;

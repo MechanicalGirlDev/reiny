@@ -42,7 +42,7 @@ pub use key::{
     STOP_CHUNK, SUB_CHUNK, validate_segment,
 };
 pub use local::Local;
-pub use source::{ChildEngineConfig, EngineSource, MainEngine};
+pub use source::{ChildEngineConfig, EngineChoice, EngineSource, MainEngine};
 
 /// reiny's result type. Failures all funnel into [`anyhow::Error`].
 pub type Result<T> = anyhow::Result<T>;

@@ -59,9 +59,8 @@ pub(crate) fn run(args: BridgeArgs) -> Result<()> {
     rt.block_on(async move {
         let opts = args
             .bus
-            .runtime_options(&id)
-            .with_bindings(bindings.clone())
-            .with_engine_source(args.bus.zenoh_options());
+            .runtime_options(&id, args.bus.zenoh_options())
+            .with_bindings(bindings.clone());
         let domain = opts.domain.clone();
         let zenoh_side = ModuleContext::open(opts)
             .await
@@ -342,9 +341,9 @@ mod tests {
     #[tokio::test]
     async fn link_metadata_must_match_source_type_and_direction() {
         let bindings = bindings();
-        let mut options = reiny::RuntimeOptions::new("bridge");
+        let mut options =
+            reiny::RuntimeOptions::new("bridge", Arc::new(reiny::engine::Local::new()));
         options.module_bindings = Some(bindings.clone());
-        options.engine = Some(Arc::new(reiny::engine::Local::new()));
         let zenoh = ModuleContext::open(options).await.unwrap();
         let other = zenoh
             .with_engine(Arc::new(reiny::engine::Local::new()))

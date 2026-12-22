@@ -34,8 +34,8 @@ use tokio::task::JoinHandle;
 use reiny_link::wire::{self, flags};
 use reiny_link::{CallError, Host, HostEvent, PeerType};
 
-/// The [`Engine`] on top of a [`Host`]. Wrap it in an `Arc` and hand it to
-/// `RuntimeOptions::engine`.
+/// The [`Engine`] on top of a [`Host`]. Wrap it in an `Arc` and pass it to
+/// `RuntimeOptions::new`.
 pub struct LinkEngine {
     host: Arc<Host>,
     domain: String,

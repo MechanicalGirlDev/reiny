@@ -129,7 +129,7 @@ fn call(args: &CallArgs) -> Result<()> {
         bindings.inputs.len() == 1 && bindings.outputs.is_empty(),
         "service call requires a contract containing only its named rpc_client endpoint"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let (contract, keys) = input_keys(
         &bindings,
         &domain,

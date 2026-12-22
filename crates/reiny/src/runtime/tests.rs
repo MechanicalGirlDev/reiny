@@ -1,10 +1,55 @@
 use std::path::Path;
+use std::sync::Arc;
+
+use reiny_core::host_protocol::{FailureCode, TransportSettings};
 
 use super::startup::parse_config;
 use super::*;
+use crate::engine::{BoxFuture, Engine, EngineSource, Local};
+
+/// The configuration [`FakeSource`] hands to owned children.
+pub(crate) const CHILD_CONFIG: &str = "fake fabric";
+
+/// An engine source over `Local` whose only flag is `--connect <value>`.
+pub(crate) struct FakeSource;
+
+impl EngineSource for FakeSource {
+    fn take_arguments(&mut self, args: &mut Vec<String>) {
+        while let Some(at) = args.iter().position(|arg| arg == "--connect") {
+            args.drain(at..args.len().min(at + 2));
+        }
+    }
+
+    fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>> {
+        Box::pin(async {
+            let engine: Arc<dyn Engine> = Arc::new(Local::new());
+            Ok(engine)
+        })
+    }
+
+    fn child_config(&self) -> Result<Option<ChildEngineConfig>> {
+        Ok(Some(ChildEngineConfig {
+            flag: "--fake-config",
+            file_name: "fake.conf",
+            contents: CHILD_CONFIG.into(),
+        }))
+    }
+
+    fn open_hosted<'a>(
+        &'a self,
+        _: &'a TransportSettings,
+        _: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Arc<dyn Engine>, FailureCode>> {
+        Box::pin(async { Err(FailureCode::ContextOpen) })
+    }
+}
+
+fn parse_with(engine: impl Into<EngineChoice>, args: &[&str]) -> RuntimeOptions {
+    RuntimeOptions::from_arg_list("launch", engine, args.iter().map(|s| (*s).to_string()))
+}
 
 fn parse(args: &[&str]) -> RuntimeOptions {
-    RuntimeOptions::from_arg_list("launch", args.iter().map(|s| (*s).to_string()))
+    parse_with(Arc::new(Local::new()), args)
 }
 
 /// YAML is the default (any extension but `.toml` / `.json`), and every format lands in the
@@ -58,7 +103,6 @@ fn unknown_args_pass_through_in_order() {
 async fn managed_flag_without_value_fails_before_engine_startup() {
     // Given a missing bindings value followed by another recognized argument.
     let mut opts = parse(&["--module-bindings", "--name", "deployment/module"]);
-    opts.engine = Some(Arc::new(crate::engine::Local::new()));
     opts.module_report_path = None;
     assert_eq!(opts.id, "deployment/module");
 
@@ -85,10 +129,16 @@ fn managed_binding_flag_is_consumed_without_flattening_namespace() {
     assert_eq!(opts.extra_args, Vec::<String>::new());
 }
 
-/// Transport flags are not reiny's: they reach the engine source through `extra_args`.
+/// A source takes its flags when the options are built, so a hand-written `main` that reads
+/// `extra_args` strictly never sees them. A built engine interprets none.
 #[test]
-fn transport_flags_are_left_for_the_engine_source() {
-    let o = parse(&["--connect", "tcp/1.2.3.4:7447", "--name", "n"]);
-    assert_eq!(o.id, "n");
-    assert_eq!(o.extra_args, ["--connect", "tcp/1.2.3.4:7447"]);
+fn transport_flags_go_to_the_engine_source_only() {
+    let args = ["--connect", "tcp/1.2.3.4:7447", "--name", "n", "--app"];
+    let sourced = parse_with(FakeSource, &args);
+    assert_eq!(sourced.id, "n");
+    assert_eq!(sourced.extra_args, ["--app"]);
+    assert_eq!(
+        parse(&args).extra_args,
+        ["--connect", "tcp/1.2.3.4:7447", "--app"]
+    );
 }

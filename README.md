@@ -28,6 +28,10 @@ async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
 }
 ```
 
+`Zenoh` is the only engine `engine =` accepts today. Other engines are passed to
+`RuntimeOptions` by a hand-written `main`, and implement `MainEngine` when someone needs the
+macro.
+
 Run the module through `reiny apply` or `reiny run`; `ModuleContext::open` requires
 resolved `ModuleBindings`. See
 [`docs/modules.md`](docs/modules.md).

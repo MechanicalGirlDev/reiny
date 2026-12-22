@@ -7,12 +7,11 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use tracing::Level;
 
 use crate::bindings::ModuleBindings;
-use crate::engine::{ChildEngineConfig, Engine, EngineSource};
+use crate::engine::{ChildEngineConfig, EngineChoice};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::{DEFAULT_DOMAIN, ModuleContext, Result};
 
@@ -28,10 +27,7 @@ pub struct RuntimeOptions {
     pub id: String,
     /// The logical namespace. It becomes the key's `<domain>` segment.
     pub domain: String,
-    /// The engine to use. `None` opens one from the source given to
-    /// [`RuntimeOptions::with_engine_source`]. Tests slot [`crate::engine::Local`] in here.
-    pub engine: Option<Arc<dyn Engine>>,
-    engine_source: Option<Box<dyn EngineSource>>,
+    engine: EngineChoice,
     /// Whether reiny installs a global `tracing_subscriber`.
     ///
     /// A launch with a subscriber of its own (a log-collecting layer, say) sets it to `false`. Left
@@ -50,7 +46,7 @@ pub struct RuntimeOptions {
     pub module_bindings_path: Option<PathBuf>,
     /// Optional absolute runtime report path, defaulting to `REINY_MODULE_REPORT`.
     pub module_report_path: Option<PathBuf>,
-    /// The arguments reiny did not interpret. Passed straight to [`ModuleContext::extra_args`](crate::ModuleContext::extra_args).
+    /// The arguments neither reiny nor the engine source interpreted. Passed straight to [`ModuleContext::extra_args`](crate::ModuleContext::extra_args).
     pub extra_args: Vec<String>,
     argument_errors: Vec<String>,
     bindings_requested: bool,
@@ -68,13 +64,6 @@ impl RuntimeOptions {
     #[must_use]
     pub fn with_bindings_file(mut self, path: PathBuf) -> Self {
         self.module_bindings_path = Some(path);
-        self
-    }
-
-    /// Reuse a caller-owned engine rather than opening a new session.
-    #[must_use]
-    pub fn with_engine(mut self, engine: Arc<dyn Engine>) -> Self {
-        self.engine = Some(engine);
         self
     }
 
@@ -108,15 +97,6 @@ impl RuntimeOptions {
         self.config_path = config_path;
     }
 
-    /// Open the engine from `source` when [`RuntimeOptions::engine`] is unset. The source takes
-    /// its own flags out of `extra_args` here and applies them on top of what it already holds.
-    #[must_use]
-    pub fn with_engine_source(mut self, mut source: impl EngineSource + 'static) -> Self {
-        source.take_arguments(&mut self.extra_args);
-        self.engine_source = Some(Box::new(source));
-        self
-    }
-
     fn validate_arguments(&self) -> Result<()> {
         anyhow::ensure!(
             self.argument_errors.is_empty(),
@@ -145,13 +125,19 @@ impl RuntimeOptions {
     }
 
     /// The defaults. Apart from `id`, the bare state that has looked at no `--` argument.
+    ///
+    /// The engine is not optional. An [`EngineSource`](crate::engine::EngineSource) value is
+    /// opened at launch; an `Arc` of a built engine is used as it is.
+    ///
+    /// ```compile_fail,E0061
+    /// let options = reiny::RuntimeOptions::new("launch");
+    /// ```
     #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<String>, engine: impl Into<EngineChoice>) -> Self {
         Self {
             id: id.into(),
             domain: std::env::var(DOMAIN_ENV).unwrap_or_else(|_| DEFAULT_DOMAIN.to_string()),
-            engine: None,
-            engine_source: None,
+            engine: engine.into(),
             install_tracing: true,
             log_level: Level::INFO,
             worker_threads: None,
@@ -168,17 +154,23 @@ impl RuntimeOptions {
     /// Build from the process arguments. The path `#[reiny::main]` takes.
     ///
     /// The only ones interpreted are `--id` / `--name` / `--log-level` / `--config` / `--domain` /
-    /// `--module-bindings`. Transport flags are the engine source's to interpret.
+    /// `--module-bindings`. A source then takes its transport flags from the rest and applies
+    /// them on top of what it already holds, so a flag wins over a value set on the source.
+    /// A built engine takes none.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
     /// strict would break every existing launch. Catching typos is the launch's argument parser's job.
     #[must_use]
-    pub fn from_args(default_id: &str) -> Self {
-        Self::from_arg_list(default_id, std::env::args().skip(1))
+    pub fn from_args(default_id: &str, engine: impl Into<EngineChoice>) -> Self {
+        Self::from_arg_list(default_id, engine, std::env::args().skip(1))
     }
 
-    fn from_arg_list<I: IntoIterator<Item = String>>(default_id: &str, args: I) -> Self {
-        let mut opts = Self::new(default_id);
+    fn from_arg_list<I: IntoIterator<Item = String>>(
+        default_id: &str,
+        engine: impl Into<EngineChoice>,
+        args: I,
+    ) -> Self {
+        let mut opts = Self::new(default_id, engine);
         let mut args = args.into_iter().peekable();
 
         while let Some(arg) = args.next() {
@@ -214,26 +206,16 @@ impl RuntimeOptions {
             }
         }
 
+        if let EngineChoice::Source(source) = &mut opts.engine {
+            source.take_arguments(&mut opts.extra_args);
+        }
         opts
     }
 
     fn child_engine_config(&self) -> Result<Option<ChildEngineConfig>> {
-        match (&self.engine, &self.engine_source) {
-            (None, Some(source)) => source.child_config(),
-            _ => Ok(None),
-        }
-    }
-
-    /// Open an engine from the source when there is no `engine`.
-    async fn take_engine(&mut self) -> Result<Arc<dyn Engine>> {
-        if let Some(engine) = self.engine.take() {
-            return Ok(engine);
-        }
-        match &self.engine_source {
-            Some(source) => source.open().await,
-            None => anyhow::bail!(
-                "no engine: set RuntimeOptions::engine or call RuntimeOptions::with_engine_source"
-            ),
+        match &self.engine {
+            EngineChoice::Source(source) => source.child_config(),
+            EngineChoice::Built(_) => Ok(None),
         }
     }
 }
@@ -304,4 +286,4 @@ async fn wait_for_ctrl_c() {
 
 #[cfg(test)]
 #[allow(clippy::expect_used)] // tests may fail by panicking
-mod tests;
+pub(crate) mod tests;

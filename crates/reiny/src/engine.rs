@@ -10,7 +10,7 @@ pub mod conformance {
 }
 pub use reiny_engine::{
     BoxFuture, Callback, Caps, ChildEngineConfig, Delivery, DeliveryResult, EndpointSlot, Engine,
-    EngineSource, Guard, KEY_ROOT, Key, LAUNCH_CHUNK, Local, MainEngine, Payload, Presence,
-    QueryCallback, QueryParams, READY_CHUNK, RawPublisher, RawQuery, RawReplies, ReplyResult,
-    SCHEMA_CHUNK, SERVICE_CHUNK, STOP_CHUNK, SUB_CHUNK, Sample, now_unix_ns,
+    EngineChoice, EngineSource, Guard, KEY_ROOT, Key, LAUNCH_CHUNK, Local, MainEngine, Payload,
+    Presence, QueryCallback, QueryParams, READY_CHUNK, RawPublisher, RawQuery, RawReplies,
+    ReplyResult, SCHEMA_CHUNK, SERVICE_CHUNK, STOP_CHUNK, SUB_CHUNK, Sample, now_unix_ns,
 };

@@ -102,7 +102,7 @@ fn record(args: &RecordArgs) -> Result<()> {
         return record_registered(args);
     }
     let bindings = args.bus.bindings()?;
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (session, _) = args.bus.open()?;
     let mut schemas = BTreeMap::new();
@@ -239,7 +239,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         std::env::var_os("REINY_MODULE_REPORT").is_none(),
         "--ready-json registers a transport recorder, not a managed application; run it before apply"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
     let interrupt = stop.clone();
@@ -746,7 +746,7 @@ fn play(args: &PlayArgs) -> Result<()> {
         !args.mappings.is_empty(),
         "bag play requires --map recorded-key=output"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     if args.rate <= 0.0 {
         bail!("--rate must be positive");
     }

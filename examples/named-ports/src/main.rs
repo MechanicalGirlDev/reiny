@@ -166,14 +166,13 @@ async fn main() -> Result<()> {
     let local = std::env::args().any(|argument| argument == "--local");
     let mut options = if local {
         let binding = local_bindings();
-        let mut options = RuntimeOptions::new(&binding.namespace);
-        options.engine = Some(Arc::new(reiny::engine::Local::new()));
+        let mut options = RuntimeOptions::new(&binding.namespace, Arc::new(reiny::engine::Local::new()));
         options.module_bindings = Some(binding);
         options.module_report_path = None;
         options.extra_args = vec!["--local".into()];
         options
     } else {
-        RuntimeOptions::from_args("named-ports").with_engine_source(ZenohOptions::default())
+        RuntimeOptions::from_args("named-ports", ZenohOptions::default())
     };
     options.install_tracing = false;
     let module = ModuleContext::open(options).await?;

@@ -112,8 +112,7 @@ async fn managed_input_rejects_missing_malformed_and_mismatching_schema() {
 #[tokio::test]
 async fn named_ports_fail_without_bindings_instead_of_using_wildcards() {
     // Given a standalone ModuleContext with no managed contract.
-    let mut standalone = RuntimeOptions::new(RECEIVER);
-    standalone.engine = Some(Arc::new(Local::new()));
+    let mut standalone = RuntimeOptions::new(RECEIVER, Arc::new(Local::new()));
     standalone.module_report_path = None;
     // When the context opens, then the absent contract is rejected before any port exists.
     assert!(ModuleContext::open(standalone).await.is_err());

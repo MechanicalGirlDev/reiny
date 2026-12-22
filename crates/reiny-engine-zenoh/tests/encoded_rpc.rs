@@ -94,9 +94,8 @@ async fn pair(
         );
     }
     let open = |engine: Arc<dyn Engine>, bindings: ModuleBindings| {
-        let mut options = RuntimeOptions::new(&bindings.namespace)
+        let mut options = RuntimeOptions::new(&bindings.namespace, engine)
             .with_domain(DOMAIN.into())
-            .with_engine(engine)
             .with_bindings(bindings)
             .without_module_report();
         options.install_tracing = false;

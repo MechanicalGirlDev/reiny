@@ -4,7 +4,7 @@ use reiny_engine_zenoh::ZenohOptions;
 #[tokio::main]
 async fn main() -> reiny::Result<()> {
     let cloudy = ModuleContext::open(
-        RuntimeOptions::from_args("host").with_engine_source(ZenohOptions::default()),
+        RuntimeOptions::from_args("host", ZenohOptions::default()),
     )
     .await?;
     let runtime = tempfile::tempdir()?;

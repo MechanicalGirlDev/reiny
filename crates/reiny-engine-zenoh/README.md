@@ -11,9 +11,11 @@ async fn main(cloudy: ModuleContext) -> reiny::Result<()> { /* ... */ }
 Without the macro, give the options to the runtime, or to `ProcessHost::run` for a component host:
 
 ```rust,ignore
-let options = reiny::RuntimeOptions::from_args("id")
-    .with_engine_source(reiny_engine_zenoh::ZenohOptions::default());
+let options =
+    reiny::RuntimeOptions::from_args("id", reiny_engine_zenoh::ZenohOptions::default());
 ```
 
-`with_engine_source` applies the launcher's flags on top of the options you pass, so a flag wins
-over a `ZenohSource` set in code.
+`from_args` applies the launcher's flags on top of the options you pass, so a flag wins over a
+value set in code, and `extra_args` holds only what is left. `Zenoh` is the only engine
+`#[reiny::main(engine = ...)]` accepts today; an application passes any other engine to
+`RuntimeOptions` itself.
