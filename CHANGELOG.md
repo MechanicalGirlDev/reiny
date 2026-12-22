@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Changed
+
+- The deployment owner stops restarting a module after 3 consecutive starts that
+  ended before it accepted a valid readiness report, waiting 2 s and then 8 s
+  between them. This changes `restart: on_failure` and `always` for version 3
+  deployments, which were restarted without limit. A module that exits to wait
+  for a device or a peer is now given up after about 10 s. Recovering from a
+  single early failure takes 2 s instead of 200 ms. Crashes after an accepted
+  report are restarted as before.
+
 ### Breaking Rust API
 
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
