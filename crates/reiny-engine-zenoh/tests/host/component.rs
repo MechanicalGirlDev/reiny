@@ -11,16 +11,8 @@ pub(super) enum Event {
     Stop,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Behavior {
-    Idle,
-    WaitPrepare,
-    FailPrepare,
-}
-
 pub(super) struct Factory {
     pub events: mpsc::Sender<Event>,
-    pub behavior: Behavior,
     pub constructed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -30,7 +22,6 @@ impl ComponentFactory for Factory {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Box::new(Self {
             events: self.events.clone(),
-            behavior: self.behavior,
             constructed: std::sync::Arc::clone(&self.constructed),
         }))
     }
@@ -45,11 +36,7 @@ impl Component for Factory {
                     ctx.config_dir().map(std::path::Path::to_path_buf),
                 ))
                 .await?;
-            match self.behavior {
-                Behavior::Idle => Ok(()),
-                Behavior::WaitPrepare => std::future::pending().await,
-                Behavior::FailPrepare => Err(anyhow::anyhow!("fixture prepare failure")),
-            }
+            Ok(())
         })
     }
 

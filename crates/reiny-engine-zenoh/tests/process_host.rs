@@ -1,6 +1,6 @@
 //! A real `ProcessHost` over zenoh and routed transports, driven by a fake owner.
 
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used, dead_code)]
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,7 +15,6 @@ mod component;
 #[path = "host/fixture.rs"]
 mod fixture;
 
-use component::Behavior;
 use fixture::{BUDGET, Event, Fixture, bindings, registration};
 
 fn request(placement: BTreeMap<String, String>) -> Prepare {
@@ -81,7 +80,7 @@ async fn placement_rejection_precedes_factory_construction() -> reiny::Result<()
     .map(request)
     .chain([unknown_source])
     {
-        let mut fixture = Fixture::start(Behavior::Idle).await?;
+        let mut fixture = Fixture::start().await?;
         fixture.authenticate().await?;
         fixture.send(OwnerMessage::Prepare(request)).await?;
         assert!(matches!(
@@ -102,7 +101,7 @@ async fn placement_rejection_precedes_factory_construction() -> reiny::Result<()
 
 #[tokio::test]
 async fn routed_host_commits_runs_and_stops() -> reiny::Result<()> {
-    let mut fixture = Fixture::start(Behavior::Idle).await?;
+    let mut fixture = Fixture::start().await?;
     fixture.authenticate().await?;
     fixture
         .send(OwnerMessage::Prepare(request(placement())))

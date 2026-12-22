@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 pub(super) use super::component::Event;
-use super::component::{Behavior, Factory};
+use super::component::Factory;
 use reiny::bindings::{MODULE_BINDINGS_VERSION, ModuleBindings};
 use reiny::component::process::protocol::*;
 use reiny::component::process::{
@@ -52,7 +52,7 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    pub(super) async fn start(behavior: Behavior) -> reiny::Result<Self> {
+    pub(super) async fn start() -> reiny::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let identity = SessionIdentity {
             owner_generation: OwnerGeneration(1),
@@ -76,7 +76,6 @@ impl Fixture {
             registration(),
             Arc::new(Factory {
                 events,
-                behavior,
                 constructed: Arc::clone(&constructed),
             }),
         )?;
@@ -157,40 +156,6 @@ impl Fixture {
         .await
     }
 
-    pub(super) async fn prepare(
-        &mut self,
-        origins: Vec<Option<ConfigOrigin>>,
-    ) -> reiny::Result<()> {
-        let assignments: Vec<_> = origins
-            .into_iter()
-            .enumerate()
-            .map(|(index, config_origin)| {
-                let mut bindings = bindings();
-                if index != 0 {
-                    bindings.namespace = format!("test/service{index}");
-                    bindings.endpoint_namespace.clone_from(&bindings.namespace);
-                }
-                ComponentAssignment {
-                    implementation: registration(),
-                    bindings,
-                    config_origin,
-                }
-            })
-            .collect();
-        let transport = TransportSettings::Network {
-            domain: "process-tests".into(),
-            connect: Vec::new(),
-            listen: Vec::new(),
-            multicast_scouting: false,
-        };
-        self.send(OwnerMessage::Prepare(Prepare {
-            assignments,
-            transport,
-            remaining_budget: Milliseconds(5000),
-        }))
-        .await
-    }
-
     pub(super) async fn outcome(&mut self) -> reiny::Result<HostOutcome> {
         loop {
             match self.receive().await? {
@@ -210,11 +175,6 @@ impl Fixture {
             .join()
             .map_err(|_| anyhow::anyhow!("host thread panicked"))?
             .map_err(anyhow::Error::new)
-    }
-
-    pub(super) fn disconnect(&self) -> reiny::Result<()> {
-        self.close.shutdown(Shutdown::Both)?;
-        Ok(())
     }
 
     pub(super) async fn event(&mut self) -> reiny::Result<Event> {
