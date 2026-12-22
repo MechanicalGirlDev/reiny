@@ -716,11 +716,26 @@ resets both, even when nothing changed, and so does a new owner.
 report timeout and a rejected report never restart. A spawn error on the very
 first start is not retried, as before.
 
-A module given up during `apply` makes `apply` fail, which stops the whole
-deployment, as it already did for any module that does not become ready. If
-other modules are still running, this happens after the ready timeout and the
-error lists every `Failed` module with its reason. If none are, `apply` fails at
-once with the error of one of them.
+A module given up during `apply` makes `apply` fail. If other modules are still
+running, this happens after the ready timeout and the error lists every `Failed`
+module with its reason. If none are, `apply` fails at once with the error of one
+of them.
+
+What a failed `apply` leaves behind depends on who started the deployment:
+
+- An `apply` that started it stops the whole deployment, as before.
+- An `apply` on a deployment that was already running does not stop it. It exits
+  non-zero with the same reasons and says how to stop the deployment with
+  `reiny stop`. Modules stay as the owner has them: a failed one stays `Failed`,
+  and there is no rollback, so a module changed or added by this `apply` keeps
+  running in its new version. A module that had not become ready when the ready
+  timeout ended is still stopped by the owner 30 s after its start.
+- If the owner rejects the new plan after it has stopped the removed and changed
+  modules, those stay stopped until the next `apply`.
+
+Ctrl+C or a cancel command during `apply` still stops the deployment, and so does
+`on_failure: suspend_deployment`, after which the owner stays `Suspended` with no
+module running until `reiny stop` or a new `apply`.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same

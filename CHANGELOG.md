@@ -4,6 +4,11 @@
 
 ### Changed
 
+- A failed `apply` no longer stops a deployment that was already running before
+  it. It still exits non-zero with the same reasons and says how to stop the
+  deployment. Modules changed or added by that `apply` keep running; there is no
+  rollback. An `apply` that started the deployment, Ctrl+C and
+  `on_failure: suspend_deployment` stop modules as before.
 - The deployment owner stops restarting a module after 3 consecutive starts that
   ended before it accepted a valid readiness report, waiting 2 s and then 8 s
   between them. This changes `restart: on_failure` and `always` for version 3
@@ -13,6 +18,11 @@
   report are restarted as before.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
+
+### Fixed
+
+- An owner that rejected an `apply` after stopping modules stayed `Stopping` and
+  no longer watched the remaining ones.
 
 ### Breaking Rust API
 
