@@ -723,19 +723,38 @@ of them.
 
 What a failed `apply` leaves behind depends on who started the deployment:
 
-- An `apply` that started it stops the whole deployment, as before.
-- An `apply` on a deployment that was already running does not stop it. It exits
-  non-zero with the same reasons and says how to stop the deployment with
-  `reiny stop`. Modules stay as the owner has them: a failed one stays `Failed`,
-  and there is no rollback, so a module changed or added by this `apply` keeps
-  running in its new version. A module that had not become ready when the ready
-  timeout ended is still stopped by the owner 30 s after its start.
+- An `apply` that started it stops the whole deployment.
+- An `apply` on a deployment that was already running does not stop the modules
+  still running. It exits non-zero with the same reasons and says how to stop the
+  deployment with `reiny stop`. A failed module stays `Failed`, and there is no
+  rollback, so a module changed or added by this `apply` keeps running in its new
+  version. A module that had not become ready when the ready timeout ended is
+  still stopped by the owner 30 s after its start.
+- If no module is left running and the deployment is `Suspended` or `Failed`,
+  `apply` ends the owner, so the next `apply` starts afresh and runs completed
+  tasks again. While another module keeps running the owner stays, and an
+  unchanged completed task is not run again. If no module runs but the owner may
+  still restart one, the owner stays too.
 - If the owner rejects the new plan after it has stopped the removed and changed
   modules, those stay stopped until the next `apply`.
 
-Ctrl+C or a cancel command during `apply` still stops the deployment, and so does
-`on_failure: suspend_deployment`, after which the owner stays `Suspended` with no
-module running until `reiny stop` or a new `apply`.
+A connection whose two ends report different types, schemas or policies cannot
+carry data:
+
+- On the first desired state of an owner, every module is stopped once all are
+  ready.
+- After a later `apply`, only the modules it added or changed at such a connection
+  are stopped, as soon as both ends have reported. They stay `Failed` with the
+  reason, and the modules it left as they were keep running.
+- If both ends were left as they were, which takes an `apply` repeated before the
+  two were ever checked, every module is stopped.
+- If any module has `on_failure: suspend_deployment`, every module is stopped.
+
+Component deployments (`component_hosts`) are an exception: a changed `apply`
+stops every host before the owner admits the new plan. If that plan then fails,
+nothing that ran before it is still running.
+
+Ctrl+C or a cancel command during `apply` still stops the deployment.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
