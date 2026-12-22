@@ -134,55 +134,6 @@ impl OwnedChild {
     }
 }
 
-/// A child connects to the same fabric but must never reuse the host's listening socket or id.
-#[cfg(feature = "zenoh")]
-pub(crate) fn child_zenoh_config(mut config: zenoh::Config) -> Result<String> {
-    let json = serde_json::to_value(&config)?;
-    let mode = json
-        .get("mode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("peer");
-    let endpoints = |section: &str| -> Vec<String> {
-        let value = &json[section]["endpoints"];
-        let selected = if value.is_object() {
-            &value[mode]
-        } else {
-            value
-        };
-        selected
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .map(str::to_string)
-            .collect()
-    };
-    let mut connect = endpoints("connect");
-    for listener in endpoints("listen") {
-        // Port zero is not an address peers can connect to; retain the configured discovery path.
-        let address = listener.split(['?', '#']).next().unwrap_or(&listener);
-        if address.ends_with(":0") {
-            continue;
-        }
-        let listener = listener
-            .replace("/0.0.0.0:", "/127.0.0.1:")
-            .replace("/[::]:", "/[::1]:");
-        if !connect.contains(&listener) {
-            connect.push(listener);
-        }
-    }
-    config
-        .insert_json5("listen/endpoints", "[]")
-        .map_err(anyhow::Error::msg)?;
-    config
-        .insert_json5("connect/endpoints", &serde_json::to_string(&connect)?)
-        .map_err(anyhow::Error::msg)?;
-    config
-        .insert_json5("id", "null")
-        .map_err(anyhow::Error::msg)?;
-    Ok(serde_json::to_string(&config)?)
-}
-
 impl ModuleContext {
     /// Resolve a declared executable from the prepared bundle, never from a developer directory.
     pub fn artifact(&self, name: &str) -> Result<PathBuf> {
@@ -300,10 +251,10 @@ impl ModuleContext {
         let bindings_path = child_dir.join("bindings.json");
         let report_path = child_dir.join("report.json");
         std::fs::write(&bindings_path, serde_json::to_vec(&child_bindings)?)?;
-        if let Some(config) = &self.module.child_zenoh_config {
-            let config_path = child_dir.join("zenoh.json");
-            std::fs::write(&config_path, config)?;
-            command.arg("--zenoh-config").arg(config_path);
+        if let Some(config) = &self.module.child_engine_config {
+            let config_path = child_dir.join(config.file_name);
+            std::fs::write(&config_path, &config.contents)?;
+            command.arg(config.flag).arg(config_path);
         }
         command
             .arg("--name")

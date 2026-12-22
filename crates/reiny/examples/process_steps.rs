@@ -1,5 +1,5 @@
 //! Real two-process A(host1) -> B(host2) -> C(host1), with delayed C -> A.
-//! Run: `cargo run -p reiny --no-default-features --example process_steps`
+//! Run: `cargo run -p reiny --example process_steps`
 use anyhow::{Result, ensure};
 use reiny::{
     MessageType,
@@ -69,6 +69,7 @@ fn main() -> Result<()> {
                 frame: BUDGET,
                 instances: 8,
             },
+            None,
         )?;
         eprintln!("host pid={} terminal={outcome:?}", std::process::id());
         return Ok(());

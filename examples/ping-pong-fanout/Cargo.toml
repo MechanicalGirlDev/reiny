@@ -14,6 +14,7 @@ authors = ["nop <noplab90@gmail.com>"]
 
 [workspace.dependencies]
 reiny = { path = "../../crates/reiny" }
+reiny-engine-zenoh = { path = "../../crates/reiny-engine-zenoh" }
 reiny-build = { path = "../../crates/reiny-build" }
 # 生成型は prost-derive 由来。利用側 crate に prost が要る(reiny と同一 0.14 で unify)。
 prost = "0.14"

@@ -135,6 +135,27 @@ pub enum TransportSettings {
     },
 }
 
+impl TransportSettings {
+    /// The application communication domain.
+    #[must_use]
+    pub fn domain(&self) -> &str {
+        match self {
+            Self::Local { domain, .. }
+            | Self::Zenoh { domain, .. }
+            | Self::RoutedZenoh { domain, .. } => domain,
+        }
+    }
+
+    /// The namespace-to-host map, for the transports that carry one.
+    #[must_use]
+    pub fn placement(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            Self::Local { placement, .. } | Self::RoutedZenoh { placement, .. } => Some(placement),
+            Self::Zenoh { .. } => None,
+        }
+    }
+}
+
 /// Construct and prepare assigned components, retaining local admission tickets.
 ///
 /// The host must not run hooks, validate its subset as a closed graph, or infer

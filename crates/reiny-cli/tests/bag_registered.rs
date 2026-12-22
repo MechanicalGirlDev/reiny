@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use prost::Message;
-use reiny::zenoh::{self, Wait};
 use reiny::{Descriptor, MessageType};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
@@ -48,11 +48,15 @@ fn bag_sdk_publisher_fixture() -> Result<()> {
         options.domain = domain;
         options.module_bindings = Some(publisher_bindings()?);
         options.install_tracing = false;
-        options.zenoh_overrides = vec![
-            ("connect/endpoints".into(), format!("[\"{endpoint}\"]")),
-            ("scouting/multicast/enabled".into(), "false".into()),
-            ("mode".into(), "\"client\"".into()),
-        ];
+        let zenoh = reiny_engine_zenoh::ZenohOptions {
+            overrides: vec![
+                ("connect/endpoints".into(), format!("[\"{endpoint}\"]")),
+                ("scouting/multicast/enabled".into(), "false".into()),
+                ("mode".into(), "\"client\"".into()),
+            ],
+            ..Default::default()
+        };
+        let options = options.with_engine_source(zenoh);
         let context = reiny::ModuleContext::open(options).await?;
         let first = context.output::<Probe>("first")?;
         let wrong = context.output::<Probe>("wrong")?;

@@ -147,11 +147,12 @@ impl Session {
         let path = bindings_path(module_bindings_path)?;
         #[cfg(feature = "zenoh")]
         {
-            let mut options = RuntimeOptions::new(id)
+            let options = RuntimeOptions::new(id)
                 .with_domain(domain)
                 .with_bindings_file(path);
-            options.use_zenoh_file(zenoh_config.map(Into::into));
-            Self::start(options)
+            let mut zenoh = reiny_engine_zenoh::ZenohOptions::default();
+            zenoh.use_zenoh_file(zenoh_config.map(Into::into));
+            Self::start(options.with_engine_source(zenoh))
         }
         #[cfg(not(feature = "zenoh"))]
         {

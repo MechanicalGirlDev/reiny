@@ -7,6 +7,7 @@ members = [
     "crates/reiny-core",
     "crates/reiny",
     "crates/reiny-engine",
+    "crates/reiny-engine-zenoh",
     "crates/reiny-build",
     "crates/reiny-link",
     "crates/reiny-engine-link",
@@ -20,6 +21,7 @@ members = [
 default-members = [
     "crates/reiny",
     "crates/reiny-engine",
+    "crates/reiny-engine-zenoh",
     "crates/reiny-cli",
     "crates/reiny-build",
 ]

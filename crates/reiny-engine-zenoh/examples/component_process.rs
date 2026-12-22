@@ -1,6 +1,6 @@
 //! Runnable application-owned process endpoint.
 //!
-//! `cargo run -p reiny --example component_process -- --self-test` spawns this
+//! `cargo run -p reiny-engine-zenoh --example component_process -- --self-test` spawns this
 //! executable as a real child and performs a validated loopback admission.
 //! Without `--self-test`, stdin must carry one private framed Bootstrap.
 
@@ -58,7 +58,12 @@ fn main() -> reiny::Result<()> {
         },
         Arc::new(Factory),
     )?;
-    let result = ProcessHost::run(bootstrap, registry, ProcessLimits::default())?;
+    let result = ProcessHost::run(
+        bootstrap,
+        registry,
+        ProcessLimits::default(),
+        Some(Box::new(reiny_engine_zenoh::ZenohOptions::default())),
+    )?;
     // Exit the actual executable, including when native component work never
     // joined. Returning an Unresponsive outcome is not proof of cleanup.
     match result {

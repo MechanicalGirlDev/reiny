@@ -6,7 +6,7 @@ use reiny::prelude::*;
 
 use crate::exported_types::Ping;
 
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let pings = cloudy.output::<Ping>("ping")?;
     cloudy.ready()?;

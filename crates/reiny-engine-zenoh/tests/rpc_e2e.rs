@@ -1,15 +1,20 @@
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
 //! The services (0.4.0) e2e: one server and two clients over real zenoh, covering the round trip,
 //! addressing, `reply_err` → `Remote`, dropped unanswered → `NoReply`, held → `Timeout`, a fingerprint
 //! mismatch, `servers()` / `watch_servers()`, and **a latched publish coexisting with a serve**.
 //!
-//! It lives in `src/` for the same reason as `e2e.rs` (it needs the private `ModuleContext::new`). The port is
-//! the next one after e2e's 37447 and `bag_e2e`'s 37448.
+//! The port is the next one after e2e's 37447 and `bag_e2e`'s 37448.
 
 use std::time::Duration;
 
 use tokio::time::timeout;
 
-use crate::{CallError, MessageType, ModuleContext, PresenceEvent, Service, shutdown::Shutdown};
+use reiny::engine::conformance::{Standalone, cloudy_in};
+use reiny::{CallError, MessageType, ModuleContext, PresenceEvent, Service};
+use reiny_engine_zenoh::{Zenoh, zenoh};
+
+mod peers;
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct Add {
@@ -27,13 +32,13 @@ struct Sum {
 
 impl MessageType for Add {
     const TYPE_NAME: &'static str = "ReinyRpcAdd";
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
     const SCHEMA_FINGERPRINT: u64 = 0xAAAA_AAAA_AAAA_AAAA;
 }
 
 impl MessageType for Sum {
     const TYPE_NAME: &'static str = "ReinyRpcSum";
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
     const SCHEMA_FINGERPRINT: u64 = 0x5555_5555_5555_5555;
 }
 
@@ -53,7 +58,7 @@ struct AddV2 {
 
 impl MessageType for AddV2 {
     const TYPE_NAME: &'static str = "ReinyRpcAdd";
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
     const SCHEMA_FINGERPRINT: u64 = 0xBBBB_BBBB_BBBB_BBBB;
 }
 
@@ -71,7 +76,7 @@ struct Cfg {
 impl MessageType for Cfg {
     const TYPE_NAME: &'static str = "ReinyRpcCfg";
     const SCHEMA_FINGERPRINT: u64 = 0x1234;
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
 }
 
 impl Service for Cfg {
@@ -101,16 +106,8 @@ async fn session(listen: bool) -> zenoh::Session {
 }
 
 async fn cloudy(session: zenoh::Session, id: &str) -> ModuleContext {
-    ModuleContext::new(
-        std::sync::Arc::new(crate::engine::Zenoh::from_session(session)),
-        id.to_string(),
-        "lab".to_string(),
-        Shutdown::new(),
-        None,
-        Vec::new(),
-    )
-    .await
-    .expect("cloudy")
+    let engine = std::sync::Arc::new(Zenoh::from_session(session));
+    cloudy_in(engine, id, "lab").await
 }
 
 const SETTLE: Duration = Duration::from_millis(600);
@@ -119,10 +116,11 @@ const PATIENCE: Duration = Duration::from_secs(5);
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // one pass end to end (so as not to add another port), hence long
 async fn services_round_trip_presence_and_latched_coexistence() {
-    let server = cloudy(session(true).await, "srv").await;
+    let hub = session(true).await;
+    let server = cloudy(hub.clone(), "srv").await;
     let client = cloudy(session(false).await, "cli").await;
     let other = cloudy(session(false).await, "cli2").await;
-    crate::e2e::wait_peers(server.session().expect("zenoh engine"), 2).await;
+    peers::wait_peers(&hub, 2).await;
 
     // --- the server: b's value picks the behavior (normal / reply_err / dropped / held) ---
     let mut srv = server.serve::<Add>().expect("serve");
@@ -144,7 +142,7 @@ async fn services_round_trip_presence_and_latched_coexistence() {
     // --- presence: a server shows up in servers() and never in publishers() ---
     assert_eq!(
         client.servers::<Add>().await.expect("servers"),
-        [crate::bindings::EndpointAddress {
+        [reiny::bindings::EndpointAddress {
             namespace: "srv".into(),
             port: "test".into()
         }]
@@ -219,7 +217,7 @@ async fn services_round_trip_presence_and_latched_coexistence() {
     let mut watch = client.watch_servers::<Add>().expect("watch_servers");
     assert_eq!(
         timeout(PATIENCE, watch.recv()).await.expect("join event"),
-        Some(PresenceEvent::Joined(crate::bindings::EndpointAddress {
+        Some(PresenceEvent::Joined(reiny::bindings::EndpointAddress {
             namespace: "srv".into(),
             port: "test".into()
         }))
@@ -228,14 +226,14 @@ async fn services_round_trip_presence_and_latched_coexistence() {
     server_task.await.expect("server task");
     assert_eq!(
         timeout(PATIENCE, watch.recv()).await.expect("leave event"),
-        Some(PresenceEvent::Left(crate::bindings::EndpointAddress {
+        Some(PresenceEvent::Left(reiny::bindings::EndpointAddress {
             namespace: "srv".into(),
             port: "test".into()
         }))
     );
     assert_eq!(
         client.servers::<Add>().await.expect("servers"),
-        Vec::<crate::bindings::EndpointAddress>::new()
+        Vec::<reiny::bindings::EndpointAddress>::new()
     );
 
     // --- a launch that latched-publishes and serves the same type ---

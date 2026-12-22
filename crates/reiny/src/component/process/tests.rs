@@ -5,8 +5,6 @@ mod fixture;
 mod local;
 mod loopback;
 mod rejection;
-#[cfg(feature = "zenoh")]
-mod routing;
 
 #[test]
 fn strict_json_rejects_duplicate_keys_before_maps_collapse() {

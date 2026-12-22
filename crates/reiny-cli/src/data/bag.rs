@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use reiny::bindings::{PortKind, Replay};
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 
 use crate::bus::{
     BusArgs, KEY_ROOT, KeyParts, contract_schema, input_keys, input_policy, key_source, output_key,
@@ -227,7 +227,7 @@ struct RegisteredRecord {
     // Drop the receiver first, unblocking callbacks before dropping declarations.
     receiver: Option<zenoh::handlers::FifoChannelHandler<PendingRecord>>,
     _guards: Vec<reiny::engine::Guard>,
-    engine: reiny::engine::Zenoh,
+    engine: reiny_engine_zenoh::Zenoh,
     bindings: reiny::bindings::ModuleBindings,
     contracts: BTreeMap<String, reiny::bindings::EndpointContract>,
     domain: String,
@@ -248,7 +248,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     })
     .context("installing Ctrl+C handler")?;
     let (session, _) = args.bus.open()?;
-    let engine = reiny::engine::Zenoh::from_session(session);
+    let engine = reiny_engine_zenoh::Zenoh::from_session(session);
     let runtime = tokio::runtime::Runtime::new()?;
     let out = args
         .out
@@ -287,7 +287,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
 }
 
 fn register_record(
-    engine: reiny::engine::Zenoh,
+    engine: reiny_engine_zenoh::Zenoh,
     bindings: reiny::bindings::ModuleBindings,
     contracts: BTreeMap<String, reiny::bindings::EndpointContract>,
     domain: String,

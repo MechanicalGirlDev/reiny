@@ -3262,7 +3262,6 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
- "zenoh",
 ]
 
 [[package]]
@@ -3297,6 +3296,7 @@ dependencies = [
  "reiny-build",
  "reiny-engine-iceoryx2",
  "reiny-engine-link",
+ "reiny-engine-zenoh",
  "reiny-launch",
  "reiny-link",
  "serde",
@@ -3358,12 +3358,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "reiny-engine-zenoh"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "flume 0.12.0",
+ "prost",
+ "reiny",
+ "reiny-core",
+ "reiny-engine",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "zenoh",
+]
+
+[[package]]
 name = "reiny-ffi"
 version = "0.11.0"
 dependencies = [
  "anyhow",
  "prost",
  "reiny",
+ "reiny-engine-zenoh",
  "serde",
  "serde_json",
  "tempfile",

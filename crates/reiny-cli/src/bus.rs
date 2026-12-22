@@ -17,7 +17,8 @@ use reiny::bindings::{
     EndpointAddress, EndpointContract, MODULE_REPORT_VERSION, ModuleBindings, ModuleReport,
     PortEndpoint, PortKind, PortReport, ReceiveBuffer, Replay,
 };
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::ZenohOptions;
+use reiny_engine_zenoh::zenoh::{self, Wait};
 
 /// The key prefix and the side chunk names. Kept in step with reiny proper (verbatim, so `*` never sees them).
 pub(crate) const KEY_ROOT: &str = "reiny/v3";
@@ -65,9 +66,9 @@ impl BusArgs {
         let options = self
             .runtime_options(&bindings.namespace)
             .with_bindings(bindings)
-            .with_engine(std::sync::Arc::new(reiny::engine::Zenoh::from_session(
-                session,
-            )));
+            .with_engine(std::sync::Arc::new(
+                reiny_engine_zenoh::Zenoh::from_session(session),
+            ));
         let cloudy = runtime.block_on(reiny::ModuleContext::open(options))?;
         Ok((runtime, std::sync::Arc::new(cloudy)))
     }
@@ -96,7 +97,13 @@ impl BusArgs {
     pub(crate) fn runtime_options(&self, id: &str) -> RuntimeOptions {
         let mut opts = RuntimeOptions::new(id).without_tracing();
         opts.configure_launch(self.domain.as_deref(), self.config.clone());
-        opts.use_zenoh_file(self.zenoh_config.clone());
+        opts
+    }
+
+    /// The fabric arguments as zenoh options.
+    pub(crate) fn zenoh_options(&self) -> ZenohOptions {
+        let mut options = ZenohOptions::default();
+        options.use_zenoh_file(self.zenoh_config.clone());
         if !self.connect.is_empty() {
             let list = self
                 .connect
@@ -104,18 +111,18 @@ impl BusArgs {
                 .map(|e| format!("\"{e}\""))
                 .collect::<Vec<_>>()
                 .join(",");
-            opts.override_zenoh("connect/endpoints", format!("[{list}]"));
+            options.override_zenoh("connect/endpoints", format!("[{list}]"));
         }
         if let Some(m) = &self.zenoh_mode {
-            opts.override_zenoh("mode", format!("\"{m}\""));
+            options.override_zenoh("mode", format!("\"{m}\""));
         }
-        opts
+        options
     }
 
     /// Build a (zenoh session, resolved domain) pair from the fabric arguments.
     pub(crate) fn open(&self) -> Result<(zenoh::Session, String)> {
         let opts = self.runtime_options("reiny-cli");
-        let config = opts.zenoh_config()?;
+        let config = self.zenoh_options().zenoh_config()?;
         let session = zenoh::open(config)
             .wait()
             .map_err(anyhow::Error::msg)

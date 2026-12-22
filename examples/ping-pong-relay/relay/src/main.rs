@@ -5,7 +5,7 @@ use reiny::prelude::*;
 use crate::dependencies::ping::Ping;
 use crate::exported_types::Relayed;
 
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let out = cloudy.output::<Relayed>("relayed")?;
     let mut incoming = cloudy.input::<Ping>("ping")?;

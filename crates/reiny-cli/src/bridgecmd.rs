@@ -60,7 +60,8 @@ pub(crate) fn run(args: BridgeArgs) -> Result<()> {
         let opts = args
             .bus
             .runtime_options(&id)
-            .with_bindings(bindings.clone());
+            .with_bindings(bindings.clone())
+            .with_engine_source(args.bus.zenoh_options());
         let domain = opts.domain.clone();
         let zenoh_side = ModuleContext::open(opts)
             .await

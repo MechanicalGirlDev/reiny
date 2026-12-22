@@ -1,4 +1,4 @@
-//! The same real `ProcessHost` lifecycle runs with and without the Zenoh feature.
+//! The same real `ProcessHost` lifecycle runs without any engine source.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;

@@ -23,10 +23,10 @@ struct Probe {
     seq: u32,
 }
 
-impl crate::MessageType for Probe {
+impl reiny_core::MessageType for Probe {
     const TYPE_NAME: &'static str = "Probe";
     const SCHEMA_FINGERPRINT: u64 = 0x1717;
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny_core::Descriptor> = None;
 }
 
 struct Pair {

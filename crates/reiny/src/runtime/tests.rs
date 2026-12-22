@@ -85,46 +85,10 @@ fn managed_binding_flag_is_consumed_without_flattening_namespace() {
     assert_eq!(opts.extra_args, Vec::<String>::new());
 }
 
-#[cfg(feature = "zenoh")]
+/// Transport flags are not reiny's: they reach the engine source through `extra_args`.
 #[test]
-fn connect_endpoints_become_one_json5_override() {
-    let o = parse(&[
-        "--connect",
-        "tcp/1.2.3.4:7447",
-        "--connect",
-        "tcp/5.6.7.8:7447",
-        "--zenoh-mode",
-        "client",
-    ]);
-    assert!(
-        o.zenoh_overrides
-            .contains(&("mode".to_string(), "\"client\"".to_string()))
-    );
-    let (key, value) = o
-        .zenoh_overrides
-        .iter()
-        .find(|(k, _)| k == "connect/endpoints")
-        .expect("connect override present");
-    assert_eq!(key, "connect/endpoints");
-    assert_eq!(value, "[\"tcp/1.2.3.4:7447\",\"tcp/5.6.7.8:7447\"]");
-}
-
-#[cfg(feature = "zenoh")]
-#[test]
-fn zenoh_config_flag_selects_file_source() {
-    let o = parse(&["--zenoh-config", "z.json5"]);
-    assert!(matches!(o.zenoh, ZenohSource::File(p) if p == *Path::new("z.json5")));
-}
-
-/// A zenoh argument is consumed together with its value (feature or no feature) and never leaks
-#[test]
-fn zenoh_args_never_leak_into_extra_args() {
-    let o = parse(&[
-        "--connect",
-        "tcp/1.2.3.4:7447",
-        "--zenoh-mode",
-        "client",
-        "--x",
-    ]);
-    assert_eq!(o.extra_args, ["--x"]);
+fn transport_flags_are_left_for_the_engine_source() {
+    let o = parse(&["--connect", "tcp/1.2.3.4:7447", "--name", "n"]);
+    assert_eq!(o.id, "n");
+    assert_eq!(o.extra_args, ["--connect", "tcp/1.2.3.4:7447"]);
 }

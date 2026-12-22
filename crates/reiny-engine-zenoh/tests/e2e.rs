@@ -1,8 +1,9 @@
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+
 //! Three real zenoh sessions, exercising the three things 0.3 added — presence / latched / domain
 //! isolation — end to end.
 //!
-//! They live in `src/` rather than `tests/` because `ModuleContext::new` is private (growing the public API
-//! for a test's sake would be the wrong trade). Multicast scouting is off and the sessions are wired
+//! Unbound endpoints come from reiny's `conformance` feature. Multicast scouting is off and the sessions are wired
 //! deterministically over one loopback TCP link, so nothing depends on CI's network.
 
 use std::sync::Arc;
@@ -12,13 +13,16 @@ use tokio::time::timeout;
 
 use zenoh::Wait;
 
-use crate::engine::{
+use reiny::engine::conformance::{Standalone, cloudy_in};
+use reiny::engine::{
     BoxFuture, Callback, Caps, Engine, Guard, Key, Presence, QueryCallback, QueryParams,
-    RawPublisher, RawReplies, Sample, Zenoh,
+    RawPublisher, RawReplies, Sample,
 };
-use crate::{
-    Descriptor, History, MessageType, ModuleContext, PresenceEvent, Qos, shutdown::Shutdown,
-};
+use reiny::{Descriptor, History, MessageType, ModuleContext, PresenceEvent, Qos};
+use reiny_engine_zenoh::{Zenoh, zenoh};
+
+mod peers;
+use peers::wait_peers;
 
 /// A wire type just for these tests. `impl MessageType` is hand-written because that is precisely reiny's
 /// promise — "a third party joins with their own type" — so this doubles as a regression test for it.
@@ -31,7 +35,7 @@ struct Probe {
 impl MessageType for Probe {
     const TYPE_NAME: &'static str = "ReinyE2eProbe";
     const SCHEMA_FINGERPRINT: u64 = 0x1234;
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
 }
 
 /// The same type on the same topic but with **different schema fingerprints**. It recreates by hand
@@ -50,13 +54,13 @@ struct StampedV2 {
 
 impl MessageType for StampedV1 {
     const TYPE_NAME: &'static str = "ReinyE2eStamped";
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
     const SCHEMA_FINGERPRINT: u64 = 0x1111_1111_1111_1111;
 }
 
 impl MessageType for StampedV2 {
     const TYPE_NAME: &'static str = "ReinyE2eStamped";
-    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
     const SCHEMA_FINGERPRINT: u64 = 0x2222_2222_2222_2222;
 }
 
@@ -110,45 +114,35 @@ async fn open_session(entries: &[(&str, String)]) -> zenoh::Session {
         .unwrap_or_else(|e| panic!("opening zenoh session: {e}"))
 }
 
-async fn cloudy(session: zenoh::Session, id: &str, domain: &str) -> ModuleContext {
-    ModuleContext::new(
-        Arc::new(Zenoh::from_session(session)),
-        id.to_string(),
-        domain.to_string(),
-        Shutdown::new(),
-        None,
-        Vec::new(),
-    )
-    .await
-    .expect("cloudy")
+/// A launch together with the session under it, for observing the raw fabric.
+struct Launch {
+    context: ModuleContext,
+    session: zenoh::Session,
+}
+
+impl std::ops::Deref for Launch {
+    type Target = ModuleContext;
+
+    fn deref(&self) -> &ModuleContext {
+        &self.context
+    }
+}
+
+impl Launch {
+    fn session(&self) -> &zenoh::Session {
+        &self.session
+    }
+}
+
+async fn cloudy(session: zenoh::Session, id: &str, domain: &str) -> Launch {
+    let engine = Arc::new(Zenoh::from_session(session.clone()));
+    Launch {
+        context: cloudy_in(engine, id, domain).await,
+        session,
+    }
 }
 
 const PATIENCE: Duration = Duration::from_secs(5);
-
-/// All callers have already constructed their `ModuleContext` instances. History subscribes atomically to
-/// their launch-token arrivals, including the local launch, instead of polling transport counts.
-pub(crate) async fn wait_peers(session: &zenoh::Session, peers: usize) {
-    let launches = session
-        .liveliness()
-        .declare_subscriber("reiny/v3/**/@launch")
-        .history(true)
-        .wait()
-        .expect("launch readiness observer");
-    timeout(PATIENCE, async {
-        let mut seen = std::collections::HashSet::new();
-        while seen.len() < peers + 1 {
-            let event = launches
-                .recv_async()
-                .await
-                .expect("launch observer remains open");
-            if event.kind() == zenoh::sample::SampleKind::Put {
-                seen.insert(event.key_expr().to_string());
-            }
-        }
-    })
-    .await
-    .expect("all peer launch declarations reach this session");
-}
 
 fn subscriber_signal(session: &zenoh::Session, key: String) -> (Guard, flume::Receiver<()>) {
     let observer = session.declare_publisher(key).wait().expect("observer");
@@ -199,11 +193,11 @@ impl Engine for Observed {
         self.zenoh.caps()
     }
 
-    fn publisher(&self, key: &Key, qos: &Qos) -> crate::Result<Box<dyn RawPublisher>> {
+    fn publisher(&self, key: &Key, qos: &Qos) -> reiny::Result<Box<dyn RawPublisher>> {
         self.zenoh.publisher(key, qos)
     }
 
-    fn subscribe(&self, key: &Key, on_sample: Callback<Sample>) -> crate::Result<Guard> {
+    fn subscribe(&self, key: &Key, on_sample: Callback<Sample>) -> reiny::Result<Guard> {
         let buffered = self.buffered.clone();
         self.zenoh.subscribe(
             key,
@@ -214,23 +208,23 @@ impl Engine for Observed {
         )
     }
 
-    fn declare_alive(&self, key: &Key) -> crate::Result<Guard> {
+    fn declare_alive(&self, key: &Key) -> reiny::Result<Guard> {
         self.zenoh.declare_alive(key)
     }
 
-    fn alive(&self, key: &Key, duration: Duration) -> BoxFuture<'_, crate::Result<Vec<Key>>> {
+    fn alive(&self, key: &Key, duration: Duration) -> BoxFuture<'_, reiny::Result<Vec<Key>>> {
         self.zenoh.alive(key, duration)
     }
 
-    fn watch_alive(&self, key: &Key, on_event: Callback<Presence>) -> crate::Result<Guard> {
+    fn watch_alive(&self, key: &Key, on_event: Callback<Presence>) -> reiny::Result<Guard> {
         self.zenoh.watch_alive(key, on_event)
     }
 
-    fn respond(&self, key: &Key, on_query: QueryCallback) -> crate::Result<Guard> {
+    fn respond(&self, key: &Key, on_query: QueryCallback) -> reiny::Result<Guard> {
         self.zenoh.respond(key, on_query)
     }
 
-    fn query(&self, key: &Key, params: QueryParams) -> crate::Result<Box<dyn RawReplies>> {
+    fn query(&self, key: &Key, params: QueryParams) -> reiny::Result<Box<dyn RawReplies>> {
         self.zenoh.query(key, params)
     }
 
@@ -257,22 +251,18 @@ async fn buffered_samples(buffered: &flume::Receiver<Sample>, ty: &str, count: u
 async fn presence_latched_and_domain_isolation() {
     let alpha = cloudy(session(true).await, "alpha", "lab").await;
     let (buffered_tx, buffered) = flume::unbounded();
-    let beta = ModuleContext::new(
-        Arc::new(Observed {
-            zenoh: Zenoh::from_session(session(false).await),
-            buffered: buffered_tx,
-        }),
-        "beta".to_string(),
-        "lab".to_string(),
-        Shutdown::new(),
-        None,
-        Vec::new(),
-    )
-    .await
-    .expect("cloudy");
+    let beta_session = session(false).await;
+    let observed = Arc::new(Observed {
+        zenoh: Zenoh::from_session(beta_session.clone()),
+        buffered: buffered_tx,
+    });
+    let beta = Launch {
+        context: cloudy_in(observed, "beta", "lab").await,
+        session: beta_session,
+    };
     let gamma = cloudy(session(false).await, "gamma", "other").await;
     // Until the sessions are connected (beta / gamma attached to alpha).
-    wait_peers(alpha.session().expect("zenoh engine"), 2).await;
+    wait_peers(alpha.session(), 2).await;
 
     // --- Qos: a publisher's KeepLast(n > 1) is stopped at build (not silently rounded to 1) ---
     let err = alpha
@@ -288,7 +278,7 @@ async fn presence_latched_and_domain_isolation() {
 
     // --- latched (= `Qos::STATE`): send once, up front, and never re-send ---
     let (_latched_observer, latched_ready) = queryable_signal(
-        beta.session().unwrap(),
+        beta.session(),
         "reiny/v3/lab/alpha/@out/test/ReinyE2eProbe".to_string(),
     );
     let publisher = alpha
@@ -317,7 +307,7 @@ async fn presence_latched_and_domain_isolation() {
     let live = beta.publishers::<Probe>().await.expect("publishers()");
     assert_eq!(
         live,
-        [crate::bindings::EndpointAddress {
+        [reiny::bindings::EndpointAddress {
             namespace: "alpha".into(),
             port: "test".into()
         }]
@@ -329,7 +319,7 @@ async fn presence_latched_and_domain_isolation() {
     let mut watch = beta.watch_publishers::<Probe>().expect("watch_publishers");
     assert_eq!(
         timeout(PATIENCE, watch.recv()).await.expect("join event"),
-        Some(PresenceEvent::Joined(crate::bindings::EndpointAddress {
+        Some(PresenceEvent::Joined(reiny::bindings::EndpointAddress {
             namespace: "alpha".into(),
             port: "test".into()
         })),
@@ -338,7 +328,7 @@ async fn presence_latched_and_domain_isolation() {
     drop(publisher);
     assert_eq!(
         timeout(PATIENCE, watch.recv()).await.expect("leave event"),
-        Some(PresenceEvent::Left(crate::bindings::EndpointAddress {
+        Some(PresenceEvent::Left(reiny::bindings::EndpointAddress {
             namespace: "alpha".into(),
             port: "test".into()
         })),
@@ -354,9 +344,9 @@ async fn presence_latched_and_domain_isolation() {
 }
 
 async fn domain_isolation(
-    alpha: &ModuleContext,
+    alpha: &Launch,
     gamma: &ModuleContext,
-    publisher: &crate::Publisher<Probe>,
+    publisher: &reiny::Publisher<Probe>,
 ) {
     // --- domain isolation: on the same fabric, a different domain sees nothing ---
     let other = gamma.publishers::<Probe>().await.expect("publishers()");
@@ -365,7 +355,7 @@ async fn domain_isolation(
         "must not be visible across domains: {other:?}"
     );
     let (_isolation_observer, isolated_ready) = subscriber_signal(
-        alpha.session().unwrap(),
+        alpha.session(),
         "reiny/v3/other/delta/@out/test/ReinyE2eProbe".to_string(),
     );
     let mut outsider = gamma
@@ -375,7 +365,7 @@ async fn domain_isolation(
         .expect("subscriber");
     matched_signal(&isolated_ready).await;
     // Use the same physical sender for both domains, with an ordered valid sentinel.
-    let delta = cloudy(alpha.session().unwrap().clone(), "delta", "other").await;
+    let delta = cloudy(alpha.session().clone(), "delta", "other").await;
     let sentinel = delta
         .publisher::<Probe>()
         .latched()
@@ -393,14 +383,10 @@ async fn domain_isolation(
     assert_eq!((isolated.value.seq, isolated.source.as_str()), (9, "delta"));
 }
 
-async fn schema_fingerprints(
-    alpha: &ModuleContext,
-    beta: &ModuleContext,
-    buffered: &flume::Receiver<Sample>,
-) {
+async fn schema_fingerprints(alpha: &Launch, beta: &Launch, buffered: &flume::Receiver<Sample>) {
     // --- schema fingerprints: same topic, different shape, nothing arrives ---
     let (_stamped_observer, stamped_ready) = subscriber_signal(
-        alpha.session().unwrap(),
+        alpha.session(),
         "reiny/v3/lab/alpha/@out/test/ReinyE2eStamped".to_string(),
     );
     let stamped = alpha
@@ -437,10 +423,10 @@ async fn schema_fingerprints(
     .await;
 }
 
-async fn schema_discovery(alpha: &ModuleContext, beta: &ModuleContext) {
+async fn schema_discovery(alpha: &Launch, beta: &Launch) {
     // --- @schema: a publisher with a DESCRIPTOR announces it beside its own key ---
     let (_schema_observer, schema_ready) = queryable_signal(
-        beta.session().unwrap(),
+        beta.session(),
         "reiny/v3/lab/alpha/@out/test/e2e.Described/@schema/e2e.Described".to_string(),
     );
     let described = alpha
@@ -450,7 +436,6 @@ async fn schema_discovery(alpha: &ModuleContext, beta: &ModuleContext) {
     matched_signal(&schema_ready).await;
     let replies = beta
         .session()
-        .expect("zenoh engine")
         .get("reiny/v3/lab/**/@out/*/*/@schema/*")
         .wait()
         .expect("schema get");
@@ -473,7 +458,6 @@ async fn schema_discovery(alpha: &ModuleContext, beta: &ModuleContext) {
     // queryable answers that same get, which is what makes "invisible" demonstrable).
     let broad = beta
         .session()
-        .expect("zenoh engine")
         .get("reiny/v3/lab/**/@out/*/*")
         .wait()
         .expect("broad get");
@@ -486,14 +470,10 @@ async fn schema_discovery(alpha: &ModuleContext, beta: &ModuleContext) {
     drop(described);
 }
 
-async fn receive_buffers(
-    alpha: &ModuleContext,
-    beta: &ModuleContext,
-    buffered: &flume::Receiver<Sample>,
-) {
+async fn receive_buffers(alpha: &Launch, beta: &Launch, buffered: &flume::Receiver<Sample>) {
     // --- latest(n): letting samples pile up unread drops the oldest (the default Fifo keeps all 5) ---
     let (_burst_observer, burst_ready) = subscriber_signal(
-        alpha.session().unwrap(),
+        alpha.session(),
         "reiny/v3/lab/alpha/@out/test/ReinyE2eProbe".to_string(),
     );
     let burst = alpha.publisher::<Probe>().build().expect("burst publisher");

@@ -1,0 +1,237 @@
+use std::collections::BTreeMap;
+use std::net::Shutdown;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+pub(super) use super::component::Event;
+use super::component::{Behavior, Factory};
+use reiny::bindings::{MODULE_BINDINGS_VERSION, ModuleBindings};
+use reiny::component::process::protocol::*;
+use reiny::component::process::{
+    Bootstrap, ProcessError, ProcessHost, ProcessLimits, ProcessRegistry, decode_payload,
+    encode_payload,
+};
+use reiny_engine_zenoh::ZenohOptions;
+
+pub(super) const BUDGET: Duration = Duration::from_secs(5);
+
+pub(super) fn registration() -> FactoryRegistration {
+    FactoryRegistration {
+        factory: "service".into(),
+        revision: "1".into(),
+    }
+}
+
+pub(super) fn bindings() -> ModuleBindings {
+    ModuleBindings {
+        version: MODULE_BINDINGS_VERSION,
+        namespace: "test/service".into(),
+        endpoint_namespace: "test/service".into(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+        children: BTreeMap::new(),
+        executables: Vec::new(),
+    }
+}
+
+pub(super) struct Fixture {
+    pub stream: TcpStream,
+    pub identity: SessionIdentity,
+    pub nonce: Nonce,
+    pub sequence: u64,
+    pub events: mpsc::Receiver<Event>,
+    pub constructed: Arc<std::sync::atomic::AtomicUsize>,
+    peer_sequence: Option<Sequence>,
+    close: std::net::TcpStream,
+    host: Option<std::thread::JoinHandle<Result<HostOutcome, ProcessError>>>,
+}
+
+impl Fixture {
+    pub(super) async fn start(behavior: Behavior) -> reiny::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let identity = SessionIdentity {
+            owner_generation: OwnerGeneration(1),
+            graph_generation: GraphGeneration(2),
+            host_id: HostId("fixture".into()),
+            host_generation: HostGeneration(3),
+            graph_digest: PreparedDigest("graph".into()),
+            bundle_digest: PreparedDigest("bundle".into()),
+        };
+        // Deterministic fixture secret; real owners must generate OS entropy.
+        let nonce = Nonce::new([42; 32]);
+        let bootstrap = Bootstrap {
+            address: listener.local_addr()?,
+            identity: identity.clone(),
+            nonce: nonce.clone(),
+        };
+        let (events, receiver) = mpsc::channel(16);
+        let mut registry = ProcessRegistry::new();
+        let constructed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        registry.register(
+            registration(),
+            Arc::new(Factory {
+                events,
+                behavior,
+                constructed: Arc::clone(&constructed),
+            }),
+        )?;
+        let host = std::thread::spawn(move || {
+            ProcessHost::run(
+                bootstrap,
+                registry,
+                ProcessLimits {
+                    startup: BUDGET,
+                    shutdown: BUDGET,
+                    frame: BUDGET,
+                    instances: 8,
+                },
+                Some(Box::new(ZenohOptions::default())),
+            )
+        });
+        let (stream, _) = timeout(BUDGET, listener.accept()).await??;
+        let stream = stream.into_std()?;
+        let close = stream.try_clone()?;
+        Ok(Self {
+            stream: TcpStream::from_std(stream)?,
+            identity,
+            nonce,
+            sequence: 0,
+            events: receiver,
+            constructed,
+            peer_sequence: None,
+            close,
+            host: Some(host),
+        })
+    }
+
+    pub(super) async fn receive(&mut self) -> reiny::Result<HostMessage> {
+        timeout(BUDGET, async {
+            let mut header = [0; 4];
+            self.stream.read_exact(&mut header).await?;
+            let mut payload = vec![0; payload_length(header)?];
+            self.stream.read_exact(&mut payload).await?;
+            let envelope: Envelope<HostMessage> = decode_payload(&payload)?;
+            envelope.check(&self.identity, self.peer_sequence)?;
+            self.peer_sequence = Some(envelope.sequence);
+            Ok(envelope.body)
+        })
+        .await?
+    }
+
+    pub(super) async fn send(&mut self, body: OwnerMessage) -> reiny::Result<()> {
+        let payload = encode_payload(&Envelope {
+            version: ProtocolVersion,
+            session: self.identity.clone(),
+            sequence: Sequence(self.sequence),
+            body,
+        })?;
+        self.sequence += 1;
+        timeout(BUDGET, async {
+            self.stream.write_all(&frame_header(&payload)?).await?;
+            self.stream.write_all(&payload).await?;
+            reiny::Result::Ok(())
+        })
+        .await?
+    }
+
+    pub(super) async fn authenticate(&mut self) -> reiny::Result<()> {
+        let message = self.receive().await?;
+        let HostMessage::Authenticate(proof) = message else {
+            anyhow::bail!("expected authenticate");
+        };
+        anyhow::ensure!(proof.nonce == self.nonce, "nonce mismatch");
+        anyhow::ensure!(
+            proof.compatibility == Compatibility::current(3),
+            "compatibility"
+        );
+        anyhow::ensure!(proof.registrations == vec![registration()], "registrations");
+        self.send(OwnerMessage::Authenticated {
+            compatibility: Compatibility::current(3),
+            required_factories: vec![registration()],
+        })
+        .await
+    }
+
+    pub(super) async fn prepare(
+        &mut self,
+        origins: Vec<Option<ConfigOrigin>>,
+    ) -> reiny::Result<()> {
+        let assignments: Vec<_> = origins
+            .into_iter()
+            .enumerate()
+            .map(|(index, config_origin)| {
+                let mut bindings = bindings();
+                if index != 0 {
+                    bindings.namespace = format!("test/service{index}");
+                    bindings.endpoint_namespace.clone_from(&bindings.namespace);
+                }
+                ComponentAssignment {
+                    implementation: registration(),
+                    bindings,
+                    config_origin,
+                }
+            })
+            .collect();
+        let transport = TransportSettings::Zenoh {
+            domain: "process-tests".into(),
+            connect: Vec::new(),
+            listen: Vec::new(),
+            multicast_scouting: false,
+        };
+        self.send(OwnerMessage::Prepare(Prepare {
+            assignments,
+            transport,
+            remaining_budget: Milliseconds(5000),
+        }))
+        .await
+    }
+
+    pub(super) async fn outcome(&mut self) -> reiny::Result<HostOutcome> {
+        loop {
+            match self.receive().await? {
+                HostMessage::Failure(_) => {}
+                HostMessage::Outcome(outcome) => return Ok(outcome),
+                message => anyhow::bail!("expected terminal event, got {message:?}"),
+            }
+        }
+    }
+
+    pub(super) fn join(&mut self) -> reiny::Result<HostOutcome> {
+        let handle = self
+            .host
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("already joined"))?;
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("host thread panicked"))?
+            .map_err(anyhow::Error::new)
+    }
+
+    pub(super) fn disconnect(&self) -> reiny::Result<()> {
+        self.close.shutdown(Shutdown::Both)?;
+        Ok(())
+    }
+
+    pub(super) async fn event(&mut self) -> reiny::Result<Event> {
+        timeout(BUDGET, self.events.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("missing lifecycle event"))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Test failures also close the exact socket and join the owned host.
+        match self.close.shutdown(Shutdown::Both) {
+            Ok(()) | Err(_) => {}
+        }
+        if let Some(host) = self.host.take() {
+            assert!(host.join().is_ok(), "host thread panicked during teardown");
+        }
+    }
+}

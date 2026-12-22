@@ -338,13 +338,14 @@ fn publisher_presence_ends_when_last_handle_is_dropped() {
 #[test]
 #[cfg(feature = "zenoh")]
 fn network_sessions_exchange_protobuf_using_configuration_files() {
-    use reiny::zenoh::Wait;
+    use reiny_engine_zenoh::zenoh::Wait;
     let mut listener_config = tempfile::NamedTempFile::with_suffix(".json5").unwrap();
     listener_config.write_all(br#"{mode:"peer",listen:{endpoints:["tcp/127.0.0.1:0"]},scouting:{multicast:{enabled:false}}}"#).unwrap();
-    let listener =
-        reiny::zenoh::open(reiny::zenoh::Config::from_file(listener_config.path()).unwrap())
-            .wait()
-            .unwrap();
+    let listener = reiny_engine_zenoh::zenoh::open(
+        reiny_engine_zenoh::zenoh::Config::from_file(listener_config.path()).unwrap(),
+    )
+    .wait()
+    .unwrap();
     let locator = listener
         .info()
         .locators()

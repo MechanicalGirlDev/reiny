@@ -11,8 +11,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use reiny::bindings::PortKind;
-use reiny::zenoh::Wait;
-use reiny::zenoh::query::ConsolidationMode;
+use reiny_engine_zenoh::zenoh::Wait;
+use reiny_engine_zenoh::zenoh::query::ConsolidationMode;
 
 use crate::bus::{
     BusArgs, KEY_ROOT, KeyParts, SERVICE_CHUNK, alive_keys, attachment_u64, collect_schemas_all,

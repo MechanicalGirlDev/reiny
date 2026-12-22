@@ -9,6 +9,7 @@ use reiny::bindings::{
     OutputBinding, PortKind,
 };
 use reiny::{MessageType, ModuleContext, RuntimeOptions, Service};
+use reiny_engine_zenoh::ZenohOptions;
 use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -172,7 +173,7 @@ async fn main() -> Result<()> {
         options.extra_args = vec!["--local".into()];
         options
     } else {
-        RuntimeOptions::from_args("named-ports")
+        RuntimeOptions::from_args("named-ports").with_engine_source(ZenohOptions::default())
     };
     options.install_tracing = false;
     let module = ModuleContext::open(options).await?;

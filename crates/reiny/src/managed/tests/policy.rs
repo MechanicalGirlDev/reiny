@@ -417,8 +417,6 @@ async fn raw_access_is_rejected_before_any_transport_declaration() {
         .expect("bound second engine");
     assert!(second.input::<Probe>("undefined").is_err());
     assert!(second.output::<Probe>("undefined").is_err());
-    #[cfg(feature = "zenoh")]
-    assert!(cloudy.session().is_none());
     {
         let declarations = bus.declarations.lock().expect("declarations");
         assert_eq!(declarations.subscriptions.len(), 0);

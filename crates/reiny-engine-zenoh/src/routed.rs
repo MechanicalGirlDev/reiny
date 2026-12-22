@@ -10,14 +10,15 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use super::{Local, Zenoh};
-use crate::engine::Key;
-use crate::engine::{
-    BoxFuture, Callback, Caps, DeliveryResult, Engine, Guard, Presence, QueryCallback, QueryParams,
-    RawPublisher, RawReplies, ReplyResult,
+use reiny_core::Qos;
+use reiny_engine::Key;
+use reiny_engine::{
+    BoxFuture, Callback, Caps, DeliveryResult, Engine, Guard, Local, Presence, QueryCallback,
+    QueryParams, RawPublisher, RawReplies, ReplyResult, Result,
 };
-use crate::engine::{Delivery, Payload, Sample};
-use crate::{Qos, Result};
+use reiny_engine::{Delivery, Payload, Sample};
+
+use crate::Zenoh;
 
 /// One host's Local fast path plus its Zenoh transport.
 ///
@@ -196,7 +197,7 @@ impl Engine for Routed {
 
     fn respond(&self, key: &Key, callback: QueryCallback) -> Result<Guard> {
         self.owned(key)?;
-        let callback: Arc<dyn Fn(Box<dyn crate::engine::RawQuery>) + Send + Sync> =
+        let callback: Arc<dyn Fn(Box<dyn reiny_engine::RawQuery>) + Send + Sync> =
             Arc::from(callback);
         let local = Arc::clone(&callback);
         Ok(Box::new((

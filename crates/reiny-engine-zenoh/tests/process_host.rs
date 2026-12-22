@@ -1,11 +1,22 @@
+//! A real `ProcessHost` over zenoh and routed transports, driven by a fake owner.
+
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used, dead_code)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use super::super::{ProcessLimits, preparation};
-use super::component::Behavior;
-use super::fixture::{BUDGET, Event, Fixture, bindings, registration};
-use super::protocol::*;
-use crate::engine::{Key, Payload};
+use reiny::component::process::protocol::*;
+use reiny::component::process::{decode_payload, encode_payload};
+use reiny::engine::{EngineSource, Key, Payload};
+use reiny_engine_zenoh::ZenohOptions;
+
+#[path = "host/component.rs"]
+mod component;
+#[path = "host/fixture.rs"]
+mod fixture;
+
+use component::Behavior;
+use fixture::{BUDGET, Event, Fixture, bindings, registration};
 
 fn request(placement: BTreeMap<String, String>) -> Prepare {
     Prepare {
@@ -30,7 +41,7 @@ fn placement() -> BTreeMap<String, String> {
 }
 
 #[tokio::test]
-async fn placement_rejection_precedes_factory_construction() -> crate::Result<()> {
+async fn placement_rejection_precedes_factory_construction() -> reiny::Result<()> {
     let mut oversized = placement();
     for index in 0..8 {
         oversized.insert(format!("test/remote{index}"), "remote".into());
@@ -38,12 +49,12 @@ async fn placement_rejection_precedes_factory_construction() -> crate::Result<()
     let mut unknown_source = request(placement());
     unknown_source.assignments[0].bindings.inputs.insert(
         "input".into(),
-        crate::bindings::InputBinding {
-            contract: crate::bindings::EndpointContract {
+        reiny::bindings::InputBinding {
+            contract: reiny::bindings::EndpointContract {
                 type_name: "Probe".into(),
                 ..Default::default()
             },
-            sources: vec![crate::bindings::EndpointAddress {
+            sources: vec![reiny::bindings::EndpointAddress {
                 namespace: "test/missing".into(),
                 port: "data".into(),
             }],
@@ -90,7 +101,7 @@ async fn placement_rejection_precedes_factory_construction() -> crate::Result<()
 }
 
 #[tokio::test]
-async fn routed_host_commits_runs_and_stops() -> crate::Result<()> {
+async fn routed_host_commits_runs_and_stops() -> reiny::Result<()> {
     let mut fixture = Fixture::start(Behavior::Idle).await?;
     fixture.authenticate().await?;
     fixture
@@ -129,23 +140,21 @@ struct Probe {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn prepared_host_engine_preserves_native_local_payload_identity() -> crate::Result<()> {
-    let (options, _) = preparation::prepare(
-        request(placement()),
-        &[registration()],
-        ProcessLimits::default(),
-        "fixture",
-    )
-    .await?;
+async fn prepared_host_engine_preserves_native_local_payload_identity() -> reiny::Result<()> {
+    let source = ZenohOptions::default();
+    let engine = source
+        .open_hosted(&request(placement()).transport, "fixture")
+        .await
+        .map_err(|code| anyhow::anyhow!("open: {code:?}"))?;
     let key = Key::output("process-routing", "test/service", "data", "Probe");
     let (sender, receiver) = flume::unbounded();
-    let guard = options.engine.subscribe_delivery(
+    let guard = engine.subscribe_delivery(
         &key,
         Box::new(move |sample| {
             assert!(sender.send(sample).is_ok(), "live receiver");
         }),
     )?;
-    let publisher = options.engine.publisher(&key, &crate::Qos::DEFAULT)?;
+    let publisher = engine.publisher(&key, &reiny::Qos::DEFAULT)?;
     let payload = Arc::new(Probe { sequence: 42 });
     publisher.put_payload(Payload::shared(Arc::clone(&payload)), Some(vec![17; 8]))?;
     let sample = tokio::time::timeout(BUDGET, receiver.recv_async()).await??;
@@ -165,7 +174,7 @@ async fn prepared_host_engine_preserves_native_local_payload_identity() -> crate
 }
 
 #[test]
-fn legacy_decoder_rejects_new_variant_without_transport_fallback() -> crate::Result<()> {
+fn legacy_decoder_rejects_new_variant_without_transport_fallback() -> reiny::Result<()> {
     // The exact pre-extension transport shape. No negotiated capability exists.
     #[derive(serde::Deserialize)]
     #[serde(tag = "kind", deny_unknown_fields, rename_all = "snake_case")]
@@ -177,14 +186,14 @@ fn legacy_decoder_rejects_new_variant_without_transport_fallback() -> crate::Res
             multicast_scouting: bool,
         },
     }
-    let bytes = super::codec::encode(&request(placement()).transport)?;
-    assert!(super::codec::decode::<Legacy>(&bytes).is_err());
-    let bytes = super::codec::encode(&TransportSettings::Local {
+    let bytes = encode_payload(&request(placement()).transport)?;
+    assert!(decode_payload::<Legacy>(&bytes).is_err());
+    let bytes = encode_payload(&TransportSettings::Local {
         domain: "local".into(),
         placement: placement(),
     })?;
-    assert!(super::codec::decode::<Legacy>(&bytes).is_err());
-    let bytes = super::codec::encode(&TransportSettings::Zenoh {
+    assert!(decode_payload::<Legacy>(&bytes).is_err());
+    let bytes = encode_payload(&TransportSettings::Zenoh {
         domain: "legacy".into(),
         connect: vec![],
         listen: vec![],
@@ -195,7 +204,7 @@ fn legacy_decoder_rejects_new_variant_without_transport_fallback() -> crate::Res
         connect,
         listen,
         multicast_scouting,
-    } = super::codec::decode(&bytes)?;
+    } = decode_payload(&bytes)?;
     assert_eq!(domain, "legacy");
     assert!(connect.is_empty() && listen.is_empty() && !multicast_scouting);
     Ok(())

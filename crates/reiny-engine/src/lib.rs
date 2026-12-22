@@ -30,6 +30,7 @@ mod local;
 #[cfg(any(test, feature = "conformance"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 pub mod namespace_conformance;
+mod source;
 
 pub use contract::{
     BoxFuture, Callback, Caps, DeliveryResult, Engine, Guard, Presence, QueryCallback, QueryParams,
@@ -41,6 +42,7 @@ pub use key::{
     STOP_CHUNK, SUB_CHUNK, validate_segment,
 };
 pub use local::Local;
+pub use source::{ChildEngineConfig, EngineSource, LaunchEngine};
 
 /// reiny's result type. Failures all funnel into [`anyhow::Error`].
 pub type Result<T> = anyhow::Result<T>;

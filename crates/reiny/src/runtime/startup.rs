@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::bindings::ModuleBindings;
 use crate::contract_io as managed_config;
-use crate::engine::Engine;
+use crate::engine::{ChildEngineConfig, Engine};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::shutdown::Shutdown;
 use crate::{ModuleContext, Result, RuntimeOptions, validate_segment};
@@ -18,8 +18,7 @@ struct LaunchInputs {
     extra_args: Vec<String>,
     bindings: ModuleBindings,
     report_path: Option<PathBuf>,
-    #[cfg(feature = "zenoh")]
-    child_zenoh_config: Option<String>,
+    child_engine_config: Option<ChildEngineConfig>,
 }
 
 impl RuntimeOptions {
@@ -45,8 +44,7 @@ impl RuntimeOptions {
                 parse_config(path, &text)
             })
             .transpose()?;
-        #[cfg(feature = "zenoh")]
-        let child_zenoh_config = self.child_zenoh_config()?;
+        let child_engine_config = self.child_engine_config()?;
         let engine = self.take_engine().await?;
         Ok(LaunchInputs {
             engine,
@@ -56,8 +54,7 @@ impl RuntimeOptions {
             extra_args: self.extra_args,
             bindings,
             report_path: self.module_report_path,
-            #[cfg(feature = "zenoh")]
-            child_zenoh_config,
+            child_engine_config,
         })
     }
 }
@@ -80,10 +77,7 @@ impl ModuleContext {
         )
         .await?;
         cloudy.configure_module(Some(inputs.bindings), inputs.report_path)?;
-        #[cfg(feature = "zenoh")]
-        {
-            cloudy.module.child_zenoh_config = inputs.child_zenoh_config;
-        }
+        cloudy.module.child_engine_config = inputs.child_engine_config;
         Ok(cloudy)
     }
 }

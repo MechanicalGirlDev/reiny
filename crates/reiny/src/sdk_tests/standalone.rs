@@ -1,19 +1,19 @@
 //! Unbound port adapters used only by the SDK's test and conformance harness.
 
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
 use prost::Message;
 
-#[cfg(test)]
 use crate::Durability;
 use crate::engine::{Engine, Key};
 use crate::service::DEFAULT_TIMEOUT;
 use crate::shutdown::Shutdown;
 use crate::{
-    MessageType, Publisher, Qos, RawSubscriber, Result, RpcClient, Service, Subscriber,
-    validate_segment,
+    CallError, MessageType, ModuleContext, Publisher, Qos, RawSubscriber, Result, RpcClient,
+    RpcServer, Service, Subscriber, validate_segment,
 };
 
 /// Validated access to the unbound fixture bus. Builders defer any denial until `build`.
@@ -57,8 +57,9 @@ impl<'a> StandaloneBus<'a> {
     }
 }
 
+/// An unbound publisher fixture.
 #[must_use = "a builder does nothing until .build()"]
-pub(crate) struct PublisherBuilder<'a, T> {
+pub struct PublisherBuilder<'a, T> {
     bus: Result<StandaloneBus<'a>>,
     qos: Qos,
     _marker: PhantomData<T>,
@@ -73,18 +74,20 @@ impl<'a, T> PublisherBuilder<'a, T> {
         }
     }
 
-    pub(crate) fn qos(mut self, qos: Qos) -> Self {
+    /// Set the publisher's `QoS`.
+    pub fn qos(mut self, qos: Qos) -> Self {
         self.qos = qos;
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn latched(mut self) -> Self {
+    /// Keep or request the latest value.
+    pub fn latched(mut self) -> Self {
         self.qos.durability = Durability::TransientLocal;
         self
     }
 
-    pub(crate) fn build(self) -> Result<Publisher<T>>
+    /// Declare the endpoint.
+    pub fn build(self) -> Result<Publisher<T>>
     where
         T: Message + MessageType,
     {
@@ -94,8 +97,9 @@ impl<'a, T> PublisherBuilder<'a, T> {
     }
 }
 
+/// An unbound subscriber fixture.
 #[must_use = "a builder does nothing until .build()"]
-pub(crate) struct SubscriberBuilder<'a, T> {
+pub struct SubscriberBuilder<'a, T> {
     bus: Result<StandaloneBus<'a>>,
     from: Option<String>,
     latched: bool,
@@ -114,23 +118,26 @@ impl<'a, T> SubscriberBuilder<'a, T> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from(mut self, id: impl Into<String>) -> Self {
+    /// Subscribe to one namespace only.
+    pub fn from(mut self, id: impl Into<String>) -> Self {
         self.from = Some(id.into());
         self
     }
 
-    pub(crate) fn latched(mut self) -> Self {
+    /// Keep or request the latest value.
+    pub fn latched(mut self) -> Self {
         self.latched = true;
         self
     }
 
-    pub(crate) fn latest(mut self, n: usize) -> Self {
+    /// Keep only the newest `n` samples.
+    pub fn latest(mut self, n: usize) -> Self {
         self.latest = Some(n.max(1));
         self
     }
 
-    pub(crate) fn build(self) -> Result<Subscriber<T>>
+    /// Declare the endpoint.
+    pub fn build(self) -> Result<Subscriber<T>>
     where
         T: Message + Default + MessageType,
     {
@@ -148,8 +155,9 @@ impl<'a, T> SubscriberBuilder<'a, T> {
     }
 }
 
+/// An unbound by-name subscriber fixture.
 #[must_use = "a builder does nothing until .build()"]
-pub(crate) struct RawSubscriberBuilder<'a> {
+pub struct RawSubscriberBuilder<'a> {
     bus: Result<StandaloneBus<'a>>,
     ty: String,
     latched: bool,
@@ -164,12 +172,14 @@ impl<'a> RawSubscriberBuilder<'a> {
         }
     }
 
-    pub(crate) fn latched(mut self) -> Self {
+    /// Keep or request the latest value.
+    pub fn latched(mut self) -> Self {
         self.latched = true;
         self
     }
 
-    pub(crate) fn build(self) -> Result<RawSubscriber> {
+    /// Declare the endpoint.
+    pub fn build(self) -> Result<RawSubscriber> {
         let bus = self.bus?;
         validate_segment("type", &self.ty)?;
         RawSubscriber::declare(
@@ -184,8 +194,9 @@ impl<'a> RawSubscriberBuilder<'a> {
     }
 }
 
+/// An unbound RPC client fixture.
 #[must_use = "a builder does nothing until .build()"]
-pub(crate) struct RpcClientBuilder<'a, S> {
+pub struct RpcClientBuilder<'a, S> {
     bus: Result<StandaloneBus<'a>>,
     to: Option<String>,
     timeout: Duration,
@@ -202,17 +213,20 @@ impl<'a, S> RpcClientBuilder<'a, S> {
         }
     }
 
-    pub(crate) fn to(mut self, id: impl Into<String>) -> Self {
+    /// Call one namespace only.
+    pub fn to(mut self, id: impl Into<String>) -> Self {
         self.to = Some(id.into());
         self
     }
 
-    pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
+    /// Set the call deadline.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    pub(crate) fn build(self) -> Result<RpcClient<S>>
+    /// Declare the endpoint.
+    pub fn build(self) -> Result<RpcClient<S>>
     where
         S: Service,
     {
@@ -224,5 +238,59 @@ impl<'a, S> RpcClientBuilder<'a, S> {
             self.timeout,
             false,
         ))
+    }
+}
+
+/// Endpoints on a launch without module bindings. Only for testing engine implementations.
+pub trait Standalone {
+    /// A publisher builder for the type `T`.
+    fn publisher<T>(&self) -> PublisherBuilder<'_, T>;
+    /// A subscriber builder for the type `T`.
+    fn subscriber<T>(&self) -> SubscriberBuilder<'_, T>;
+    /// A publisher for the type `T`.
+    fn publish<T: prost::Message + MessageType>(&self) -> Result<Publisher<T>>;
+    /// A subscriber for every publisher of the type `T`.
+    fn subscribe<T: Message + Default + MessageType>(&self) -> Result<Subscriber<T>>;
+    /// A server for the request type `S`.
+    fn serve<S: Service>(&self) -> Result<RpcServer<S>>;
+    /// A caller builder for the request type `S`.
+    fn caller<S: Service>(&self) -> RpcClientBuilder<'_, S>;
+    /// Call `S` once.
+    fn call<S: Service>(
+        &self,
+        request: S,
+    ) -> impl Future<Output = std::result::Result<S::Response, CallError>> + Send;
+    /// A subscriber builder for the type named `ty`.
+    fn raw_subscriber(&self, ty: impl Into<String>) -> RawSubscriberBuilder<'_>;
+}
+
+// Inherent methods win name resolution, so these forward without recursing.
+impl Standalone for ModuleContext {
+    fn publisher<T>(&self) -> PublisherBuilder<'_, T> {
+        self.publisher()
+    }
+    fn subscriber<T>(&self) -> SubscriberBuilder<'_, T> {
+        self.subscriber()
+    }
+    fn publish<T: Message + MessageType>(&self) -> Result<Publisher<T>> {
+        self.publish()
+    }
+    fn subscribe<T: Message + Default + MessageType>(&self) -> Result<Subscriber<T>> {
+        self.subscribe()
+    }
+    fn serve<S: Service>(&self) -> Result<RpcServer<S>> {
+        self.serve()
+    }
+    fn caller<S: Service>(&self) -> RpcClientBuilder<'_, S> {
+        self.caller()
+    }
+    fn call<S: Service>(
+        &self,
+        request: S,
+    ) -> impl Future<Output = std::result::Result<S::Response, CallError>> + Send {
+        self.call(request)
+    }
+    fn raw_subscriber(&self, ty: impl Into<String>) -> RawSubscriberBuilder<'_> {
+        self.raw_subscriber(ty)
     }
 }

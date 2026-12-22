@@ -141,8 +141,12 @@ fn write_cargo_toml(dir: &Path, proj: &str) -> Result<()> {
         doc.insert("workspace".into(), toml::Value::Table(toml::Table::new()));
     }
     let crates = locate_reiny_crates(dir);
+    let engine = crates
+        .as_ref()
+        .map(|(sdk, _)| sdk.with_file_name("reiny-engine-zenoh"));
     for (section, name, local) in [
         ("dependencies", "reiny", crates.as_ref().map(|(sdk, _)| sdk)),
+        ("dependencies", "reiny-engine-zenoh", engine.as_ref()),
         (
             "build-dependencies",
             "reiny-build",
@@ -280,7 +284,7 @@ fn main_rs(publish: Option<&str>) -> String {
     match publish {
         Some(ty) => format!(
             "use std::time::Duration;\nuse reiny::prelude::*;\nuse crate::exported_types::{ty};\n\n\
-             #[reiny::main]\nasync fn main(cloudy: ModuleContext) -> reiny::Result<()> {{\n\
+             #[reiny::main(engine = reiny_engine_zenoh::Zenoh)]\nasync fn main(cloudy: ModuleContext) -> reiny::Result<()> {{\n\
              \x20   let out = cloudy.output::<{ty}>(\"{}\")?;\n\
              \x20   cloudy.ready()?;\n\
              \x20   let mut tick = tokio::time::interval(Duration::from_secs(1));\n\
@@ -297,7 +301,7 @@ fn main_rs(publish: Option<&str>) -> String {
              \x20   Ok(())\n}}\n",
             ty.to_lowercase()
         ),
-        None => "use reiny::prelude::*;\n\n#[reiny::main]\nasync fn main(cloudy: ModuleContext) -> reiny::Result<()> {\n    cloudy.ready()?;\n    cloudy.shutdown().await;\n    Ok(())\n}\n".to_owned(),
+        None => "use reiny::prelude::*;\n\n#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]\nasync fn main(cloudy: ModuleContext) -> reiny::Result<()> {\n    cloudy.ready()?;\n    cloudy.shutdown().await;\n    Ok(())\n}\n".to_owned(),
     }
 }
 
