@@ -335,8 +335,8 @@ input sources are local before constructing components.
 Local-only data, presence and RPC endpoints are deliberately **not visible to
 network bus tools or other hosts**. Owner control uses its existing private
 channel. This explicit isolation is not automatic route thinning. Local-only
-ProcessHosts work without the SDK's `zenoh` feature and never open a Zenoh
-session. Older host binaries reject the protocol's `local` variant; no fallback
+ProcessHosts need no engine crate (`ProcessHost::run(.., None)`) and never open a
+network session. Older host binaries reject the protocol's `local` variant; no fallback
 or capability negotiation is attempted.
 
 Within such a host, matching native SDK `send_shared` / `recv_shared` types can

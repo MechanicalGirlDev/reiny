@@ -243,6 +243,9 @@ impl Host {
     }
 
     /// The pre-encoded form of [`Host::send`] (type hash + prost bytes).
+    ///
+    /// For engine implementations, which carry already encoded payloads.
+    /// `hash` alone names the type: no schema fingerprint is checked.
     pub fn send_raw(&self, hash: u32, payload: &[u8]) -> Result<bool, Error> {
         let sent = lock(&self.link).send_raw(hash, payload)?;
         self.wake.notify_one();
@@ -267,6 +270,9 @@ impl Host {
     }
 
     /// The pre-encoded form of [`Host::call`]. Returns the response fingerprint and prost bytes.
+    ///
+    /// For engine implementations, which carry already encoded payloads.
+    /// The response fingerprint is returned unchecked: the caller compares it.
     pub async fn call_raw(
         &self,
         hash: u32,
@@ -325,6 +331,9 @@ impl Host {
     }
 
     /// The pre-encoded form of [`Host::reply`]. `hash` is the *request* type's.
+    ///
+    /// For engine implementations, which carry already encoded payloads.
+    /// `schema` and `payload` are sent as given, unchecked.
     pub fn reply_raw(&self, seq: u8, hash: u32, schema: u64, payload: &[u8]) -> Result<(), Error> {
         lock(&self.link).reply_raw(seq, hash, schema, payload)?;
         self.wake.notify_one();
@@ -339,6 +348,9 @@ impl Host {
     }
 
     /// The type-hash form of [`Host::reply_err`].
+    ///
+    /// For engine implementations, which carry already encoded payloads.
+    /// No schema fingerprint is involved.
     pub fn reply_err_raw(&self, seq: u8, hash: u32, message: &str) -> Result<(), Error> {
         lock(&self.link).reply_err_raw(seq, hash, message)?;
         self.wake.notify_one();
