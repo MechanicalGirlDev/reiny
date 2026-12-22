@@ -746,11 +746,14 @@ carry data:
 - After a later `apply`, each end that is not *kept* is stopped alone, as soon as
   both ends have reported, and stays `Failed` with the reason. A module is kept if
   it has completed, or is unchanged, running or about to be restarted, and has
-  once reported with all its inputs matching.
+  once reported with all its inputs matching. So an unchanged module is not kept
+  if it is `Failed` or was never checked: a controller still waiting for one
+  sensor is stopped together with that sensor if the sensor then reports another
+  schema, even if the controller works with its other sensors.
 - If both ends are kept, nothing happens until every module is ready, and then
   every module is stopped. This takes a kept module that restarts with another
-  schema, or a changed producer (which has no input to check) that reports while
-  its kept consumer is restarting, followed by another `apply`.
+  schema, or a changed producer whose own inputs match and that reports while its
+  kept consumer is restarting, followed by another `apply`.
 - With `on_failure: suspend_deployment` on any module, every module is stopped
   instead of one end, at the same moment as above.
 
