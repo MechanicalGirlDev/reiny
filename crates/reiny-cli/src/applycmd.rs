@@ -178,26 +178,37 @@ fn apply(
         result = result.map_err(|error| note_left_running(error, client, &prepared.root));
     }
     if !keeps_running && (!detach || result.is_err()) {
-        let deadline = control.cancelled_at().unwrap_or_else(Instant::now) + STOP_DEADLINE;
-        if !stopped
-            && let Some(client) = &client
-            && let Err(error) = client.stop()
-            && owner.is_none()
-            && result.is_ok()
-        {
-            result = Err(error.context("stopping deployment"));
-        }
-        if let Some(owner) = &mut owner
-            && let Err(error) = owner.reap(deadline.saturating_duration_since(Instant::now()))
-        {
-            result = Err(error.context("reaping deployment owner"));
-        }
+        let running = client.as_ref().filter(|_| !stopped);
+        result = stop_and_reap(result, running, owner.as_mut(), control);
     }
     result = match result {
         Ok(()) => control.check(),
         Err(error) => Err(control.failure(error)),
     };
     finish(protocol, result)
+}
+
+/// Stop the `running` deployment and wait for the owner this process started.
+fn stop_and_reap(
+    mut result: Result<()>,
+    running: Option<&DeploymentClient>,
+    mut owner: Option<&mut Owner>,
+    control: &Control,
+) -> Result<()> {
+    let deadline = control.cancelled_at().unwrap_or_else(Instant::now) + STOP_DEADLINE;
+    if let Some(client) = running
+        && let Err(error) = client.stop()
+        && owner.is_none()
+        && result.is_ok()
+    {
+        result = Err(error.context("stopping deployment"));
+    }
+    if let Some(owner) = &mut owner
+        && let Err(error) = owner.reap(deadline.saturating_duration_since(Instant::now()))
+    {
+        result = Err(error.context("reaping deployment owner"));
+    }
+    result
 }
 
 /// Add how to inspect and stop the deployment, unless it is already gone.
