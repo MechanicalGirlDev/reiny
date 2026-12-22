@@ -51,16 +51,20 @@ impl Deployment {
 
     /// Observe until the running process is gone and return the delay of the retry, if any.
     fn observe_exit(&mut self) -> Result<Option<Duration>> {
+        self.observe_exit_since(Instant::now())
+    }
+
+    /// Like [`Self::observe_exit`] after a call that already observes, such as `apply`:
+    /// `since` is from before that call, which may have scheduled the retry itself.
+    fn observe_exit_since(&mut self, mut since: Instant) -> Result<Option<Duration>> {
         let deadline = Instant::now() + EXIT_PATIENCE;
-        loop {
-            let observed = Instant::now();
-            self.owner.observe()?;
-            if !self.owner.children.contains_key(&self.name) {
-                return Ok(self.retry_delay_since(observed));
-            }
-            ensure!(observed < deadline, "the module did not exit");
+        while self.owner.children.contains_key(&self.name) {
+            ensure!(Instant::now() < deadline, "the module did not exit");
             std::thread::sleep(Duration::from_millis(5));
+            since = Instant::now();
+            self.owner.observe()?;
         }
+        Ok(self.retry_delay_since(since))
     }
 
     /// Start the scheduled retry. A start that fails at once schedules the next one here.
@@ -172,12 +176,15 @@ fn assert_delay(actual: Option<Duration>, expected: Duration) {
 }
 
 /// Let the running process and its retries fail until the owner stops restarting.
-fn assert_gives_up_after_three_starts(deployment: &mut Deployment) -> Result<()> {
+fn assert_gives_up_after_three_starts(deployment: &mut Deployment, started: Instant) -> Result<()> {
     let first = deployment.module().generation;
-    for delay in [2, 8] {
-        assert_delay(deployment.observe_exit()?, Duration::from_secs(delay));
-        deployment.retry_now()?;
-    }
+    assert_delay(
+        deployment.observe_exit_since(started)?,
+        Duration::from_secs(2),
+    );
+    deployment.retry_now()?;
+    assert_delay(deployment.observe_exit()?, Duration::from_secs(8));
+    deployment.retry_now()?;
     assert_eq!(deployment.observe_exit()?, None);
     assert_eq!(deployment.module().generation, first + 2);
     assert_eq!(deployment.module().phase, DeploymentPhase::Failed);
@@ -189,7 +196,7 @@ fn a_module_that_never_reports_is_started_three_times() -> Result<()> {
     for restart in [RestartPolicy::OnFailure, RestartPolicy::Always] {
         for code in [7, 0] {
             let mut deployment = Deployment::start(&format!("exit {code}"), restart)?;
-            assert_gives_up_after_three_starts(&mut deployment)?;
+            assert_gives_up_after_three_starts(&mut deployment, Instant::now())?;
             let log = deployment.owner.launcher.directory(3).join("stderr.log");
             assert!(log.is_file());
             let message = format!(
@@ -272,9 +279,10 @@ fn suspend_deployment_acts_on_the_first_failed_start() -> Result<()> {
 #[test]
 fn apply_retries_a_given_up_module_with_a_fresh_count() -> Result<()> {
     let mut deployment = Deployment::start(EXIT_AT_ONCE, RestartPolicy::OnFailure)?;
-    assert_gives_up_after_three_starts(&mut deployment)?;
+    assert_gives_up_after_three_starts(&mut deployment, Instant::now())?;
     let unchanged = deployment.owner.desired.clone();
+    let applied = Instant::now();
     deployment.owner.apply(unchanged)?;
     assert_eq!(deployment.module().generation, 4);
-    assert_gives_up_after_three_starts(&mut deployment)
+    assert_gives_up_after_three_starts(&mut deployment, applied)
 }
