@@ -1,0 +1,51 @@
+# Reject Japanese and other non-Latin-script text in tracked files and in their names.
+# English and symbols (dashes, arrows, box drawing, Greek letters in formulas) are allowed.
+name: language
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: language-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: No Japanese text
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The first alternative matches letters outside the Latin, Greek and Common scripts.
+      # The second adds CJK punctuation, the kana middle dot and long vowel mark, and
+      # full-width forms, which Unicode does not assign to a Japanese script.
+      # git grep exits 0 on a match, 1 on none, and above 1 on an error. -I skips binary files.
+      - name: Reject Japanese and other non-Latin-script text
+        env:
+          LC_ALL: C.UTF-8
+          PATTERN: '(?![\p{Latin}\p{Greek}\p{Common}])\p{L}|[\x{3000}-\x{303F}\x{30FB}\x{30FC}\x{FF00}-\x{FFEF}]'
+        run: |
+          failed=0
+
+          status=0
+          git grep -nIP "$PATTERN" -- ':/' || status=$?
+          case "$status" in
+            0) echo "::error::Write the text listed above in English."; failed=1 ;;
+            1) ;;
+            *) echo "::error::git grep failed with status $status."; exit "$status" ;;
+          esac
+
+          status=0
+          git -c core.quotePath=false ls-files | grep -P "$PATTERN" || status=$?
+          case "$status" in
+            0) echo "::error::Rename the files listed above in English."; failed=1 ;;
+            1) ;;
+            *) echo "::error::grep failed with status $status."; exit "$status" ;;
+          esac
+
+          exit "$failed"
