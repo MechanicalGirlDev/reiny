@@ -3,6 +3,8 @@
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use attempts::{Attempts, FAILED_START_LIMIT};
+
 use super::contracts::{validate_connections, validate_report};
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
@@ -60,7 +62,7 @@ struct Owner<'a> {
     locks: Vec<FileLock>,
     children: BTreeMap<String, OwnedProcess>,
     retries: BTreeMap<String, Instant>,
-    attempts: BTreeMap<String, u32>,
+    attempts: BTreeMap<String, Attempts>,
     graph_generation: u64,
     hosted: Option<hosted::Hosted>,
     remote: BTreeMap<String, remote::SshTarget>,
@@ -860,6 +862,8 @@ impl Owner<'_> {
                     };
                     if started.elapsed() >= Duration::from_mins(1) {
                         self.attempts.remove(name);
+                    } else if let Some(attempts) = self.attempts.get_mut(name) {
+                        attempts.report_accepted();
                     }
                 }
                 Err(error) => {
@@ -889,6 +893,7 @@ impl Owner<'_> {
             .modules
             .get_mut(name)
             .context("missing failed module status")?;
+        let report_accepted = status.report.is_some();
         status.phase = DeploymentPhase::Failed;
         status.pid = None;
         status.actual_fingerprint = None;
@@ -911,17 +916,50 @@ impl Owner<'_> {
             }
             FailurePolicy::Report => {
                 if restart {
-                    let attempt = self.attempts.entry(name.to_owned()).or_default();
-                    let delay =
-                        Duration::from_millis(200_u64.saturating_mul(1_u64 << (*attempt).min(7)));
-                    *attempt = attempt.saturating_add(1);
-                    self.retries.insert(name.to_owned(), Instant::now() + delay);
+                    self.schedule_restart(name, report_accepted)?;
                 }
             }
         }
         Ok(())
     }
+
+    fn schedule_restart(&mut self, name: &str, report_accepted: bool) -> Result<()> {
+        let attempts = self.attempts.entry(name.to_owned()).or_default();
+        let delay = if report_accepted {
+            Some(attempts.delay_after_crash())
+        } else {
+            attempts.delay_after_failed_start()
+        };
+        match delay {
+            Some(delay) => {
+                self.retries.insert(name.to_owned(), Instant::now() + delay);
+                Ok(())
+            }
+            None => self.record_give_up(name),
+        }
+    }
+
+    /// Extend the module's error with why it stays down and where its output is.
+    fn record_give_up(&mut self, name: &str) -> Result<()> {
+        let status = self
+            .status
+            .modules
+            .get_mut(name)
+            .context("missing given-up module status")?;
+        let log = self
+            .launcher
+            .directory(status.generation)
+            .join("stderr.log");
+        let error = status.error.take().context("missing failed start error")?;
+        status.error = Some(format!(
+            "{error}; gave up after {FAILED_START_LIMIT} starts without a readiness report; \
+             see {}",
+            log.display()
+        ));
+        Ok(())
+    }
 }
 
+mod attempts;
 #[cfg(test)]
 mod tests;

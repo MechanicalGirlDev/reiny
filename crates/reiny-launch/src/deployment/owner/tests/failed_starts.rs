@@ -1,0 +1,280 @@
+//! The failed-start limit, driven through the owner with every retry delay skipped.
+//!
+//! Each module is a shell script, so these tests are Unix only.
+
+use std::path::Path;
+
+use reiny_core::bindings::{MODULE_BINDINGS_VERSION, MODULE_REPORT_VERSION, ModuleBindings};
+use tempfile::TempDir;
+
+use super::*;
+use crate::{FailurePolicy, ProviderKind, ProviderSpec, RunSpec};
+
+const EXIT_AT_ONCE: &str = "exit 7";
+const EXIT_WHEN_TOLD: &str = "while [ ! -e exit-code ]; do sleep 0.01; done; \
+     read code < exit-code; rm exit-code; exit $code";
+/// How long a test waits for a script to exit.
+const EXIT_PATIENCE: Duration = Duration::from_secs(10);
+/// Time one observation may take between scheduling a retry and the test reading it.
+const SCHEDULING_SLACK: Duration = Duration::from_secs(1);
+
+/// An owner with one running module.
+struct Deployment {
+    root: TempDir,
+    owner: Owner<'static>,
+    name: String,
+}
+
+impl Deployment {
+    fn start(script: &str, restart: RestartPolicy) -> Result<Self> {
+        Self::start_with(script, |run| run.restart = restart)
+    }
+
+    fn start_with(script: &str, configure: impl FnOnce(&mut RunSpec)) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let prepared = one_module(root.path(), script, configure)?;
+        let name = prepared.nodes[0].namespace.clone();
+        let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
+        owner.reconcile()?;
+        Ok(Self { root, owner, name })
+    }
+
+    fn module(&self) -> &crate::ModuleStatus {
+        &self.owner.status.modules[&self.name]
+    }
+
+    /// The delay of the scheduled retry, measured from just before it was scheduled.
+    fn retry_delay_since(&self, since: Instant) -> Option<Duration> {
+        let due = self.owner.retries.get(&self.name)?;
+        Some(due.duration_since(since))
+    }
+
+    /// Observe until the running process is gone and return the delay of the retry, if any.
+    fn observe_exit(&mut self) -> Result<Option<Duration>> {
+        let deadline = Instant::now() + EXIT_PATIENCE;
+        loop {
+            let observed = Instant::now();
+            self.owner.observe()?;
+            if !self.owner.children.contains_key(&self.name) {
+                return Ok(self.retry_delay_since(observed));
+            }
+            ensure!(observed < deadline, "the module did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Start the scheduled retry. A start that fails at once schedules the next one here.
+    fn retry_now(&mut self) -> Result<Option<Duration>> {
+        let due = self.owner.retries.get_mut(&self.name).context("no retry")?;
+        *due = Instant::now();
+        let observed = Instant::now();
+        self.owner.observe()?;
+        Ok(self.retry_delay_since(observed))
+    }
+
+    /// Deliver the running process's readiness report and let the owner accept it.
+    fn accept_report(&mut self) -> Result<()> {
+        let bindings = &self.owner.desired.nodes[0].bindings;
+        let report = ModuleReport {
+            version: MODULE_REPORT_VERSION,
+            fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
+            namespace: bindings.namespace.clone(),
+            endpoint_namespace: bindings.endpoint_namespace.clone(),
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+        };
+        let generation = self.module().generation;
+        let directory = self.owner.launcher.directory(generation);
+        atomic_json(&directory.join("report.json"), &report)?;
+        self.owner.observe()?;
+        ensure!(self.module().report.is_some(), "report was not accepted");
+        Ok(())
+    }
+
+    fn exit_with(&mut self, code: u8) -> Result<Option<Duration>> {
+        std::fs::write(self.root.path().join("exit-code.tmp"), format!("{code}\n"))?;
+        std::fs::rename(
+            self.root.path().join("exit-code.tmp"),
+            self.root.path().join("exit-code"),
+        )?;
+        self.observe_exit()
+    }
+}
+
+fn one_module(
+    root: &Path,
+    script: &str,
+    configure: impl FnOnce(&mut RunSpec),
+) -> Result<PreparedDeployment> {
+    let root = std::fs::canonicalize(root)?;
+    let shell = std::fs::canonicalize("/bin/sh")?;
+    let deployment = format!(
+        "failed-starts-{}",
+        root.file_name()
+            .context("temp directory")?
+            .to_string_lossy()
+    );
+    let namespace = format!("{deployment}/module");
+    let mut run = RunSpec {
+        kind: RunKind::Service,
+        provider: "process".into(),
+        bin: "sh".into(),
+        config: None,
+        args: vec!["-c".into(), script.into()],
+        companions: Vec::new(),
+        config_assets: Vec::new(),
+        restart: RestartPolicy::OnFailure,
+        on_failure: FailurePolicy::Report,
+    };
+    configure(&mut run);
+    let node = PreparedModule {
+        namespace: namespace.clone(),
+        module_dir: root.clone(),
+        bundle_dir: shell.parent().context("shell directory")?.to_owned(),
+        executable: shell,
+        config_dir: None,
+        config_bundle_dir: None,
+        run,
+        provider: ProviderSpec {
+            kind: ProviderKind::Process,
+            bin_dir: root.clone(),
+            zenoh_config: None,
+            connect: Vec::new(),
+        },
+        bindings: ModuleBindings {
+            version: MODULE_BINDINGS_VERSION,
+            namespace: namespace.clone(),
+            endpoint_namespace: namespace,
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+            children: BTreeMap::new(),
+            executables: vec!["sh".into()],
+        },
+        fingerprint: "unchanged".into(),
+    };
+    Ok(PreparedDeployment {
+        root,
+        deployment,
+        domain: "failed-start-tests".into(),
+        nodes: vec![node],
+        components: Vec::new(),
+        component_hosts: BTreeMap::new(),
+        resources: BTreeMap::new(),
+    })
+}
+
+#[track_caller]
+fn assert_delay(actual: Option<Duration>, expected: Duration) {
+    assert!(
+        actual.is_some_and(|actual| actual >= expected && actual < expected + SCHEDULING_SLACK),
+        "delay {actual:?}, expected {expected:?}"
+    );
+}
+
+/// Let the running process and its retries fail until the owner stops restarting.
+fn assert_gives_up_after_three_starts(deployment: &mut Deployment) -> Result<()> {
+    let first = deployment.module().generation;
+    for delay in [2, 8] {
+        assert_delay(deployment.observe_exit()?, Duration::from_secs(delay));
+        deployment.retry_now()?;
+    }
+    assert_eq!(deployment.observe_exit()?, None);
+    assert_eq!(deployment.module().generation, first + 2);
+    assert_eq!(deployment.module().phase, DeploymentPhase::Failed);
+    Ok(())
+}
+
+#[test]
+fn a_module_that_never_reports_is_started_three_times() -> Result<()> {
+    for restart in [RestartPolicy::OnFailure, RestartPolicy::Always] {
+        for code in [7, 0] {
+            let mut deployment = Deployment::start(&format!("exit {code}"), restart)?;
+            assert_gives_up_after_three_starts(&mut deployment)?;
+            let log = deployment.owner.launcher.directory(3).join("stderr.log");
+            assert!(log.is_file());
+            let message = format!(
+                "process exited: exit status: {code}; gave up after 3 starts without a \
+                 readiness report; see {}",
+                log.display()
+            );
+            assert_eq!(deployment.module().error.as_deref(), Some(message.as_str()));
+            assert_eq!(deployment.owner.status.phase, DeploymentPhase::Failed);
+            assert_eq!(deployment.owner.status.error, Some(message));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_spawn_error_during_a_retry_is_a_failed_start() -> Result<()> {
+    let mut deployment = Deployment::start(EXIT_AT_ONCE, RestartPolicy::OnFailure)?;
+    assert_delay(deployment.observe_exit()?, Duration::from_secs(2));
+    deployment.owner.desired.nodes[0].executable = deployment.root.path().join("missing");
+    assert_delay(deployment.retry_now()?, Duration::from_secs(8));
+    deployment.retry_now()?;
+    assert_eq!(deployment.owner.retries.len(), 0);
+    let error = deployment.module().error.clone().context("error")?;
+    assert!(error.contains("gave up after 3 starts"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn an_accepted_report_resets_the_failed_starts() -> Result<()> {
+    let mut deployment = Deployment::start(EXIT_WHEN_TOLD, RestartPolicy::OnFailure)?;
+    for delay in [2, 8] {
+        assert_delay(deployment.exit_with(7)?, Duration::from_secs(delay));
+        deployment.retry_now()?;
+    }
+    deployment.accept_report()?;
+    // Both scheduled retries advanced the crash backoff: 200, 400, then 800 ms.
+    assert_delay(deployment.exit_with(7)?, Duration::from_millis(800));
+    deployment.retry_now()?;
+    for delay in [2, 8] {
+        assert_delay(deployment.exit_with(7)?, Duration::from_secs(delay));
+        deployment.retry_now()?;
+    }
+    assert_eq!(deployment.exit_with(7)?, None);
+    Ok(())
+}
+
+#[test]
+fn a_crash_after_a_report_keeps_restarting_with_the_backoff() -> Result<()> {
+    let mut deployment = Deployment::start(EXIT_WHEN_TOLD, RestartPolicy::OnFailure)?;
+    for delay in [200, 400, 800, 1600, 3200] {
+        deployment.accept_report()?;
+        assert_delay(deployment.exit_with(7)?, Duration::from_millis(delay));
+        deployment.retry_now()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_successful_task_is_completed_without_a_report() -> Result<()> {
+    let mut deployment = Deployment::start_with("exit 0", |run| run.kind = RunKind::Task)?;
+    assert_eq!(deployment.observe_exit()?, None);
+    assert_eq!(deployment.module().phase, DeploymentPhase::Completed);
+    assert_eq!(deployment.module().error, None);
+    assert!(deployment.owner.attempts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn suspend_deployment_acts_on_the_first_failed_start() -> Result<()> {
+    let mut deployment = Deployment::start_with(EXIT_AT_ONCE, |run| {
+        run.on_failure = FailurePolicy::SuspendDeployment;
+    })?;
+    assert_eq!(deployment.observe_exit()?, None);
+    assert_eq!(deployment.owner.status.phase, DeploymentPhase::Suspended);
+    assert_eq!(deployment.module().generation, 1);
+    Ok(())
+}
+
+#[test]
+fn apply_retries_a_given_up_module_with_a_fresh_count() -> Result<()> {
+    let mut deployment = Deployment::start(EXIT_AT_ONCE, RestartPolicy::OnFailure)?;
+    assert_gives_up_after_three_starts(&mut deployment)?;
+    let unchanged = deployment.owner.desired.clone();
+    deployment.owner.apply(unchanged)?;
+    assert_eq!(deployment.module().generation, 4);
+    assert_gives_up_after_three_starts(&mut deployment)
+}
