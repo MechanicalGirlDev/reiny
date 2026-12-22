@@ -79,7 +79,7 @@ impl Peer {
                 bindings: bindings.clone(),
                 config_origin: None,
             }],
-            transport: TransportSettings::Zenoh {
+            transport: TransportSettings::Network {
                 domain: "component-process-example".into(),
                 connect: Vec::new(),
                 listen: vec!["tcp/127.0.0.1:0".into()],

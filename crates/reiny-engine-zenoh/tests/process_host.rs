@@ -25,7 +25,7 @@ fn request(placement: BTreeMap<String, String>) -> Prepare {
             bindings: bindings(),
             config_origin: None,
         }],
-        transport: TransportSettings::RoutedZenoh {
+        transport: TransportSettings::RoutedNetwork {
             domain: "process-routing".into(),
             connect: Vec::new(),
             listen: Vec::new(),
@@ -193,7 +193,7 @@ fn legacy_decoder_rejects_new_variant_without_transport_fallback() -> reiny::Res
         placement: placement(),
     })?;
     assert!(decode_payload::<Legacy>(&bytes).is_err());
-    let bytes = encode_payload(&TransportSettings::Zenoh {
+    let bytes = encode_payload(&TransportSettings::Network {
         domain: "legacy".into(),
         connect: vec![],
         listen: vec![],

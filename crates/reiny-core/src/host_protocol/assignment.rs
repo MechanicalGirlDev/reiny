@@ -92,7 +92,7 @@ pub struct Milliseconds(pub u64);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", deny_unknown_fields, rename_all = "snake_case")]
 pub enum TransportSettings {
-    /// Explicit isolated host bus, with no network visibility or Zenoh session.
+    /// Explicit isolated host bus, with no network visibility or network session.
     /// The owner rejects all graph edges crossing this host before spawning.
     /// Older peers reject this unknown variant; never substitute another transport.
     Local {
@@ -102,8 +102,17 @@ pub enum TransportSettings {
         /// The host validates its exact assigned set and all its input sources.
         placement: BTreeMap<String, String>,
     },
-    /// Legacy manual callers use Zenoh for every application edge.
-    Zenoh {
+    /// Every application edge crosses the network. Manual owners send this; `reiny apply`
+    /// sends [`TransportSettings::RoutedNetwork`] or [`TransportSettings::Local`].
+    ///
+    /// The wire text stays `zenoh`: protocol v1 named it after the only engine of the time,
+    /// and changing it would break deployed owners and hosts.
+    ///
+    /// Any network engine takes this variant. It must honour `domain`. `multicast_scouting`
+    /// may be ignored by an engine with discovery of its own; so may `connect` and `listen`
+    /// when empty, but an engine that cannot apply non-empty locators must fail to open.
+    #[serde(rename = "zenoh")]
+    Network {
         /// Exact application communication domain.
         domain: String,
         /// Explicit connection locators.
@@ -113,13 +122,15 @@ pub enum TransportSettings {
         /// Whether multicast discovery is enabled.
         multicast_scouting: bool,
     },
-    /// Placement-aware Local reads and Zenoh remote reads.
+    /// Placement-aware Local reads and network remote reads.
     ///
     /// Owned publications remain mirrored non-atomically to both transports.
-    /// This is not a no-serialization guarantee. Protocol v1 peers predating
-    /// this variant reject `routed_zenoh` during Prepare decoding, before
-    /// construction or commit; owners must abort, never retry with Zenoh.
-    RoutedZenoh {
+    /// This is not a no-serialization guarantee. The wire text stays `routed_zenoh` for the
+    /// same reason as `zenoh` above. Protocol v1 peers predating this variant reject it
+    /// during Prepare decoding, before construction or commit; owners must abort, never
+    /// retry with [`TransportSettings::Network`].
+    #[serde(rename = "routed_zenoh")]
+    RoutedNetwork {
         /// Exact application communication domain.
         domain: String,
         /// Explicit connection locators.
@@ -141,8 +152,8 @@ impl TransportSettings {
     pub fn domain(&self) -> &str {
         match self {
             Self::Local { domain, .. }
-            | Self::Zenoh { domain, .. }
-            | Self::RoutedZenoh { domain, .. } => domain,
+            | Self::Network { domain, .. }
+            | Self::RoutedNetwork { domain, .. } => domain,
         }
     }
 
@@ -150,8 +161,10 @@ impl TransportSettings {
     #[must_use]
     pub fn placement(&self) -> Option<&BTreeMap<String, String>> {
         match self {
-            Self::Local { placement, .. } | Self::RoutedZenoh { placement, .. } => Some(placement),
-            Self::Zenoh { .. } => None,
+            Self::Local { placement, .. } | Self::RoutedNetwork { placement, .. } => {
+                Some(placement)
+            }
+            Self::Network { .. } => None,
         }
     }
 }

@@ -74,7 +74,7 @@ impl Owner {
                 bindings: bindings.clone(),
                 config_origin: None,
             }],
-            transport: protocol::TransportSettings::Zenoh {
+            transport: protocol::TransportSettings::Network {
                 domain: "foreign-process".into(),
                 connect: vec![],
                 listen: vec![],

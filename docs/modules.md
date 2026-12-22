@@ -293,7 +293,7 @@ Map size is bounded by the host's instance limit and the protocol frame limit.
 Owned publications remain mirrored non-atomically to Local and Zenoh, including
 when all declared consumers are local. Shared native values retain their Arc
 identity on local delivery, but the mirrored network publication still encodes.
-RoutedZenoh does **not** provide zero-serialization hosted publication. A failed publish
+Routed network transport does **not** provide zero-serialization hosted publication. A failed publish
 may already have reached one transport and must not be retried as a transaction.
 Control presence, retained queries and RPC responders remain visible on both
 transports; current liveliness is never used to infer absence of remote readers.

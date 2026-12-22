@@ -177,7 +177,7 @@ impl Fixture {
                 }
             })
             .collect();
-        let transport = TransportSettings::Zenoh {
+        let transport = TransportSettings::Network {
             domain: "process-tests".into(),
             connect: Vec::new(),
             listen: Vec::new(),

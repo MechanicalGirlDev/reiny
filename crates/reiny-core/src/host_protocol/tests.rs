@@ -1,5 +1,5 @@
 use super::*;
-use alloc::{boxed::Box, format, vec, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, format, vec, vec::Vec};
 use serde::{Deserialize, de::value::U16Deserializer};
 
 fn identity() -> SessionIdentity {
@@ -137,4 +137,42 @@ fn nonce_debug_does_not_reveal_secret_bytes() {
     let rendered = format!("{message:?}");
     assert!(!rendered.contains("host-bootstrap-secret"));
     assert!(!rendered.contains("104, 111, 115, 116"));
+}
+
+/// The variant names are engine-neutral; protocol v1 peers still exchange the original text.
+#[test]
+fn transport_settings_keep_their_wire_text() -> Result<(), serde_json::Error> {
+    let cases = [
+        (
+            TransportSettings::Local {
+                domain: "d".into(),
+                placement: BTreeMap::new(),
+            },
+            r#"{"kind":"local","domain":"d","placement":{}}"#,
+        ),
+        (
+            TransportSettings::Network {
+                domain: "d".into(),
+                connect: Vec::new(),
+                listen: Vec::new(),
+                multicast_scouting: false,
+            },
+            r#"{"kind":"zenoh","domain":"d","connect":[],"listen":[],"multicast_scouting":false}"#,
+        ),
+        (
+            TransportSettings::RoutedNetwork {
+                domain: "d".into(),
+                connect: Vec::new(),
+                listen: Vec::new(),
+                multicast_scouting: false,
+                placement: BTreeMap::new(),
+            },
+            r#"{"kind":"routed_zenoh","domain":"d","connect":[],"listen":[],"multicast_scouting":false,"placement":{}}"#,
+        ),
+    ];
+    for (settings, wire) in cases {
+        assert_eq!(serde_json::to_string(&settings)?, wire);
+        assert_eq!(serde_json::from_str::<TransportSettings>(wire)?, settings);
+    }
+    Ok(())
 }

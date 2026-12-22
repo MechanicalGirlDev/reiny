@@ -13,13 +13,13 @@ pub(crate) async fn open(
 ) -> Result<Arc<dyn Engine>, FailureCode> {
     let (connect, listen, multicast_scouting, placement) = match transport {
         TransportSettings::Local { .. } => return Err(FailureCode::ContextOpen),
-        TransportSettings::Zenoh {
+        TransportSettings::Network {
             connect,
             listen,
             multicast_scouting,
             ..
         } => (connect, listen, multicast_scouting, None),
-        TransportSettings::RoutedZenoh {
+        TransportSettings::RoutedNetwork {
             connect,
             listen,
             multicast_scouting,
