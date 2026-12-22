@@ -197,7 +197,6 @@ fn assert_delay(actual: Option<Duration>, expected: Duration) {
 
 /// Let the running process and its retries fail until the owner stops restarting.
 fn assert_gives_up_after_three_starts(deployment: &mut Deployment, started: Instant) -> Result<()> {
-    let first = deployment.module().generation;
     assert_delay(
         deployment.observe_exit_since(started)?,
         Duration::from_secs(2),
@@ -206,7 +205,6 @@ fn assert_gives_up_after_three_starts(deployment: &mut Deployment, started: Inst
     assert_delay(deployment.observe_exit()?, Duration::from_secs(8));
     deployment.retry_now()?;
     assert_eq!(deployment.observe_exit()?, None);
-    assert_eq!(deployment.module().generation, first + 2);
     assert_eq!(deployment.module().phase, DeploymentPhase::Failed);
     Ok(())
 }
@@ -217,6 +215,7 @@ fn a_module_that_never_reports_is_started_three_times() -> Result<()> {
         for code in [7, 0] {
             let mut deployment = Deployment::start(&format!("exit {code}"), restart)?;
             assert_gives_up_after_three_starts(&mut deployment, Instant::now())?;
+            assert_eq!(deployment.module().generation, 3);
             let log = deployment.owner.launcher.directory(3).join("stderr.log");
             assert!(log.is_file());
             let message = format!(
@@ -320,6 +319,28 @@ fn a_wait_timeout_without_failed_modules_is_unchanged() -> Result<()> {
         expired_wait_error(&deployment)?,
         "deployment wait timed out"
     );
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn stopping_during_a_restart_delay_leaves_no_retry() -> Result<()> {
+    let mut deployment = Deployment::start(EXIT_AT_ONCE, RestartPolicy::OnFailure)?;
+    assert_delay(deployment.observe_exit()?, Duration::from_secs(2));
+    deployment.owner.stop_all()?;
+    assert!(deployment.owner.retries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn giving_up_on_a_module_leaves_the_others_running() -> Result<()> {
+    let mut deployment = Deployment::start_beside(EXIT_AT_ONCE, &[("healthy", STAY_UP)])?;
+    let healthy = deployment.name.replace("/module", "/healthy");
+    let pid = deployment.owner.status.modules[&healthy].pid;
+    assert!(pid.is_some());
+    assert_gives_up_after_three_starts(&mut deployment, Instant::now())?;
+    assert_eq!(deployment.owner.status.modules[&healthy].pid, pid);
+    assert!(deployment.owner.children.contains_key(&healthy));
+    assert_eq!(deployment.owner.status.phase, DeploymentPhase::Degraded);
     deployment.owner.stop_all()
 }
 
