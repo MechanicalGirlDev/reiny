@@ -154,8 +154,8 @@ impl RuntimeOptions {
     /// Build from the process arguments. The path `#[reiny::main]` takes.
     ///
     /// The only ones interpreted are `--id` / `--name` / `--log-level` / `--config` / `--domain` /
-    /// `--module-bindings`. A source then takes its transport flags from the rest and applies
-    /// them on top of what it already holds, so a flag wins over a value set on the source.
+    /// `--module-bindings`. A source then takes its transport flags from the rest. A value the
+    /// program set on the source wins over the flag for it.
     /// A built engine takes none.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being

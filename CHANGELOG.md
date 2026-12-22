@@ -27,9 +27,11 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - A launch without an engine no longer compiles.
 - `from_args` hands the transport flags to the source, so `extra_args` holds only
   what is left. With a built engine they stay in `extra_args`.
-- The source applies the flags on top of what code put in it, so a flag wins. In
-  0.11, code that assigned `zenoh` or `zenoh_overrides` after `from_args` won over
-  the flags it replaced.
+- As in 0.11, what code sets wins over the flags: set it on `ZenohOptions` before
+  `from_args`. `--zenoh-config` replaces the source only while it is
+  `ZenohSource::Default`, so choosing `Default` explicitly does not block the flag.
+  Assigning `zenoh_overrides` in 0.11 also dropped the flags for other keys; those
+  now still apply.
 - `TransportSettings::{Zenoh, RoutedZenoh}` are now `{Network, RoutedNetwork}`.
   The wire text is still `zenoh` / `routed_zenoh`.
 - `reiny::engine::namespace_conformance` is now `reiny_engine::namespace_conformance`

@@ -21,7 +21,8 @@ pub struct ChildEngineConfig {
 /// A transport's configuration, able to open engines from it.
 pub trait EngineSource: Send + Sync {
     /// Remove this transport's own flags (and their values) from a launch's arguments and apply
-    /// them on top of the current configuration. Everything else stays, in order.
+    /// them beneath what the program already set: a value set in code wins over a flag.
+    /// Everything else stays, in order.
     fn take_arguments(&mut self, args: &mut Vec<String>);
 
     /// Open the engine a launch runs on.

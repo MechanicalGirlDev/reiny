@@ -37,11 +37,15 @@ impl ZenohSource {
 }
 
 /// A launch's zenoh options: a configuration source with overrides on top.
+///
+/// What the program sets here wins over the launcher's flags. A flag's override is applied before
+/// the program's, and `--zenoh-config` replaces `source` only while it is [`ZenohSource::Default`]
+/// (a program that chose `Default` explicitly is indistinguishable from one that chose nothing).
 pub struct ZenohOptions {
     /// Where the zenoh session configuration comes from.
     pub source: ZenohSource,
     /// The (key, json5) pairs applied with `Config::insert_json5` after `source` is assembled.
-    /// The launcher's `--connect` / `--zenoh-mode` land here.
+    /// The launcher's `--connect` / `--zenoh-mode` are put in front of the program's.
     pub overrides: Vec<(String, String)>,
 }
 
@@ -84,29 +88,37 @@ impl ZenohOptions {
 impl EngineSource for ZenohOptions {
     fn take_arguments(&mut self, args: &mut Vec<String>) {
         let mut rest = Vec::new();
+        let mut file = None;
+        let mut flags = Vec::new();
         let mut connect: Vec<String> = Vec::new();
         let mut incoming = std::mem::take(args).into_iter();
         while let Some(arg) = incoming.next() {
             match arg.as_str() {
-                "--zenoh-config" => self.use_zenoh_file(incoming.next().map(PathBuf::from)),
+                "--zenoh-config" => file = incoming.next().map(PathBuf::from).or(file),
                 "--connect" => connect.extend(incoming.next()),
                 "--zenoh-mode" => {
                     if let Some(mode) = incoming.next() {
-                        self.override_zenoh("mode", format!("\"{mode}\""));
+                        flags.push(("mode".to_string(), format!("\"{mode}\"")));
                     }
                 }
                 _ => rest.push(arg),
             }
         }
         *args = rest;
+        if matches!(self.source, ZenohSource::Default) {
+            self.use_zenoh_file(file);
+        }
         if !connect.is_empty() {
             let list = connect
                 .iter()
                 .map(|e| format!("\"{e}\""))
                 .collect::<Vec<_>>()
                 .join(",");
-            self.override_zenoh("connect/endpoints", format!("[{list}]"));
+            flags.push(("connect/endpoints".to_string(), format!("[{list}]")));
         }
+        // A later override wins, so flags go first and what the program set stays in force.
+        flags.append(&mut self.overrides);
+        self.overrides = flags;
     }
 
     fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>> {
@@ -221,6 +233,94 @@ mod tests {
     fn zenoh_config_flag_selects_file_source() {
         let (o, _) = parse(&["--zenoh-config", "z.json5"]);
         assert!(matches!(o.source, ZenohSource::File(p) if p == *Path::new("z.json5")));
+    }
+
+    /// Write a config that would join a robot's bus, for flags to point at.
+    fn robot_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("reiny-{name}-{}.json5", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{ mode: "peer", connect: { endpoints: ["tcp/192.0.2.1:7447"] },
+                 scouting: { multicast: { enabled: true } } }"#,
+        )
+        .expect("config file");
+        path
+    }
+
+    fn resolved(options: &ZenohOptions) -> serde_json::Value {
+        serde_json::to_value(options.zenoh_config().expect("zenoh config")).expect("config JSON")
+    }
+
+    /// An editor isolates itself from every other bus in code; no launcher flag may undo that.
+    #[test]
+    fn program_overrides_win_over_flags() {
+        let isolation = [
+            ("mode", r#""router""#),
+            ("listen/endpoints", r#"["tcp/127.0.0.1:45000"]"#),
+            ("listen/exit_on_failure", "true"),
+            ("listen/timeout_ms", "0"),
+            ("connect/endpoints", "[]"),
+            ("scouting/multicast/enabled", "false"),
+        ];
+        let mut options = ZenohOptions::default();
+        for (key, value) in isolation {
+            options.override_zenoh(key, value.to_string());
+        }
+        let file = robot_file("isolation");
+        let mut args: Vec<String> = [
+            "--connect",
+            "tcp/192.0.2.2:7447",
+            "--zenoh-mode",
+            "client",
+            "--zenoh-config",
+            file.to_str().expect("UTF-8 path"),
+        ]
+        .map(String::from)
+        .to_vec();
+        options.take_arguments(&mut args);
+        let config = resolved(&options);
+        std::fs::remove_file(&file).expect("remove config file");
+        for (key, value) in isolation {
+            assert_eq!(
+                config.pointer(&format!("/{key}")),
+                Some(&serde_json::from_str(value).expect("expected JSON")),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn program_file_source_wins_over_the_config_flag() {
+        let mut options = ZenohOptions::default();
+        options.use_zenoh_file(Some(PathBuf::from("program.json5")));
+        let mut args = ["--zenoh-config", "flag.json5"].map(String::from).to_vec();
+        options.take_arguments(&mut args);
+        assert_eq!(args, Vec::<String>::new());
+        assert!(matches!(options.source, ZenohSource::File(p) if p == *Path::new("program.json5")));
+    }
+
+    /// With nothing set in code every flag takes effect, and a repeated file flag keeps the last.
+    #[test]
+    fn flags_apply_when_the_program_set_nothing() {
+        let file = robot_file("flags");
+        let (options, _) = parse(&[
+            "--zenoh-config",
+            "missing.json5",
+            "--zenoh-config",
+            file.to_str().expect("UTF-8 path"),
+            "--connect",
+            "tcp/192.0.2.2:7447",
+            "--zenoh-mode",
+            "client",
+        ]);
+        let config = resolved(&options);
+        std::fs::remove_file(&file).expect("remove config file");
+        assert_eq!(config["mode"], "client");
+        assert_eq!(
+            config["connect"]["endpoints"],
+            serde_json::json!(["tcp/192.0.2.2:7447"])
+        );
+        assert_eq!(config["scouting"]["multicast"]["enabled"], true);
     }
 
     /// A zenoh flag is consumed together with its value; the rest keeps its order.
