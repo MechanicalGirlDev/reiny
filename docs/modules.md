@@ -582,7 +582,7 @@ Schema generation does not authorize publishing, subscribing or RPC. The SDK
 exposes only named data endpoints and no underlying engine/session.
 
 ```rust,ignore
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let out = cloudy.output::<Relayed>("relayed")?;
     let mut incoming = cloudy.input::<Ping>("ping")?;

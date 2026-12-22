@@ -2,7 +2,7 @@
 
 [reiny](https://github.com/MechanicalGirlDev/reiny) on
 [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2): launches on one host
-talk over shared memory instead of zenoh. Same `ModuleContext`, same types, same
+talk over shared memory instead of the network. Same `ModuleContext`, same types, same
 `main.yaml` schema; only the engine changes:
 
 ```rust

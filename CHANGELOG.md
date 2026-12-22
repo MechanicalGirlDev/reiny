@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Breaking: transports are separate engine crates
+
+`reiny` no longer depends on any transport and has no `zenoh` feature. An
+application depends on the engine crate it wants and names it. Wire format,
+keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
+
+| Before | After |
+| --- | --- |
+| `#[reiny::main]` | `#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]` |
+| `reiny::engine::{Zenoh, Routed}` | `reiny_engine_zenoh::{Zenoh, Routed}` |
+| `reiny::zenoh`, `reiny::ZenohSource` | `reiny_engine_zenoh::{zenoh, ZenohSource}` |
+| `RuntimeOptions.zenoh = source` | `options.with_engine_source(ZenohOptions { source, ..Default::default() })` |
+| `RuntimeOptions.zenoh_overrides` | `ZenohOptions.overrides` |
+| `RuntimeOptions::{use_zenoh_file, override_zenoh, zenoh_config}` | the same methods on `ZenohOptions` |
+| `ProcessHost::run(bootstrap, registry, limits)` | `ProcessHost::run(bootstrap, registry, limits, Some(Box::new(ZenohOptions::default())))`; `None` serves `Local` only |
+| crate `reiny-iceoryx2` | crate `reiny-engine-iceoryx2` |
+| `reiny_link::LinkEngine`, feature `engine` of `reiny-link` | `reiny_engine_link::LinkEngine` |
+| `reiny = { default-features = false }` | `reiny = "..."` |
+
+- `RuntimeOptions::from_args` leaves transport flags in `extra_args`;
+  `with_engine_source` removes and applies them. A flag now wins over a source
+  preset in code, and with no source the flags stay in `extra_args`.
+- With neither `engine` nor a source, `ModuleContext::open` fails instead of
+  opening zenoh.
+- The contract (`Engine` and its values, `Local`) lives in `reiny-engine` and is
+  still re-exported as `reiny::engine`.
+
 ### Breaking Rust API
 
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the

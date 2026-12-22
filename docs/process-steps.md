@@ -76,9 +76,9 @@ assets remain under the existing staged host lifetime through cleanup.
 ## Runnable Linux example
 
 ```sh
-cargo run --locked -p reiny --no-default-features --example process_steps
-cargo run --locked -p reiny --no-default-features --example process_steps -- --cancel-blocked
-cargo run --locked -p reiny --no-default-features --example process_steps -- --kill-blocked
+cargo run --locked -p reiny --example process_steps
+cargo run --locked -p reiny --example process_steps -- --cancel-blocked
+cargo run --locked -p reiny --example process_steps -- --kill-blocked
 ```
 
 The normal example places A/C in one process and B in another, compares complete

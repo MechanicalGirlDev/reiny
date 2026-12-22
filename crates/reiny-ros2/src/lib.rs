@@ -8,7 +8,7 @@
 //! use reiny_ros2::ros2_client::{MessageTypeName, ServiceTypeName};
 //! use reiny_ros2::DdsQos;
 //!
-//! #[reiny::main]
+//! #[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 //! async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
 //!     let ros = reiny_ros2::Ros::new(&cloudy, "reiny_bridge")?;          // ROS_DOMAIN_ID from the env
 //!     ros.export::<RobotState, JointState>(                                 // reiny → ROS
