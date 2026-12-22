@@ -490,11 +490,10 @@ impl Owner<'_> {
             })
             .cloned()
             .collect();
-        self.stop_names(&removed)?;
-        // Stop with the old observer registry: removed namespaces and replaced
-        // providers may no longer be reachable through the new configuration.
-        self.observer.configure(&prepared)?;
-        atomic_json(&self.cache.join("prepared.json"), &prepared)?;
+        if let Err(error) = self.retire(&removed, &prepared) {
+            self.resume_observing();
+            return Err(error);
+        }
         self.desired = prepared;
         self.install_desired_status();
         self.retries.clear();
@@ -504,6 +503,23 @@ impl Owner<'_> {
         self.reconcile()?;
         self.observe()?;
         self.publish()
+    }
+
+    /// Stop the `removed` processes and hand observation over to `prepared`.
+    fn retire(&mut self, removed: &[String], prepared: &PreparedDeployment) -> Result<()> {
+        self.stop_names(removed)?;
+        // Stop with the old observer registry: removed namespaces and replaced
+        // providers may no longer be reachable through the new configuration.
+        self.observer.configure(prepared)?;
+        atomic_json(&self.cache.join("prepared.json"), prepared)
+    }
+
+    /// `stop_names` leaves the phase at `Stopping`, in which `observe` does nothing.
+    /// The deployment of a rejected apply keeps running, so it has to be watched.
+    fn resume_observing(&mut self) {
+        if self.status.phase == DeploymentPhase::Stopping {
+            self.status.phase = DeploymentPhase::Starting;
+        }
     }
 
     fn reconcile(&mut self) -> Result<()> {

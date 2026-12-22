@@ -5,6 +5,8 @@ use crate::deployment::TerminalSubscription;
 
 #[cfg(unix)]
 mod failed_starts;
+#[cfg(unix)]
+mod rejected_apply;
 
 struct NoProcesses;
 
