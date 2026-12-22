@@ -743,11 +743,14 @@ carry data:
 
 - On the first desired state of an owner, every module is stopped once all are
   ready.
-- After a later `apply`, only the modules it added or changed at such a connection
-  are stopped, as soon as both ends have reported. They stay `Failed` with the
-  reason, and the modules it left as they were keep running.
-- If both ends were left as they were, which takes an `apply` repeated before the
-  two were ever checked, every module is stopped.
+- After a later `apply`, a module is *kept* if it is unchanged, has completed or
+  had its report accepted, and is running or about to be restarted. As soon as
+  both ends of a mismatched connection have reported, each end that is not kept is
+  stopped alone and stays `Failed` with the reason.
+- If both ends are kept, nothing happens until every module is ready, and then
+  every module is stopped. This needs two reports that were never checked against
+  each other (an `apply` while the first desired state is still starting, or while
+  one end is being restarted), or a kept module that restarts with another schema.
 - If any module has `on_failure: suspend_deployment`, every module is stopped.
 
 Component deployments (`component_hosts`) are an exception: a changed `apply`

@@ -12,9 +12,9 @@
   `on_failure: suspend_deployment` stop modules as before. Component deployments
   are an exception: a changed `apply` still stops every host first, so a failed one
   leaves nothing of the old plan running.
-- After a repeated `apply`, a mismatched connection stops only the modules that
-  `apply` added or changed there, which stay `Failed`; it used to stop every
-  module.
+- After a repeated `apply`, a mismatched connection stops only its ends that were
+  not already running unchanged with an accepted report (or completed); they stay
+  `Failed`. If both ends were, every module is still stopped once all are ready.
 - The deployment owner stops restarting a module after 3 consecutive starts that
   ended before it accepted a valid readiness report, waiting 2 s and then 8 s
   between them. This changes `restart: on_failure` and `always` for version 3
