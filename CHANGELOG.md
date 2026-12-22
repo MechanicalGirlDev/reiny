@@ -11,6 +11,8 @@
   for a device or a peer is now given up after about 10 s. Recovering from a
   single early failure takes 2 s instead of 200 ms. Crashes after an accepted
   report are restarted as before.
+- A readiness wait that times out, as in `apply`, now names each `Failed` module
+  and its error.
 
 ### Breaking Rust API
 
