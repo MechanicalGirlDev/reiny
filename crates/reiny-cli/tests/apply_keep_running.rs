@@ -1,13 +1,14 @@
 //! Real CLI processes: a failed repeated apply leaves a running deployment alone.
 #![cfg(unix)]
 
+use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use reiny::zenoh::{self, Wait};
 use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -15,6 +16,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const READY: &str = "20";
 /// Short, for an apply that cannot become ready.
 const NEVER_READY: &str = "4";
+/// Time for a consumer to report before an apply that must fail gives up.
+const MISMATCH: &str = "8";
 const LEFT_RUNNING: &str = "so apply did not stop it";
 
 #[derive(Clone, Copy)]
@@ -27,6 +30,57 @@ enum Behaviour {
     BrokenAndSuspending,
     /// Keeps running without ever reporting.
     Silent,
+    /// Healthy, publishing `value` with schema 1.
+    Producer,
+    /// Healthy, subscribing to `producer.value` with this schema.
+    Consumer(u64),
+}
+
+/// An `apply` still running; killed if the test fails before it exits.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if matches!(self.0.try_wait(), Ok(None))
+            && let Err(error) = self.0.kill().and_then(|()| self.0.wait().map(drop))
+        {
+            eprintln!("apply cleanup: {error}");
+        }
+    }
+}
+
+/// The manifest ports of `behaviour` and the readiness report that matches them.
+fn ports(deployment: &str, namespace: &str, behaviour: Behaviour) -> (Value, Value) {
+    let mut manifest = json!({});
+    let mut report = json!({
+        "version": 3, "fingerprint_version": 2, "namespace": namespace,
+        "endpoint_namespace": namespace, "inputs": {}, "outputs": {},
+    });
+    let contract = json!({ "type": "t.Value" });
+    match behaviour {
+        Behaviour::Producer => {
+            manifest["out"]["value"] = contract.clone();
+            report["outputs"]["value"] = json!({
+                "endpoint": {
+                    "direction": "output",
+                    "address": { "namespace": namespace, "port": "value" },
+                },
+                "type": "t.Value", "schema": 1, "contract": contract, "response": null,
+            });
+        }
+        Behaviour::Consumer(schema) => {
+            manifest["in"]["value"] = contract.clone();
+            report["inputs"]["value"] = json!({
+                "endpoint": {
+                    "direction": "input",
+                    "sources": [{ "namespace": format!("{deployment}/producer"), "port": "value" }],
+                },
+                "type": "t.Value", "schema": schema, "contract": contract, "response": null,
+            });
+        }
+        _ => {}
+    }
+    (manifest, report)
 }
 
 struct Deployment {
@@ -94,20 +148,25 @@ impl Deployment {
     fn describe_as(&mut self, name: &str, modules: &[(&str, Behaviour)]) -> Result<()> {
         let mut calls = serde_json::Map::new();
         for (module, behaviour) in modules {
-            calls.insert((*module).into(), json!({ "source": module }));
             let namespace = format!("{name}/{module}");
-            let report = json!({
-                "version": 3, "fingerprint_version": 2, "namespace": namespace,
-                "endpoint_namespace": namespace, "inputs": {}, "outputs": {},
-            });
+            let (mut manifest, report) = ports(name, &namespace, *behaviour);
+            let mut call = manifest.clone();
+            call["source"] = (*module).into();
+            if matches!(behaviour, Behaviour::Consumer(_)) {
+                call["in"]["value"]["from"] = "producer.value".into();
+            }
+            calls.insert((*module).into(), call);
             let script = match behaviour {
-                Behaviour::Healthy => format!(
+                Behaviour::Healthy | Behaviour::Producer | Behaviour::Consumer(_) => format!(
                     "printf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
-                     mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 60"
+                     mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600"
                 ),
                 Behaviour::Broken | Behaviour::BrokenAndSuspending => "exit 7".into(),
-                Behaviour::Silent => "exec sleep 60".into(),
+                Behaviour::Silent => "exec sleep 600".into(),
             };
+            // `exec` keeps the PID, so the file names the module process.
+            let pid_file = self.pid_file(module);
+            let script = format!("echo $$ > '{}'; {script}", pid_file.display());
             let mut run = json!({
                 "provider": "local", "bin": "module", "args": ["-c", script], "restart": "manual",
             });
@@ -116,9 +175,11 @@ impl Deployment {
             }
             let directory = self.root.path().join(module);
             std::fs::create_dir_all(&directory)?;
+            manifest["version"] = 3.into();
+            manifest["run"] = run;
             std::fs::write(
                 directory.join("main.yaml"),
-                serde_yaml::to_string(&json!({ "version": 3, "run": run }))?,
+                serde_yaml::to_string(&manifest)?,
             )?;
             let key = format!("reiny/v3/{}/{namespace}/@ready", self.name);
             self.ready.push(
@@ -146,6 +207,17 @@ impl Deployment {
     fn describe(&mut self, modules: &[(&str, Behaviour)]) -> Result<()> {
         let name = self.name.clone();
         self.describe_as(&name, modules)
+    }
+
+    fn pid_file(&self, module: &str) -> PathBuf {
+        self.root.path().join(format!("{module}.pid"))
+    }
+
+    /// The PID the last process of `module` wrote, even if it is gone.
+    fn written_pid(&self, module: &str) -> Result<u32> {
+        Ok(std::fs::read_to_string(self.pid_file(module))?
+            .trim()
+            .parse()?)
     }
 
     fn command(&self, arguments: &[&str]) -> Command {
@@ -190,12 +262,23 @@ impl Deployment {
 
     /// `reiny stop` ends the owner and the process of `pid`.
     fn stop_leaves_nothing(&self, pid: u32) -> Result<()> {
+        let owner = self.status()?.owner_pid;
         let stopped = self.command(&["stop"]).output()?;
         ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
         assert!(self.client()?.is_none());
         assert!(!alive(pid)?);
-        Ok(())
+        // The owner answers `stop` before its process has exited.
+        wait_gone(owner)
     }
+}
+
+fn wait_gone(pid: u32) -> Result<()> {
+    let deadline = Instant::now() + PATIENCE;
+    while alive(pid)? {
+        ensure!(Instant::now() < deadline, "process {pid} is still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
 }
 
 fn alive(pid: u32) -> Result<bool> {
@@ -237,6 +320,7 @@ fn a_first_apply_that_fails_stops_everything_it_started() -> Result<()> {
     assert!(message.contains("exit status: 7"), "{message}");
     assert!(!message.contains(LEFT_RUNNING), "{message}");
     assert!(deployment.client()?.is_none());
+    assert!(!alive(deployment.written_pid("healthy")?)?, "{message}");
     let last = reiny_launch::last_status(deployment.root.path())?.context("status")?;
     assert_eq!(last.phase, DeploymentPhase::Stopped);
     Ok(())
@@ -305,13 +389,58 @@ fn a_module_that_suspends_the_deployment_still_stops_the_others() -> Result<()> 
         ("broken", Behaviour::BrokenAndSuspending),
     ])?;
     let failed = deployment.apply(NEVER_READY)?;
+    let message = stderr(&failed);
     assert!(!failed.status.success());
-    assert!(!alive(healthy)?, "{}", stderr(&failed));
-    assert_eq!(deployment.status()?.phase, DeploymentPhase::Suspended);
+    assert!(!message.contains(LEFT_RUNNING), "{message}");
+    assert!(!alive(healthy)?, "{message}");
+    // Nothing runs, so the owner ends as it did before.
+    assert!(deployment.client()?.is_none(), "{message}");
     Ok(())
 }
 
-fn interrupt_once_started(deployment: &Deployment, mut apply: Child) -> Result<()> {
+#[test]
+fn an_added_consumer_with_another_schema_leaves_the_producer_running() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("producer", Behaviour::Producer)])?;
+    let applied = deployment.apply(READY)?;
+    ensure!(
+        applied.status.success(),
+        "first apply: {}",
+        stderr(&applied)
+    );
+    let producer = deployment.pid(&deployment.status()?, "producer")?;
+
+    deployment.describe(&[
+        ("producer", Behaviour::Producer),
+        ("consumer", Behaviour::Consumer(2)),
+    ])?;
+    let failed = deployment.apply(MISMATCH)?;
+    let message = stderr(&failed);
+    assert!(!failed.status.success(), "{message}");
+    assert!(message.contains("schema mismatch"), "{message}");
+    assert!(message.contains(LEFT_RUNNING), "{message}");
+    let status = deployment.status()?;
+    assert_eq!(deployment.pid(&status, "producer")?, producer, "{message}");
+    let consumer = format!("{}/consumer", deployment.name);
+    assert_eq!(status.modules[&consumer].phase, DeploymentPhase::Failed);
+    assert!(!alive(deployment.written_pid("consumer")?)?);
+
+    deployment.describe(&[
+        ("producer", Behaviour::Producer),
+        ("consumer", Behaviour::Consumer(1)),
+    ])?;
+    let corrected = deployment.apply(READY)?;
+    ensure!(corrected.status.success(), "{}", stderr(&corrected));
+    let status = deployment.status()?;
+    assert_eq!(status.phase, DeploymentPhase::Ready);
+    assert_eq!(deployment.pid(&status, "producer")?, producer);
+    let consumer = deployment.pid(&status, "consumer")?;
+    deployment.stop_leaves_nothing(producer)?;
+    assert!(!alive(consumer)?);
+    Ok(())
+}
+
+fn interrupt_once_started(deployment: &Deployment, mut apply: Running) -> Result<()> {
     let waiting = format!("{}/silent", deployment.name);
     let deadline = Instant::now() + PATIENCE;
     while deployment
@@ -327,10 +456,10 @@ fn interrupt_once_started(deployment: &Deployment, mut apply: Child) -> Result<(
         std::thread::sleep(Duration::from_millis(50));
     }
     let signalled = Command::new("kill")
-        .args(["-INT", &apply.id().to_string()])
+        .args(["-INT", &apply.0.id().to_string()])
         .status()?;
     ensure!(signalled.success(), "interrupting apply");
-    assert_eq!(apply.wait()?.code(), Some(130));
+    assert_eq!(apply.0.wait()?.code(), Some(130));
     Ok(())
 }
 
@@ -346,7 +475,7 @@ fn an_interrupted_repeated_apply_still_stops_the_deployment() -> Result<()> {
         .command(&["apply", "--detach", "--ready-timeout", READY])
         .stderr(Stdio::null())
         .spawn()?;
-    interrupt_once_started(&deployment, apply)?;
+    interrupt_once_started(&deployment, Running(apply))?;
     assert!(deployment.client()?.is_none());
     assert!(!alive(healthy)?);
     Ok(())

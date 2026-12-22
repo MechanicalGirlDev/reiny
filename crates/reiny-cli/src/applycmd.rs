@@ -13,6 +13,8 @@ use reiny_launch::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+mod spare;
+
 use crate::control::Control;
 use crate::modulecmd::{OwnerReady, Rendezvous};
 use crate::preparecmd::{self, BuildOptions, Protocol};
@@ -170,14 +172,18 @@ fn apply(
     })();
     // A controlled owner never survives any return path, even natural task completion.
     let mut result = result.map_err(|error| control.failure(error));
-    // A deployment this apply did not start outlives its failure. `owner` is set only
-    // when this process started it, under the owner's exclusive lock. Cancellation
-    // still stops the deployment.
-    let keeps_running = owner.is_none() && result.is_err() && control.check().is_ok();
-    if keeps_running && let Some(client) = &client {
-        result = result.map_err(|error| note_left_running(error, client, &prepared.root));
+    // A deployment this apply did not start can outlive its failure. `owner` is set
+    // only when this process started it, under the owner's exclusive lock.
+    let spared = match &client {
+        Some(client) if owner.is_none() && result.is_err() => {
+            spare::spare(|| client.status(), control, &prepared.root)
+        }
+        _ => None,
+    };
+    if let Some(spared) = &spared {
+        result = result.map_err(|error| spared.annotate(error));
     }
-    if !keeps_running && (!detach || result.is_err()) {
+    if spared.is_none() && (!detach || result.is_err()) {
         let running = client.as_ref().filter(|_| !stopped);
         result = stop_and_reap(result, running, owner.as_mut(), control);
     }
@@ -209,25 +215,6 @@ fn stop_and_reap(
         result = Err(error.context("reaping deployment owner"));
     }
     result
-}
-
-/// Add how to inspect and stop the deployment, unless it is already gone.
-fn note_left_running(
-    error: anyhow::Error,
-    client: &DeploymentClient,
-    root: &Path,
-) -> anyhow::Error {
-    let running = client
-        .status()
-        .is_ok_and(|status| status.phase != DeploymentPhase::Stopped);
-    if !running {
-        return error;
-    }
-    let root = root.display();
-    anyhow::anyhow!(
-        "{error:#}\nthe deployment was running before this apply, so apply did not stop it; \
-         see `reiny status {root}`, stop it with `reiny stop {root}`"
-    )
 }
 
 fn observe_ready(
