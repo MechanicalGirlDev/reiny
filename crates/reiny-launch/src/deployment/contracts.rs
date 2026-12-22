@@ -1,3 +1,5 @@
+use reiny_core::bindings::EndpointAddress;
+
 use super::{
     Context, DeploymentStatus, ModuleReport, PortEndpoint, PreparedDeployment, PreparedModule,
     Replay, Result, Retention, ensure,
@@ -14,70 +16,95 @@ pub(super) fn validate_report(node: &PreparedModule, report: &ModuleReport) -> R
         .with_context(|| format!("invalid readiness report for {}", node.namespace))
 }
 
-pub(super) fn validate_connections(
+/// An input that cannot receive what it declares, and the modules at its two ends.
+pub(super) struct Mismatch {
+    pub(super) modules: Vec<String>,
+    pub(super) error: String,
+}
+
+/// Every mismatched connection; a connection without both reports counts as one.
+pub(super) fn connection_mismatches(
     desired: &PreparedDeployment,
     deployment: &DeploymentStatus,
-) -> Result<()> {
+) -> Vec<Mismatch> {
+    let mut mismatches = Vec::new();
     for node in &desired.nodes {
-        if node.bindings.inputs.is_empty() {
-            continue;
-        }
-        let report = deployment
-            .modules
-            .get(&node.namespace)
-            .and_then(|status| status.report.as_ref())
-            .context("missing ready module report")?;
         for (port, input) in &node.bindings.inputs {
-            let actual = report.inputs.get(port).context("missing actual input")?;
-            ensure!(
-                !input.sources.is_empty(),
-                "input {}/{port} has no sources",
-                node.namespace
-            );
+            if input.sources.is_empty() {
+                mismatches.push(Mismatch {
+                    modules: vec![node.namespace.clone()],
+                    error: format!("input {}/{port} has no sources", node.namespace),
+                });
+            }
             for address in &input.sources {
-                let namespace = &address.namespace;
-                let source = deployment
-                    .modules
-                    .get(namespace)
-                    .and_then(|status| status.report.as_ref())
-                    .with_context(|| {
-                        format!(
-                            "input {}/{port} has no ready source {namespace}",
-                            node.namespace
-                        )
-                    })?;
-                let output = source.outputs.get(&address.port).with_context(|| {
-                    format!(
-                        "source {namespace} does not implement output {}",
-                        address.port
-                    )
-                })?;
-                ensure!(
-                    output.endpoint
-                        == PortEndpoint::Output {
-                            address: address.clone()
-                        },
-                    "source output identity mismatch for {namespace}/{}",
-                    address.port
-                );
-                ensure!(
-                    actual.type_name == output.type_name
-                        && actual.schema == output.schema
-                        && actual.response == output.response,
-                    "schema mismatch for {}/{port} from {namespace}/{}",
-                    node.namespace,
-                    address.port
-                );
-                ensure!(
-                    actual.contract.kind == output.contract.kind
-                        && (actual.contract.replay != Replay::Last
-                            || output.contract.retention == Retention::Last),
-                    "effective policy mismatch for {}/{port} from {namespace}/{}",
-                    node.namespace,
-                    address.port
-                );
+                if let Err(error) = check_connection(node, port, address, deployment) {
+                    let mut modules = vec![node.namespace.clone(), address.namespace.clone()];
+                    modules.retain(|name| deployment.modules.contains_key(name));
+                    mismatches.push(Mismatch {
+                        modules,
+                        error: format!("{error:#}"),
+                    });
+                }
             }
         }
     }
+    mismatches
+}
+
+fn check_connection(
+    node: &PreparedModule,
+    port: &str,
+    address: &EndpointAddress,
+    deployment: &DeploymentStatus,
+) -> Result<()> {
+    let actual = deployment
+        .modules
+        .get(&node.namespace)
+        .and_then(|status| status.report.as_ref())
+        .context("missing ready module report")?
+        .inputs
+        .get(port)
+        .context("missing actual input")?;
+    let namespace = &address.namespace;
+    let source = deployment
+        .modules
+        .get(namespace)
+        .and_then(|status| status.report.as_ref())
+        .with_context(|| {
+            format!(
+                "input {}/{port} has no ready source {namespace}",
+                node.namespace
+            )
+        })?;
+    let output = source.outputs.get(&address.port).with_context(|| {
+        format!(
+            "source {namespace} does not implement output {}",
+            address.port
+        )
+    })?;
+    ensure!(
+        output.endpoint
+            == PortEndpoint::Output {
+                address: address.clone()
+            },
+        "source output identity mismatch for {namespace}/{}",
+        address.port
+    );
+    ensure!(
+        actual.type_name == output.type_name
+            && actual.schema == output.schema
+            && actual.response == output.response,
+        "schema mismatch for {}/{port} from {namespace}/{}",
+        node.namespace,
+        address.port
+    );
+    ensure!(
+        actual.contract.kind == output.contract.kind
+            && (actual.contract.replay != Replay::Last
+                || output.contract.retention == Retention::Last),
+        "effective policy mismatch for {}/{port} from {namespace}/{}",
+        node.namespace,
+        address.port
+    );
     Ok(())
 }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use attempts::{Attempts, FAILED_START_LIMIT};
 
-use super::contracts::{validate_connections, validate_report};
+use super::contracts::validate_report;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
@@ -63,6 +63,8 @@ struct Owner<'a> {
     children: BTreeMap<String, OwnedProcess>,
     retries: BTreeMap<String, Instant>,
     attempts: BTreeMap<String, Attempts>,
+    /// The modules the last `apply` left as they were; `None` before any `apply`.
+    kept_by_apply: Option<BTreeSet<String>>,
     graph_generation: u64,
     hosted: Option<hosted::Hosted>,
     remote: BTreeMap<String, remote::SshTarget>,
@@ -143,6 +145,7 @@ impl<'a> Owner<'a> {
             children: BTreeMap::new(),
             retries: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            kept_by_apply: None,
             graph_generation: 0,
             hosted: None,
             remote,
@@ -496,6 +499,7 @@ impl Owner<'_> {
         }
         self.desired = prepared;
         self.install_desired_status();
+        self.kept_by_apply = Some(self.running_or_completed());
         self.retries.clear();
         self.attempts.clear();
         self.status.error = None;
@@ -511,7 +515,22 @@ impl Owner<'_> {
         // Stop with the old observer registry: removed namespaces and replaced
         // providers may no longer be reachable through the new configuration.
         self.observer.configure(prepared)?;
-        atomic_json(&self.cache.join("prepared.json"), prepared)
+        atomic_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
+            if let Err(error) = self.observer.configure(&self.desired) {
+                tracing::error!(%error, "could not restore the observer of the running plan");
+            }
+        })
+    }
+
+    fn running_or_completed(&self) -> BTreeSet<String> {
+        self.status
+            .modules
+            .iter()
+            .filter(|(name, module)| {
+                self.children.contains_key(*name) || module.phase == DeploymentPhase::Completed
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// `stop_names` leaves the phase at `Stopping`, in which `observe` does nothing.
@@ -552,8 +571,18 @@ impl Owner<'_> {
         Ok(())
     }
 
+    /// Stop the processes of `names` and show the deployment as `Stopping` meanwhile.
     fn stop_names(&mut self, names: &[String]) -> Result<()> {
-        let mut errors = Vec::new();
+        let announced = self.announce_stopping(names);
+        let ended = self.end_processes(names);
+        match (announced, ended) {
+            (Ok(()), ended) => ended,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => Err(cleanup.context(format!("{error:#}"))),
+        }
+    }
+
+    fn announce_stopping(&mut self, names: &[String]) -> Result<()> {
         let stopping: Vec<_> = names
             .iter()
             .filter(|name| self.children.contains_key(*name))
@@ -568,10 +597,14 @@ impl Owner<'_> {
                     .context("missing stopping module status")?;
                 status.phase = DeploymentPhase::Stopping;
             }
-            if let Err(error) = self.publish() {
-                errors.push(format!("persisting stopping state: {error:#}"));
-            }
+            self.publish().context("persisting stopping state")?;
         }
+        Ok(())
+    }
+
+    /// Stop and reap the processes of `names`; the deployment phase is left alone.
+    fn end_processes(&mut self, names: &[String]) -> Result<()> {
+        let mut errors = Vec::new();
         for name in names {
             if self.children.contains_key(name)
                 && let Err(error) = self.observer.request_stop(name)
@@ -764,39 +797,21 @@ impl Owner<'_> {
                 self.failed(&name, &format!("{error:#}"), true)?;
             }
         }
-        let all_ready = self.status.modules.values().all(|status| {
-            matches!(
-                status.phase,
-                DeploymentPhase::Ready | DeploymentPhase::Completed
-            )
-        });
-        if all_ready {
-            if let Err(error) = validate_connections(&self.desired, &self.status) {
-                self.status.error = Some(format!("{error:#}"));
-                let suspend = self
-                    .desired
-                    .nodes
-                    .iter()
-                    .any(|node| node.run.on_failure == FailurePolicy::SuspendDeployment);
-                self.stop_all()?;
-                self.status.phase = if suspend {
-                    DeploymentPhase::Suspended
-                } else {
-                    DeploymentPhase::Failed
-                };
+        if self.enforce_connections()? {
+            return Ok(());
+        }
+        if self.all_modules_ready() {
+            self.status.phase = if !self.status.modules.is_empty()
+                && self
+                    .status
+                    .modules
+                    .values()
+                    .all(|status| status.phase == DeploymentPhase::Completed)
+            {
+                DeploymentPhase::Completed
             } else {
-                self.status.phase = if !self.status.modules.is_empty()
-                    && self
-                        .status
-                        .modules
-                        .values()
-                        .all(|status| status.phase == DeploymentPhase::Completed)
-                {
-                    DeploymentPhase::Completed
-                } else {
-                    DeploymentPhase::Ready
-                };
-            }
+                DeploymentPhase::Ready
+            };
         } else if self
             .status
             .modules
@@ -993,5 +1008,6 @@ impl Owner<'_> {
 }
 
 mod attempts;
+mod connections;
 #[cfg(test)]
 mod tests;
