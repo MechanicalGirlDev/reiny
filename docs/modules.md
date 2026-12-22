@@ -717,10 +717,10 @@ report timeout and a rejected report never restart. A spawn error on the very
 first start is not retried, as before.
 
 A module given up during `apply` makes `apply` fail, which stops the whole
-deployment, as it already did for any module that does not become ready. If
-other modules are still running, this happens after the ready timeout and the
-error lists every `Failed` module with its reason. If none are, `apply` fails at
-once with the error of one of them.
+deployment, as it already did for any module that does not become ready. While
+another module is running or waiting to restart, `apply` keeps waiting, so this
+happens after the ready timeout and the error lists every `Failed` module with
+its reason. If none is, `apply` fails at once with the error of one of them.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
