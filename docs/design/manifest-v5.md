@@ -58,6 +58,8 @@ leaf main.yaml                                leaf main.yaml
 8. **`reiny plan --json` keeps the old names (`run`, `provider.type`)**, because character-engine's CI reads this shape.
 9. **An engine mismatch is found only after spawn**, and a binary older than v5 has already used its engine when it is rejected (section 8).
 
+**Not yet decided:** how a project with a single module is written (open question 1). The grammar below assumes the recommendation.
+
 ## 1. Why it became complex
 
 - **One struct plays three roles.** `ModuleManifest` (`reiny-launch/src/modules/model.rs`) is the root, the composite and the leaf. Which key is allowed where is decided by runtime checks (`modules/validation.rs:68-`).
@@ -96,6 +98,8 @@ Counted by parsing every manifest that has a `version` as YAML.
 | `zenoh_config` | 0 | 0 | 0 | 2 |
 | call `type` assertions / `out` | 0 | 0 | 0 | 18 / 16 |
 | `connect` / `transport` / `semantics` / `resources` / call `providers` / Git source / `type: command` | 0 | 0 | 0 | 0 |
+
+Counts are of the parsed YAML, with anchors expanded. HS writes `from:` 46 times; `*controller_inputs` in `hs-physics/tests/fixtures/shared/main.yaml` expands that to 54.
 
 `build.features` / `default_features` / `locked` appear 19 to 22 times in the examples, always with the default value.
 
@@ -136,6 +140,7 @@ Counted by parsing every manifest that has a `version` as YAML.
 | `modules.*.in.<p>.from` | shorten | `p: child.port` or a list | |
 | `modules.*.in.<p>.type`, `modules.*.out` | **remove** | - | the type is in the leaf; an assertion writes it twice |
 | `modules.*.config` / `config_assets` / `args` | keep | root call | becomes the only place, not an override |
+| `run` in a root | **pending** | `impl` in a leaf of its own | open question 1 |
 | `run.bin`, `run.companions` | move | `impl.bin`, `impl.companions` | implementation; `bindings.executables` unchanged |
 | `owned_children` | move | `impl.owned_children` | a split of the implementation; the SDK uses `bindings.children` (`managed/owned.rs:100`) |
 | `run.provider` / `restart` / `on_failure` / `kind` | move | root call | run policy |
@@ -146,7 +151,7 @@ Counted by parsing every manifest that has a `version` as YAML.
 | `build.type: command` | **remove** | - | no use; `BuildSpec::Command` goes too (no consumer uses `reiny-launch` at this version) |
 | `component.factory` / `factory_revision` | move, shorten | `impl.component` / `impl.revision` | required to match the host registration (`modules/hosted.rs:15`) |
 | `component.config` / `config_assets` | move | root call | |
-| `component_hosts.*` (`provider` / `bin` / `on_failure`) | rename | `hosts.*` | |
+| `component_hosts.*` (`provider` / `bin` / `on_failure`) | rename | `hosts.*` | `provider` is required with two or more providers, optional with one |
 | `component_hosts.*.build` / `restart` / `transport` | **remove** | - | build comes from the provider; only `manual` restart is allowed; `transport` is unused (the Rust `ComponentTransport` stays) |
 | `placement` | move | `modules.*.host` | no more full namespace strings; nested components can no longer be placed (section 5) |
 | leaf port `type` / `response` / `qos` / `retention` / `replay` / `buffer` | keep | same (short form if only `type`) | the contract; `EndpointContract` unchanged |
@@ -183,6 +188,8 @@ out: {data: placement.Tick}
 
 - `name: T` expands to `name: {type: T}`. **A long form containing only `type` is an error** (one way to write it).
 - `in` may set `response`, `replay`, `buffer`; `out` may set `response`, `qos`, `retention` (the current direction checks).
+- `companions` and `owned_children` are allowed only with `bin`; with `component` they are a load error.
+- `impl.revision` is required with `component` and must not be empty (as `factory_revision` today, `modules/hosted.rs:27`).
 
 ### Composite
 
@@ -197,7 +204,7 @@ out:
   relayed: relay.relayed
 ```
 
-A call in a composite file may only have `source` and `in`. A definition with `modules` has neither `impl` nor `in`. `source` is a directory string or a Git source, here as in the root:
+A call in a composite file may only have `source` and `in`. A definition with `modules` has neither `impl` nor `in`. An entry of a composite's `out` is one `child.port` or, for a stream, a list of two or more (fan-in, allowed today too), with the same list rules as `in`. `source` is a directory string or a Git source, here as in the root:
 
 ```yaml
 version: 5
@@ -265,14 +272,14 @@ engine: zenoh
 providers:
   process: {bin_dir: target/release}
 hosts:
-  motion: {bin: motion-host, on_failure: suspend_deployment}   # provider is also allowed
+  motion: {bin: motion-host, on_failure: suspend_deployment}   # provider: required with two or more providers
 modules:
   control: {source: apps/control, host: motion, config: control.toml}
 ```
 
 - A component call requires `host` and may not set `provider` / `restart` / `on_failure` / `kind` / `args` / `engine_config` (those are facts of the host). A bin call may not set `host`.
 - A one-element list is an error. The keys of `in` must match the leaf's `in` exactly (the current rule in `modules/load.rs`).
-- As today, `run` and `component` modules cannot be mixed anywhere in the graph.
+- As today, bin leaves and component leaves cannot be mixed anywhere in one graph.
 - The `{from: ...}` form is not accepted (no aliases).
 
 ### Providers
@@ -295,13 +302,39 @@ modules:
 ```
 
 - On a composite, the provider applies to every bin leaf below it, at any depth. A nested composite inherits it and cannot change it.
-- With two or more providers, every root call that has a bin leaf at or below it must write `provider`. With exactly one, it is optional.
+- With two or more providers, every root call that has a bin leaf at or below it must write `provider`, and every entry of `hosts` must too. With exactly one, it is optional in both places.
 - A root call with no bin leaf at or below it (a component, or a composite of components only) may not write `provider`.
 - An unknown provider name is an error.
 
-**Everything else is unavailable below a composite** and takes its default: `restart: manual`, `on_failure: report`, `kind: service`, no `args`, `config` or `config_assets`, and the root's `engine_config`.
+**A root call of a composite may write only `source` and `provider`.** `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args`, `engine_config` and `host` there are **load errors, never ignored**: a silently dropped `on_failure: suspend_deployment` would start a robot without the protection its author wrote. The same keys on a call in a composite file are load errors too. Below a composite every module therefore runs with `restart: manual`, `on_failure: report`, `kind: service`, no `args` or config, and the root's `engine_config`.
 
 **A component below a composite cannot be used in v5.** It needs `host`, which only a root call of that component can write. Loading fails with `<namespace>: a component inside a composite cannot be placed; call it from the root`. Today `placement` can name such an instance by its full namespace (`modules/placement.rs`, `components`); no consumer or example does.
+
+### Projects with one module (pending nop, open question 1)
+
+Today one file can be both the root and the module (`run` in the root; `modules/validation.rs:88-102`), and `reiny new` / `init` generate that form (`project/scaffold.rs:188-220`). The grammar above has no place for it. The decision is open (section 11); what follows is the recommended option (a): **the root and the leaf are always two files.** A root with `impl`, `in` or `out` is a load error. `new` / `init` write `main.yaml`, `app/main.yaml`, `schema.yaml` and a `Cargo.toml` that lists the leaf under `[package.metadata.reiny] leaves`.
+
+```yaml
+# main.yaml
+version: 5
+deployment: demo
+engine: zenoh
+providers:
+  process: {cargo: {}}
+modules:
+  app: {source: app}
+```
+
+```yaml
+# app/main.yaml
+version: 5
+impl: {bin: demo}
+out: {ping: ping.Ping}
+```
+
+The module's namespace changes from `demo` to `demo/app`, which shows in bus keys and status. No consumer or example has a root with `run`.
+
+**`Cargo.lock` for a new project.** `cargo` providers always build with `--locked`, and `prepare` / `apply` never write the lock file. `new` / `init` therefore run `cargo fetch` after writing `Cargo.toml`, which creates `Cargo.lock` or adds the missing entries (documented Cargo behaviour, not tested here). If it fails, for example offline, the files stay, the command reports the error with the command to run, and exits non-zero. After a later dependency edit the author updates the lock with any ordinary Cargo command. This holds for either option.
 
 ### Adding ROS nodes later (not designed here)
 
@@ -348,6 +381,8 @@ A fetched module must itself be `version: 5`. A pin that points at a version 3 c
 
 The loader therefore has to remember the checkout root of every instance, which it does not today.
 
+**The boundary does not cover Git URLs.** A fetched composite may name a further Git source, and `repository_url` (`acquire.rs:369-388`) accepts an absolute local path, a path relative to the declaring manifest, and `file://`. A fetched manifest can therefore make Reiny clone any local repository that the user can read, and run it on the next `apply`. This is today's behaviour; whether to restrict it is open question 4.
+
 **What does not work today, or stops working in v5:**
 
 | Issue | Detail | Handling |
@@ -359,6 +394,16 @@ The loader therefore has to remember the checkout root of every instance, which 
 | Default `config` / `config_assets` | today a fetched leaf ships them. In v5 they are written at the call, relative to the root, and the checkout path is a hash that cannot be written there | restriction (the working directory is still the checkout, so the program can read its own files) |
 
 **A Git leaf with a `bin_dir` provider** works: `bin_dir` is relative to the root, and the binary is looked up there by `impl.bin`. Nothing is built. The pinned commit then governs the interface only; nothing proves the binary was built from it. `ready()` still catches different ports, types or policies.
+
+### Bundle
+
+Today `bundle` writes provider, config and args into each leaf's `run` and clears them from the calls (`bundle/nodes.rs:72-105`, `bundle/manifest.rs:23-25`). v5 leaves have no such keys, and composite calls may not write them, so the bundle keeps them on the **root**:
+
+- Leaf files are copied unchanged. Composite files change only in `source` (Git sources already become local paths today).
+- The root gets one `bin_dir` provider per root call that has a bin leaf, at `bin/<call>`, and that call names it. `config`, `config_assets`, `args`, `restart`, `on_failure`, `kind` stay on the call; `config` and every `engine_config` are rewritten to their bundled paths. Nested modules need nothing, since they have no settings.
+- The executables, sibling files and libraries of all bin leaves below one composite call share that directory. Two different files with the same name there are a bundle error naming both.
+- Same-named bins: below one root call, a bin name must resolve to one package. Two packages from different workspaces are an error already in `prepare`, so that `apply` and `bundle` accept the same deployments. To use both, call them from the root separately.
+- Hosted deployments cannot be bundled today (`bundle/entry.rs:18`), and v5 does not change that.
 
 ## 7. Generating typed ports
 
@@ -375,7 +420,7 @@ leaves = ["sender/main.yaml", "receiver/main.yaml"]
 - Without it, `<package>/main.yaml` is used if it has `impl` (a root manifest has none and is ignored).
 - The bin or component name is read from the leaf's `impl` (no mapping table in `Cargo.toml`).
 - **Several bins in one package:** list the leaves; they become `ports::<bin or component name>`.
-- **Several manifests for one bin** (`hs-physics` `main.yaml` and `profiles/scene-only/main.yaml`): list only the one with the most ports in `leaves`; variants are subsets of it. Two listed leaves naming the same bin is an error.
+- **Several manifests for one bin** (`hs-physics` `main.yaml` and `profiles/scene-only/main.yaml`): list only the one with the most ports in `leaves`; variants are subsets of it. Two listed leaves with the same `impl` name are an error, also when one is a bin and the other a component, since both would be `ports::<name>`.
 - A type name missing from the `schema.yaml` catalog is a build error. Leaves are `rerun-if-changed`.
 
 ### A leaf in another repository
@@ -416,7 +461,7 @@ async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
 - `PortHost` is implemented for both `ModuleContext` and `ComponentContext` (both already have `input` / `output` / `rpc_client` / `rpc_server`).
 - RPC calls `rpc_client::<Req>` and asserts at compile time that the leaf's `response` equals `<Req as Service>::Response`.
 - For components `ports::<name>::REVISION` is generated too and used by the factory registration, so only the YAML writes the revision.
-- Port names become snake_case identifiers (CE's `TimelineRequest` becomes `timeline_request`). Collisions are errors.
+- Port names become snake_case identifiers (CE's `TimelineRequest` becomes `timeline_request`). A Rust keyword becomes a raw identifier (`r#type`); `self`, `Self`, `super`, `crate` and `_`, which cannot be raw, are build errors, as are collisions.
 - The string-based API stays.
 
 ### FFI (Python example)
@@ -459,34 +504,37 @@ Premise (decided): `reiny -> reiny-engine <- reiny-engine-{zenoh,link,iceoryx2}`
 | B: put it in `ModuleBindings` | breaks HS and AP, which build the struct by hand; puts engine settings into `reiny-core` (no_std) |
 | C: environment variables | silently inherited by child processes |
 
-A parent passes both arguments to its owned children (replacing `child_zenoh_config`, `runtime/mod.rs:317`). Host processes get `--engine` on the command line too (today they are spawned without arguments, `deployment/hosted/spawn.rs`; the SSH command needs it as well); their settings keep travelling through the host protocol. Making `TransportSettings::RoutedZenoh` (`deployment/hosted/assignment.rs:75`) engine-neutral belongs to the engine split; the restriction that a zenoh config file may only contain `connect` / `listen` / `scouting` remains (same file, line 58).
+A parent passes both arguments to its owned children (replacing `child_zenoh_config`, `runtime/mod.rs:317`). Host processes get `--engine` on the command line too (today they are spawned without arguments, `deployment/hosted/spawn.rs`; the SSH command needs it as well); their settings keep travelling through the host protocol. A host that the Rust API gives Local transport receives no `--engine`, and its components report `local`. Making `TransportSettings::RoutedZenoh` (`deployment/hosted/assignment.rs:75`) engine-neutral belongs to the engine split; the restriction that a zenoh config file may only contain `connect` / `listen` / `scouting` remains (same file, line 58).
 
 ### Detecting a mismatch
 
 There are two checks. The id is an opaque string returned by the engine (`Engine::id`, proposal); `reiny-core` knows no engine names.
 
-**1. The module checks `--engine`.** It compares the argument with the engine it was built with, prints both ids and exits with status **78** (`EX_CONFIG`) **before it opens the engine or any port**:
+**1. The module checks `--engine`.** `ModuleContext::open` compares the argument with the engine it was built with, **before it opens the engine or any port**, and on a difference returns a typed error, `EngineMismatch` (proposal):
 
 ```text
 error: engine mismatch: this binary was built with `zenoh`, the deployment configures `link`
 ```
 
-- The SDK itself ends the process inside `ModuleContext::open`, so a hand-written `main` gets the same status. Destructors do not run: an application must open the context before it activates hardware.
-- A process that is given no `--engine`, or that builds `RuntimeOptions` without `from_args` (the FFI sessions, `reiny-ffi/src/lib.rs:103,150`), is not checked here. An engine that the application opened itself and passed in is already open when the check runs. Check 2 covers these.
+- The `main` boundary turns that error into exit status **78** (`EX_CONFIG`), after everything the application owned has been dropped: `#[reiny::main]` does it, and a hand-written `main` uses `reiny::exit_code` (proposal). Nothing ends the process from inside the SDK.
+- Before returning the error, `open` writes a readiness report with its engine id and no ports (the bindings are already parsed at that point, `runtime/startup.rs`). So the launcher also learns of the mismatch from a hand-written `main` that does not use the helper and exits with 1.
+- A process given no `--engine`, or one that builds `RuntimeOptions` without `from_args` (the FFI sessions, `reiny-ffi/src/lib.rs:103,150`), is not checked here. An engine that the application opened itself is already open when the check runs. Check 2 covers these.
 - A host binary checks before it connects to the owner; the hosted graph is then aborted during admission. With SSH hosts this leaves the usual "remote tree cleanup Unknown" state for an operator to reconcile.
 
-**2. The launcher checks the readiness report.** The report gets the id of the engine the process actually uses:
+**2. The launcher checks the readiness report**, which carries the id of the engine the process actually uses:
 
 - `ModuleReport` (`reiny-core/src/bindings.rs:218`) gains `engine`, an optional string on the wire so that an old report still parses, and required by validation. A routing wrapper reports the engine it wraps.
-- `MODULE_REPORT_VERSION` goes 3 to 4: the struct rejects unknown fields, so old readers cannot parse the new report. `MODULE_BINDINGS_VERSION` stays 3. The deployment status embeds reports, so `STATUS_VERSION` goes 2 to 3. The host protocol already compares the report version (`host_protocol/assignment.rs:44`), so an old host binary is rejected at authentication, before it opens its engine.
+- `MODULE_REPORT_VERSION` goes 3 to 4: the struct rejects unknown fields, so old readers cannot parse the new report. `MODULE_BINDINGS_VERSION` stays 3. The host protocol already compares the report version (`host_protocol/assignment.rs:44`), so an old host binary is rejected at authentication, before it opens its engine.
+- The deployment status embeds reports, so both status versions move. Today an ordinary deployment writes 2 (`STATUS_VERSION`) and a hosted one writes 3 (`deployment/owner.rs:159`, `165`), and the client accepts either (`deployment/client.rs:199`, `218`). v5 writes **4** and **5**, and the client accepts exactly 4 or 5.
+- The other producers of a report change with it: the CLI builds its own (`reiny-cli/src/bus.rs:151`, with the CLI's engine id), and `bindings/python/component_process_protocol.py` hardcodes report version 3.
 
 | Reader of the report | Expected id | On a missing or different id |
 | --- | --- | --- |
 | launcher, ordinary module (`deployment/owner.rs:832`) | root `engine` | stop it, do not restart it, apply `on_failure` |
-| launcher, hosted component (`deployment/hosted/events.rs:38`) | root `engine` (`local` for a host given Local transport through the Rust API) | admission fails and the graph is aborted |
-| parent of an owned child (`managed/owned.rs:96`) | the parent's own engine | kill the child; then as for a child that exits 78 |
+| launcher, hosted component (`deployment/hosted/events.rs:38`) | root `engine` (`local` for a Local-transport host) | admission fails and the graph is aborted |
+| parent of an owned child (`managed/owned.rs:96`) | the parent's own engine | kill the child; `wait_ready` returns `EngineMismatch` |
 
-The launcher compares the engine before the general report validation, so that the error names the module and both engines:
+The launcher reads an existing report **also after the process has exited** (today it returns on exit without reading it) and compares the engine before the general validation, so that the error names the module and both engines:
 
 ```text
 <namespace>: deployment configures engine `zenoh`, module reported `link`
@@ -495,11 +543,16 @@ The launcher compares the engine before the general report validation, so that t
 
 `apply` has to print this module error. `ProcessStepOwner` also reads reports (`component/process/stepping/step_owner/preparation.rs:42`); it is a Rust API without a deployment engine and does not compare ids. HS and AP neither construct nor parse `ModuleReport`, and no consumer implements Reiny's `Engine` trait. character-engine's `docker/smoke-runtime.sh:50` asserts `.report.version == 3` and has to change.
 
-**No restart.** Today a module that exits before it is ready, under `on_failure: report` with `restart: on_failure` or `always`, is restarted without limit, with a delay doubling from 200 ms to 25.6 s (`deployment/owner.rs:886-922`). Therefore:
+**No restart.** Today a module that exits before it is ready, under `on_failure: report` with `restart: on_failure` or `always`, is restarted without limit, with a delay doubling from 200 ms to 25.6 s (`deployment/owner.rs:886-922`). Therefore the owner **never restarts** a module that exited with 78 or left a report with a missing or different engine id; `on_failure` applies as for any failure. For status 78 without a report it records `exited with status 78 (configuration error such as an engine mismatch; see the module log)`.
 
-- The owner never restarts a module that exited with 78. It records `exited with status 78 (configuration error such as an engine mismatch; see the module log)` and applies `on_failure` as for any failure. The report check already does not restart.
-- **Owned children:** when the SDK sees a child exit 78 before readiness, or rejects its report's engine, and the parent itself was started with `--engine`, the SDK kills its owned children and ends the parent with 78. Without `--engine`, `wait_ready` returns the error. The parent's destructors do not run either; this happens during startup, before the parent's `ready()`.
-- **An application's own exit status 78** is treated the same way: it is not restarted even with `restart: always`, and a parent whose child exits 78 for its own reason exits too. This is accepted, since `EX_CONFIG` means a restart will not help. A search of HS, AP and CE for status 78 and `EX_CONFIG` found no use.
+**Owned children.** The parent is not ended by force: it may already have enabled hardware, and its cleanup has to run.
+
+- `wait_ready` returns `EngineMismatch` when the child exits with 78 or its report has another or no id. It reads the report on success, on child exit and on its 10 s timeout, so an old child that reached `ready()` is rejected and not merely reported as late.
+- The application returns the error and unwinds; the `main` boundary maps it to 78, which the owner does not restart.
+- If the application ignores the error, `ready()` fails with the same error, so the module never becomes ready; the owner stops it at the 30 s readiness timeout and does not restart it (`deployment/owner.rs:845-858`). `run_with` returns the recorded error even if the application's function returned `Ok`.
+- One gap remains: a hand-written `main` that neither uses `run_with` nor the helper, or that swallows the error and exits by itself before the timeout, produces an ordinary exit, and `restart` applies.
+
+**An application's own exit status 78** is treated like the SDK's: it is not restarted even with `restart: always`. This is accepted, since `EX_CONFIG` means a restart will not help. A search of HS, AP and CE for status 78 and `EX_CONFIG` found no use.
 
 With `suspend_deployment`, the failure stops everything. With `report`, the other modules keep running (`Degraded`) until `apply` gives up after `--ready-timeout` (default 30 s) and stops the deployment.
 
@@ -507,6 +560,7 @@ With `suspend_deployment`, the failure stops everything. With `report`, the othe
 
 - The launcher spawns every module before it looks at any of them (`deployment/owner.rs:491`), so other modules **have** started when a mismatch is found.
 - **A binary older than v5** ignores `--engine` and `--engine-config` (unknown arguments go to `extra_args`, `runtime/mod.rs:212-343`), opens zenoh with **default settings**, and can publish at once: publishing does not wait for `ready()`. It is rejected only when its report is read. The window runs from engine open until it has stopped: its own startup until `ready()` (at most `START_GRACE`, 30 s), then up to one launcher tick (20 ms), then up to `STOP_GRACE` (2 s) to stop it (`deployment.rs:25-27`); a binary on default settings may not hear the stop request and is then killed. One that never calls `ready()` is stopped by the 30 s timeout with the generic message.
+- **An old binary that exits before it writes a report** leaves nothing to check, and under `restart: on_failure` / `always` it is restarted without limit, as today. The same holds for an old owned child that does not become ready within 10 s: the parent exits with an ordinary error. See open question 5.
 
 **Considered, not adopted: a marker embedded in the binary**, read by the launcher before spawn. It would catch a mismatch before anything starts, but it needs a macro-emitted static, a second declaration for binaries without the macro, a binary scanner and its failure cases, and it is unverified whether the marker survives LTO and strip.
 
@@ -753,6 +807,8 @@ The two providers differed only in their zenoh settings, so they become one. `ho
 | `--engine` / `--engine-config` | same words as the manifest keys | `--reiny-engine...` |
 | `Engine::id` and report field `engine` | same word as the manifest key | `engine_id` |
 | exit status 78 | `EX_CONFIG` in `sysexits.h`: a configuration error that a restart cannot fix | another unused status |
+| `EngineMismatch`, `reiny::exit_code` | the typed error and the helper that maps it for a hand-written `main` | `EngineError`, `reiny::status_for` |
+
 | `REINY_SOURCE_ROOT` | the root of the fetched source | `REINY_SCHEMA_BOUNDARY` |
 | `reiny generate ports` | says what it produces | `reiny ports` |
 
@@ -776,10 +832,15 @@ Decided by nop on 2026-12-22:
 11. Deriving `services` and `projects.<pkg>.types` from leaves is a separate, later design.
 12. RPC is expressed by the presence of `response`.
 
-Open, both new: they follow from applying 6 and 10 to composites and were not spelled out before.
+Open, in the order nop should look at them:
 
-1. **Should a component below a composite be placeable?** Today `placement` can do it; v5 cannot (section 5). Recommendation: accept the loss, since nothing uses it. If needed, allow `host` on a composite call with the same rule as `provider`.
-2. **Should a module below a composite be able to receive `config`?** Today a composite's call can set it, and a leaf can ship a default; v5 has neither. Recommendation: accept until needed; the addition would be `config` on a call in a composite file, relative to that file.
+1. **A root that is itself the module** (`run` in the root today, generated by `reiny new` / `init`). Not decided, and it blocks PR 4.
+   - **(a), recommended: always two files.** The grammar and the scaffold of section 5. One place for each responsibility and one way to write a deployment; the cost is a second file for the smallest project and the namespace change to `<deployment>/app`.
+   - **(b): a root may contain `impl` with `in` / `out`** (not together with `modules`). `provider`, `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args` and, for a component, `host` become top-level keys of that root; the root's `engine_config` serves as the instance's. It keeps one file and the namespace `<deployment>`. It bends "the leaf holds interface and implementation, the root call says how it runs": one file does both, the run keys have two homes (top level and call), and the same deployment can be written two ways.
+2. **Should a component below a composite be placeable?** Today `placement` can do it; v5 cannot (section 5). Recommendation: accept the loss, since nothing uses it. If needed, allow `host` on composite calls with the same rule as `provider`.
+3. **Should a module below a composite be able to receive `config`?** Today a composite's call can set it, and a leaf can ship a default; v5 has neither. Recommendation: accept until needed; the addition would be `config` on a call in a composite file, relative to that file.
+4. **Should a fetched manifest be allowed to name local Git repositories?** Recommendation: no; reject local paths and `file://` in a Git source written inside a checkout.
+5. **Should the launcher stop restarting a module that has never delivered a valid report?** It would end the endless loop of an old or broken binary, but changes restart behaviour for every module that fails during startup. Recommendation: yes, after a small fixed number of attempts, as its own change.
 
 ## 12. Migration and effects
 
@@ -791,13 +852,14 @@ Open, both new: they follow from applying 6 and 10 to composites and were not sp
 | --- | --- |
 | `MODULE_MANIFEST_VERSION` (`reiny-core/src/bindings.rs:16`) | 3 to 5 (4 is a literal inside `reiny-launch`) |
 | module bindings, including hand-built and frozen ones | unchanged (version 3) |
-| module report, status | versions 4 and 3 (section 8); a v5 binary under an older launcher is rejected |
+| module report, status | report 4; status 4 (ordinary) and 5 (hosted), section 8. A v5 binary under an older launcher is rejected, and the new CLI rejects a status file of version 2 or 3 |
+| `reiny-cli bus`, Python process-protocol fixture | produce report version 4 with an engine id |
 | `Engine` trait | new required method `id` (breaking for implementers outside this repository) |
 | `plan --json` | node `run.*` / `provider.type` / `bin_dir` / `bindings` / `connections` keep their names; `provider.zenoh_config` / `connect` disappear and nodes gain `engine_config` |
 | `lock.yaml`, `reiny update` | unchanged (version 1, same fields and pinning rules) |
 | `prepare` / prepared file | stored types change, so `PREPARED_FILE_VERSION` goes 2 to 3; the fingerprint includes the engine id and config content. Git sources resolve from the lock as today |
-| `bundle` | instead of `manifest.build = None` (`bundle/manifest.rs:19`), rewrite `cargo` providers to `bin_dir`; relocate `engine_config`. Git sources are already rewritten to local relative paths, so a bundle never fetches |
-| `reiny new` / `init` / `check` | templates and checks move to v5 |
+| `bundle` | settings stay on the root (section 6, Bundle) |
+| `reiny new` / `init` / `check` | templates and checks move to v5; `new` / `init` write two manifests (pending) and create `Cargo.lock` |
 | `docs/modules.md`, `docs/main.schema.yaml`, CHANGELOG | rewritten |
 
 ## 13. Implementation plan
@@ -807,9 +869,9 @@ Prerequisite: `refactor/engine-crates` merges first. No tag until PR 4 is comple
 | # | PR | Completion criteria / tests |
 | --- | --- | --- |
 | 1 | reiny-build: read v5 leaves and generate typed ports, `PortHost` | generated code compiles; RPC response mismatch, name collision and unknown type are errors; package with several bins; existing APIs unchanged |
-| 2 | engine checks in the SDK: `Engine::id`, `--engine` / `--engine-config`, exit 78, report field and versions, owner does not restart 78 | a mismatching module exits 78 without opening an engine or port; `restart: always` does not restart it; `suspend_deployment` suspends; a parent exits 78 for a child that exits 78 or reports another or no id; hosts check before connecting |
+| 2 | engine checks: `Engine::id`, `--engine` / `--engine-config`, `EngineMismatch`, exit 78, report field, report and status versions, owner does not restart | a mismatching module exits 78 without opening an engine or port, after the application's destructors; `restart: always` does not restart it, also when a hand-written `main` exits 1; `suspend_deployment` suspends; `wait_ready` returns the typed error and the parent's cleanup runs; a swallowed error leaves the parent not ready and not restarted; hosts check before connecting; the client accepts status 4 and 5 only, and `apply` works over an old status file |
 | 3 | reiny-launch and reiny-build: bin-to-package resolution and the checkout boundary (not wired) | same bin name in two workspaces told apart by leaf position; zero or several is an error; `bin_dir` never calls Cargo; a local `source`, a symlink, the `Cargo.toml` search and the `schema.yaml` search cannot leave a checkout; a registry dependency still finds its own catalog; the nested-workspace failure names the `exclude` fix |
-| 4 | **switch**: v5 parser, remove 3 and 4, launcher report check, prepare / bundle / CLI, all examples, docs | CI green for all examples; `version: 3` and old forms rejected; bindings identical to before conversion (golden comparison); a report with another or no engine id is rejected with both names, without restart; composite `provider` rules and every error in section 5; a Git source pins, reuses and updates as before and works with both provider kinds; `plan` does not call Cargo |
+| 4 | **switch**: v5 parser, remove 3 and 4, launcher report check, prepare / bundle / CLI, all examples, docs | CI green for all examples; `version: 3` and old forms rejected; bindings identical to before conversion (golden comparison); a report with another or no engine id is rejected with both names, without restart, also after the process has exited; composite `provider` rules; each of `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args`, `engine_config`, `host` on a composite call fails to load; `hosts.*.provider` rules; every other error in section 5; a bundle of a composite loads with the same bindings, and name collisions fail; `new` / `init` produce a project with a lock file that applies; a Git source pins, reuses and updates as before and works with both provider kinds; `plan` does not call Cargo |
 | 5 | cleanup of removals: `BuildSpec::Command`, resources | build and CHANGELOG |
 | 6 | `reiny generate ports --lang python` | send/receive test over UniFFI using the generated functions |
 | 7 | consumer upgrades: CE, HS | CE: `check-wiring.sh` passes with an unchanged jq program; `smoke-runtime.sh` expects report version 4. HS: fixtures and `check_layout.py` |
@@ -818,7 +880,9 @@ Prerequisite: `refactor/engine-crates` merges first. No tag until PR 4 is comple
 
 - **PR 4 is large.** Splitting it would require reading 3/4 and 5 in parallel. PRs 1 to 3 go first to shrink it.
 - **An old binary runs with default zenoh settings until it is rejected** and may reach peers it should not. Rebuild every binary of a deployment before switching it to v5.
-- **The SDK ends the process on a mismatch**, skipping destructors.
+- **An old or broken binary that exits before writing a report restarts without limit** under `on_failure` / `always` (open question 5).
+- **A hand-written `main` without the helper** loses status 78 for owned-child mismatches (section 8).
+- **A fetched manifest can name local Git repositories** (section 6, open question 4).
 - **Code is generated from one leaf per bin.** A drifting variant is noticed only at `ready()`, not at build time.
 - **The engine split API is not final.** The check before open needs the engine factory to give its id without opening. If `#[reiny::main(engine = ...)]` or the way engine settings are read changes, sections 7 and 8 need updating.
 - **Unsurveyed users of removed keys.** Only the scope of section 3 was surveyed.
