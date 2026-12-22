@@ -94,7 +94,7 @@ the same as the child's resolution rule.
 **Only "launches somebody wrote in `depends_on`" are waited for.** Waiting for a launch nobody depends on
 gains nothing, and needlessly slows configurations that mix non-reiny bins into the config.
 
-**On expiry, warn and proceed.** Failing would be overly proper —— the dependency may merely be slow, and
+**On expiry, warn and proceed.** Failing would be too strict —— the dependency may merely be slow, and
 if the launcher refuses to start, all a human can do is "run it once more". The default is 10 seconds,
 `reiny run --ready-timeout <seconds>` (`0` means "do not wait", the same as 0.4).
 

@@ -397,7 +397,7 @@ writing it twice). Stage 3 is on the HumanoidSystem side and remains not started
   **The port is 37448** (one off from 37447 of the reiny core e2e).
 - **Descriptors are treated as "opaque byte strings".** Neither reiny (`declare_schema`) nor play
   interprets the contents of the descriptor set at all —— they just return it as-is via `@schema` and put it as-is into
-  MCAP. Interpretation (FQN lookup, file pruning, fingerprint) is what record throws to `reiny-build`.
+  MCAP. Interpretation (FQN lookup, file pruning, fingerprint) is delegated by record to `reiny-build`.
   So the e2e of reiny core can pass with a fake, "not real" `b"not-a-real-descriptor-set"`
   (it only verifies that the byte string round-trips as-is).
 - **`RuntimeOptions::zenoh_config()` was carved out as pub** (the design only said "copy the bus
