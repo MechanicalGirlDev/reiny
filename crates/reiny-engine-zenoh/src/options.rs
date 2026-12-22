@@ -39,30 +39,22 @@ impl ZenohSource {
 /// A launch's zenoh options: a configuration source with overrides on top.
 ///
 /// What the program sets here wins over the launcher's flags. A flag's override is applied before
-/// the program's, and `--zenoh-config` replaces `source` only while it is [`ZenohSource::Default`]
-/// (a program that chose `Default` explicitly is indistinguishable from one that chose nothing).
+/// the program's, and `--zenoh-config` fills `source` only while it is `None`.
+#[derive(Default)]
 pub struct ZenohOptions {
-    /// Where the zenoh session configuration comes from.
-    pub source: ZenohSource,
+    /// Where the zenoh session configuration comes from. `None` leaves it to the launcher's
+    /// `--zenoh-config`, and means [`ZenohSource::Default`] without one.
+    pub source: Option<ZenohSource>,
     /// The (key, json5) pairs applied with `Config::insert_json5` after `source` is assembled.
     /// The launcher's `--connect` / `--zenoh-mode` are put in front of the program's.
     pub overrides: Vec<(String, String)>,
-}
-
-impl Default for ZenohOptions {
-    fn default() -> Self {
-        Self {
-            source: ZenohSource::Default,
-            overrides: Vec::new(),
-        }
-    }
 }
 
 impl ZenohOptions {
     /// Set the configuration file, retaining the current source for an omitted one.
     pub fn use_zenoh_file(&mut self, path: Option<PathBuf>) {
         if let Some(path) = path {
-            self.source = ZenohSource::File(path);
+            self.source = Some(ZenohSource::File(path));
         }
     }
 
@@ -74,7 +66,8 @@ impl ZenohOptions {
     /// The configuration: `source` with `overrides` layered on top. The path a launch takes just
     /// before opening a session, for tools that must join the same fabric.
     pub fn zenoh_config(&self) -> Result<zenoh::Config> {
-        let mut config = self.source.to_config()?;
+        let source = self.source.as_ref().unwrap_or(&ZenohSource::Default);
+        let mut config = source.to_config()?;
         for (key, value) in &self.overrides {
             config
                 .insert_json5(key, value)
@@ -105,7 +98,7 @@ impl EngineSource for ZenohOptions {
             }
         }
         *args = rest;
-        if matches!(self.source, ZenohSource::Default) {
+        if self.source.is_none() {
             self.use_zenoh_file(file);
         }
         if !connect.is_empty() {
@@ -232,7 +225,7 @@ mod tests {
     #[test]
     fn zenoh_config_flag_selects_file_source() {
         let (o, _) = parse(&["--zenoh-config", "z.json5"]);
-        assert!(matches!(o.source, ZenohSource::File(p) if p == *Path::new("z.json5")));
+        assert!(matches!(o.source, Some(ZenohSource::File(p)) if p == *Path::new("z.json5")));
     }
 
     /// Write a config that would join a robot's bus, for flags to point at.
@@ -296,7 +289,29 @@ mod tests {
         let mut args = ["--zenoh-config", "flag.json5"].map(String::from).to_vec();
         options.take_arguments(&mut args);
         assert_eq!(args, Vec::<String>::new());
-        assert!(matches!(options.source, ZenohSource::File(p) if p == *Path::new("program.json5")));
+        assert!(
+            matches!(options.source, Some(ZenohSource::File(p)) if p == *Path::new("program.json5"))
+        );
+    }
+
+    /// Choosing `Default` in code is a choice, not an unset source.
+    #[test]
+    fn explicit_default_source_wins_over_the_config_flag() {
+        let file = robot_file("explicit-default");
+        let mut options = ZenohOptions {
+            source: Some(ZenohSource::Default),
+            ..ZenohOptions::default()
+        };
+        let mut args = ["--zenoh-config", file.to_str().expect("UTF-8 path")]
+            .map(String::from)
+            .to_vec();
+        options.take_arguments(&mut args);
+        let config = resolved(&options);
+        std::fs::remove_file(&file).expect("remove config file");
+        assert_eq!(
+            config["connect"]["endpoints"],
+            resolved(&ZenohOptions::default())["connect"]["endpoints"]
+        );
     }
 
     /// With nothing set in code every flag takes effect, and a repeated file flag keeps the last.

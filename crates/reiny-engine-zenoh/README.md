@@ -16,6 +16,6 @@ let options =
 ```
 
 `from_args` takes the launcher's flags out of `extra_args`. What you set in `ZenohOptions` wins
-over them; `--zenoh-config` replaces the source only while it is `ZenohSource::Default`. `Zenoh` is the only engine
+over them; `--zenoh-config` fills `source` only while it is `None`. `Zenoh` is the only engine
 `#[reiny::main(engine = ...)]` accepts today; an application passes any other engine to
 `RuntimeOptions` itself.

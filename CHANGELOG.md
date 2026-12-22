@@ -16,7 +16,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 | `RuntimeOptions::new(id)` | `RuntimeOptions::new(id, engine)`; `engine` is a source (`ZenohOptions`) or an `Arc` of a built engine |
 | `RuntimeOptions::from_args(id)` | `RuntimeOptions::from_args(id, engine)` |
 | `options.engine = Some(e)`, `options.with_engine(e)` | pass `e` to `new` / `from_args` |
-| `options.zenoh = source` | `RuntimeOptions::new(id, ZenohOptions { source, ..Default::default() })` |
+| `options.zenoh = source` | `RuntimeOptions::new(id, ZenohOptions { source: Some(source), ..Default::default() })` |
 | `options.zenoh_overrides` | `ZenohOptions.overrides`, set before the options are built |
 | `RuntimeOptions::{use_zenoh_file, override_zenoh, zenoh_config}` | the same methods on `ZenohOptions` |
 | `ProcessHost::run(bootstrap, registry, limits)` | `ProcessHost::run(bootstrap, registry, limits, Some(Box::new(ZenohOptions::default())))`; `None` serves `Local` only |
@@ -28,8 +28,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - `from_args` hands the transport flags to the source, so `extra_args` holds only
   what is left. With a built engine they stay in `extra_args`.
 - As in 0.11, what code sets wins over the flags: set it on `ZenohOptions` before
-  `from_args`. `--zenoh-config` replaces the source only while it is
-  `ZenohSource::Default`, so choosing `Default` explicitly does not block the flag.
+  `from_args`. `ZenohOptions::source` is an `Option`, and `--zenoh-config` fills it
+  only while it is `None`.
   Assigning `zenoh_overrides` in 0.11 also dropped the flags for other keys; those
   now still apply.
 - `TransportSettings::{Zenoh, RoutedZenoh}` are now `{Network, RoutedNetwork}`.

@@ -83,7 +83,7 @@ async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listen
         .expect("no multicast");
     let binding = host_bindings();
     let options = ZenohOptions {
-        source: ZenohSource::Config(Box::new(config)),
+        source: Some(ZenohSource::Config(Box::new(config))),
         ..ZenohOptions::default()
     };
     let child_config = options
@@ -120,9 +120,9 @@ async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listen
         )
         .expect("watch before child");
     let options = ZenohOptions {
-        source: ZenohSource::Config(Box::new(
+        source: Some(ZenohSource::Config(Box::new(
             zenoh::Config::from_json5(child_config).expect("child config"),
-        )),
+        ))),
         ..ZenohOptions::default()
     };
     let mut opts = RuntimeOptions::new(&child_binding.namespace, options);
