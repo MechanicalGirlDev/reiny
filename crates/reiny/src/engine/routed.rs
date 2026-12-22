@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use super::{local::Local, zenoh::Zenoh};
-use crate::engine_contract::{
+use super::{Local, Zenoh};
+use crate::engine::Key;
+use crate::engine::{
     BoxFuture, Callback, Caps, DeliveryResult, Engine, Guard, Presence, QueryCallback, QueryParams,
     RawPublisher, RawReplies, ReplyResult,
 };
-use crate::engine_delivery::{Delivery, Payload, Sample};
-use crate::engine_key::Key;
+use crate::engine::{Delivery, Payload, Sample};
 use crate::{Qos, Result};
 
 /// One host's Local fast path plus its Zenoh transport.
@@ -196,7 +196,8 @@ impl Engine for Routed {
 
     fn respond(&self, key: &Key, callback: QueryCallback) -> Result<Guard> {
         self.owned(key)?;
-        let callback: Arc<dyn Fn(Box<dyn super::RawQuery>) + Send + Sync> = Arc::from(callback);
+        let callback: Arc<dyn Fn(Box<dyn crate::engine::RawQuery>) + Send + Sync> =
+            Arc::from(callback);
         let local = Arc::clone(&callback);
         Ok(Box::new((
             self.local

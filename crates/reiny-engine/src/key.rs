@@ -40,7 +40,7 @@ pub struct Key {
     pub source: Option<String>,
     /// A concrete named endpoint. `None` is reserved for controls and tooling patterns.
     pub endpoint: Option<EndpointSlot>,
-    /// The type segment ([`MessageType::TYPE_NAME`](crate::MessageType::TYPE_NAME)). `None` = all of them (`*`). A launch's
+    /// The type segment ([`MessageType::TYPE_NAME`](reiny_core::MessageType::TYPE_NAME)). `None` = all of them (`*`). A launch's
     /// token puts the verbatim `@launch` in the type slot (which `*` does not match).
     pub ty: Option<String>,
     /// The verbatim chunk after the type (`@service` / `@schema/<message>`). It matches neither `*` nor
@@ -291,12 +291,30 @@ impl Key {
     }
 }
 
+/// Validate that a name can be used as one segment of a key. A wildcard or a separator in there breaks
+/// what the key means (it silently goes to a different topic), so reject it at startup.
+pub fn validate_segment(what: &str, value: &str) -> Result<()> {
+    if value.is_empty() {
+        anyhow::bail!("{what} must not be empty");
+    }
+    if let Some(bad) = value
+        .chars()
+        .find(|c| matches!(c, '/' | '*' | '?' | '#' | '$' | '@') || c.is_whitespace())
+    {
+        anyhow::bail!(
+            "{what} '{value}' contains '{bad}': it must be a single key segment \
+             (no '/', '*', '?', '#', '$', '@' or whitespace)"
+        );
+    }
+    Ok(())
+}
+
 fn wildcard_to_none(segment: &str) -> Option<String> {
     (segment != "*").then(|| segment.to_string())
 }
 
 fn ordinary_segment(segment: &str) -> bool {
-    !matches!(segment, "." | "..") && crate::validate_segment("key segment", segment).is_ok()
+    !matches!(segment, "." | "..") && validate_segment("key segment", segment).is_ok()
 }
 
 impl fmt::Display for Key {
@@ -333,6 +351,17 @@ impl fmt::Display for Key {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segments_reject_wildcards_and_separators() {
+        assert!(validate_segment("domain", "lab").is_ok());
+        for bad in ["", "a/b", "*", "a*", "a b", "x?", "#", "$y", "a@b"] {
+            assert!(
+                validate_segment("domain", bad).is_err(),
+                "should reject {bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn key_round_trips_through_the_zenoh_form() {

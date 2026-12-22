@@ -15,10 +15,11 @@ default = ["zenoh"]
 # 既定エンジン。切ると `Engine` trait + `Local` だけになり、他エンジンのクレートはこれに依存する。
 zenoh = ["dep:zenoh"]
 # `engine::conformance` を公開する。他エンジンのクレートが dev-dependency で使う(テスト専用)。
-conformance = []
+conformance = ["reiny-engine/conformance"]
 
 [dependencies]
 reiny-core = { path = "../reiny-core", version = "0.11.0", features = ["bindings"] }
+reiny-engine = { path = "../reiny-engine", version = "0.11.0" }
 reiny-macros = { path = "../reiny-macros", version = "0.11.0" }
 prost = { workspace = true }
 zenoh = { workspace = true, optional = true }

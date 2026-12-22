@@ -56,12 +56,6 @@ mod contract_io;
 mod e2e;
 pub mod encoded;
 pub mod engine;
-#[path = "engine/contract.rs"]
-mod engine_contract;
-#[path = "engine/delivery.rs"]
-mod engine_delivery;
-#[path = "engine/key.rs"]
-mod engine_key;
 pub mod job;
 mod managed;
 mod pubsub;
@@ -84,6 +78,7 @@ pub mod step;
 mod step_value;
 
 use engine::{Engine, Guard, Key, QueryParams, SCHEMA_CHUNK, SERVICE_CHUNK, SUB_CHUNK};
+use reiny_engine::validate_segment;
 use shutdown::Shutdown;
 
 pub use bus_metadata::{Presence, PresenceEvent, RawDescriptor, RawPresence};
@@ -584,24 +579,6 @@ impl ModuleContext {
     }
 }
 
-/// Validate that a name can be used as one segment of a key. A wildcard or a separator in there breaks
-/// what the key means (it silently goes to a different topic), so reject it at startup.
-fn validate_segment(what: &str, value: &str) -> Result<()> {
-    if value.is_empty() {
-        anyhow::bail!("{what} must not be empty");
-    }
-    if let Some(bad) = value
-        .chars()
-        .find(|c| matches!(c, '/' | '*' | '?' | '#' | '$' | '@') || c.is_whitespace())
-    {
-        anyhow::bail!(
-            "{what} '{value}' contains '{bad}': it must be a single key segment \
-             (no '/', '*', '?', '#', '$', '@' or whitespace)"
-        );
-    }
-    Ok(())
-}
-
 /// The commonly used items, gathered. `use reiny::prelude::*;`
 pub mod prelude {
     pub use crate::{
@@ -609,20 +586,4 @@ pub mod prelude {
         PresenceEvent, Priority, Publisher, Qos, Request, RpcClient, RpcServer, Service,
         Subscriber,
     };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn segments_reject_wildcards_and_separators() {
-        assert!(validate_segment("domain", "lab").is_ok());
-        for bad in ["", "a/b", "*", "a*", "a b", "x?", "#", "$y", "a@b"] {
-            assert!(
-                validate_segment("domain", bad).is_err(),
-                "should reject {bad:?}"
-            );
-        }
-    }
 }

@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use prost::Message;
 
-use crate::engine_key::Key;
+use crate::key::Key;
 
 /// One item an engine delivers. A published sample and a reply to a query take the same shape.
 #[derive(Clone, Debug)]

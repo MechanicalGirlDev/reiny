@@ -11,12 +11,12 @@ use zenoh::query::{ConsolidationMode, Query, Reply};
 use zenoh::sample::{Sample as ZSample, SampleKind};
 use zenoh::{Session, Wait};
 
-use crate::engine_contract::{
+use crate::engine::Key;
+use crate::engine::Sample;
+use crate::engine::{
     BoxFuture, Callback, Caps, Engine, Guard, Presence, QueryCallback, QueryParams, RawPublisher,
     RawQuery, RawReplies, ReplyResult,
 };
-use crate::engine_delivery::Sample;
-use crate::engine_key::Key;
 use crate::{CongestionControl, Priority, Qos, Result};
 
 /// A zenoh session as an [`Engine`].
@@ -343,6 +343,18 @@ fn zenoh_congestion(congestion: CongestionControl) -> Option<ZCongestionControl>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::expect_used)]
+    async fn zenoh_namespaces() {
+        // One real session observes its local declarations, so no discovery delay or fixed port is needed.
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .expect("config");
+        let engine = Zenoh::open(config).await.expect("session");
+        crate::engine::namespace_conformance::exercise(std::sync::Arc::new(engine)).await;
+    }
 
     #[test]
     fn congestion_maps_explicit_policies_and_delegates_default() {

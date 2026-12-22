@@ -5,9 +5,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use crate::engine_delivery::{Delivery, Payload, Sample};
-use crate::engine_key::Key;
-use crate::{Qos, Result};
+use crate::Result;
+use crate::delivery::{Delivery, Payload, Sample};
+use crate::key::Key;
+use reiny_core::Qos;
 
 /// A `Send` boxed future.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;

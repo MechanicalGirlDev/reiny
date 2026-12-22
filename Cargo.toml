@@ -6,6 +6,7 @@ members = [
     "crates/reiny-macros",
     "crates/reiny-core",
     "crates/reiny",
+    "crates/reiny-engine",
     "crates/reiny-build",
     "crates/reiny-link",
     "crates/reiny-iceoryx2",
@@ -17,6 +18,7 @@ members = [
 # reiny-iceoryx2 needs libclang on Windows / macOS.
 default-members = [
     "crates/reiny",
+    "crates/reiny-engine",
     "crates/reiny-cli",
     "crates/reiny-build",
 ]

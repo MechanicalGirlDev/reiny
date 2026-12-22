@@ -6,8 +6,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::{Engine, Key, Presence, QueryParams, Sample};
-use crate::Qos;
+use crate::{Engine, Key, Presence, QueryParams, Sample};
+use reiny_core::Qos;
 
 const WAIT: Duration = Duration::from_secs(5);
 const DOMAIN: &str = "namespace-conf";
@@ -200,19 +200,7 @@ async fn query_routing(engine: &dyn Engine, a: Key, b: Key) {
 #[cfg(test)]
 #[tokio::test]
 async fn local_namespaces() {
-    exercise(Arc::new(super::Local::new())).await;
-}
-
-#[cfg(all(test, feature = "zenoh"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn zenoh_namespaces() {
-    // One real session observes its local declarations, so no discovery delay or fixed port is needed.
-    let mut config = zenoh::Config::default();
-    config
-        .insert_json5("scouting/multicast/enabled", "false")
-        .expect("config");
-    let engine = super::Zenoh::open(config).await.expect("session");
-    exercise(Arc::new(engine)).await;
+    exercise(Arc::new(crate::Local::new())).await;
 }
 
 #[cfg(test)]
