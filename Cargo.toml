@@ -9,13 +9,13 @@ members = [
     "crates/reiny-engine",
     "crates/reiny-build",
     "crates/reiny-link",
-    "crates/reiny-iceoryx2",
+    "crates/reiny-engine-iceoryx2",
     "crates/reiny-ros2",
     "crates/reiny-ffi",
 ]
 # Everyday SDK, CLI, and codegen development. Supporting libraries are built as
 # dependencies; select their own tests or integrations with `-p` or `--workspace`.
-# reiny-iceoryx2 needs libclang on Windows / macOS.
+# reiny-engine-iceoryx2 needs libclang on Windows / macOS.
 default-members = [
     "crates/reiny",
     "crates/reiny-engine",

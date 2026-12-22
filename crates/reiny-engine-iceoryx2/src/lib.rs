@@ -35,11 +35,11 @@ use iceoryx2::port::publisher::Publisher;
 use iceoryx2::port::server::Server;
 use iceoryx2::port::subscriber::Subscriber;
 use iceoryx2::prelude::*;
-use reiny::engine::{
+use reiny_core::{CongestionControl, Qos};
+use reiny_engine::{
     BoxFuture, Callback, Caps, Engine, Guard, Key, Presence, QueryCallback, QueryParams,
-    RawPublisher, RawQuery, RawReplies, ReplyResult, Sample, now_unix_ns,
+    RawPublisher, RawQuery, RawReplies, ReplyResult, Result, Sample, now_unix_ns,
 };
-use reiny::{CongestionControl, Qos, Result};
 
 /// iceoryx2's service flavour. It makes ports `Send + Sync` (at the cost of one internal mutex).
 type S = ipc_threadsafe::Service;
@@ -297,7 +297,7 @@ impl Iceoryx2 {
             wake_listener,
         };
         std::thread::Builder::new()
-            .name("reiny-iceoryx2".into())
+            .name("reiny-engine-iceoryx2".into())
             .spawn(move || thread.run())
             .map_err(err)?;
         Ok(Self {
@@ -912,7 +912,7 @@ impl RawReplies for Iox2Replies {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests may fail by panicking
 mod tests {
     use super::*;
-    use reiny::engine::SERVICE_CHUNK;
+    use reiny_engine::SERVICE_CHUNK;
 
     #[test]
     fn congestion_maps_explicit_policies_and_preserves_node_default() {

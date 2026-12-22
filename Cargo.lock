@@ -3295,7 +3295,7 @@ dependencies = [
  "prost-types",
  "reiny",
  "reiny-build",
- "reiny-iceoryx2",
+ "reiny-engine-iceoryx2",
  "reiny-launch",
  "reiny-link",
  "serde",
@@ -3329,6 +3329,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "reiny-engine-iceoryx2"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "iceoryx2",
+ "prost",
+ "reiny",
+ "reiny-core",
+ "reiny-engine",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "reiny-ffi"
 version = "0.11.0"
 dependencies = [
@@ -3344,19 +3359,6 @@ dependencies = [
  "tracing",
  "uniffi",
  "zenoh",
-]
-
-[[package]]
-name = "reiny-iceoryx2"
-version = "0.11.0"
-dependencies = [
- "anyhow",
- "iceoryx2",
- "prost",
- "reiny",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

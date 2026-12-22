@@ -1,5 +1,5 @@
 [package]
-name = "reiny-iceoryx2"
+name = "reiny-engine-iceoryx2"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,8 +11,8 @@ keywords = ["reiny", "iceoryx2", "shared-memory", "ipc", "pubsub"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-# Engine trait と Local だけ(zenoh は引かない)。
-reiny = { path = "../reiny", version = "0.11.0", default-features = false }
+reiny-engine = { path = "../reiny-engine", version = "0.11.0" }
+reiny-core = { path = "../reiny-core", version = "0.11.0" }
 iceoryx2 = "0.10"
 tokio = { workspace = true }
 anyhow = { workspace = true }

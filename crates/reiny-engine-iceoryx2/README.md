@@ -1,4 +1,4 @@
-# reiny-iceoryx2
+# reiny-engine-iceoryx2
 
 [reiny](https://github.com/MechanicalGirlDev/reiny) on
 [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2): launches on one host
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use reiny::{ModuleContext, RuntimeOptions};
 
 let mut opts = RuntimeOptions::from_args("motor");
-opts.engine = Some(Arc::new(reiny_iceoryx2::Iceoryx2::new()?));
+opts.engine = Some(Arc::new(reiny_engine_iceoryx2::Iceoryx2::new()?));
 reiny::run_with(opts, |cloudy: ModuleContext| async move { /* … */ Ok(()) })
 ```
 
@@ -37,6 +37,6 @@ iceoryx2 is single-host. To see these launches from another machine (or from
   findable — install LLVM or point `LIBCLANG_PATH` at a directory containing
   `libclang.dll` / `libclang.dylib`. The crate is excluded from the workspace's
   `default-members` for this reason; build it explicitly with
-  `cargo test -p reiny-iceoryx2`.
+  `cargo test -p reiny-engine-iceoryx2`.
 
 License: MIT

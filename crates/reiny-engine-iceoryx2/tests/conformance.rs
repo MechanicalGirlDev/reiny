@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use iceoryx2::prelude::*;
 use reiny::engine::conformance::{cloudy, exercise};
-use reiny_iceoryx2::Iceoryx2;
+use reiny_engine_iceoryx2::Iceoryx2;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_launches_in_one_process() {

@@ -83,7 +83,7 @@ pub(crate) fn run(args: BridgeArgs) -> Result<()> {
             }
             #[cfg(feature = "iceoryx2")]
             BridgeEngine::Iceoryx2 => (
-                Arc::new(reiny_iceoryx2::Iceoryx2::new().context("opening iceoryx2")?),
+                Arc::new(reiny_engine_iceoryx2::Iceoryx2::new().context("opening iceoryx2")?),
                 None,
             ),
         };

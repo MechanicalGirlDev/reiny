@@ -16,13 +16,13 @@ path = "src/main.rs"
 
 [features]
 # `reiny bridge iceoryx2`。iceoryx2 は Windows / macOS で libclang が要るので opt-in。
-iceoryx2 = ["dep:reiny-iceoryx2"]
+iceoryx2 = ["dep:reiny-engine-iceoryx2"]
 
 [dependencies]
 reiny-launch = { path = "../reiny-launch", version = "0.11.0" }
 # `reiny bridge serial|udp`(LinkEngine)と、その tokio runtime。
 reiny-link = { path = "../reiny-link", version = "0.11.0" }
-reiny-iceoryx2 = { path = "../reiny-iceoryx2", version = "0.11.0", optional = true }
+reiny-engine-iceoryx2 = { path = "../reiny-engine-iceoryx2", version = "0.11.0", optional = true }
 tokio = { workspace = true }
 # main.yaml schema validation and topic derivation for check, plus descriptor
 # decoding for bus tools. This dependency does not pull in prost-build/protoc.
