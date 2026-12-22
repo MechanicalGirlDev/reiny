@@ -63,7 +63,10 @@ struct Owner<'a> {
     children: BTreeMap<String, OwnedProcess>,
     retries: BTreeMap<String, Instant>,
     attempts: BTreeMap<String, Attempts>,
-    /// The modules the last `apply` left as they were; `None` before any `apply`.
+    /// The fingerprint each module had when its readiness report was last accepted.
+    reported_fingerprints: BTreeMap<String, String>,
+    /// The modules that had proven themselves when the last `apply` left them as they
+    /// were; `None` before any `apply`.
     kept_by_apply: Option<BTreeSet<String>>,
     graph_generation: u64,
     hosted: Option<hosted::Hosted>,
@@ -145,6 +148,7 @@ impl<'a> Owner<'a> {
             children: BTreeMap::new(),
             retries: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            reported_fingerprints: BTreeMap::new(),
             kept_by_apply: None,
             graph_generation: 0,
             hosted: None,
@@ -499,7 +503,7 @@ impl Owner<'_> {
         }
         self.desired = prepared;
         self.install_desired_status();
-        self.kept_by_apply = Some(self.running_or_completed());
+        self.keep_proven_modules();
         self.retries.clear();
         self.attempts.clear();
         self.status.error = None;
@@ -520,17 +524,6 @@ impl Owner<'_> {
                 tracing::error!(%error, "could not restore the observer of the running plan");
             }
         })
-    }
-
-    fn running_or_completed(&self) -> BTreeSet<String> {
-        self.status
-            .modules
-            .iter()
-            .filter(|(name, module)| {
-                self.children.contains_key(*name) || module.phase == DeploymentPhase::Completed
-            })
-            .map(|(name, _)| name.clone())
-            .collect()
     }
 
     /// `stop_names` leaves the phase at `Stopping`, in which `observe` does nothing.
@@ -902,6 +895,8 @@ impl Owner<'_> {
                         .get_mut(name)
                         .context("missing module status")?;
                     status.report = Some(report);
+                    self.reported_fingerprints
+                        .insert(name.to_owned(), node.fingerprint.clone());
                     status.phase = if ready {
                         DeploymentPhase::Ready
                     } else {

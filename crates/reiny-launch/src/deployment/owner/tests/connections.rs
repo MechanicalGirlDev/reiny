@@ -81,6 +81,29 @@ impl Graph {
         Ok(())
     }
 
+    /// Apply the desired plan again, unchanged.
+    fn apply_again(&mut self) -> Result<()> {
+        let plan = self.0.owner.desired.clone();
+        self.0.owner.apply(plan)
+    }
+
+    /// Kill the process of `module` and let the owner see that it is gone.
+    fn crash(&mut self, module: &str) -> Result<()> {
+        let namespace = self.namespace(module);
+        let pid = self.pid(module).context("running module")?;
+        let killed = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()?;
+        ensure!(killed.success(), "killing {module}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.0.owner.children.contains_key(&namespace) {
+            ensure!(Instant::now() < deadline, "{module} did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+            self.0.owner.observe()?;
+        }
+        Ok(())
+    }
+
     /// Deliver the report of `module`, compiled with `schema`, and let the owner see it.
     fn reports(&mut self, module: &str, schema: u64) -> Result<()> {
         let namespace = self.namespace(module);
@@ -216,21 +239,85 @@ fn a_mismatch_is_handled_while_another_module_has_not_reported() -> Result<()> {
 }
 
 #[test]
-fn an_added_producer_is_stopped_and_the_kept_consumer_stays() -> Result<()> {
-    let mut graph = Graph::start(&[])?;
-    let mut plan = graph.plan_with("producer");
+fn a_changed_producer_is_stopped_and_the_kept_consumer_stays() -> Result<()> {
+    let mut graph = Graph::start(&["producer"])?;
+    let mut plan = graph.0.owner.desired.clone();
     graph.publishes(&mut plan, "producer")?;
     graph.subscribes(&mut plan, "module", "producer")?;
-    // The consumer already expects the producer this apply adds.
-    let mut running = plan.clone();
-    running.nodes.truncate(1);
-    graph.0.owner.desired = running;
-    let consumer = graph.pid("module");
-    graph.0.owner.apply(plan)?;
+    graph.0.owner.desired = plan.clone();
+    graph.reports("producer", 1)?;
     graph.reports("module", 1)?;
+    let consumer = graph.pid("module");
+    let producer = graph.namespace("producer");
+    for node in plan.nodes.iter_mut().filter(|n| n.namespace == producer) {
+        node.fingerprint = "changed".into();
+    }
+    graph.0.owner.apply(plan)?;
     graph.reports("producer", 2)?;
     graph.assert_rejected("producer")?;
     assert_eq!(graph.pid("module"), consumer);
+    graph.0.owner.stop_all()
+}
+
+#[test]
+fn a_module_that_never_reported_is_not_kept_by_repeating_apply() -> Result<()> {
+    let mut graph = producing()?;
+    let producer = graph.pid("module");
+    apply_consumers(&mut graph, &["consumer"])?;
+    graph.apply_again()?;
+    graph.apply_again()?;
+    graph.reports("consumer", 2)?;
+    graph.assert_rejected("consumer")?;
+    assert_eq!(graph.pid("module"), producer);
+    graph.0.owner.stop_all()
+}
+
+#[test]
+fn a_rejected_module_is_not_kept_by_repeating_apply() -> Result<()> {
+    let mut graph = producing()?;
+    let producer = graph.pid("module");
+    apply_consumers(&mut graph, &["consumer"])?;
+    graph.reports("consumer", 2)?;
+    graph.assert_rejected("consumer")?;
+    graph.apply_again()?;
+    graph.apply_again()?;
+    graph.reports("consumer", 2)?;
+    graph.assert_rejected("consumer")?;
+    assert_eq!(graph.pid("module"), producer);
+    graph.0.owner.stop_all()
+}
+
+#[test]
+fn a_restarting_module_stays_kept_over_repeated_applies() -> Result<()> {
+    let mut graph = producing()?;
+    graph.crash("module")?;
+    apply_consumers(&mut graph, &["consumer"])?;
+    graph.apply_again()?;
+    graph.apply_again()?;
+    let producer = graph.pid("module");
+    graph.reports("consumer", 2)?;
+    graph.reports("module", 1)?;
+    graph.assert_rejected("consumer")?;
+    assert_eq!(graph.pid("module"), producer);
+    graph.0.owner.stop_all()
+}
+
+#[test]
+fn modules_that_never_reported_are_both_stopped_without_the_others() -> Result<()> {
+    let mut graph = producing()?;
+    let bystander = graph.pid("module");
+    let mut plan = graph.plan_with("source");
+    graph.publishes(&mut plan, "source")?;
+    graph.0.owner.apply(plan)?;
+    let mut plan = graph.plan_with("sink");
+    graph.subscribes(&mut plan, "sink", "source")?;
+    graph.0.owner.apply(plan)?;
+    graph.apply_again()?;
+    graph.reports("source", 1)?;
+    graph.reports("sink", 2)?;
+    graph.assert_rejected("source")?;
+    graph.assert_rejected("sink")?;
+    assert_eq!(graph.pid("module"), bystander);
     graph.0.owner.stop_all()
 }
 
@@ -257,19 +344,52 @@ fn a_mismatch_without_a_repeated_apply_stops_every_module() -> Result<()> {
     Ok(())
 }
 
+/// Both ends reported during the first desired state, which checks them only once
+/// every module is ready; `apply` then keeps both.
 #[test]
-fn a_mismatch_between_kept_modules_stops_every_module() -> Result<()> {
-    let mut graph = Graph::start(&["consumer"])?;
+fn a_mismatch_between_kept_modules_waits_until_all_are_ready() -> Result<()> {
+    let mut graph = Graph::start(&["consumer", "silent"])?;
     let mut plan = graph.0.owner.desired.clone();
     graph.publishes(&mut plan, "module")?;
     graph.subscribes(&mut plan, "consumer", "module")?;
-    graph.0.owner.desired = plan.clone();
-    // Applied again before the two were ever checked against each other.
-    graph.0.owner.apply(plan)?;
+    graph.0.owner.desired = plan;
     graph.reports("module", 1)?;
     graph.reports("consumer", 2)?;
+    let pids = [graph.pid("module"), graph.pid("consumer")];
+    graph.apply_again()?;
+    graph.0.owner.observe()?;
+    assert_eq!([graph.pid("module"), graph.pid("consumer")], pids);
+    assert_eq!(graph.0.owner.status.phase, DeploymentPhase::Starting);
+    assert_eq!(graph.0.owner.status.error, None);
+    graph.reports("silent", 1)?;
     graph.assert_everything_stopped(DeploymentPhase::Failed);
     let error = graph.0.owner.status.error.as_deref().unwrap_or_default();
     assert!(error.contains("schema mismatch"), "{error}");
+    Ok(())
+}
+
+/// A known limit: the consumer counts as kept although it was never checked.
+#[test]
+fn a_consumer_that_reported_while_its_source_restarted_is_kept_unchecked() -> Result<()> {
+    let mut graph = producing()?;
+    graph.crash("module")?;
+    apply_consumers(&mut graph, &["consumer"])?;
+    graph.reports("consumer", 2)?;
+    graph.apply_again()?;
+    graph.reports("module", 1)?;
+    graph.assert_everything_stopped(DeploymentPhase::Failed);
+    Ok(())
+}
+
+#[test]
+fn a_kept_module_that_restarts_with_another_schema_stops_every_module() -> Result<()> {
+    let mut graph = producing()?;
+    apply_consumers(&mut graph, &["consumer"])?;
+    graph.reports("consumer", 1)?;
+    graph.apply_again()?;
+    graph.crash("module")?;
+    graph.apply_again()?;
+    graph.reports("module", 2)?;
+    graph.assert_everything_stopped(DeploymentPhase::Failed);
     Ok(())
 }

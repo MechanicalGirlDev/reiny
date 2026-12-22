@@ -13,6 +13,27 @@ impl Owner<'_> {
         })
     }
 
+    /// Remember which modules `apply` leaves as they were. Only a module that completed,
+    /// or whose report was accepted and that is running or about to be restarted,
+    /// counts; repeating `apply` must not turn a silent process into a proven one.
+    pub(super) fn keep_proven_modules(&mut self) {
+        let kept: BTreeSet<String> = self
+            .status
+            .modules
+            .iter()
+            .filter(|(name, module)| {
+                module.phase == DeploymentPhase::Completed
+                    || (self.reported_fingerprints.get(*name) == Some(&module.desired_fingerprint)
+                        && (self.children.contains_key(*name) || self.retries.contains_key(*name)))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        // A module that is not kept has to report again before a later `apply` keeps it.
+        self.reported_fingerprints
+            .retain(|name, _| kept.contains(name));
+        self.kept_by_apply = Some(kept);
+    }
+
     /// Act on mismatched connections and return whether that stopped the deployment.
     ///
     /// Before any `apply` they are checked once every module is ready, and stop all of
