@@ -3,10 +3,8 @@ use reiny_engine_zenoh::ZenohOptions;
 
 #[tokio::main]
 async fn main() -> reiny::Result<()> {
-    let cloudy = ModuleContext::open(
-        RuntimeOptions::from_args("host", ZenohOptions::default()),
-    )
-    .await?;
+    let cloudy =
+        ModuleContext::open(RuntimeOptions::from_args("host", ZenohOptions::default())).await?;
     let runtime = tempfile::tempdir()?;
     let mut command = tokio::process::Command::new(cloudy.artifact("driver")?);
     let mut child = cloudy.spawn_owned_child("driver", &mut command, runtime.path())?;

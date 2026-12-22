@@ -166,7 +166,8 @@ async fn main() -> Result<()> {
     let local = std::env::args().any(|argument| argument == "--local");
     let mut options = if local {
         let binding = local_bindings();
-        let mut options = RuntimeOptions::new(&binding.namespace, Arc::new(reiny::engine::Local::new()));
+        let mut options =
+            RuntimeOptions::new(&binding.namespace, Arc::new(reiny::engine::Local::new()));
         options.module_bindings = Some(binding);
         options.module_report_path = None;
         options.extra_args = vec!["--local".into()];
