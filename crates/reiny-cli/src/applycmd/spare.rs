@@ -50,8 +50,7 @@ pub(super) fn spare(
         status.phase,
         DeploymentPhase::Starting | DeploymentPhase::Degraded
     ) {
-        "so apply left its owner running; no module is running now, \
-         but the owner may still restart one"
+        "so apply left its owner running; no module is running now"
     } else {
         return None;
     };
@@ -122,6 +121,7 @@ mod tests {
         for phase in ["degraded", "starting"] {
             let note = note(phase, None, None)?.unwrap_or_default();
             assert!(note.contains("no module is running"), "{phase}: {note}");
+            assert!(!note.contains("restart"), "{phase}: {note}");
             assert!(!note.contains("so apply did not stop it"), "{note}");
             assert!(note.contains("reiny stop /d"), "{note}");
         }

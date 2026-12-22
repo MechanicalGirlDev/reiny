@@ -1,6 +1,8 @@
 //! Real CLI processes: a failed repeated apply leaves a running deployment alone.
 #![cfg(unix)]
 
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -34,6 +36,8 @@ enum Behaviour {
     Producer,
     /// Healthy, subscribing to `producer.value` with this schema.
     Consumer(u64),
+    /// Like `Consumer`, but reports only once the file `report-now` exists.
+    GatedConsumer(u64),
 }
 
 /// An `apply` still running; killed if the test fails before it exits.
@@ -68,7 +72,7 @@ fn ports(deployment: &str, namespace: &str, behaviour: Behaviour) -> (Value, Val
                 "type": "t.Value", "schema": 1, "contract": contract, "response": null,
             });
         }
-        Behaviour::Consumer(schema) => {
+        Behaviour::Consumer(schema) | Behaviour::GatedConsumer(schema) => {
             manifest["in"]["value"] = contract.clone();
             report["inputs"]["value"] = json!({
                 "endpoint": {
@@ -152,14 +156,22 @@ impl Deployment {
             let (mut manifest, report) = ports(name, &namespace, *behaviour);
             let mut call = manifest.clone();
             call["source"] = (*module).into();
-            if matches!(behaviour, Behaviour::Consumer(_)) {
+            if matches!(
+                behaviour,
+                Behaviour::Consumer(_) | Behaviour::GatedConsumer(_)
+            ) {
                 call["in"]["value"]["from"] = "producer.value".into();
             }
             calls.insert((*module).into(), call);
+            let deliver = format!(
+                "printf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
+                 mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600"
+            );
             let script = match behaviour {
-                Behaviour::Healthy | Behaviour::Producer | Behaviour::Consumer(_) => format!(
-                    "printf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
-                     mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600"
+                Behaviour::Healthy | Behaviour::Producer | Behaviour::Consumer(_) => deliver,
+                Behaviour::GatedConsumer(_) => format!(
+                    "while [ ! -e '{}' ]; do sleep 0.01; done; {deliver}",
+                    self.report_gate().display()
                 ),
                 Behaviour::Broken | Behaviour::BrokenAndSuspending => "exit 7".into(),
                 Behaviour::Silent => "exec sleep 600".into(),
@@ -207,6 +219,16 @@ impl Deployment {
     fn describe(&mut self, modules: &[(&str, Behaviour)]) -> Result<()> {
         let name = self.name.clone();
         self.describe_as(&name, modules)
+    }
+
+    fn report_gate(&self) -> PathBuf {
+        self.root.path().join("report-now")
+    }
+
+    /// Identifies the plan the owner saved last; every admitted `apply` replaces it.
+    fn saved_plan(&self) -> Result<u64> {
+        let saved = self.root.path().join(".reiny/prepared.json");
+        Ok(std::fs::metadata(saved)?.ino())
     }
 
     fn pid_file(&self, module: &str) -> PathBuf {
@@ -438,6 +460,68 @@ fn an_added_consumer_with_another_schema_leaves_the_producer_running() -> Result
     deployment.stop_leaves_nothing(producer)?;
     assert!(!alive(consumer)?);
     Ok(())
+}
+
+/// Repeating `apply` after a timeout must not turn the silent consumer into a module
+/// that was running before, whose mismatch would take the producer down.
+#[test]
+fn repeating_apply_does_not_keep_a_consumer_that_never_reported() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("producer", Behaviour::Producer)])?;
+    let applied = deployment.apply(READY)?;
+    ensure!(
+        applied.status.success(),
+        "first apply: {}",
+        stderr(&applied)
+    );
+    let producer = deployment.pid(&deployment.status()?, "producer")?;
+
+    deployment.describe(&[
+        ("producer", Behaviour::Producer),
+        ("consumer", Behaviour::GatedConsumer(2)),
+    ])?;
+    let timed_out = deployment.apply(NEVER_READY)?;
+    assert_eq!(
+        deployment.pid(&deployment.status()?, "producer")?,
+        producer,
+        "{}",
+        stderr(&timed_out)
+    );
+
+    let previous = deployment.saved_plan()?;
+    let mut repeated = Running(
+        deployment
+            .command(&["apply", "--detach", "--ready-timeout", MISMATCH])
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    // The consumer reports only after the owner has admitted the repeated apply.
+    let deadline = Instant::now() + PATIENCE;
+    while deployment.saved_plan()? == previous {
+        ensure!(
+            Instant::now() < deadline,
+            "the repeated apply was not admitted"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::write(deployment.report_gate(), "")?;
+    let mut message = String::new();
+    repeated
+        .0
+        .stderr
+        .take()
+        .context("apply stderr")?
+        .read_to_string(&mut message)?;
+    assert!(!repeated.0.wait()?.success(), "{message}");
+    assert!(message.contains("schema mismatch"), "{message}");
+    assert!(message.contains(LEFT_RUNNING), "{message}");
+    assert_eq!(
+        deployment.pid(&deployment.status()?, "producer")?,
+        producer,
+        "{message}"
+    );
+    assert!(!alive(deployment.written_pid("consumer")?)?, "{message}");
+    deployment.stop_leaves_nothing(producer)
 }
 
 fn interrupt_once_started(deployment: &Deployment, mut apply: Running) -> Result<()> {
