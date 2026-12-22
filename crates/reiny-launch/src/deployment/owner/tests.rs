@@ -3,6 +3,9 @@ use std::net::TcpStream;
 use super::*;
 use crate::deployment::TerminalSubscription;
 
+#[cfg(unix)]
+mod failed_starts;
+
 struct NoProcesses;
 
 impl ModuleObserver for NoProcesses {
