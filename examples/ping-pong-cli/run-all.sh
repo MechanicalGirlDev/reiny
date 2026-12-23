@@ -10,4 +10,4 @@ done
 
 echo
 echo "######## ready ########"
-echo "雛形生成〜ビルド完了。起動は ./05-run.sh で。"
+echo "Scaffolding and build done. Start with ./05-run.sh."

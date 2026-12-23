@@ -60,7 +60,7 @@ fn spawn_helper(
     } else {
         "helper"
     });
-    std::fs::copy(source, &destination).expect("stage helper");
+    stage(&source, &destination);
     let executable = host.artifact("helper").expect("declared artifact");
     let mut command = tokio::process::Command::new(executable);
     #[cfg(windows)]
@@ -76,6 +76,24 @@ fn spawn_helper(
         .spawn_owned_child("driver", &mut command, &directory.0)
         .expect("spawn owned");
     (child, hold_stdin, command)
+}
+
+/// Copy an executable without this process ever holding a write descriptor for it. A test
+/// running on another thread may fork while such a descriptor is open; the fork keeps it until
+/// its own exec, and executing the copy in that window fails with `ETXTBSY`.
+fn stage(source: &std::path::Path, destination: &std::path::Path) {
+    #[cfg(unix)]
+    assert!(
+        std::process::Command::new("cp")
+            .arg(source)
+            .arg(destination)
+            .status()
+            .expect("run cp")
+            .success(),
+        "stage helper"
+    );
+    #[cfg(not(unix))]
+    std::fs::copy(source, destination).expect("stage helper");
 }
 
 async fn open_child(bus: Arc<Local>, directory: &Directory) -> ModuleContext {

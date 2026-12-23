@@ -80,6 +80,9 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   no longer watched the remaining ones.
 - An `apply` whose plan could not be saved left the owner observing the new plan
   while running the old one.
+- The iceoryx2 engine creates one client port per type when the first queries of
+  that type run at the same time. Before, each could create its own and exceed the
+  service's limit of 16.
 
 ### Breaking Rust API
 

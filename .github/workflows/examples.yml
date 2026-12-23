@@ -1,7 +1,7 @@
-# examples/ 配下の各サンプル(cli を除く)を検証する CI。
-# 各 example は reiny 本体とは分離した独立 cargo ワークスペースなので、
-# ワークスペースごとにマトリクスで fmt / clippy / build を回す。
-# ping-pong-cli はシェルスクリプトのみのため対象外。
+# CI for the example workspaces listed in the matrix below.
+# Each example is its own cargo workspace, separate from reiny,
+# so fmt / clippy / build run per workspace.
+# ping-pong-cli is not listed: it has no checked-in cargo workspace.
 name: examples
 
 on:
@@ -19,7 +19,7 @@ on:
       - "rust-toolchain.toml"
       - ".github/workflows/examples.yml"
 
-# 同一 ref の古い実行はキャンセルして CI 時間を節約する。
+# Cancel older runs for the same ref to save CI time.
 concurrency:
   group: examples-${{ github.ref }}
   cancel-in-progress: true
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       max-parallel: 8
-      # 1 つ落ちても他の example の結果は見たいので fail-fast は無効。
+      # fail-fast is off so that one failure does not hide the other examples' results.
       fail-fast: false
       matrix:
         example:
@@ -56,7 +56,7 @@ jobs:
       - name: Install repository Rust toolchain (rustfmt, clippy)
         run: rustup component add rustfmt clippy
 
-      # protoc は protoc-bin-vendored で同梱されるため別途インストール不要。
+      # protoc is bundled through protoc-bin-vendored, so no separate install is needed.
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
