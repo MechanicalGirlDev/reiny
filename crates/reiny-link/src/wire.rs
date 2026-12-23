@@ -175,6 +175,15 @@ pub(crate) fn is_answer(encoded: &[u8]) -> bool {
         if *code > 4 && (*kind == Kind::Reply as u8 || *kind == Kind::Error as u8))
 }
 
+/// Whether a frame as [`encode`] wrote it is what keeps the link working: a Hello, a Ping, a Reply
+/// or an Error. A Hello's kind is zero, which COBS turns into the first code byte.
+#[cfg(any(feature = "std", test))]
+pub(crate) fn is_urgent(encoded: &[u8]) -> bool {
+    matches!(encoded, [4, ..])
+        || is_answer(encoded)
+        || matches!(encoded, [code, _, _, _, kind, ..] if *code > 4 && *kind == Kind::Ping as u8)
+}
+
 /// Split a raw frame (already COBS-decoded) into its header and payload. A CRC mismatch, a frame
 /// that is too short, or an unknown kind are all `Err`.
 pub fn parse(frame: &[u8]) -> Result<(Header, &[u8]), WireError> {

@@ -2,14 +2,27 @@
 //!
 //! This is where the I/O that [`Link`](crate::Link) knows nothing about gets attached. A stream
 //! (serial / TCP / pty / `tokio::io::duplex`) only needs wrapping in [`Stream`]; datagrams use
-//! [`Udp`]. A carrier of your own joins by implementing the two methods `send` and `recv`.
+//! [`Udp`]. A carrier of your own joins by implementing the two methods `send` and `recv`, and
+//! should implement [`Transport::exchange`] too if `send` can take long.
 
-use std::future::Future;
+use std::any::TypeId;
+use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::Poll;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{ToSocketAddrs, UdpSocket};
+
+/// What a [`Transport::exchange`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    /// This many bytes from the start of `out` were sent.
+    Sent(usize),
+    /// This many bytes were received into `buf`, with the meaning [`Transport::recv`] gives them.
+    Received(usize),
+}
 
 /// Something that can carry bytes.
 ///
@@ -24,22 +37,95 @@ pub trait Transport: Send {
 
     /// Receive bytes. `Ok(0)` is EOF on a stream and an empty datagram on a datagram carrier.
     fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+
+    /// Send from `out` or receive into `buf`, whichever can happen first. With `out` empty, only
+    /// receive. `receive_first` says which to try first when both can, so that a caller that
+    /// alternates it starves neither direction.
+    ///
+    /// [`Host`](crate::Host) moves all its bytes through this, so that a line that is slow to take
+    /// them does not keep it from reading. The default sends all of `out` with
+    /// [`Transport::send`] and receives nothing meanwhile: implement this for a carrier whose
+    /// `send` can take long. A datagram carrier sends all of `out` or nothing. With `out` empty
+    /// the future may be dropped, so it must then lose nothing, as `recv` must not.
+    fn exchange(
+        &mut self,
+        out: &[u8],
+        buf: &mut [u8],
+        receive_first: bool,
+    ) -> impl Future<Output = io::Result<Moved>> + Send {
+        async move {
+            let _ = receive_first;
+            if out.is_empty() {
+                self.recv(buf).await.map(Moved::Received)
+            } else {
+                self.send(out).await.map(|()| Moved::Sent(out.len()))
+            }
+        }
+    }
 }
 
 /// Anything `AsyncRead + AsyncWrite` is a stream carrier.
 pub struct Stream<T>(pub T);
 
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for Stream<T> {
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for Stream<T> {
     const DATAGRAM: bool = false;
 
     async fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.0.write_all(bytes).await?;
-        self.0.flush().await
+        if flushes::<T>() {
+            self.0.flush().await?;
+        }
+        Ok(())
     }
 
     async fn recv(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.read(buf).await
     }
+
+    async fn exchange(
+        &mut self,
+        out: &[u8],
+        buf: &mut [u8],
+        receive_first: bool,
+    ) -> io::Result<Moved> {
+        poll_fn(|cx| {
+            // What a buffering stream still holds goes out once there is nothing left to hand it.
+            if out.is_empty()
+                && flushes::<T>()
+                && let Poll::Ready(Err(e)) = Pin::new(&mut self.0).poll_flush(cx)
+            {
+                return Poll::Ready(Err(e));
+            }
+            for receive in [receive_first, !receive_first] {
+                if receive {
+                    let mut buf = ReadBuf::new(buf);
+                    if let Poll::Ready(read) = Pin::new(&mut self.0).poll_read(cx, &mut buf) {
+                        return Poll::Ready(read.map(|()| Moved::Received(buf.filled().len())));
+                    }
+                } else if !out.is_empty()
+                    && let Poll::Ready(written) = Pin::new(&mut self.0).poll_write(cx, out)
+                {
+                    return Poll::Ready(written.and_then(|n| match n {
+                        0 => Err(io::ErrorKind::WriteZero.into()),
+                        n => Ok(Moved::Sent(n)),
+                    }));
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Whether to flush a stream of type `T`. Not a serial port: what is written to one goes out by
+/// itself, and its `flush` blocks the thread until the line has carried everything (`tcdrain`),
+/// which is seconds at a low baud rate with nothing read meanwhile.
+fn flushes<T: 'static>() -> bool {
+    #[cfg(feature = "serial")]
+    let serial = Some(TypeId::of::<tokio_serial::SerialStream>());
+    #[cfg(not(feature = "serial"))]
+    let serial = None;
+    serial != Some(TypeId::of::<T>())
 }
 
 /// Point-to-point over UDP.
@@ -79,6 +165,20 @@ impl Udp {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
+
+    /// Whether a datagram from `from` is the peer's; the first one ever names the peer.
+    fn admit(&mut self, from: SocketAddr) -> bool {
+        *self.peer.get_or_insert(from) == from
+    }
+}
+
+/// Windows reports "the peer's port is closed" via ICMP as a recv error (`WSAECONNRESET`). The
+/// peer has simply not started yet, so this is not a disconnect.
+fn not_started(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+    )
 }
 
 impl Transport for Udp {
@@ -95,28 +195,49 @@ impl Transport for Udp {
         loop {
             let (n, from) = match self.socket.recv_from(buf).await {
                 Ok(x) => x,
-                // Windows reports "the peer's port is closed" via ICMP as a recv error
-                // (WSAECONNRESET). The peer has simply not started yet, so do not treat it as a
-                // disconnect.
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
-                    ) =>
-                {
-                    continue;
-                }
+                Err(e) if not_started(&e) => continue,
                 Err(e) => return Err(e),
             };
-            match self.peer {
-                Some(peer) if peer != from => {} // anyone but the pinned peer: drop and wait
-                Some(_) => return Ok(n),
-                None => {
-                    self.peer = Some(from);
-                    return Ok(n);
-                }
+            if self.admit(from) {
+                return Ok(n);
             }
         }
+    }
+
+    async fn exchange(
+        &mut self,
+        out: &[u8],
+        buf: &mut [u8],
+        receive_first: bool,
+    ) -> io::Result<Moved> {
+        poll_fn(|cx| {
+            for receive in [receive_first, !receive_first] {
+                if receive {
+                    loop {
+                        let mut read = ReadBuf::new(buf);
+                        match self.socket.poll_recv_from(cx, &mut read) {
+                            Poll::Pending => break,
+                            Poll::Ready(Ok(from)) if self.admit(from) => {
+                                return Poll::Ready(Ok(Moved::Received(read.filled().len())));
+                            }
+                            Poll::Ready(Ok(_)) => {}
+                            Poll::Ready(Err(e)) if not_started(&e) => {}
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        }
+                    }
+                } else if !out.is_empty() {
+                    let Some(peer) = self.peer else {
+                        // Dropped until the peer is known, as by `send`.
+                        return Poll::Ready(Ok(Moved::Sent(out.len())));
+                    };
+                    if let Poll::Ready(sent) = self.socket.poll_send_to(cx, out, peer) {
+                        return Poll::Ready(sent.map(|_| Moved::Sent(out.len())));
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 

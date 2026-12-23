@@ -1,8 +1,9 @@
 //! [`Host`] — the driver that runs a [`Link`] over a [`Transport`] on tokio.
 //!
 //! `Link` is sans-I/O, so on the host side this is what supplies the I/O and the clock: receive →
-//! `feed` → `next`, a send request → `drain` / `drain_frame` → `transport.send`, and a `tick` every
-//! 100 ms. Callers `send` / `call` by type and take what arrives out of `recv`.
+//! `feed` → `next`, a send request → `drain_frame` → `transport.exchange`, and a `tick` every
+//! 100 ms. Reading does not wait for writing: the line may carry less than the application sends.
+//! Callers `send` / `call` by type and take what arrives out of `recv`.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -17,7 +18,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::link::{Error, Event, Link};
-use crate::transport::Transport;
+use crate::transport::{Moved, Transport};
 use crate::wire::{self, flags};
 
 mod backlog;
@@ -243,7 +244,8 @@ impl Host {
     }
 
     /// Start running `link` over `transport`.
-    pub fn spawn<T: Transport + 'static>(link: HostLink, transport: T) -> Self {
+    pub fn spawn<T: Transport + 'static>(mut link: HostLink, transport: T) -> Self {
+        link.prioritize();
         let link = Arc::new(Mutex::new(link));
         let wake = Arc::new(Notify::new());
         let (tx, events) = mpsc::channel(CHANNEL);
@@ -273,14 +275,14 @@ impl Host {
     /// The next event, or `None` once the driver has stopped. Cancel-safe (no event pulled from the
     /// channel is ever held across an await point).
     ///
-    /// The driver does not wait for this to be called: a consumer that is behind does not stop it
-    /// from sending, pinging and reading, so sends and [`Host::call`] work however far behind it is.
-    /// Sending can stop it: the driver writes out everything queued before it reads or ticks again,
-    /// so while the send buffer is kept filled faster than the line carries, it receives and pings
-    /// nothing, and may then take the peer for gone.
+    /// The driver does not wait for this to be called: it keeps sending, pinging and reading, so
+    /// sends and [`Host::call`] work however far behind the consumer is. Nor do sends hold reading
+    /// up (with a transport of your own, see [`Transport::exchange`]): what is sent faster than the
+    /// line carries waits in the send buffer, and is refused with [`Error::Full`] once that is
+    /// full. Replies and pings go ahead of the data waiting there.
     ///
-    /// Up to 256 + 1024 data events wait; beyond that the oldest one of the endpoint with the most waiting is dropped and
-    /// a warning logged, so the newest value of every endpoint arrives. Requests beyond 64 more are
+    /// Up to 256 + 1024 data events wait; beyond that the oldest one of the endpoint with the most
+    /// waiting is dropped and a warning logged, so the newest value of every endpoint arrives. Requests beyond 64 more are
     /// answered with the error `host busy`.
     ///
     /// A [`HostEvent::Connected`] or [`HostEvent::Disconnected`] ends the peer's session: requests
@@ -632,54 +634,85 @@ async fn exchange<T: Transport>(
 ) -> io::Result<()> {
     let start = Instant::now();
     let mut rx = vec![0u8; 16 * 1024];
+    // One frame at a time: what goes next is chosen when the line is ready for it.
     let mut tx = vec![0u8; HostLink::MAX_ENCODED];
+    let (mut len, mut sent) = (0, 0);
+    let mut receive_first = false;
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        {
-            let mut l = lock(link);
-            if let Some(ev) = l.tick(now_ms(start))
-                && let Some(ev) = convert(&l, ev, pending, peer)
-            {
-                offer(&mut l, ev, events, backlog);
-            }
-            collect(&mut l, events, pending, peer, backlog);
+        tick(link, now_ms(start), events, pending, peer, backlog);
+        if sent == len {
+            len = lock(link).drain_frame(&mut tx).unwrap_or(0);
+            sent = 0;
         }
-        backlog.report();
-        flush::<T>(link, transport, &mut tx).await?;
-
-        tokio::select! {
-            r = transport.recv(&mut rx) => {
-                let n = r?;
-                if n == 0 && !T::DATAGRAM {
-                    return Ok(()); // EOF
-                }
-                {
-                    let mut l = lock(link);
-                    let mut rest = &rx[..n];
-                    while !rest.is_empty() {
-                        let accepted = l.feed(rest);
-                        rest = &rest[accepted..];
-                        collect(&mut l, events, pending, peer, backlog);
-                        if accepted == 0 {
-                            break; // next() did not free anything: the frame is longer than the buffer
+        receive_first = !receive_first;
+        let moved = {
+            let io = transport.exchange(&tx[sent..len], &mut rx, receive_first);
+            tokio::pin!(io);
+            // `io` is left pending only while there is nothing to write: a write under way may not
+            // be given up.
+            loop {
+                tokio::select! {
+                    moved = &mut io => break Some(moved?),
+                    permit = events.reserve(), if !backlog.is_empty() => {
+                        let Ok(permit) = permit else {
+                            return Ok(()); // the Host was dropped
+                        };
+                        if let Some(event) = backlog.pop() {
+                            permit.send((backlog.session(), event));
                         }
+                    }
+                    () = wake.notified(), if sent == len => break None,
+                    _ = ticker.tick() => {
+                        if sent == len {
+                            break None; // the next round ticks, and sends what that queues
+                        }
+                        tick(link, now_ms(start), events, pending, peer, backlog);
                     }
                 }
             }
-            permit = events.reserve(), if !backlog.is_empty() => {
-                let Ok(permit) = permit else {
-                    return Ok(()); // the Host was dropped
-                };
-                if let Some(event) = backlog.pop() {
-                    permit.send((backlog.session(), event));
+        };
+        match moved {
+            Some(Moved::Sent(n)) => sent += n,
+            Some(Moved::Received(0)) if !T::DATAGRAM => return Ok(()), // EOF
+            Some(Moved::Received(n)) => {
+                let mut l = lock(link);
+                l.set_clock(now_ms(start));
+                let mut rest = &rx[..n];
+                while !rest.is_empty() {
+                    let accepted = l.feed(rest);
+                    rest = &rest[accepted..];
+                    collect(&mut l, events, pending, peer, backlog);
+                    if accepted == 0 {
+                        break; // next() did not free anything: the frame is longer than the buffer
+                    }
                 }
             }
-            () = wake.notified() => {}
-            _ = ticker.tick() => {}
+            None => {}
         }
     }
+}
+
+/// Advance the link's clock and take out what it has to report.
+fn tick(
+    link: &Mutex<HostLink>,
+    now_ms: u32,
+    events: &mpsc::Sender<(u64, HostEvent)>,
+    pending: &Pending,
+    peer: &Peer,
+    backlog: &mut Backlog,
+) {
+    let mut l = lock(link);
+    if let Some(ev) = l.tick(now_ms)
+        && let Some(ev) = convert(&l, ev, pending, peer)
+    {
+        offer(&mut l, ev, events, backlog);
+    }
+    collect(&mut l, events, pending, peer, backlog);
+    drop(l);
+    backlog.report();
 }
 
 /// Queue an event and move what fits into the channel.
@@ -706,28 +739,6 @@ fn offer(
         };
         if let Some(event) = backlog.pop() {
             permit.send((backlog.session(), event));
-        }
-    }
-}
-
-/// Push the send buffer out to the transport until it is empty.
-async fn flush<T: Transport>(
-    link: &Mutex<HostLink>,
-    transport: &mut T,
-    buf: &mut [u8],
-) -> io::Result<()> {
-    loop {
-        let n = {
-            let mut l = lock(link);
-            if T::DATAGRAM {
-                l.drain_frame(buf)
-            } else {
-                Some(l.drain(buf)).filter(|&n| n > 0)
-            }
-        };
-        match n {
-            Some(n) => transport.send(&buf[..n]).await?,
-            None => return Ok(()),
         }
     }
 }
