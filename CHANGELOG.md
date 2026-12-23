@@ -72,10 +72,10 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - A flag without its value no longer takes what stood behind one of reiny's own
   flags: `--connect --domain lab input.txt` is an error, not an endpoint named
   `input.txt`.
-- Nothing after `--` is read any more; it all reaches `extra_args`. Before,
-  reiny's flags and the transport flags were read there too. A launcher puts its
-  flags in front of a `--` in a module's `args`, and `spawn_owned_child` refuses
-  a command whose arguments contain `--`.
+- reiny's flags and the transport flags are read behind a `--` as before, since
+  the launcher appends its flags there for a module started by a wrapper. The new
+  errors apply there too: an application argument `--log-level x` behind `--` now
+  fails the launch.
 - `--log-level off` turns reiny's logging off. Before, it was ignored.
 
 ### Fixed

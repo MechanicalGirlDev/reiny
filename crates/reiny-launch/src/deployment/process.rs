@@ -50,12 +50,10 @@ impl ProcessLauncher {
         atomic_json(&bindings_path, &node.bindings)?;
         let stdout = File::create(directory.join("stdout.log"))?;
         let stderr = File::create(directory.join("stderr.log"))?;
-        // A `--` of the module's own ends what reiny reads, so the flags go in front of it.
-        let (own, application) = split_at_double_dash(&node.run.args);
         let mut command = Command::new(&node.executable);
         command
             .current_dir(&node.module_dir)
-            .args(own)
+            .args(&node.run.args)
             .arg("--name")
             .arg(&node.namespace)
             .arg("--domain")
@@ -80,7 +78,6 @@ impl ProcessLauncher {
         for endpoint in &node.provider.connect {
             command.arg("--connect").arg(endpoint);
         }
-        command.args(application);
         let process = self
             .spawn(
                 command,
@@ -190,25 +187,5 @@ impl Drop for OwnedProcess {
         {
             tracing::error!(%error, "could not reap owned process tree");
         }
-    }
-}
-
-fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
-    let end = args.iter().position(|arg| arg == "--");
-    args.split_at(end.unwrap_or(args.len()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::split_at_double_dash;
-
-    /// reiny reads nothing behind a `--`, so the launcher's flags must stand in front of it.
-    #[test]
-    fn launcher_flags_go_in_front_of_a_double_dash() {
-        let args = ["run", "--", "x", "--"].map(String::from);
-        let (own, application) = split_at_double_dash(&args);
-        assert_eq!(own, ["run"]);
-        assert_eq!(application, ["--", "x", "--"]);
-        assert_eq!(split_at_double_dash(&args[..1]).0, ["run"]);
     }
 }

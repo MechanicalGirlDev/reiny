@@ -230,19 +230,26 @@ fn a_flag_of_the_source_does_not_take_a_value_from_behind_a_flag_of_reiny() {
 }
 
 #[test]
-fn arguments_after_a_double_dash_are_the_applications() {
-    let application = [
-        "--",
-        "--domain",
-        "other",
-        "--log-level",
-        "--fake-broken",
-        "--connect",
-    ];
-    let mut args = vec!["--domain", "lab"];
-    args.extend(application);
-    let options = parse_with(FakeSource, &args);
-    assert_eq!(options.domain, "lab");
+fn flags_behind_a_double_dash_are_read() {
+    let options = parse_with(
+        FakeSource,
+        &[
+            "run",
+            "--",
+            "--domain",
+            "lab",
+            "--connect",
+            "x",
+            "--log-level",
+            "debug",
+        ],
+    );
     assert!(options.validate_arguments().is_ok());
-    assert_eq!(options.extra_args, application);
+    assert_eq!(options.domain, "lab");
+    assert_eq!(options.log_level, Level::DEBUG);
+    assert_eq!(options.extra_args, ["run", "--"]);
+    assert_eq!(
+        argument_error(&["--", "--log-level", "x"]),
+        "invalid --log-level value 'x'"
+    );
 }

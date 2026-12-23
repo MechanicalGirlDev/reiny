@@ -167,7 +167,8 @@ impl RuntimeOptions {
     /// A built engine takes none.
     /// One of these flags, or of the source's, without its value is an error, as is an
     /// unreadable `--log-level`: the launch then fails to open.
-    /// Nothing after a `--` is read; it lands in `extra_args` with the `--`.
+    /// reiny's flags and the source's are read everywhere, also behind a `--`: the launcher
+    /// appends its flags behind a module's own arguments, which may hold a wrapper's `--`.
     /// `--log-level off` turns reiny's logging off.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
@@ -186,12 +187,6 @@ impl RuntimeOptions {
         let mut args = args.into_iter().peekable();
 
         while let Some(arg) = args.next() {
-            // What follows `--` is the application's: neither read here nor by the source.
-            if arg == "--" {
-                opts.extra_args.push(arg);
-                opts.extra_args.extend(args);
-                break;
-            }
             // A flag of reiny's leaves a gap, so that a flag of the source in front of it does
             // not take what stood behind it as its value.
             if matches!(
@@ -238,17 +233,12 @@ impl RuntimeOptions {
             }
         }
 
-        let end = opts.extra_args.iter().position(|arg| arg == "--");
-        let application = opts
-            .extra_args
-            .split_off(end.unwrap_or(opts.extra_args.len()));
         if let EngineChoice::Source(source) = &mut opts.engine
             && let Err(error) = source.take_arguments(&mut opts.extra_args)
         {
             opts.argument_errors.push(error.to_string());
         }
         opts.extra_args.retain(|arg| arg != TAKEN);
-        opts.extra_args.extend(application);
         opts
     }
 

@@ -177,34 +177,6 @@ impl ModuleContext {
         Ok(executable)
     }
 
-    /// The command runs a declared staged artifact, and will read the flags put behind its
-    /// arguments.
-    fn ensure_staged_command(&self, bindings: &ModuleBindings, command: &Command) -> Result<()> {
-        // The launcher flags go after these arguments, and behind a `--` they would not be read.
-        anyhow::ensure!(
-            !command.as_std().get_args().any(|arg| arg == "--"),
-            "owned child arguments cannot contain '--'"
-        );
-        let program = Path::new(command.as_std().get_program());
-        anyhow::ensure!(
-            program.is_absolute(),
-            "owned child executable must come from artifact()"
-        );
-        let program = program.canonicalize().context("resolving child program")?;
-        let mut declared = false;
-        for executable in &bindings.executables {
-            if self.artifact(executable)? == program {
-                declared = true;
-                break;
-            }
-        }
-        anyhow::ensure!(
-            declared,
-            "owned child executable is not a declared staged artifact"
-        );
-        Ok(())
-    }
-
     /// The optional prepared configuration asset directory.
     pub fn config_dir(&self) -> Result<Option<&Path>> {
         anyhow::ensure!(
@@ -224,8 +196,7 @@ impl ModuleContext {
     ///
     /// `directory` must be an absolute writable runtime directory. A fresh child subdirectory
     /// contains its dedicated bindings and report; stale files are never accepted. The command's
-    /// application arguments are preserved, and cannot contain `--`, behind which the child would
-    /// not read what is set here. SDK identity, domain and contract arguments are set
+    /// application arguments are preserved. SDK identity, domain and contract arguments are set
     /// here, and the child's endpoint address remains the host's public namespace.
     pub fn spawn_owned_child(
         &self,
@@ -243,7 +214,23 @@ impl ModuleContext {
             directory.is_absolute(),
             "owned child runtime directory must be absolute"
         );
-        self.ensure_staged_command(bindings, command)?;
+        let program = Path::new(command.as_std().get_program());
+        anyhow::ensure!(
+            program.is_absolute(),
+            "owned child executable must come from artifact()"
+        );
+        let program = program.canonicalize().context("resolving child program")?;
+        let mut declared = false;
+        for executable in &bindings.executables {
+            if self.artifact(executable)? == program {
+                declared = true;
+                break;
+            }
+        }
+        anyhow::ensure!(
+            declared,
+            "owned child executable is not a declared staged artifact"
+        );
         let handle = tokio::runtime::Handle::try_current()
             .context("owned child requires a Tokio runtime")?;
         let mut ports = self

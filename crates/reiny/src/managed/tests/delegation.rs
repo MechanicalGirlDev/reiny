@@ -364,24 +364,3 @@ async fn host_shutdown_delivers_child_stop_before_enforcing_process_reaping() {
         .expect("bounded reaping")
         .expect("reaped process");
 }
-
-#[cfg(unix)]
-#[tokio::test]
-async fn a_child_argument_of_double_dash_is_refused() {
-    let directory = Directory::new();
-    let mut host = ModuleContext::open(options(Arc::new(Local::new()), host_bindings()))
-        .await
-        .expect("host");
-    host.module.bundle_dir = Some(directory.0.clone());
-    std::fs::copy("/bin/sh", directory.0.join("helper")).expect("stage helper");
-    let mut command = tokio::process::Command::new(host.artifact("helper").expect("artifact"));
-    command.args(["-c", "exit 0", "--"]);
-    let error = host
-        .spawn_owned_child("driver", &mut command, &directory.0)
-        .err()
-        .map(|error| error.to_string());
-    assert_eq!(
-        error.as_deref(),
-        Some("owned child arguments cannot contain '--'")
-    );
-}
