@@ -15,6 +15,30 @@ use super::{Event, EventKind, Fault, Fixture};
 
 pub(super) const DEADLINE: Duration = Duration::from_secs(30);
 
+/// Wait until this process, which runs the owner, is or is not verifying a plan.
+fn wait_for_verification(running: bool) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        // No list of thread names to look at: give the request time to arrive.
+        std::thread::sleep(Duration::from_secs(u64::from(running)));
+        return Ok(());
+    }
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        let verifying = std::fs::read_dir("/proc/self/task")?.any(|task| {
+            task.and_then(|task| std::fs::read_to_string(task.path().join("comm")))
+                .is_ok_and(|name| name.trim_end() == "reiny-verify")
+        });
+        if verifying == running {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "verification running: {verifying}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 struct Observer;
 
 impl ModuleObserver for Observer {
@@ -116,9 +140,10 @@ impl Harness {
         std::fs::File::create(host.bundle_dir.join("slow"))?.set_len(64 << 30)?;
         let client = self.client.clone();
         let prepared = self.prepared.clone();
+        // One left by an earlier scenario ends soon after it was cancelled.
+        wait_for_verification(false)?;
         let apply = std::thread::spawn(move || client.apply(&prepared));
-        // Long enough for the owner to have the request.
-        std::thread::sleep(Duration::from_secs(1));
+        wait_for_verification(true)?;
         Ok(apply)
     }
 

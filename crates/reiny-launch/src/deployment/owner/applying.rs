@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use super::super::{reply, validate_prepared};
-use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopRequests, hosted};
+use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopNotice, hosted};
 use crate::CancelToken;
 
 pub(super) const STOPPED: &str =
@@ -16,7 +16,7 @@ const SUSPENDED: &str =
 
 pub(super) struct Apply {
     stream: TcpStream,
-    stops: StopRequests,
+    stops: StopNotice,
     /// Whether the deployment was already suspended when the request arrived.
     suspended: bool,
     cancel: CancelToken,
@@ -39,7 +39,7 @@ impl Owner<'_> {
     pub(super) fn queue_apply(&mut self, stream: TcpStream, prepared: Box<PreparedDeployment>) {
         self.applies.push_back(Apply {
             stream,
-            stops: StopRequests::watch(&self.desired.root),
+            stops: StopNotice::watch(&self.desired.root),
             suspended: self.suspended(),
             cancel: CancelToken::default(),
             plan: Plan::Queued(prepared),
@@ -118,4 +118,115 @@ fn verify(
         })
         .context("starting plan verification")?;
     Ok(receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::TcpListener;
+    use std::sync::mpsc::{SyncSender, sync_channel};
+
+    use reiny_core::host_protocol::StopReason;
+
+    use super::*;
+    use crate::ModuleObserver;
+    use crate::deployment::IO_TIMEOUT;
+    use crate::deployment::client::decode_response;
+
+    struct NoProcesses;
+
+    impl ModuleObserver for NoProcesses {
+        fn ready(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn request_stop(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn empty(root: &std::path::Path) -> Result<PreparedDeployment> {
+        // Unique, as an owner locks its deployment's name.
+        let name = format!(
+            "applying-{}",
+            root.file_name()
+                .context("temporary directory")?
+                .to_string_lossy()
+                .trim_start_matches('.')
+        );
+        Ok(PreparedDeployment {
+            root: std::fs::canonicalize(root)?,
+            deployment: name.clone(),
+            domain: name,
+            nodes: Vec::new(),
+            components: Vec::new(),
+            component_hosts: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        })
+    }
+
+    /// Put an `apply` whose verification the test finishes into the queue.
+    fn verifying(
+        owner: &mut Owner<'_>,
+        cancel: CancelToken,
+    ) -> Result<(TcpStream, SyncSender<Result<PreparedDeployment>>)> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(IO_TIMEOUT))?;
+        let (sender, receiver) = sync_channel(1);
+        owner.applies.push_back(Apply {
+            stream: listener.accept()?.0,
+            stops: StopNotice::watch(&owner.desired.root),
+            suspended: false,
+            cancel,
+            plan: Plan::Verifying(receiver),
+        });
+        Ok((client, sender))
+    }
+
+    fn refusal(owner: &Owner<'_>, client: &mut TcpStream) -> Result<String> {
+        let answer = decode_response(client, &owner.status.owner_generation);
+        Ok(format!("{:#}", answer.err().context("apply accepted")?))
+    }
+
+    #[test]
+    fn a_stop_note_refuses_the_apply_and_cancels_its_verification() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = Owner::new(empty(root.path())?, &NoProcesses, BTreeMap::new())?;
+        let cancel = CancelToken::default();
+        let (mut client, _verification) = verifying(&mut owner, cancel.clone())?;
+        std::fs::write(owner.desired.root.join(".reiny/stop-request"), "stop")?;
+
+        owner.advance_apply(&AtomicBool::new(false));
+
+        let error = refusal(&owner, &mut client)?;
+        assert!(error.contains("was stopped"), "{error}");
+        assert!(cancel.check().is_err(), "the verification goes on");
+        Ok(())
+    }
+
+    /// The hosts of a suspending deployment take a while to end, during which the phase
+    /// does not say yet that it is suspended.
+    #[test]
+    fn an_apply_verified_while_hosts_are_being_suspended_is_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1)?;
+        hosted.stop_all(
+            &prepared,
+            &mut owner.status,
+            StopReason::DeploymentFailure,
+            DeploymentPhase::Suspended,
+        )?;
+        owner.hosted = Some(hosted);
+        verification.send(Ok(prepared))?;
+
+        owner.advance_apply(&AtomicBool::new(false));
+
+        let error = refusal(&owner, &mut client)?;
+        assert!(error.contains("was suspended"), "{error}");
+        Ok(())
+    }
 }

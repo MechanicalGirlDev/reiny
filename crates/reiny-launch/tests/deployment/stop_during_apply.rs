@@ -68,25 +68,34 @@ fn a_stop_during_a_replacement_starts_nothing() -> Result<()> {
 fn a_stop_noted_before_the_first_start_starts_nothing() -> Result<()> {
     let mut harness = Harness::new()?;
     let prepared = harness.prepared(1)?;
-    let root = prepared.root.clone();
     let observer = Arc::clone(&harness.observer);
     let stop = Arc::clone(&harness.stop);
-    let (send, receive) = mpsc::sync_channel(1);
+    let (answer, answered) = mpsc::sync_channel(1);
     let served = prepared.clone();
     harness.owner = Some(std::thread::spawn(move || {
         let root = served.root.clone();
         serve(served, observer.as_ref(), &stop, &|| {
-            reiny_launch::StopRequests::record(&root)?;
-            send.send(()).context("bootstrap receiver disappeared")
+            // The request behind the note is answered once the owner runs.
+            let notice = reiny_launch::StopNotice::watch(&root);
+            let root = root.clone();
+            answer.send(std::thread::spawn(move || reiny_launch::stop(&root)))?;
+            let deadline = Instant::now() + DEADLINE;
+            while !notice.arrived() {
+                anyhow::ensure!(Instant::now() < deadline, "no stop note");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(())
         })
     }));
-    receive.recv_timeout(DEADLINE).context("owner bootstrap")?;
-    let client = DeploymentClient::find(&root)?.context("owner not found")?;
 
-    wait_phase(&client, DeploymentPhase::Stopped)?;
+    let stopped = answered
+        .recv_timeout(DEADLINE)
+        .context("stop request")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("stop panicked"))??;
 
+    assert_eq!(stopped.phase, DeploymentPhase::Stopped);
     assert_eq!(spawned(&prepared)?, 0);
-    client.stop()?;
     harness.join_owner()
 }
 

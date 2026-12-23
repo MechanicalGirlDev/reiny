@@ -13,8 +13,10 @@ use reiny_launch::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+mod running;
 mod spare;
 mod stopped;
+use running::Running;
 use spare::Plan;
 use stopped::StopWatch;
 
@@ -63,13 +65,20 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         .prepared
         .is_none()
         .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
-    let watch = StopWatch::start(
-        stopped::root(args.path.as_deref(), args.prepared.as_deref()).as_deref(),
-        &control,
-    )?;
+    // Read once: a pipe gives its bytes only once.
+    let file = args.prepared.map(|path| {
+        std::fs::read(&path).with_context(|| format!("reading prepared file {}", path.display()))
+    });
+    let root = match &file {
+        Some(Ok(bytes)) => stopped::root(None, Some(bytes)),
+        Some(Err(_)) => None,
+        None => stopped::root(args.path.as_deref(), None),
+    };
+    let watch = StopWatch::start(root.as_deref(), &control)?;
+    let running = Running::at(root.as_deref());
     let prepared = (|| {
-        if let Some(path) = args.prepared {
-            PreparedDeployment::load_file(&path)
+        if let Some(bytes) = file {
+            PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
         } else {
             let path = args.path.as_deref().unwrap_or(Path::new("."));
             let plan = preparecmd::load(path, &args.build, &control)?;
@@ -96,8 +105,8 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         args.detach,
         args.control_stdin,
         timeout,
-        &control,
         &watch,
+        &running,
         &protocol,
     )
 }
@@ -114,10 +123,11 @@ fn apply(
     detach: bool,
     controlled: bool,
     timeout: Duration,
-    control: &Control,
     watch: &StopWatch,
+    running: &Running,
     protocol: &Protocol,
 ) -> Result<()> {
+    let control = watch.control();
     protocol.emit(&ApplyEvent::ApplyStarted {
         deployment: prepared.deployment.clone(),
     })?;
@@ -138,8 +148,9 @@ fn apply(
                 "controlled apply requires a new owner; stop the existing deployment first"
             );
         }
-        client = existing;
         watch.check()?;
+        running.check(&prepared.root, existing.as_ref())?;
+        client = existing;
         if let Some(existing) = &client {
             send_plan(existing, prepared, &mut plan, &runtime, control, protocol)?;
         } else {

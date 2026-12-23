@@ -23,6 +23,8 @@ use crate::modules::{FailurePolicy, RestartPolicy, RunKind};
 use crate::prepared::{PreparedDeployment, PreparedModule};
 
 const TICK: Duration = Duration::from_millis(20);
+/// How long the owner waits for the `stop` request behind a stop note it has acted on.
+const STOP_REQUEST_WAIT: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const START_GRACE: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,8 +111,8 @@ mod owner;
 mod process;
 mod remote;
 mod status;
-mod stop_requests;
-pub use client::{DeploymentClient, StopSubscription, TerminalSubscription, last_status};
+mod stop_notice;
+pub use client::{DeploymentClient, StopSubscription, TerminalSubscription, last_status, stop};
 use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
     receive, reply, write_frame,
@@ -123,7 +125,7 @@ pub use remote::{
 pub use status::{
     ComponentHostStatus, ComponentStatus, DeploymentPhase, DeploymentStatus, ModuleStatus,
 };
-pub use stop_requests::StopRequests;
+pub use stop_notice::StopNotice;
 fn validate_prepared(prepared: &PreparedDeployment, cancel: &crate::CancelToken) -> Result<()> {
     if prepared.components.is_empty() && prepared.component_hosts.is_empty() {
         crate::prepared::validate_legacy(&prepared.deployment, &prepared.domain, &prepared.nodes)

@@ -36,14 +36,7 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
 }
 
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
-    let root = root_dir(path)?;
-    // An apply that is still preparing has no owner to be stopped through.
-    if let Err(error) = reiny_launch::StopRequests::record(&root) {
-        eprintln!("an apply in progress may not notice this stop: {error:#}");
-    }
-    let client = DeploymentClient::find(&root)?
-        .context("deployment has no live owner; an apply still preparing it will not start it")?;
-    let state = client.stop()?;
+    let state = reiny_launch::stop(&root_dir(path)?)?;
     if json {
         print_json(&state)
     } else {

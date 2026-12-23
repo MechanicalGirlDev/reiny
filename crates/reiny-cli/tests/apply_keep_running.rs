@@ -951,11 +951,11 @@ fn asked_to_stop(
         "reiny/v3/{name}/{name}/healthy/@stop",
         name = deployment.name
     );
-    Ok(deployment
+    deployment
         .session
         .declare_queryable(key)
         .wait()
-        .map_err(anyhow::Error::msg)?)
+        .map_err(anyhow::Error::msg)
 }
 
 #[test]
@@ -1007,7 +1007,9 @@ fn reiny_stop_succeeds_while_a_first_apply_waits_for_readiness() -> Result<()> {
             &deployment,
             &["apply", "--detach", "--ready-timeout", READY],
         )?;
-        let silent = wait_started(&deployment, "silent")?;
+        // Not `wait_started`: a first apply's owner may not answer yet.
+        wait_until("its PID", || Ok(deployment.written_pid("silent").is_ok()))?;
+        let silent = deployment.written_pid("silent")?;
 
         let stopped = deployment.command(&["stop"]).output()?;
 
@@ -1061,6 +1063,7 @@ fn reiny_stop_does_not_wait_for_a_note_that_cannot_be_written() -> Result<()> {
     let owner = deployment.status()?.owner_pid;
     let note = deployment.root.path().join(".reiny/stop-request");
     ensure!(Command::new("mkfifo").arg(&note).status()?.success());
+    let asked = Instant::now();
     let stop = Running(
         deployment
             .command(&["stop"])
@@ -1070,6 +1073,12 @@ fn reiny_stop_does_not_wait_for_a_note_that_cannot_be_written() -> Result<()> {
     );
 
     wait_gone(healthy)?;
+    // `stop` waits 5 s for its note, after the request and not before it.
+    ensure!(
+        asked.elapsed() < Duration::from_secs(6),
+        "the stop took {:?}",
+        asked.elapsed()
+    );
     wait_gone(owner)?;
     let (code, message) = finish(stop)?;
     assert_eq!(code, Some(0), "{message}");
