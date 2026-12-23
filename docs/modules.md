@@ -128,8 +128,10 @@ the root's provider slots through its call's `providers` map
 (`child_slot: root_slot`), but it can't define new providers. `child_slot` has to
 be a slot the called module uses, itself or through a module below it (`run`
 or `resources`); any other is an error, so a misspelling can't leave a module
-on the provider it inherits. Components run on the root's `component_hosts`
-and use no slot.
+on the provider it inherits. A `component` runs on the root's `component_hosts`
+and names no slot; `resources` beside it do. `bundle` renames the executables'
+slots to `__bundle_N` and leaves the mappings as they were, so a call whose
+module uses such a slot is not checked.
 
 ## Composite modules
 

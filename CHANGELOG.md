@@ -6,7 +6,9 @@
 
 - A `providers` mapping of a module call whose slot the called module does not use
   is an error naming the module, the slot and the slots it has. It used to be
-  accepted, and the module ran on the provider it inherited.
+  accepted, and the module ran on the provider it inherited. In a bundle, where
+  the executables' slots are renamed, a call whose module uses such a slot is not
+  checked.
 - `reiny stop <file>` stops nothing and fails when the file names another
   `deployment` than the one running in its directory. `reiny stop` and
   `reiny stop <directory>` are unchanged, and a file that cannot be read or names

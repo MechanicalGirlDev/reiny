@@ -1123,3 +1123,30 @@ fn mappings_left_over_in_a_bundle_are_accepted() {
     );
     DeploymentPlan::load(dir, false).expect("a bundle");
 }
+
+/// One bundled module among source ones does not switch the check off for the others.
+#[test]
+fn a_bundled_module_does_not_exempt_the_others() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let dir = fixture.path();
+    write(
+        dir,
+        "bundled/main.yaml",
+        &PRODUCER.replace("provider: process", "provider: __bundle_0"),
+    );
+    write(dir, "leaf/main.yaml", PRODUCER);
+    write(
+        dir,
+        "main.yaml",
+        &format!(
+            "{PROVIDER}  remote: {{type: process}}\n  __bundle_0: {{type: process}}\nmodules:\n  bundled: {{source: bundled, providers: {{process: remote}}}}\n  typo: {{source: leaf, providers: {{proces: remote}}}}\n"
+        ),
+    );
+    let error = DeploymentPlan::load(dir, false)
+        .expect_err("proces")
+        .to_string();
+    assert!(
+        error.contains("test/typo") && error.contains("'proces'"),
+        "{error}"
+    );
+}

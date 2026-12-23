@@ -82,6 +82,9 @@ fn manifest_path(path: &Path) -> Result<PathBuf, ModuleError> {
     ))
 }
 
+/// `bundle` gives every executable a provider slot of its own that starts with this.
+pub const BUNDLE_SLOT_PREFIX: &str = "__bundle_";
+
 fn read_manifest(path: &Path) -> Result<ModuleManifest, ModuleError> {
     let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
         path: path.to_path_buf(),

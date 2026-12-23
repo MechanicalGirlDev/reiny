@@ -1,7 +1,7 @@
 use super::{
-    BTreeMap, BTreeSet, Instance, Loader, ModuleCall, ModuleError, ModuleManifest, ModuleSource,
-    Path, PortAddress, ProviderSpec, absolute, check_type, invalid, read_manifest,
-    validate_manifest, validate_name,
+    BTreeMap, BTreeSet, BUNDLE_SLOT_PREFIX, Instance, Loader, ModuleCall, ModuleError,
+    ModuleManifest, ModuleSource, Path, PortAddress, ProviderSpec, absolute, check_type, invalid,
+    read_manifest, validate_manifest, validate_name,
 };
 
 impl Loader {
@@ -94,7 +94,7 @@ impl Loader {
                 child_providers.insert(slot.clone(), provider.clone());
             }
             self.visit(&child_namespace, &child_dir, child, child_providers, false)?;
-            self.check_mapped_slots(&child_namespace, call, &providers)?;
+            self.check_mapped_slots(&child_namespace, call)?;
         }
         self.source_stack.pop();
         self.instances.insert(
@@ -110,17 +110,13 @@ impl Loader {
 
     /// A mapping the called module never looks up would leave it on the inherited
     /// provider, for instance a simulator where hardware was meant.
-    fn check_mapped_slots(
-        &self,
-        namespace: &str,
-        call: &ModuleCall,
-        providers: &BTreeMap<String, ProviderSpec>,
-    ) -> Result<(), ModuleError> {
-        // `bundle` renames every executable's slot and keeps the mappings it replaced.
-        if providers.keys().any(|name| name.starts_with("__bundle_")) {
+    fn check_mapped_slots(&self, namespace: &str, call: &ModuleCall) -> Result<(), ModuleError> {
+        let used = self.used_slots(namespace);
+        // `bundle` renames every executable's slot and keeps the mappings it replaced,
+        // so those of a module that uses such a slot cannot be judged.
+        if used.iter().any(|slot| slot.starts_with(BUNDLE_SLOT_PREFIX)) {
             return Ok(());
         }
-        let used = self.used_slots(namespace);
         let Some(unused) = call
             .providers
             .keys()
