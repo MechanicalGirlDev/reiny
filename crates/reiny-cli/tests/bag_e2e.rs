@@ -16,8 +16,16 @@ use std::time::Duration;
 use prost::Message;
 use reiny_engine_zenoh::zenoh::{self, Wait};
 
-/// The loopback port for this test alone (kept clear of the 37447 reiny's e2e uses).
-const ENDPOINT: &str = "tcp/127.0.0.1:37448";
+/// Port 0: the kernel picks a free port, so concurrent runs on one host never collide.
+const LISTEN: &str = "tcp/127.0.0.1:0";
+/// The locator the fabric actually got, for the subprocesses to connect to.
+static ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn endpoint() -> &'static str {
+    ENDPOINT
+        .get()
+        .expect("fabric() opens before any subprocess")
+}
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
 
 #[derive(Clone, PartialEq, Message)]
@@ -62,16 +70,26 @@ fn descriptor() -> Vec<u8> {
     .encode_to_vec()
 }
 
-/// Playing a launch: this one session listens on ENDPOINT, and the others (the record / play subprocesses) connect as clients.
+/// Playing a launch: this one session listens on an ephemeral loopback port, and the others (the record / play subprocesses) connect as clients.
 fn fabric() -> zenoh::Session {
     let mut config = zenoh::Config::default();
     for (k, v) in [
-        ("listen/endpoints", format!("[\"{ENDPOINT}\"]")),
+        ("listen/endpoints", format!("[\"{LISTEN}\"]")),
         ("scouting/multicast/enabled", "false".to_string()),
     ] {
         config.insert_json5(k, &v).expect("zenoh config");
     }
-    zenoh::open(config).wait().expect("fabric session")
+    let session = zenoh::open(config).wait().expect("fabric session");
+    let locator = session
+        .info()
+        .locators()
+        .wait()
+        .into_iter()
+        .map(|locator| locator.to_string())
+        .find(|locator| locator.starts_with("tcp/127.0.0.1:"))
+        .expect("loopback locator");
+    ENDPOINT.set(locator).expect("one fabric per test binary");
+    session
 }
 
 /// The fabric arguments every `reiny bag` subprocess shares (a client connecting to the listener).
@@ -83,7 +101,7 @@ fn bus_args(domain: &str) -> Vec<String> {
         "--domain".into(),
         domain.into(),
         "--connect".into(),
-        ENDPOINT.into(),
+        endpoint().into(),
         "--zenoh-mode".into(),
         "client".into(),
     ]

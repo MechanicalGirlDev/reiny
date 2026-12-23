@@ -1,5 +1,5 @@
-# このサンプルは「スクリプトで雛形を生成する」ことを見せる。
-# 生成物(reiny new/init が作るプロジェクト)はコミットしない。
+# This example shows "generating project skeletons with a script".
+# Generated output (projects created by reiny new/init) is not committed.
 /ping/
 /pong/
 /target/

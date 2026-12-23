@@ -24,8 +24,17 @@ use reiny_launch::{
 
 const DEADLINE: Duration = Duration::from_secs(15);
 
+#[path = "deployment/control_file.rs"]
+mod control_file;
+#[path = "deployment/parallel_stop.rs"]
+mod parallel_stop;
 #[path = "deployment/report_contract.rs"]
 mod report_contract;
+#[cfg(unix)]
+#[path = "deployment/task_report.rs"]
+mod task_report;
+#[path = "deployment/waiters.rs"]
+mod waiters;
 
 // The fixture actually parses the supplied bindings path, writes its own report,
 // announces readiness over a separate observer transport, and obeys stop/exit.

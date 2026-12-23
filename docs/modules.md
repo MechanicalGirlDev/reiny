@@ -678,7 +678,7 @@ publication and RPC server with a wired verification task.
 | `reiny plan [path] [--json]` | Resolve sources and show modules and connections. Builds nothing. |
 | `reiny apply [path] [--detach]` | Prepare artifacts (declared builds, staged files), start or reconcile managed processes, wait for explicit readiness and compare reported port schemas. |
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
-| `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment. |
+| `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
 | `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
 | `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
@@ -778,10 +778,47 @@ Component deployments (`component_hosts`) are an exception: a changed `apply`
 stops every host before the owner admits the new plan. If that plan then fails,
 nothing that ran before it is still running.
 
-Ctrl+C or a cancel command during `apply` still stops the deployment.
+### Cancelling `apply`
+
+Ctrl+C during an `apply` (or `run`) that started the deployment stops everything
+it started; so does a cancel command, which only such an `apply` accepts. Known
+limit, also in earlier releases: if the new owner hangs or dies during this first
+`apply`, its modules can stay running without an owner, and `reiny stop` cannot
+reach them.
+
+Ctrl+C during an `apply` on a deployment that was already running only stops
+waiting. Nothing is stopped: modules changed or added by this `apply` go on
+starting. The exit status is 130, and the message says whether the new plan was
+applied, whether anything is running, and how to see and stop the deployment.
+
+- While the owner is taking over the new plan, `apply` says that it is waiting
+  and waits for the answer (at most 30 s), then reads the status (at most 5 s). A
+  second Ctrl+C has no effect meanwhile. After an error or no answer, the message
+  says that the plan may be partly applied.
+- An owner that does not answer cannot be reached by `reiny stop` either; its
+  modules may still be running. If it does not answer before `apply` has reached
+  it, `apply` prints only `cancelled`: the new plan was not sent. It can wait up
+  to 30 s for that owner without printing anything.
+- Ctrl+C before that, for instance during a build, leaves the plan unapplied.
+- A second Ctrl+C never changes the outcome.
+- A foreground `apply` or `run` that joined a running deployment leaves it
+  running too. Use `reiny stop`.
+- SIGTERM and SIGHUP (a closed terminal) are not handled: `apply` dies without a
+  message. A running deployment stays, because its owner is not in the terminal's
+  process group. A first foreground `apply` still takes its deployment down,
+  since the owner notices that its parent is gone; a first `apply --detach`
+  killed this way leaves the owner running.
+- Windows: untested. A console sends Ctrl+C to every process attached to it,
+  which can include an owner detached from an earlier command there.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
 deployment, and `apply` keeps the existing process (and pid) of a module whose
 fingerprint didn't change. Runtime files live under the root's `.reiny/`
 directory.
+
+On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
+deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
+started, as under `nohup`, stays ignored by it and by its modules. SIGKILL cannot
+be handled and SIGQUIT is not: both leave the modules running with no owner, so
+use `reiny stop` instead.
