@@ -11,8 +11,8 @@ use super::{
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
     ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
-    STOP_GRACE, SshTarget, TICK, Waiter, atomic_json, authenticated, digest, ensure, hosted,
-    lock_file, nonce, private_directory, receive, remote, reply, validate_prepared,
+    STOP_GRACE, SshTarget, TICK, Waiter, atomic_json, authenticated, digest, disconnected, ensure,
+    hosted, lock_file, nonce, private_directory, receive, remote, reply, validate_prepared,
 };
 
 /// Run one deployment owner until stop, cancellation, or an owner error.
@@ -299,6 +299,11 @@ impl Owner<'_> {
             for _ in 0..MAX_CONNECTIONS {
                 match self.listener.accept() {
                     Ok((stream, _)) => {
+                        // A waiter holds its place until its event; make room
+                        // by forgetting those whose client has gone.
+                        if connections.len().saturating_add(self.waiters.len()) >= MAX_CONNECTIONS {
+                            self.waiters.retain(|waiter| !disconnected(&waiter.stream));
+                        }
                         if connections.len().saturating_add(self.waiters.len()) < MAX_CONNECTIONS {
                             stream.set_nonblocking(true)?;
                             connections.push(Connection {
