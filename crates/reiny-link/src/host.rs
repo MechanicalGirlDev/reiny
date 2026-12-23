@@ -60,7 +60,11 @@ pub struct PeerType {
 /// What [`Host::recv`] reports. Reply / Error are consumed internally by [`Host::call`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
-    /// The peer's Hello (the first one, or the peer restarting). Re-send latched types here.
+    /// The peer's Hello. Re-send latched types here.
+    ///
+    /// The first one, or the peer restarting. A further one can also come without a restart, when
+    /// the peer says Hello twice: what was accepted for sending before it and has not gone out
+    /// may then be lost, and a warning is logged.
     Connected {
         /// The peer's id.
         id: String,
@@ -321,6 +325,11 @@ impl Host {
     }
 
     /// Send the type `T`. `Ok(false)` if the peer does not subscribe to it.
+    ///
+    /// `Ok(true)` means queued behind what was accepted before: a stop command has no priority.
+    /// [`Error::Full`] means not sent. Do not ignore it: a call made right after can still get
+    /// through, and the peer would then act on the old value. Keep what you send below what the
+    /// line carries, and have an emergency stop that does not depend on the link.
     pub fn send<T: MessageType + Message>(&self, name: &str, msg: &T) -> Result<bool, Error> {
         let sent = lock(&self.link).send(name, msg)?;
         self.wake.notify_one();
@@ -364,6 +373,9 @@ impl Host {
     }
 
     /// Send the request type `S` and wait for the response.
+    ///
+    /// The request waits behind what was accepted for sending before it. A call that times out
+    /// may still be executed, later.
     pub async fn call<S: Service>(
         &self,
         name: &str,

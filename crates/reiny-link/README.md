@@ -33,7 +33,19 @@ trait ("send bytes / receive bytes"), `Stream<T>` for anything
 `Udp`, and `Host`, which drives a `Link` over a transport on tokio and gives
 you `send` / `call` / `recv`. `Host` reads while it writes: what you send faster
 than the line carries waits in its send buffer and then fails with `Full`. With a
-`Transport` of your own it reads nothing while your `send` is under way.
+`Transport` of your own it looks for what has arrived between two `send`s and
+reads nothing while one is under way; your `recv` must be cancel safe.
+
+What a `Host` does not promise:
+
+- A stop command has no priority. It waits behind the data already accepted:
+  measured on a pseudo-terminal with the sender faster than the line, 3 s at
+  115200 baud and 37 s at 9600.
+- Keep the rate of commands below what the line carries.
+- `Full` means not sent. Do not ignore it: a request sent right after data that
+  was refused can still get through, and would then run with the old target.
+- A call that timed out may still be executed, later.
+- Have an emergency stop that does not depend on the link.
 
 Wire format and the reasoning: `docs/design/0.5.0.md` §3 in the repository.
 

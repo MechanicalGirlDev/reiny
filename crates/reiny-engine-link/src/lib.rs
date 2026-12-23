@@ -64,6 +64,12 @@ use reiny_link::{CallError, Error, Host, HostEvent, PeerType};
 /// - Sending faster than the line carries fills the send buffer, and `put` and `query` fail. What
 ///   was accepted waits there first: up to about 1.4 s at 115200 baud and 16 s at 9600, plus what
 ///   the serial driver of the system buffers. Replies and pings go ahead of it.
+/// - A stop command has no priority: it waits there like any other. Keep what you put below what
+///   the line carries. A `put` that fails has sent nothing: do not ignore it, a `query` made right
+///   after can still get through and find the peer acting on the old value. A `query` that times
+///   out may still be executed, later. Have an emergency stop that does not depend on the link.
+/// - A further Hello of the peer can come without a restart. What was accepted before it and has
+///   not gone out may then be lost, and a warning is logged.
 /// - A subscriber, responder or watcher that panics on the delivery thread ends the engine: the
 ///   link is closed so that the peer notices, and `put` fails. Start a new engine to go on.
 pub struct LinkEngine {
