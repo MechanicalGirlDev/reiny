@@ -88,6 +88,9 @@ pub(crate) struct SourceResolver {
     update: bool,
     lock: Option<FileLock>,
     records: BTreeMap<String, Record>,
+    /// The lock as it was loaded. Pins are looked up here, since resolving an instance
+    /// replaces its record, which may be the only one for another URL and ref.
+    loaded: BTreeMap<String, Record>,
     /// The commit of each URL and ref in this load, and the instance that chose it.
     resolved: BTreeMap<(String, String), (String, String)>,
     /// First segment of the namespaces this transaction has resolved.
@@ -148,6 +151,7 @@ impl SourceResolver {
             cache,
             update,
             lock: Some(lock),
+            loaded: records.clone(),
             records,
             resolved: BTreeMap::new(),
             deployment: String::new(),
@@ -263,9 +267,9 @@ impl SourceResolver {
         Ok(module)
     }
 
-    /// Records of this deployment, including those of modules it no longer has.
+    /// Loaded records of this deployment, including those of modules it no longer has.
     fn deployment_records(&self) -> impl Iterator<Item = (&String, &Record)> {
-        self.records
+        self.loaded
             .iter()
             .filter(|(namespace, _)| namespace.split('/').next() == Some(self.deployment.as_str()))
     }
