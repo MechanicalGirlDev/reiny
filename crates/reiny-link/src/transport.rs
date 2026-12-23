@@ -2,14 +2,15 @@
 //!
 //! This is where the I/O that [`Link`](crate::Link) knows nothing about gets attached. A stream
 //! (serial / TCP / pty / `tokio::io::duplex`) only needs wrapping in [`Stream`]; datagrams use
-//! [`Udp`]. A carrier of your own joins by implementing the two methods `send` and `recv`.
-//! [`Host`](crate::Host) reads nothing while such a `send` is under way.
+//! [`Udp`]. A carrier of your own joins by implementing the two methods `send` and `recv`, the
+//! latter cancel safe. [`Host`](crate::Host) looks for what has arrived between two `send`s, but
+//! reads nothing while one is under way.
 
 use std::any::TypeId;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::Poll;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -37,6 +38,11 @@ pub trait Transport: Send {
     fn send(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
 
     /// Receive bytes. `Ok(0)` is EOF on a stream and an empty datagram on a datagram carrier.
+    ///
+    /// Must be cancel safe: a future dropped before it is done must not have taken anything from
+    /// the carrier. [`Host`](crate::Host) drops it when there is something to send, and while it
+    /// keeps sending it polls it only once between two sends, so what has arrived should be
+    /// returned by the first poll.
     fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
     /// Internal: may change in any release.
@@ -46,10 +52,11 @@ pub trait Transport: Send {
     /// alternates it starves neither direction.
     ///
     /// [`Host`](crate::Host) moves all its bytes through this, so that a line that is slow to take
-    /// them does not keep it from reading. The default sends all of `out` with
-    /// [`Transport::send`] and receives nothing meanwhile, which is what a carrier of your own
-    /// gets. A datagram carrier sends all of `out` or nothing. With `out` empty
-    /// the future may be dropped, so it must then lose nothing, as `recv` must not.
+    /// them does not keep it from reading. The default, which is what a carrier of your own gets,
+    /// sends all of `out` with [`Transport::send`] and receives nothing while that is under way;
+    /// with `receive_first` it first polls [`Transport::recv`] once and returns what that has. A
+    /// datagram carrier sends all of `out` or nothing. With `out` empty the future may be dropped,
+    /// so it must then lose nothing, as `recv` must not.
     #[doc(hidden)]
     fn exchange(
         &mut self,
@@ -58,12 +65,21 @@ pub trait Transport: Send {
         receive_first: bool,
     ) -> impl Future<Output = io::Result<Moved>> + Send {
         async move {
-            let _ = receive_first;
             if out.is_empty() {
-                self.recv(buf).await.map(Moved::Received)
-            } else {
-                self.send(out).await.map(|()| Moved::Sent(out.len()))
+                return self.recv(buf).await.map(Moved::Received);
             }
+            if receive_first {
+                // One look at what has arrived, without waiting for it: a sender that always has
+                // more would otherwise never hear its peer.
+                let look = {
+                    let mut recv = pin!(self.recv(buf));
+                    poll_fn(|cx| Poll::Ready(recv.as_mut().poll(cx))).await
+                };
+                if let Poll::Ready(read) = look {
+                    return read.map(Moved::Received);
+                }
+            }
+            self.send(out).await.map(|()| Moved::Sent(out.len()))
         }
     }
 }
