@@ -27,7 +27,7 @@
 //! Outgoing data and requests must supply a matching fingerprint before reaching the link.
 
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -61,9 +61,15 @@ use reiny_link::{CallError, Error, Host, HostEvent, PeerType};
 /// - Requests of a peer that has restarted since are dropped if they have not been delivered to a
 ///   responder yet. One that has been delivered can still be executed (a server of the SDK keeps it
 ///   queued until `recv`); its reply is thrown away.
-/// - Sending faster than the line carries for a long time also holds up reading and pinging (see
-///   [`Host::recv`](reiny_link::Host::recv)): what is put meanwhile can be lost although it
-///   returned `Ok`.
+/// - Sending faster than the line carries fills the send buffer, and `put` and `query` fail. What
+///   was accepted waits there first: up to about 1.4 s at 115200 baud and 16 s at 9600, plus what
+///   the serial driver of the system buffers. Replies and pings go ahead of it.
+/// - A stop command has no priority: it waits there like any other. Keep what you put below what
+///   the line carries. A `put` that fails has sent nothing: do not ignore it, a `query` made right
+///   after can still get through and find the peer acting on the old value. A `query` that times
+///   out may still be executed, later. Have an emergency stop that does not depend on the link.
+/// - A further Hello of the peer can come without a restart. What was accepted before it and has
+///   not gone out may then be lost, and a warning is logged.
 /// - A subscriber, responder or watcher that panics on the delivery thread ends the engine: the
 ///   link is closed so that the peer notices, and `put` fails. Start a new engine to go on.
 pub struct LinkEngine {
@@ -142,13 +148,26 @@ const MISMATCH: &str = "link engine: missing or mismatching schema fingerprint";
 
 impl State {
     fn emit(&self, event: &Presence) {
-        let key = match event {
-            Presence::Joined(k) | Presence::Left(k) => k,
-        };
-        for (_, pattern, cb) in &self.watchers {
-            if pattern.matches(key) {
-                cb(event.clone());
+        self.emit_every([event.clone()]);
+    }
+
+    /// Tell every watcher every event, also after one of them has panicked; then panic again.
+    fn emit_every(&self, events: impl IntoIterator<Item = Presence>) {
+        let mut panicked = None;
+        for event in events {
+            let key = match &event {
+                Presence::Joined(k) | Presence::Left(k) => k,
+            };
+            for (_, pattern, cb) in &self.watchers {
+                if pattern.matches(key)
+                    && let Err(panic) = catch_unwind(AssertUnwindSafe(|| cb(event.clone())))
+                {
+                    panicked.get_or_insert(panic);
+                }
             }
+        }
+        if let Some(panic) = panicked {
+            resume_unwind(panic);
         }
     }
 
@@ -290,12 +309,9 @@ fn run(
                 let new = peer_keys(domain, &info);
                 st.peer = Some(info);
                 st.last.clear();
-                for key in old.iter().filter(|k| !new.contains(k)) {
-                    st.emit(&Presence::Left(key.clone()));
-                }
-                for key in new.iter().filter(|k| !old.contains(k)) {
-                    st.emit(&Presence::Joined(key.clone()));
-                }
+                let left = old.iter().filter(|k| !new.contains(k)).cloned();
+                let joined = new.iter().filter(|k| !old.contains(k)).cloned();
+                st.emit_every(left.map(Presence::Left).chain(joined.map(Presence::Joined)));
             }
             HostEvent::Disconnected => drop_peer(domain, state),
             HostEvent::Data { hash, payload, .. } => {
@@ -424,9 +440,7 @@ fn drop_peer(domain: &str, state: &Mutex<State>) {
     let mut st = lock(state);
     if let Some(peer) = st.peer.take() {
         st.last.clear();
-        for key in peer_keys(domain, &peer) {
-            st.emit(&Presence::Left(key));
-        }
+        st.emit_every(peer_keys(domain, &peer).into_iter().map(Presence::Left));
     }
 }
 
