@@ -15,6 +15,9 @@ use crate::shutdown::Shutdown;
 enum Response {
     /// The first one: the running `run_with`s have been asked to shut down.
     Shutdown,
+    /// A copy of the first one.
+    #[allow(dead_code)]
+    Ignore,
     /// End the process.
     Exit,
 }
@@ -151,4 +154,85 @@ fn spawn(watch: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
         .name("reiny-signals".into())
         .spawn(watch)
         .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn one_run() -> (Watched, u64, Shutdown) {
+        let mut watched = Watched::new();
+        let shutdown = Shutdown::new();
+        let id = watched.register(shutdown.clone());
+        (watched, id, shutdown)
+    }
+
+    fn after(first: Instant, millis: u64) -> Instant {
+        first + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn a_signal_within_half_a_second_of_the_first_is_not_counted() {
+        let (mut watched, _, shutdown) = one_run();
+        let first = Instant::now();
+        assert_eq!(watched.signal(first), Response::Shutdown);
+        assert!(shutdown.is_triggered());
+        for millis in [0, 1, 250, 500] {
+            let response = watched.signal(after(first, millis));
+            assert_eq!(response, Response::Ignore, "{millis} ms");
+        }
+    }
+
+    #[test]
+    fn the_window_is_counted_from_the_first_signal_however_many_follow() {
+        let (mut watched, ..) = one_run();
+        let first = Instant::now();
+        assert_eq!(watched.signal(first), Response::Shutdown);
+        for millis in [100, 200, 300, 400, 499] {
+            let response = watched.signal(after(first, millis));
+            assert_eq!(response, Response::Ignore, "{millis} ms");
+        }
+        assert_eq!(watched.signal(after(first, 501)), Response::Exit);
+    }
+
+    #[test]
+    fn a_run_that_starts_when_no_other_is_running_begins_again() {
+        let (mut watched, id, _) = one_run();
+        let first = Instant::now();
+        assert_eq!(watched.signal(first), Response::Shutdown);
+        watched.unregister(id);
+        let next = Shutdown::new();
+        watched.register(next.clone());
+        assert!(!next.is_triggered());
+        assert_eq!(watched.signal(after(first, 10_000)), Response::Shutdown);
+        assert!(next.is_triggered());
+    }
+
+    #[test]
+    fn a_run_that_joins_a_stopping_process_is_asked_to_shut_down() {
+        let (mut watched, ..) = one_run();
+        assert_eq!(watched.signal(Instant::now()), Response::Shutdown);
+        let joining = Shutdown::new();
+        watched.register(joining.clone());
+        assert!(joining.is_triggered());
+    }
+
+    #[test]
+    fn with_no_run_left_to_ask_the_first_signal_ends_the_process() {
+        let (mut watched, id, _) = one_run();
+        watched.unregister(id);
+        assert_eq!(watched.signal(Instant::now()), Response::Exit);
+    }
+
+    #[test]
+    fn a_copy_of_the_signal_that_stopped_the_runs_is_ignored_after_they_returned() {
+        let (mut watched, id, _) = one_run();
+        let first = Instant::now();
+        assert_eq!(watched.signal(first), Response::Shutdown);
+        watched.unregister(id);
+        assert_eq!(watched.signal(after(first, 10)), Response::Ignore);
+        assert_eq!(watched.signal(after(first, 600)), Response::Exit);
+    }
 }

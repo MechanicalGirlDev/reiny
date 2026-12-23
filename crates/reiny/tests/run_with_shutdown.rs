@@ -6,7 +6,8 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -18,6 +19,10 @@ use reiny::{ModuleContext, RuntimeOptions, run_with};
 
 const MODE: &str = "LIFECYCLE_MODE";
 const PATIENCE: Duration = Duration::from_secs(5);
+/// Past the 0.5 s after the first signal in which another one is not counted.
+const AFTER_WINDOW: Duration = Duration::from_millis(600);
+/// Long enough to notice an exit that a signal forced.
+const NOTICE: Duration = Duration::from_millis(200);
 
 fn options(id: &str) -> RuntimeOptions {
     RuntimeOptions::new(id, Arc::new(Local::new()))
@@ -37,6 +42,14 @@ fn options(id: &str) -> RuntimeOptions {
 
 fn say(line: &str) {
     eprintln!("LIFECYCLE {line}");
+}
+
+/// Wait until the test writes a line, so that it decides when the helper goes on.
+async fn gate() {
+    tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+        .await
+        .expect("gate thread")
+        .expect("gate");
 }
 
 /// A blocking worker that runs until cooperative shutdown, as a control loop would.
@@ -124,6 +137,71 @@ fn helper() {
             Ok(())
         })
         .expect("never returns"),
+        // Cleans up for as long as the test likes.
+        "gated" => run_with(options("m"), |cloudy| async move {
+            say("ready");
+            cloudy.shutdown().await;
+            say("stopping");
+            gate().await;
+            say("released");
+            Ok(())
+        })
+        .expect("clean exit"),
+        // A cleanup that takes a moment, for a parent the test does not talk to.
+        "cleans" => run_with(options("m"), |cloudy| async move {
+            say("ready");
+            cloudy.shutdown().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            say("released");
+            Ok(())
+        })
+        .expect("clean exit"),
+        // What follows run_with is cleanup too.
+        "cleans-after-run" => {
+            run_with(options("m"), |cloudy| async move {
+                say("ready");
+                cloudy.shutdown().await;
+                Ok(())
+            })
+            .expect("clean exit");
+            say("returned");
+            std::io::stdin()
+                .read_line(&mut String::new())
+                .expect("gate");
+            say("released");
+        }
+        // A second run_with that starts while the first one is being stopped.
+        "overlap" => run_with(options("m"), |cloudy| async move {
+            say("ready");
+            cloudy.shutdown().await;
+            tokio::task::spawn_blocking(|| {
+                run_with(options("n"), |cloudy| async move {
+                    cloudy.shutdown().await;
+                    say("the second one stopped");
+                    Ok(())
+                })
+            })
+            .await?
+        })
+        .expect("clean exit"),
+        // Its log goes to a pipe that nobody drains.
+        "blocked-log" => {
+            let mut opts = options("m");
+            opts.install_tracing = true;
+            run_with(opts, |cloudy| async move {
+                std::thread::spawn(|| {
+                    let line = [b'.'; 1024];
+                    while std::io::stdout().write_all(&line).is_ok() {}
+                });
+                // Time to fill the pipe; it holds the lock of stdout from then on.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                say("ready");
+                cloudy.shutdown().await;
+                say("stopping");
+                std::future::pending().await
+            })
+            .expect("never returns");
+        }
         "returned" => {
             run_with(options("m"), |_| async { Ok(()) }).expect("run");
             say("ready");
@@ -143,6 +221,20 @@ fn helper() {
     }
 }
 
+/// What the helper says, line by line, until it closes stderr.
+fn said(child: &mut Child) -> mpsc::Receiver<String> {
+    let stderr = child.stderr.take().expect("piped");
+    let (send, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(at) = line.find("LIFECYCLE ") {
+                let _ = send.send(line[at + 10..].to_string());
+            }
+        }
+    });
+    lines
+}
+
 struct Helper {
     child: Child,
     lines: mpsc::Receiver<String>,
@@ -153,19 +245,16 @@ impl Helper {
         let mut child = Command::new(std::env::current_exe().expect("test binary"))
             .args(["--exact", "helper", "--nocapture"])
             .env(MODE, mode)
-            .stdout(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(if mode == "blocked-log" {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn helper");
-        let stderr = child.stderr.take().expect("piped");
-        let (send, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(at) = line.find("LIFECYCLE ") {
-                    let _ = send.send(line[at + 10..].to_string());
-                }
-            }
-        });
+        let lines = said(&mut child);
         let helper = Self { child, lines };
         helper.expect_line("ready");
         helper
@@ -174,6 +263,11 @@ impl Helper {
     fn expect_line(&self, want: &str) {
         let got = self.lines.recv_timeout(PATIENCE).expect("helper output");
         assert_eq!(got, want);
+    }
+
+    fn open_gate(&mut self) {
+        let stdin = self.child.stdin.as_mut().expect("piped");
+        stdin.write_all(b"\n").expect("open the gate");
     }
 
     fn terminate(&self) {
@@ -263,17 +357,13 @@ fn signals_are_caught_when_user_main_starts() {
     );
 }
 
-/// The exit code after `first`, which must leave the process running, and then `second`.
+/// The exit code after `first`, which must leave the process running, and then, later than the
+/// window, `second`.
 fn forced_exit_code(mode: &str, first: &str, second: &str) -> Option<i32> {
     let mut helper = Helper::spawn(mode);
     helper.signal(first);
-    if mode == "returned" {
-        // Nothing is printed for it: give the signal time to be taken before the next one.
-        assert_eq!(helper.exit_within(Duration::from_millis(300)), None);
-    } else {
-        helper.expect_line("stopping");
-        assert_eq!(helper.exit_within(Duration::from_millis(300)), None);
-    }
+    helper.expect_line("stopping");
+    assert_eq!(helper.exit_within(AFTER_WINDOW), None);
     helper.signal(second);
     helper
         .exit_within(PATIENCE)
@@ -299,8 +389,80 @@ fn a_second_signal_ends_a_runtime_waiting_for_a_blocking_worker() {
 }
 
 #[test]
-fn two_signals_end_a_process_whose_run_has_returned() {
-    assert_eq!(forced_exit_code("returned", "-TERM", "-TERM"), Some(143));
+fn a_signal_passed_on_at_once_does_not_cut_the_cleanup_short() {
+    for (first, copy) in [("-TERM", "-TERM"), ("-INT", "-INT"), ("-INT", "-TERM")] {
+        let mut helper = Helper::spawn("gated");
+        helper.signal(first);
+        helper.expect_line("stopping");
+        helper.signal(copy);
+        assert_eq!(helper.exit_within(NOTICE), None, "{first} then {copy}");
+        helper.open_gate();
+        helper.expect_line("released");
+        let status = helper.exit_within(PATIENCE).expect("exit");
+        assert!(status.success(), "{first} then {copy}: {status:?}");
+    }
+}
+
+#[test]
+fn after_several_quick_signals_a_later_one_still_forces_the_exit() {
+    let mut helper = Helper::spawn("stubborn");
+    helper.terminate();
+    helper.expect_line("stopping");
+    for kind in ["-INT", "-TERM", "-INT"] {
+        helper.signal(kind);
+    }
+    assert_eq!(helper.exit_within(AFTER_WINDOW), None);
+    helper.signal("-INT");
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert_eq!(status.code(), Some(130));
+}
+
+#[test]
+fn the_first_signal_after_run_with_returned_ends_the_process() {
+    for (kind, code) in [("-TERM", 143), ("-INT", 130)] {
+        let mut helper = Helper::spawn("returned");
+        helper.signal(kind);
+        let status = helper.exit_within(PATIENCE);
+        assert_eq!(status.and_then(|s| s.code()), Some(code), "{kind}");
+    }
+}
+
+#[test]
+fn what_follows_a_stopped_run_is_not_cut_short_by_a_copy_of_the_signal() {
+    let mut helper = Helper::spawn("cleans-after-run");
+    helper.terminate();
+    helper.expect_line("returned");
+    helper.terminate();
+    assert_eq!(helper.exit_within(NOTICE), None);
+    helper.open_gate();
+    helper.expect_line("released");
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn what_follows_a_stopped_run_can_still_be_forced() {
+    let mut helper = Helper::spawn("cleans-after-run");
+    helper.terminate();
+    helper.expect_line("returned");
+    assert_eq!(helper.exit_within(AFTER_WINDOW), None);
+    helper.terminate();
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert_eq!(status.code(), Some(143));
+}
+
+#[test]
+fn a_run_started_while_the_process_is_stopping_stops_too() {
+    let mut helper = Helper::spawn("overlap");
+    helper.terminate();
+    helper.expect_line("the second one stopped");
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn a_log_that_is_not_drained_does_not_disarm_the_signals() {
+    assert_eq!(forced_exit_code("blocked-log", "-TERM", "-TERM"), Some(143));
 }
 
 #[test]
@@ -311,4 +473,66 @@ fn each_later_run_starts_again_with_a_cooperative_first_signal() {
     helper.terminate();
     let status = helper.exit_within(PATIENCE).expect("exit");
     assert!(status.success(), "{status:?}");
+}
+
+/// Run the helper under `timeout`, send `kind` to it (or to its group), and report whether the
+/// cleanup finished. `SIGALRM` is what `timeout` sends itself when the time is up.
+fn cleaned_up_under(timeout: &str, signal: &str, kind: &str, to_group: bool) -> bool {
+    let mut child = Command::new(timeout)
+        .args(["--signal", signal, "60"])
+        .arg(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "helper", "--nocapture"])
+        .env(MODE, "cleans")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn timeout");
+    let lines = said(&mut child);
+    assert_eq!(lines.recv_timeout(PATIENCE).expect("ready"), "ready");
+    let target = if to_group {
+        format!("-{}", child.id())
+    } else {
+        child.id().to_string()
+    };
+    let status = Command::new("kill")
+        .args([kind, "--", &target])
+        .status()
+        .expect("kill");
+    assert!(status.success());
+    // The lines end when the helper does.
+    let released = lines
+        .recv_timeout(PATIENCE)
+        .is_ok_and(|line| line == "released");
+    child.wait().expect("wait");
+    released
+}
+
+/// `RELAY_TIMEOUT` names the `timeout` to use (GNU's signals the child twice, others may not) and
+/// `RELAY_RUNS` how often each case runs.
+#[test]
+fn under_timeout_the_cleanup_always_runs() {
+    let timeout = std::env::var("RELAY_TIMEOUT").unwrap_or_else(|_| "timeout".into());
+    let runs = std::env::var("RELAY_RUNS")
+        .ok()
+        .and_then(|runs| runs.parse().ok())
+        .unwrap_or(5_usize);
+    let mut failed = Vec::new();
+    for (name, signal, kind, to_group) in [
+        ("SIGTERM to timeout", "TERM", "-TERM", false),
+        ("SIGINT to timeout", "TERM", "-INT", false),
+        ("SIGTERM to the group", "TERM", "-TERM", true),
+        ("SIGINT to the group", "TERM", "-INT", true),
+        ("time is up, SIGTERM", "TERM", "-ALRM", false),
+        ("time is up, SIGINT", "INT", "-ALRM", false),
+    ] {
+        let lost = (0..runs)
+            .filter(|_| !cleaned_up_under(&timeout, signal, kind, to_group))
+            .count();
+        println!("relay {name}: cleanup lost {lost}/{runs}");
+        if lost > 0 {
+            failed.push(format!("{name}: {lost}/{runs}"));
+        }
+    }
+    assert!(failed.is_empty(), "cleanup lost: {failed:?}");
 }

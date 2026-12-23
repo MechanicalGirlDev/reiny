@@ -101,6 +101,7 @@ async fn host_main(cloudy: ModuleContext, variant: String) -> reiny::Result<()> 
     }
     cloudy.shutdown().await;
     if variant == "forced" {
+        eprintln!("HOST_STOPPING");
         std::future::pending::<()>().await;
     }
     if variant == "waits" || variant == "group" {
@@ -186,7 +187,7 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     let (send, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line == "HOST_READY" || line.starts_with("KILL_MS ") {
+            if line.starts_with("HOST_") || line.starts_with("KILL_MS ") {
                 let _ = send.send(line);
             } else {
                 eprintln!("{line}");
@@ -198,7 +199,7 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         let _ = host.wait();
         panic!("host never became ready");
     }
-    ask_to_end(variant, host.id());
+    ask_to_end(variant, host.id(), &lines);
     let deadline = Instant::now() + Duration::from_secs(10);
     while host.try_wait().expect("wait").is_none() {
         if Instant::now() > deadline {
@@ -233,7 +234,7 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
 }
 
 /// Send the host the signals of this case; the ones ending by themselves get none.
-fn ask_to_end(variant: &str, pid: u32) {
+fn ask_to_end(variant: &str, pid: u32, lines: &mpsc::Receiver<String>) {
     match variant {
         "waits" | "returns" | "stubborn" => {
             assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
@@ -242,7 +243,10 @@ fn ask_to_end(variant: &str, pid: u32) {
         "group" => assert!(signal("-INT", &format!("-{pid}")), "SIGINT"),
         "forced" => {
             assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
-            std::thread::sleep(Duration::from_millis(200));
+            let stopping = lines.recv_timeout(Duration::from_secs(5));
+            assert_eq!(stopping.as_deref(), Ok("HOST_STOPPING"));
+            // Past the window in which a second signal is not counted.
+            std::thread::sleep(Duration::from_millis(600));
             assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
         }
         _ => {}
