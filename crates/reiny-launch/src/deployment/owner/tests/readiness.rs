@@ -87,6 +87,12 @@ fn the_time_of_the_loss_is_kept_while_it_lasts() -> Result<()> {
     let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
     lose(&mut deployment, switch)?;
     let error = deployment.module().error.clone();
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("application readiness lost at ")),
+        "{error:?}"
+    );
     deployment.owner.publish()?;
     let revision = deployment.owner.status.revision;
     std::thread::sleep(Duration::from_millis(1100));
@@ -183,6 +189,7 @@ fn a_loss_does_not_suspend_the_deployment() -> Result<()> {
 fn a_wrong_report_while_degraded_still_stops_the_process() -> Result<()> {
     let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
     lose(&mut deployment, switch)?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
     let generation = deployment.module().generation;
     let directory = deployment.owner.launcher.directory(generation);
     std::fs::write(directory.join("report.json"), "{}")?;
@@ -230,4 +237,235 @@ fn a_ready_timeout_names_the_degraded_modules() -> Result<()> {
         format!("deployment wait timed out; degraded modules:\n  {line}")
     );
     Ok(())
+}
+
+/// What the SDK leaves beside the report before it withdraws readiness itself.
+fn mark(deployment: &Deployment) -> std::path::PathBuf {
+    let generation = deployment.module().generation;
+    deployment
+        .owner
+        .launcher
+        .directory(generation)
+        .join("report.json.withdrawn")
+}
+
+/// The module withdraws its readiness itself, as after a fault or at its end.
+fn withdraw(deployment: &mut Deployment, switch: &Switch) -> Result<()> {
+    std::fs::write(mark(deployment), "")?;
+    lose(deployment, switch)
+}
+
+fn assert_stopped_for_withdrawing(deployment: &Deployment) {
+    let module = deployment.module();
+    assert_eq!(module.phase, DeploymentPhase::Failed);
+    assert_eq!(
+        module.error.as_deref(),
+        Some("application withdrew its readiness")
+    );
+    assert_eq!(module.pid, None);
+}
+
+#[test]
+fn a_module_that_withdrew_and_stays_is_stopped_after_the_grace_of_a_stop() -> Result<()> {
+    // `OnFailure`: a process the owner stops is not started again.
+    let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
+    let pid = deployment.module().pid;
+    deployment.age(PAST_DEADLINE)?;
+    withdraw(&mut deployment, switch)?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
+    assert_eq!(deployment.module().pid, pid);
+    deployment.age(STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_stopped_for_withdrawing(&deployment);
+    assert!(deployment.owner.retries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_before_the_start_deadline_is_stopped_when_it_passes() -> Result<()> {
+    let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
+    let pid = deployment.module().pid;
+    withdraw(&mut deployment, switch)?;
+    deployment.age(STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
+    assert_eq!(deployment.module().pid, pid);
+    deployment.age(PAST_DEADLINE)?;
+    deployment.owner.observe()?;
+    assert_stopped_for_withdrawing(&deployment);
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_suspends_a_suspend_deployment() -> Result<()> {
+    let (mut deployment, switch) = ready(STAY_UP, |run| {
+        run.on_failure = FailurePolicy::SuspendDeployment;
+    })?;
+    deployment.age(PAST_DEADLINE)?;
+    withdraw(&mut deployment, switch)?;
+    deployment.age(STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(deployment.owner.status.phase, DeploymentPhase::Suspended);
+    assert_stopped_for_withdrawing(&deployment);
+    Ok(())
+}
+
+#[test]
+fn a_module_that_exits_within_the_grace_is_judged_by_its_exit() -> Result<()> {
+    let (mut deployment, switch) = ready(EXIT_WHEN_TOLD, |_| {})?;
+    deployment.age(PAST_DEADLINE)?;
+    withdraw(&mut deployment, switch)?;
+    assert!(deployment.exit_with(0)?.is_some(), "no restart");
+    assert_eq!(
+        deployment.module().error.as_deref(),
+        Some("process exited: exit status: 0")
+    );
+    Ok(())
+}
+
+#[test]
+fn readiness_that_returns_forgets_the_withdrawal() -> Result<()> {
+    let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
+    let pid = deployment.module().pid;
+    deployment.age(PAST_DEADLINE)?;
+    withdraw(&mut deployment, switch)?;
+    // Declaring readiness again removes the mark.
+    std::fs::remove_file(mark(&deployment))?;
+    switch.0.store(true, Ordering::SeqCst);
+    deployment.owner.observe()?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Ready);
+    deployment.age(STOP_GRACE)?;
+    // A later withdrawal has the whole grace again.
+    withdraw(&mut deployment, switch)?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
+    assert_eq!(deployment.module().pid, pid);
+    Ok(())
+}
+
+#[test]
+fn a_mark_beside_a_ready_module_changes_nothing() -> Result<()> {
+    // The owner can see the mark before the token is gone.
+    let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
+    let pid = deployment.module().pid;
+    deployment.age(PAST_DEADLINE)?;
+    std::fs::write(mark(&deployment), "")?;
+    deployment.owner.observe()?;
+    deployment.age(STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Ready);
+    // The grace counts from the loss.
+    lose(&mut deployment, switch)?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
+    assert_eq!(deployment.module().pid, pid);
+    Ok(())
+}
+
+#[test]
+fn a_restarted_process_does_not_inherit_the_mark() -> Result<()> {
+    let (mut deployment, switch) = ready(EXIT_WHEN_TOLD, |_| {})?;
+    withdraw(&mut deployment, switch)?;
+    let earlier = mark(&deployment);
+    assert!(deployment.exit_with(7)?.is_some());
+    deployment.retry_now()?;
+    switch.0.store(true, Ordering::SeqCst);
+    deployment.accept_report()?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Ready);
+    assert!(earlier.exists() && !mark(&deployment).exists());
+    deployment.age(PAST_DEADLINE)?;
+    lose(&mut deployment, switch)?;
+    deployment.age(STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
+    Ok(())
+}
+
+/// `module` and `camera`, both `Ready`.
+fn ready_pair() -> Result<(Deployment, &'static Switch, String)> {
+    let switch: &'static Switch = Box::leak(Box::default());
+    let mut deployment = Deployment::observed_beside(STAY_UP, switch, &[("camera", STAY_UP)])?;
+    let camera = deployment.sibling("camera");
+    switch.0.store(true, Ordering::SeqCst);
+    deployment.accept_reports()?;
+    assert_eq!(deployment.owner.status.phase, DeploymentPhase::Ready);
+    Ok((deployment, switch, camera))
+}
+
+#[test]
+fn every_lost_module_is_named() -> Result<()> {
+    let (mut deployment, switch, camera) = ready_pair()?;
+    lose(&mut deployment, switch)?;
+    let name = deployment.module().namespace.clone();
+    let lost = |name: &str| -> Result<String> {
+        let error = deployment.owner.status.modules[name].error.as_ref();
+        Ok(format!("{name}: {}", error.context("no reason")?))
+    };
+    // In the order of their names.
+    let (first, second) = (lost(&camera)?, lost(&name)?);
+    assert_eq!(
+        deployment.owner.status.error,
+        Some(format!("{first}; {second}"))
+    );
+    assert_eq!(
+        format!("{:#}", deployment.owner.wait_timeout_error()),
+        format!("deployment wait timed out; degraded modules:\n  {first}\n  {second}")
+    );
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn failed_and_lost_modules_are_listed_apart() -> Result<()> {
+    let (mut deployment, switch, camera) = ready_pair()?;
+    let generation = deployment.owner.status.modules[&camera].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    std::fs::write(directory.join("report.json"), "{}")?;
+    lose(&mut deployment, switch)?;
+    let failed = &deployment.owner.status.modules[&camera];
+    let module = deployment.module();
+    assert_eq!(
+        format!("{:#}", deployment.owner.wait_timeout_error()),
+        format!(
+            "deployment wait timed out; failed modules:\n  {camera}: {}\n\
+             degraded modules:\n  {}: {}",
+            failed.error.as_ref().context("no reason")?,
+            module.namespace,
+            module.error.as_ref().context("no reason")?
+        )
+    );
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn a_stopped_module_no_longer_says_it_lost_readiness() -> Result<()> {
+    let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
+    lose(&mut deployment, switch)?;
+    deployment.owner.stop_all()?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Stopped);
+    assert_eq!(deployment.module().error, None);
+    assert_eq!(deployment.owner.status.error, None);
+    Ok(())
+}
+
+#[test]
+fn a_lost_module_is_not_given_as_the_reason_another_one_is_stopping() -> Result<()> {
+    let switch: &'static Switch = Box::leak(Box::default());
+    let mut deployment = Deployment::observed_beside(STAY_UP, switch, &[("camera", STAY_UP)])?;
+    let camera = deployment.sibling("camera");
+    // Only `module` reports; `camera` runs into its deadline.
+    switch.0.store(true, Ordering::SeqCst);
+    deployment.accept_report()?;
+    lose(&mut deployment, switch)?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(IO_TIMEOUT))?;
+    deployment.owner.waiters.push(Waiter {
+        stream: listener.accept()?.0,
+        action: Action::WaitReady { timeout_ms: 60_000 },
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    });
+    deployment.age_of(&camera, PAST_DEADLINE)?;
+    deployment.owner.observe()?;
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut client, &mut reply)?;
+    assert!(reply.contains("deployment Stopping: not ready"), "{reply}");
+    deployment.owner.stop_all()
 }
