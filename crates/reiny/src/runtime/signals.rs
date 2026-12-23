@@ -101,13 +101,19 @@ impl Drop for Registration {
 }
 
 /// Trigger `shutdown` on the first termination signal from now on. The signals are subscribed when
-/// this returns. Where they cannot be, none arrives: "cannot wait" must not mean "exit right now".
+/// this returns. One that cannot be subscribed never triggers it and keeps its default action,
+/// which ends the process without cleanup and leaves owned children behind: "cannot wait" must
+/// not mean "exit right now".
 pub(super) fn watch(shutdown: Shutdown) -> Registration {
     static SUBSCRIBED: OnceLock<()> = OnceLock::new();
     let id = watched().register(shutdown);
     SUBSCRIBED.get_or_init(|| {
         if let Err(error) = subscribe(spawn) {
-            tracing::warn!(%error, "cannot watch for termination signals");
+            tracing::warn!(
+                %error,
+                "cannot watch for termination signals; one that is not subscribed ends the \
+                 process without cleanup, and owned children remain"
+            );
         }
     });
     Registration(id)
@@ -127,8 +133,8 @@ fn received(name: &'static str, code: i32) {
                 );
             } else {
                 tracing::info!(
-                    "{name} received after run_with returned; the program goes on, and a second \
-                     Ctrl+C after {REPEAT_WINDOW:?} ends it at once"
+                    "{name} received after run_with returned; the program goes on, and another \
+                     signal after {REPEAT_WINDOW:?} ends it at once"
                 );
             }
         });

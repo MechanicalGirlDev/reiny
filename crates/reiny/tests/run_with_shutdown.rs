@@ -526,7 +526,7 @@ fn the_first_signal_does_not_cut_off_what_follows_a_run_that_returned_by_itself(
     let mut stdout = helper.child.stdout.take().expect("piped");
     stdout.read_to_string(&mut log).expect("log");
     assert!(!log.contains("shutting down"), "{log}");
-    assert!(log.contains("second Ctrl+C"), "{log}");
+    assert!(log.contains("another signal"), "{log}");
 }
 
 #[test]
@@ -609,6 +609,7 @@ fn a_forced_exit_is_one_warning_in_the_log() {
     let mut log = String::new();
     let mut stdout = helper.child.stdout.take().expect("piped");
     stdout.read_to_string(&mut log).expect("log");
+    assert!(log.contains("shutting down"), "{log}");
     let warnings: Vec<&str> = log.lines().filter(|line| line.contains("WARN")).collect();
     assert_eq!(warnings.len(), 1, "{log}");
     assert!(warnings[0].contains("exiting at once"), "{log}");
