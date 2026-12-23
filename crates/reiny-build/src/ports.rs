@@ -23,7 +23,7 @@ struct PortManifest {
     uses: Option<serde_yaml::Value>,
     provides: Option<serde_yaml::Value>,
     #[serde(flatten)]
-    other: BTreeMap<String, serde::de::IgnoredAny>,
+    other: BTreeMap<String, serde_yaml::Value>,
 }
 
 /// The app's `main.yaml` or `schema.yaml` may serve as its port table, so their other
