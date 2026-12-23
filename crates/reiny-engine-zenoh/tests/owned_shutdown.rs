@@ -257,13 +257,22 @@ fn ask_to_end(variant: &str, pid: u32, lines: &mpsc::Receiver<String>) {
 /// Whether the forced exit of an ended host left no child, with the code of SIGTERM.
 fn forced_exit(host: &mut Child, marker: &Path, run: usize) -> bool {
     let pid = std::fs::read_to_string(marker.with_extension("pid")).expect("child pid");
-    let gone = !signal("-0", &pid);
+    let gone = !signal("-0", &pid) || is_zombie(&pid);
     if !gone {
         signal("-KILL", &pid);
     }
     let code = host.wait().expect("status").code();
     println!("owned child forced run {run}: host exit {code:?}, child gone {gone}");
     gone && code == Some(143)
+}
+
+/// A killed process that nobody has reaped still answers `kill -0`, and the forced exit leaves
+/// the reaping to init.
+fn is_zombie(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, state)| state.trim_start().starts_with('Z'))
+    })
 }
 
 fn signal(kind: &str, pid: &str) -> bool {
