@@ -254,3 +254,15 @@ fn describe_rejects_types_that_share_a_rust_name() {
         "{error}"
     );
 }
+
+/// A catalog that only consumes, or has not declared anything yet, still builds.
+#[test]
+fn a_catalog_without_types_builds() {
+    let project = Project::single(
+        "empty",
+        &[],
+        "  dependencies: {}\n  config:\n    rate: 10\n",
+    );
+    project.main("fn main() { println!(\"{}\", generated::config::Config::default().rate); }\n");
+    assert_eq!(project.succeed("run"), "10");
+}
