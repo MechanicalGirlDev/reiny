@@ -1,7 +1,7 @@
 use super::{
     BTreeMap, BTreeSet, Context, DeploymentPlan, ModuleManifest, Path, PathBuf, PreparedDeployment,
     ProviderKind, ProviderSpec, Result, bundle_config, collect_libs, copy_config_tree,
-    copy_executable, copy_file, ensure, instance_path, relative_path, relocate,
+    copy_executable, copy_file, ensure, instance_path, relative_path, relocate, wrapped_native,
 };
 
 pub(super) fn bundle_nodes(
@@ -48,20 +48,34 @@ pub(super) fn bundle_nodes(
             .executable
             .parent()
             .context("executable has no directory")?;
+        // Bundling a bundle: wrap its native file again instead of the old wrapper,
+        // and leave the old inventory to be written anew.
+        let wrapped = wrapped_native(&node.executable);
         for entry in std::fs::read_dir(executable_dir)? {
             let entry = entry?;
-            if entry.path().is_dir() {
+            if wrapped
+                .as_ref()
+                .is_some_and(|native| entry.path() == *native)
+                || entry.file_name() == ".reiny-bundle.json"
+            {
+                continue;
+            } else if entry.path().is_dir() {
                 copy_config_tree(&entry.path(), &destination.join(entry.file_name()))?;
             } else if entry.path().is_file() {
                 if entry.path() == node.executable {
-                    copy_executable(&entry.path(), &destination.join(entry.file_name()))?;
+                    let source = wrapped.clone().unwrap_or_else(|| entry.path());
+                    copy_executable(&source, &destination.join(entry.file_name()))?;
                 } else {
                     copy_file(&entry.path(), &destination.join(entry.file_name()))?;
                 }
             }
         }
         let mut libs = Vec::new();
-        collect_libs(&node.executable, include_system, &mut libs)?;
+        // A wrapped bundle already carries its libraries beside the native file,
+        // where the copy above took them from.
+        if wrapped.is_none() {
+            collect_libs(&node.executable, include_system, &mut libs)?;
+        }
         for lib in libs {
             copy_file(
                 &lib,

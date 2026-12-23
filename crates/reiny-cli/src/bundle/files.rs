@@ -27,7 +27,7 @@ pub(super) fn copy_tree(
         let name = entry.file_name();
         if name == ".git"
             || name == ".reiny"
-            || name == "target"
+            || is_cargo_output(&entry.path())
             || (omit_manifest && name == "main.yaml")
         {
             continue;
@@ -49,6 +49,14 @@ pub(super) fn copy_tree(
         }
     }
     Ok(())
+}
+
+/// Whether Cargo made this directory, whatever it is called. A directory merely
+/// named `target` holds runtime files like any other.
+pub(super) fn is_cargo_output(directory: &Path) -> bool {
+    directory.join(".rustc_info.json").is_file()
+        || std::fs::read_to_string(directory.join("CACHEDIR.TAG"))
+            .is_ok_and(|tag| tag.contains("created by cargo"))
 }
 
 pub(super) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
@@ -87,12 +95,42 @@ pub(super) fn copy_executable(src: &Path, dst: &Path) -> Result<()> {
         "executable wrapper collision: {}",
         dst.display()
     );
-    let wrapper = format!(
-        "#!/bin/sh\nHERE=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd) || exit 1\nLD_LIBRARY_PATH=\"$HERE${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" DYLD_LIBRARY_PATH=\"$HERE${{DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}}\" exec \"$HERE/{native_name}\" \"$@\"\n"
-    );
-    std::fs::write(dst, wrapper)?;
+    std::fs::write(dst, wrapper(&native_name))?;
     std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
     Ok(())
+}
+
+/// `$0` is followed through symlinks, since the library and native file are beside
+/// the wrapper and not beside a link to it.
+fn wrapper(native_name: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+SELF=$0
+while [ -L "$SELF" ]; do
+    LINK=$(readlink "$SELF") || exit 1
+    case $LINK in
+        /*) SELF=$LINK ;;
+        *) SELF=$(dirname -- "$SELF")/$LINK ;;
+    esac
+done
+HERE=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd) || exit 1
+LD_LIBRARY_PATH="$HERE${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}" DYLD_LIBRARY_PATH="$HERE${{DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}}" exec "$HERE/{native_name}" "$@"
+"#
+    )
+}
+
+/// The native file behind an executable that an earlier bundle wrapped.
+pub(super) fn wrapped_native(executable: &Path) -> Option<PathBuf> {
+    let name = executable.file_name()?.to_str()?;
+    let native = executable.with_file_name(format!("{name}.runtime.so"));
+    let script = std::fs::read(executable).ok()?;
+    let exec = format!("exec \"$HERE/{name}.runtime.so\" \"$@\"");
+    (script.starts_with(b"#!/bin/sh\n")
+        && script
+            .windows(exec.len())
+            .any(|part| part == exec.as_bytes())
+        && native.is_file())
+    .then_some(native)
 }
 
 pub(super) fn is_runtime_library(path: &Path) -> bool {

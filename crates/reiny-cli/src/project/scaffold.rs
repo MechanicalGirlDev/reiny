@@ -9,6 +9,7 @@ pub(crate) fn new(path: &Path, publish: Option<&str>, name: Option<&str>) -> Res
     if path.exists() {
         bail!("{} already exists; use `reiny init`", path.display());
     }
+    check_names(path, publish, name)?;
     std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
     scaffold(path, publish, name)?;
     println!("created module at {}", path.display());
@@ -20,15 +21,58 @@ pub(crate) fn init(path: Option<&Path>, publish: Option<&str>, name: Option<&str
         Some(path) => path.to_path_buf(),
         None => std::env::current_dir().context("resolving current directory")?,
     };
+    check_names(&dir, publish, name)?;
     std::fs::create_dir_all(&dir)?;
     scaffold(&dir, publish, name)?;
     println!("initialized module in {}", dir.display());
     Ok(())
 }
 
+/// Refuse, before anything is written, a name that `plan` or Cargo would refuse later.
+fn check_names(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<()> {
+    if let Some(ty) = publish {
+        let mut bytes = ty.bytes();
+        if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            bail!("--publish '{ty}' is not a protobuf message name");
+        }
+    }
+    // Existing files are kept, so the name matters only where one is still to be written.
+    let packaged = std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|text| {
+        toml::from_str::<toml::Table>(&text).is_ok_and(|cargo| cargo.contains_key("package"))
+    });
+    if packaged && dir.join("main.yaml").is_file() {
+        return Ok(());
+    }
+    let proj = match name {
+        Some(name) => name.to_owned(),
+        None if dir.exists() => project_name(dir, None)?,
+        None => dir
+            .file_name()
+            .with_context(|| format!("cannot derive a name from {}", dir.display()))?
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let mut bytes = proj.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        // `in` is reserved by reiny, the others by Cargo's build directory.
+        || ["in", "build", "deps", "examples", "incremental"].contains(&proj.as_str())
+    {
+        bail!(
+            "'{proj}' cannot name a module: use letters, digits, '_' or '-', starting with a \
+             letter or '_', other than in, build, deps, examples and incremental (see --name)"
+        );
+    }
+    Ok(())
+}
+
 fn scaffold(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<()> {
     let proj = project_name(dir, name)?;
-    write_cargo_toml(dir, &proj)?;
+    let locked = !write_cargo_toml(dir, &proj)? && dir.join("Cargo.lock").is_file();
     // An existing package's binary defaults to its package name, not the directory name.
     let cargo: toml::Table = toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml"))?)?;
     let bin = cargo
@@ -38,7 +82,7 @@ fn scaffold(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<()>
         .context("Cargo.toml requires package.name")?;
     write_if_absent(
         &dir.join("main.yaml"),
-        &main_yaml(&proj, bin, publish, dir.join("Cargo.lock").is_file())?,
+        &main_yaml(&proj, bin, publish, locked)?,
     )?;
     write_if_absent(&dir.join("schema.yaml"), &schema_yaml(&proj, publish)?)?;
     write_if_absent(&dir.join("build.rs"), BUILD_RS)?;
@@ -81,16 +125,36 @@ fn add_in(dir: &Path, dep_path: &Path) -> Result<()> {
         .with_context(|| format!("reading {}", manifest.display()))?;
     let mut doc: Value =
         serde_yaml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
-    if insert_dependency(&mut doc, &project.name, &version, &path)? {
+    let name = dependency_key(&doc, &project.name, &path)?;
+    if insert_dependency(&mut doc, &name, &version, &path)? {
         std::fs::write(&manifest, serde_yaml::to_string(&doc)?)?;
-        println!(
-            "added schema dependency '{}' (YAML formatting normalized)",
-            project.name
-        );
+        println!("added schema dependency '{name}' (YAML formatting normalized)");
     } else {
-        println!("schema dependency '{}' already declared", project.name);
+        println!("schema dependency '{name}' already declared");
     }
     Ok(())
+}
+
+/// The key under `schema.dependencies` for a project: it becomes a Rust module, so
+/// `motor-driver` is declared as `motor_driver`.
+fn dependency_key(doc: &Value, project: &str, path: &str) -> Result<String> {
+    let key = project.replace('-', "_");
+    // `type`, `self` or `1x` cannot be a module name.
+    syn::parse_str::<syn::Ident>(&key).with_context(|| {
+        format!("project '{project}' cannot be a dependency name; rename it in {path}/schema.yaml")
+    })?;
+    if key != project {
+        let declared = &doc["schema"]["dependencies"];
+        if !declared[project].is_null() {
+            bail!("schema.dependencies.{project} is not a Rust identifier; rename it to '{key}'");
+        }
+        if let Some(other) = declared[key.as_str()]["path"].as_str()
+            && other != path
+        {
+            bail!("schema.dependencies.{key} already names {other}");
+        }
+    }
+    Ok(key)
 }
 
 fn insert_dependency(doc: &mut Value, name: &str, version: &str, path: &str) -> Result<bool> {
@@ -119,7 +183,8 @@ fn insert_dependency(doc: &mut Value, name: &str, version: &str, path: &str) -> 
     Ok(true)
 }
 
-fn write_cargo_toml(dir: &Path, proj: &str) -> Result<()> {
+/// Returns whether dependencies were added.
+fn write_cargo_toml(dir: &Path, proj: &str) -> Result<bool> {
     let path = dir.join("Cargo.toml");
     let existing = path.is_file();
     let mut doc: toml::Table = if existing {
@@ -128,6 +193,7 @@ fn write_cargo_toml(dir: &Path, proj: &str) -> Result<()> {
     } else {
         toml::Table::new()
     };
+    let dependencies = dependency_tables(&doc);
     let package = doc
         .entry("package")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -174,7 +240,12 @@ fn write_cargo_toml(dir: &Path, proj: &str) -> Result<()> {
             "merging missing Cargo.toml entries; existing values retained, formatting normalized"
         );
     }
-    std::fs::write(&path, rendered).with_context(|| format!("writing {}", path.display()))
+    std::fs::write(&path, rendered).with_context(|| format!("writing {}", path.display()))?;
+    Ok(dependencies != dependency_tables(&doc))
+}
+
+fn dependency_tables(doc: &toml::Table) -> [Option<toml::Value>; 2] {
+    ["dependencies", "build-dependencies"].map(|section| doc.get(section).cloned())
 }
 
 fn insert_dep(doc: &mut toml::Table, section: &str, name: &str, value: toml::Value) -> Result<()> {
