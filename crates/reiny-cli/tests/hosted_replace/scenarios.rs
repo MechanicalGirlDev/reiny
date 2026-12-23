@@ -60,6 +60,15 @@ impl Live<'_> {
         processes(&self.deployment.status()?)
     }
 
+    /// Whether `host` has a new process. The owner answers nothing while it verifies a
+    /// plan, which can outlast the client's patience, so no answer means "not yet".
+    fn replacing(&self, host: &str, before: &BTreeMap<String, Process>) -> bool {
+        self.processes().is_ok_and(|now| {
+            now.get(host)
+                .is_some_and(|now| Some(now) != before.get(host))
+        })
+    }
+
     fn change(&self, layout: &Layout) -> Result<String> {
         self.deployment.prepare(self.net, layout)?;
         self.deployment.apply()
@@ -183,10 +192,7 @@ pub(super) fn only_the_affected_hosts_are_replaced() -> Result<()> {
     let applied = std::thread::scope(|scope| {
         let apply = scope.spawn(|| main.apply());
         wait("the replacement to start", || {
-            Ok(live
-                .processes()?
-                .get(PRODUCER)
-                .is_some_and(|now| Some(now) != before.get(PRODUCER)))
+            Ok(live.replacing(PRODUCER, &before))
         })?;
         net.events.exit("beat")?;
         apply.join().map_err(|_| anyhow::anyhow!("apply thread"))
@@ -281,10 +287,7 @@ pub(super) fn what_reaches_every_host() -> Result<()> {
     let applied = std::thread::scope(|scope| {
         let apply = scope.spawn(|| main.apply());
         wait("the replacement to start", || {
-            Ok(live
-                .processes()?
-                .get(PRODUCER)
-                .is_some_and(|now| Some(now) != before.get(PRODUCER)))
+            Ok(live.replacing(PRODUCER, &before))
         })?;
         net.events.exit("beat")?;
         apply.join().map_err(|_| anyhow::anyhow!("apply thread"))
