@@ -41,11 +41,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- Ctrl+C during an `apply` or `run` on a deployment that was already running only
+  stops waiting; it used to stop the deployment. The exit status stays 130 and the
+  message says what became of the new plan and how to stop the deployment. Ctrl+C
+  still stops a deployment that this `apply` started.
 - A failed `apply` no longer stops the modules of a deployment that was already
   running before it. It still exits non-zero with the same reasons and says how to
   stop the deployment. Modules changed or added by that `apply` keep running;
   there is no rollback. While the owner stays, an unchanged completed task is not
-  run again. An `apply` that started the deployment, Ctrl+C and
+  run again. An `apply` that started the deployment and
   `on_failure: suspend_deployment` stop modules as before. Component deployments
   are an exception: a changed `apply` still stops every host first, so a failed one
   leaves nothing of the old plan running.
@@ -67,6 +71,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Fixed
 
+- Ctrl+C early in a first `apply --detach` could leave module processes running
+  without an owner.
 - An owner that rejected an `apply` after stopping modules stayed `Stopping` and
   no longer watched the remaining ones.
 - An `apply` whose plan could not be saved left the owner observing the new plan
