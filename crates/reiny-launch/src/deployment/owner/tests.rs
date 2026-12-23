@@ -9,6 +9,8 @@ mod connections;
 mod failed_starts;
 #[cfg(unix)]
 mod rejected_apply;
+#[cfg(unix)]
+mod task_report;
 
 struct NoProcesses;
 

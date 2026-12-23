@@ -1,7 +1,9 @@
+use std::fs::TryLockError;
+
 use super::{
     Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind, IO_TIMEOUT,
-    Path, PreparedDeployment, Request, Response, Result, START_GRACE, STATUS_VERSION, TcpStream,
-    bail, ensure, read_frame, write_frame,
+    OpenOptions, Path, PreparedDeployment, Request, Response, Result, START_GRACE, STATUS_VERSION,
+    TcpStream, bail, ensure, read_frame, write_frame,
 };
 
 /// An authenticated connection capability for one owner incarnation.
@@ -13,14 +15,28 @@ pub struct DeploymentClient {
 }
 
 impl DeploymentClient {
-    /// Find and authenticate the owner of a root. Stale files return `None`.
+    /// Find and authenticate the owner of a root. Stale files return `None`, and so
+    /// does an unreadable endpoint file while no owner holds the root.
     pub fn find(root: &Path) -> Result<Option<Self>> {
         let bytes = match std::fs::read(root.join(".reiny/control.json")) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let control: Control = serde_json::from_slice(&bytes)?;
+        let control: Control = match serde_json::from_slice(&bytes) {
+            Ok(control) => control,
+            // An unreadable file cannot say whether its owner lives; its lock can.
+            Err(error) if !root_is_owned(root)? => {
+                tracing::debug!(%error, "ignoring an unreadable owner endpoint");
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(anyhow::Error::new(error).context(format!(
+                    "an owner holds {} but its control.json cannot be read",
+                    root.display()
+                )));
+            }
+        };
         ensure!(
             control.version == 1 && control.address.ip().is_loopback(),
             "invalid owner control address"
@@ -143,6 +159,29 @@ impl DeploymentClient {
             },
         )?;
         Ok(stream)
+    }
+}
+
+/// Whether some process holds the root's owner lock at this moment.
+fn root_is_owned(root: &Path) -> Result<bool> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(".reiny/owner.lock"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    // Shared, so that two readers do not take each other for an owner.
+    match file.try_lock_shared() {
+        // Unlocked, not just closed: a forked child may still hold the descriptor.
+        Ok(()) => {
+            file.unlock()?;
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error.into()),
     }
 }
 

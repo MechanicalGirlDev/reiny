@@ -15,7 +15,7 @@ name = "reiny"
 path = "src/main.rs"
 
 [features]
-# `reiny bridge iceoryx2`。iceoryx2 は Windows / macOS で libclang が要るので opt-in。
+# `reiny bridge iceoryx2`. Opt-in because iceoryx2 needs libclang on Windows / macOS.
 iceoryx2 = ["dep:reiny-engine-iceoryx2"]
 
 [dependencies]
@@ -32,7 +32,7 @@ reiny-build = { path = "../reiny-build", version = "0.11.0", default-features = 
 reiny = { path = "../reiny", version = "0.11.0" }
 reiny-engine-zenoh = { path = "../reiny-engine-zenoh", version = "0.11.0" }
 mcap = { workspace = true }
-# `reiny topic echo` / `reiny service call` の動的 decode / encode(`@schema` の descriptor から)。
+# Dynamic decode / encode for `reiny topic echo` / `reiny service call` (from `@schema` descriptors).
 # Keep prost on the same major as reiny (prost-reflect 0.16 = prost 0.14).
 prost = { workspace = true }
 prost-reflect = { version = "0.16", features = ["serde"] }
@@ -49,13 +49,17 @@ toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Only to ask whether SIGHUP was ignored at start.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 # Inspect the actual ephemeral listener in process lifecycle fixtures.
 zenoh = { workspace = true, features = ["unstable"] }
-# topic_e2e が descriptor set を手組みする(protoc 無し)。
+# topic_e2e builds descriptor sets by hand (no protoc).
 prost-types = { workspace = true }
 tempfile = "3"
 

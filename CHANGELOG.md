@@ -12,6 +12,14 @@
   detected. Previously a broken cache failed every time, and Git could then fetch
   into the repository around the deployment.
 
+### Generated code follows prost's names, and imports are tracked
+
+- Messages such as `IMUData`, nested messages and camel-case or keyword packages
+  in `schema.yaml` now build; `reiny check` rejects two messages that get the same
+  Rust name.
+- Editing an imported `.proto` rebuilds. Previously the old type and schema
+  fingerprint stayed until a clean build.
+
 ### Breaking: transports are separate engine crates
 
 `reiny` no longer depends on any transport and has no `zenoh` feature. An
@@ -51,11 +59,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- Ctrl+C during an `apply` or `run` on a deployment that was already running only
+  stops waiting; it used to stop the deployment. The exit status stays 130 and the
+  message says what became of the new plan and how to stop the deployment. Ctrl+C
+  still stops a deployment that this `apply` started.
 - A failed `apply` no longer stops the modules of a deployment that was already
   running before it. It still exits non-zero with the same reasons and says how to
   stop the deployment. Modules changed or added by that `apply` keep running;
   there is no rollback. While the owner stays, an unchanged completed task is not
-  run again. An `apply` that started the deployment, Ctrl+C and
+  run again. An `apply` that started the deployment and
   `on_failure: suspend_deployment` stop modules as before. Component deployments
   are an exception: a changed `apply` still stops every host first, so a failed one
   leaves nothing of the old plan running.
@@ -77,13 +89,33 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Fixed
 
+- Ctrl+C early in a first `apply --detach` could leave module processes running
+  without an owner.
 - An owner that rejected an `apply` after stopping modules stayed `Stopping` and
   no longer watched the remaining ones.
 - An `apply` whose plan could not be saved left the owner observing the new plan
   while running the old one.
+- SIGTERM and SIGHUP sent to the deployment owner killed it and left every module
+  running. They now stop the deployment as SIGINT does (Unix). A SIGHUP ignored
+  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still leave the
+  modules running.
+- A task that reported and ended between two observations of the owner had its
+  report ignored, which failed a deployment with a connection to that task. Such
+  a task with an invalid report now fails; it used to be `Completed`.
+- Subscriptions whose client had gone kept counting against the owner's 64
+  connections, until the owner refused `status` and `stop`.
+- A module that did not answer its stop request delayed the requests to the
+  modules after it. With several of them, a module could by accident get more
+  than the promised 2 s of grace; it no longer does.
+- A damaged `.reiny/control.json` blocked `apply` even with no owner left.
+- The iceoryx2 engine creates one client port per type when the first queries of
+  that type run at the same time. Before, each could create its own and exceed the
+  service's limit of 16.
 
 ### Breaking Rust API
 
+- `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
+  several threads at once.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
   Cargo-only struct. Update Rust struct literals to `BuildSpec::Cargo(CargoBuild)`
   or `BuildSpec::Command(CommandBuild)`; command builders declare their argv,
