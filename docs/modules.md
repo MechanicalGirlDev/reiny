@@ -768,3 +768,9 @@ local owner controls it, a second owner is never created for the same
 deployment, and `apply` keeps the existing process (and pid) of a module whose
 fingerprint didn't change. Runtime files live under the root's `.reiny/`
 directory.
+
+On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
+deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
+started, as under `nohup`, stays ignored by it and by its modules. SIGKILL cannot
+be handled and SIGQUIT is not: both leave the modules running with no owner, so
+use `reiny stop` instead.
