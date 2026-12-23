@@ -158,13 +158,14 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `suspend_deployment`, do not act on a mere loss. Restart it with `reiny stop` and
   `apply`, or with an `apply` that changes it.
 - Readiness that the SDK withdraws itself (a dropped context or port, a lost or
-  ended owned child) still ends the module. A process that exits within 2 s is now
-  judged by its exit status, so `restart` can apply; one that does not is stopped,
-  with the error `application withdrew its readiness`, and `suspend_deployment`
-  acts. Once a process has been ready this no longer waits until it is 30 s old: a
-  task that returns, or a module that sets itself up again, has the 2 s as well.
-  This needs a module built with the 0.12.0 SDK (see "build every module again"
-  above).
+  ended owned child) still ends the module. A process that ends by itself within
+  2 s is now judged by its exit status, and is started again only as its `restart`
+  setting says. **One that does not is stopped and `Failed`, and `restart` does not
+  start it again, also right after its start**; the error is
+  `application withdrew its readiness`, and `suspend_deployment` acts. So release
+  the motors first, before any cleanup that takes long. A module that sets itself
+  up again has 2 s to call `ready()` again. This needs a module built with the
+  0.12.0 SDK (see "build every module again" above).
 - A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
   failed publication. The message is dropped, the route stays, and a warning with
   the number of failures so far appears at most every 5 s. Failures not yet
