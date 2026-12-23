@@ -5,7 +5,6 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -15,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use reiny::{ModuleContext, OwnedChild, RuntimeOptions, run_with};
 use reiny_engine_zenoh::ZenohOptions;
+
+mod reservation;
 
 const ROLE: &str = "OWNED_ROLE";
 const MARKER: &str = "OWNED_MARKER";
@@ -118,13 +119,6 @@ async fn timed_kill(child: &mut OwnedChild) -> reiny::Result<()> {
     Ok(())
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .expect("free port")
-        .port()
-}
-
 /// End the host (by SIGTERM, unless it ends by itself); whether the child got its stop done.
 /// A stubborn child never finishes; for it, whether it is gone once the host has exited.
 fn attempt(root: &Path, variant: &str, run: usize) -> bool {
@@ -146,12 +140,13 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     std::fs::create_dir_all(&runtime).expect("runtime");
     std::fs::hard_link(std::env::current_exe().expect("exe"), bundle.join("driver")).expect("link");
     let config = dir.join("zenoh.json5");
+    // The host's address goes into its config file, so it is reserved rather than picked by it.
+    let (_reserved, endpoint) = reservation::reserve();
     std::fs::write(
         &config,
         format!(
-            r#"{{ mode: "peer", listen: {{ endpoints: ["tcp/127.0.0.1:{}"] }},
-                 scouting: {{ multicast: {{ enabled: false }} }} }}"#,
-            free_port()
+            r#"{{ mode: "peer", listen: {{ endpoints: ["{endpoint}"] }},
+                 scouting: {{ multicast: {{ enabled: false }} }} }}"#
         ),
     )
     .expect("config");

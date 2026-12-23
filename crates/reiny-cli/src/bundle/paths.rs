@@ -1,4 +1,6 @@
-use super::{BTreeSet, Component, Context, DeploymentPlan, Path, PathBuf, Result, ensure};
+use super::{
+    BTreeSet, Component, Context, DeploymentPlan, Path, PathBuf, Result, ensure, is_cargo_output,
+};
 
 pub(super) fn instance_path(namespace: &str, deployment: &str) -> Result<PathBuf> {
     if namespace == deployment {
@@ -54,9 +56,19 @@ pub(super) fn relocate(path: &Path, origins: &[PathBuf]) -> Result<PathBuf> {
         .max_by_key(|(_, root)| root.components().count())
         .with_context(|| format!("runtime file {} is outside owned module origins; move it into a module source tree", path.display()))?;
     let relative = path.strip_prefix(root)?;
-    ensure!(!relative.components().any(|part| {
-        matches!(part, Component::Normal(name) if name == ".git" || name == ".reiny" || name == "target")
-    }), "runtime file {} is in an excluded build/cache directory", path.display());
+    let cached = relative
+        .components()
+        .any(|part| matches!(part, Component::Normal(name) if name == ".git" || name == ".reiny"));
+    let built = path
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| directory != root)
+        .any(is_cargo_output);
+    ensure!(
+        !cached && !built,
+        "runtime file {} is in an excluded build/cache directory",
+        path.display()
+    );
     Ok(PathBuf::from("sources")
         .join(index.to_string())
         .join(relative))

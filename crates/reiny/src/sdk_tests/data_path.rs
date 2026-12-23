@@ -925,3 +925,96 @@ async fn a_rejected_reply_does_not_replace_the_held_value() {
     eprintln!("SEQ good-then-rejected-reply [20, then] {got:?}");
     assert_eq!(got, [11, 21]);
 }
+
+/// (f) A reply that arrives after a live value of its source was handed out is dropped. No ring,
+/// no timing: without the rule the reply is delivered every time.
+#[tokio::test]
+async fn a_late_reply_after_a_live_delivery_is_dropped() {
+    for latest in MODES {
+        let mut sub = Latched::new(latest).await;
+        let a = sub.source("a");
+        sub.idle().await;
+        a.put(2);
+        assert_eq!(sub.next().await, Some(2));
+        a.reply(1);
+        assert_eq!(sub.rest().await, [] as [u32; 0], "latest={latest:?}");
+    }
+}
+
+/// A frame that carries the right fingerprint and is not a `Seq`.
+fn garbage() -> Vec<u8> {
+    vec![0xff, 0xff, 0xff]
+}
+
+/// (d) Two publishers answer for one key and the second reply cannot be decoded.
+#[tokio::test]
+async fn an_undecodable_reply_does_not_replace_the_held_value() {
+    let mut sub = Latched::new(Some(1)).await;
+    let (a, b) = (sub.source("a"), sub.source("b"));
+    let held = a.held.clone();
+    let _second = sub
+        .bus
+        .respond(
+            &a.key,
+            Box::new(move |query| held.lock().expect("held").push(query)),
+        )
+        .expect("second responder");
+    sub.idle().await;
+    a.put(10);
+    // Answered last first: the good reply of one publisher, then the bad one of the other.
+    a.reply(11);
+    let broken = a.held.lock().expect("held").pop().expect("query");
+    broken
+        .reply(&a.key, garbage(), Some(stamp()))
+        .expect("reply");
+    b.reply(20);
+    settle().await;
+    assert_eq!(sub.next().await, Some(20));
+    b.put(21);
+    settle().await;
+    let mut got = sub.rest().await;
+    got.sort_unstable();
+    assert_eq!(got, [11, 21]);
+}
+
+/// (e) A live sample that cannot be decoded is not a value: it must not take the retained one
+/// with it, whether the reply is read before it or after it.
+#[tokio::test]
+async fn an_undecodable_live_sample_keeps_the_retained_value() {
+    for latest in MODES {
+        for reply_first in [true, false] {
+            let mut sub = Latched::new(latest).await;
+            let a = sub.source("a");
+            sub.idle().await;
+            a.publisher.put(garbage(), Some(stamp())).expect("put");
+            if reply_first {
+                a.reply(1);
+                settle().await;
+            } else {
+                settle().await;
+                sub.idle().await;
+                a.reply(1);
+            }
+            assert_eq!(
+                sub.rest().await,
+                [1],
+                "latest={latest:?} reply_first={reply_first}"
+            );
+        }
+    }
+}
+
+/// (e) The same for a shared receive, which decides by its own way of decoding.
+#[tokio::test]
+async fn an_undecodable_live_sample_keeps_the_retained_value_for_a_shared_receive() {
+    let mut sub = Latched::new(None).await;
+    let a = sub.source("a");
+    sub.idle().await;
+    a.publisher.put(garbage(), Some(stamp())).expect("put");
+    a.reply(1);
+    settle().await;
+    let got = timeout(PATIENCE, sub.input.recv_shared())
+        .await
+        .expect("retained");
+    assert_eq!(got.expect("open").value, 1);
+}

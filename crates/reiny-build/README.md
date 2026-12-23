@@ -19,7 +19,11 @@ It compiles the declared
 protos with prost, and writes `$OUT_DIR/reiny_generated.rs`. The output contains
 re-exports of the exported/shared/dependency types, a `reiny::MessageType` impl for each
 type (with a mandatory fingerprint and its descriptor), and - if `schema.config` is present - a typed
-`config::Config`.
+`config::Config`. Its field types follow the defaults: `String`, `i64`, `f64` or
+`bool`. An integer outside `i64` in a `--config` file is an error (in YAML only below
+2^128 and from -2^127 on: serde_yaml reads anything larger as a float); an override of
+another type, an integer for an `f64` field included, is warned about and keeps the
+default.
 
 The schema block supports both per-project catalogs (`project`, `exported_types`,
 `dependencies`) and workspace catalogs (`shared_types`, `projects`, optional `schema_crates`

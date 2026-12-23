@@ -28,6 +28,32 @@ pub(super) struct Instance {
     pub(super) config_origin: Option<std::path::PathBuf>,
 }
 
+/// Component configuration becomes TOML, whose integers are `i64`. A larger one would
+/// arrive as a rounded float; a graph that does not parse is reported by its decoder.
+fn check_config_integers(json: &[u8]) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Configured<'a> {
+        #[serde(borrow)]
+        instances: Vec<OneConfig<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct OneConfig<'a> {
+        #[serde(borrow)]
+        config: Option<&'a serde_json::value::RawValue>,
+    }
+    let Ok(graph) = serde_json::from_slice::<Configured>(json) else {
+        return Ok(());
+    };
+    for (index, instance) in graph.instances.iter().enumerate() {
+        if let Some(config) = instance.config {
+            let key = format!("instances[{index}].config");
+            reiny::__config::check_json_integers(config.get(), &key)
+                .map_err(|e| Error::new(INVALID, e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
 fn factories(id: u64) -> Result<std::collections::BTreeMap<String, Arc<Factory>>> {
     let object = object(id)?;
     let registry = lock(variant!(object, Registry))?;
@@ -87,7 +113,9 @@ fn outcome(value: HostOutcome) -> Result<Vec<u8>> {
 
 export!(reiny_exec_graph_import(json: Bytes, out: *mut u64) {
     output(out)?;
-    let graph: Graph = reiny::component::process::decode_payload(&json.bytes()?)
+    let json = json.bytes()?;
+    check_config_integers(&json)?;
+    let graph: Graph = reiny::component::process::decode_payload(&json)
         .map_err(|e| Error::new(INVALID, e.to_string()))?;
     if graph.version != 1 { return Err(Error::new(UNSUPPORTED, "unsupported graph version")); }
     budget(graph.startup_timeout_ns)?;
@@ -233,3 +261,39 @@ export!(reiny_exec_process_host_run(registry: u64, startup_ns: u64, stop_ns: u64
     out.write(reservation.publish(Object::Buffer(serde_json::to_vec(&outcome).map_err(failure)?))?);
     Ok(())
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_config_integers_outside_i64_are_refused_with_the_key() {
+        for (value, accepted) in [
+            ("9223372036854775807", true),
+            ("18446744073709551616", false),
+            ("-9223372036854775809", false),
+        ] {
+            let graph = format!(
+                r#"{{"version":1,"domain":"d","startup_timeout_ns":1000000000,"stop_timeout_ns":1000000000,
+                "instances":[{{"factory_id":"f","config_origin":null,"config":{{"limit":{value}}},
+                "bindings":{{"version":3,"namespace":"a","endpoint_namespace":"a","inputs":{{}},"outputs":{{}}}}}}]}}"#
+            );
+            let mut handle = 0;
+            // SAFETY: `graph` outlives the call and `handle` is writable.
+            let status = unsafe {
+                reiny_exec_graph_import(
+                    Bytes {
+                        data: graph.as_ptr(),
+                        len: graph.len(),
+                    },
+                    &raw mut handle,
+                )
+            };
+            assert_eq!(status == 0, accepted, "{value}: status {status}");
+            if !accepted {
+                let message = crate::component::support::ERROR.with(|slot| slot.borrow().clone());
+                assert!(message.contains("instances[0].config.limit"), "{message}");
+            }
+        }
+    }
+}

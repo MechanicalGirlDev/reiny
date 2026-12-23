@@ -34,6 +34,19 @@ const REPOSITORY_VARIABLES: [&str; 13] = [
     "GIT_WORK_TREE",
 ];
 
+fn disagreement(
+    update: &str,
+    (url, reference): &(String, String),
+    (first, first_commit): (&str, &str),
+    (second, second_commit): (&str, &str),
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "lock.yaml holds two commits for '{url}' at ref '{reference}': {first} uses \
+         {first_commit} and {second} uses {second_commit}; run `{update}` to move \
+         both to one commit"
+    )
+}
+
 /// A Git repository and an exact reference containing a module.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +82,25 @@ struct Lock {
     modules: BTreeMap<String, Record>,
 }
 
+/// The command that moves the pins of the deployment declared in `manifest`, as a
+/// shell reads it: without a path, `reiny update` reads `main.yaml`.
+fn update_command(manifest: Option<&Path>) -> String {
+    let Some(manifest) = manifest else {
+        return "reiny update".to_owned();
+    };
+    let path = manifest.display().to_string();
+    let plain = |c: char| {
+        c.is_alphanumeric() || "/._-+".contains(c) || (cfg!(windows) && "\\:?".contains(c))
+    };
+    if path.chars().all(plain) {
+        format!("reiny update {path}")
+    } else if cfg!(windows) {
+        format!("reiny update \"{path}\"")
+    } else {
+        format!("reiny update '{}'", path.replace('\'', r"'\''"))
+    }
+}
+
 /// A transaction holding the root lock until resolution is finished or dropped.
 pub(crate) struct SourceResolver {
     root: PathBuf,
@@ -76,9 +108,17 @@ pub(crate) struct SourceResolver {
     update: bool,
     lock: Option<FileLock>,
     records: BTreeMap<String, Record>,
-    resolved: BTreeMap<(String, String), String>,
+    /// The lock as it was loaded. Pins are looked up here, since resolving an instance
+    /// replaces its record, which may be the only one for another URL and ref.
+    loaded: BTreeMap<String, Record>,
+    /// The commit of each URL and ref in this load, and the instance that chose it.
+    resolved: BTreeMap<(String, String), (String, String)>,
+    /// First segment of the namespaces this transaction has resolved.
+    deployment: String,
     failed: bool,
     cancel: CancelToken,
+    /// The selected runtime manifest, for the command that errors suggest.
+    pub(crate) manifest: Option<PathBuf>,
 }
 
 impl SourceResolver {
@@ -136,10 +176,13 @@ impl SourceResolver {
             cache,
             update,
             lock: Some(lock),
+            loaded: records.clone(),
             records,
             resolved: BTreeMap::new(),
+            deployment: String::new(),
             failed: false,
             cancel: cancel.clone(),
+            manifest: None,
         })
     }
 
@@ -201,10 +244,29 @@ impl SourceResolver {
         let previous = self.records.get(namespace).filter(|record| {
             record.url == url && record.reference == source.reference && record.path == source.path
         });
-        let pinned = if self.update {
-            None
-        } else {
-            previous.map(|record| record.commit.clone())
+        let own = previous.map(|record| record.commit.clone());
+        let deployment = namespace.split('/').next().unwrap_or(namespace);
+        deployment.clone_into(&mut self.deployment);
+        let key = (url.clone(), source.reference.clone());
+        // One URL and ref mean one commit for every instance of the deployment.
+        // Looked up even when another instance has chosen already, so that a lock with
+        // two commits is refused whatever order the instance names sort in.
+        let held = match &own {
+            _ if self.update => None,
+            Some(own) => Some((namespace.to_owned(), own.clone())),
+            None => self.pin_of(&key)?,
+        };
+        let pinned = match (self.resolved.get(&key), held) {
+            (Some((other, chosen)), Some((holder, commit))) if *chosen != commit => {
+                return Err(disagreement(
+                    &update_command(self.manifest.as_deref()),
+                    &key,
+                    (other, chosen),
+                    (&holder, &commit),
+                ));
+            }
+            (Some((_, chosen)), _) => Some(chosen.clone()),
+            (None, held) => held.map(|(_, commit)| commit),
         };
         let repo = self.cache.join("repos").join(hash(url.as_bytes()));
         let mut acquired = self.acquire(&repo, &url, &source.reference, pinned.as_deref());
@@ -212,10 +274,13 @@ impl SourceResolver {
             acquired = self.rebuild(&repo, &url, &source.reference, pinned.as_deref());
         }
         let (commit, checkout) = acquired?;
+        self.resolved
+            .entry(key)
+            .or_insert_with(|| (namespace.to_owned(), commit.clone()));
         let module = checkout
             .join(&source.path)
             .canonicalize()
-            .context("Git module path does not exist")?;
+            .with_context(|| self.missing_path(source, &url, &commit))?;
         ensure!(
             module.starts_with(&checkout),
             "Git module path escapes its checkout"
@@ -231,6 +296,55 @@ impl SourceResolver {
             },
         );
         Ok(module)
+    }
+
+    /// Why the module is not in the checkout of `commit`. A pin from the lock may be
+    /// older than the path, which only moving the pin helps.
+    fn missing_path(&self, source: &GitSource, url: &str, commit: &str) -> String {
+        let message = format!(
+            "Git module path '{}' does not exist at commit {commit} of '{url}'",
+            source.path.display()
+        );
+        let locked = !self.update
+            && self.deployment_records().any(|(_, record)| {
+                record.url == url && record.reference == source.reference && record.commit == commit
+            });
+        if !locked {
+            return message;
+        }
+        format!(
+            "{message}, which lock.yaml pins for ref '{}'; if the path was added later, \
+             run `{}` (it moves every Git pin of the deployment)",
+            source.reference,
+            update_command(self.manifest.as_deref())
+        )
+    }
+
+    /// Loaded records of this deployment, including those of modules it no longer has.
+    fn deployment_records(&self) -> impl Iterator<Item = (&String, &Record)> {
+        self.loaded
+            .iter()
+            .filter(|(namespace, _)| namespace.split('/').next() == Some(self.deployment.as_str()))
+    }
+
+    /// The commit the lock already holds for this URL and ref, for an instance that
+    /// has no record of its own.
+    fn pin_of(&self, key: &(String, String)) -> Result<Option<(String, String)>> {
+        let mut records = self
+            .deployment_records()
+            .filter(|(_, record)| record.url == key.0 && record.reference == key.1);
+        let Some((first, pin)) = records.next() else {
+            return Ok(None);
+        };
+        if let Some((other, record)) = records.find(|(_, record)| record.commit != pin.commit) {
+            return Err(disagreement(
+                &update_command(self.manifest.as_deref()),
+                key,
+                (first, &pin.commit),
+                (other, &record.commit),
+            ));
+        }
+        Ok(Some((first.clone(), pin.commit.clone())))
     }
 
     /// The pinned (or newly fetched) commit of `url`, and its checkout.
@@ -259,8 +373,6 @@ impl SourceResolver {
                 self.git(&self.cache, &exists)?;
             }
             commit.to_owned()
-        } else if let Some(commit) = self.resolved.get(&(url.to_owned(), reference.to_owned())) {
-            commit.clone()
         } else {
             self.git(
                 &self.cache,
@@ -275,10 +387,6 @@ impl SourceResolver {
             commit
         };
         let checkout = materialize(&self.cache, repo, url, &commit, &self.cancel)?;
-        if pinned.is_none() {
-            self.resolved
-                .insert((url.to_owned(), reference.to_owned()), commit.clone());
-        }
         Ok((commit, checkout))
     }
 
@@ -343,6 +451,18 @@ impl SourceResolver {
             !self.failed,
             "cannot write lockfile after failed Git resolution"
         );
+        if self.update {
+            // A removed module's record must not keep the old commit, or the next
+            // instance of the same URL and ref would find two.
+            for (namespace, record) in &mut self.records {
+                let key = (record.url.clone(), record.reference.clone());
+                if namespace.split('/').next() == Some(self.deployment.as_str())
+                    && let Some((_, commit)) = self.resolved.get(&key)
+                {
+                    record.commit.clone_from(commit);
+                }
+            }
+        }
         if self.records.is_empty() {
             self.lock.take();
             return Ok(());
@@ -565,6 +685,19 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_update_command_survives_a_shell() {
+        assert_eq!(
+            update_command(Some(Path::new("/srv/robot/sim.yaml"))),
+            "reiny update /srv/robot/sim.yaml"
+        );
+        assert_eq!(
+            update_command(Some(Path::new("/srv/nop's robot/sim.yaml"))),
+            r"reiny update '/srv/nop'\''s robot/sim.yaml'"
+        );
+    }
 
     #[test]
     fn only_a_broken_repository_counts_as_damaged() -> Result<()> {

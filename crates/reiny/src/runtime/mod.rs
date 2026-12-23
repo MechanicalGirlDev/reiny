@@ -20,6 +20,7 @@ use crate::{DEFAULT_DOMAIN, ModuleContext, Result};
 
 mod signals;
 mod startup;
+pub(crate) use startup::parse_config;
 
 /// The environment variable key for giving the domain. The way to split systems apart without editing
 /// a config — parallel CI jobs, for instance.

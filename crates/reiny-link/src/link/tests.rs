@@ -683,6 +683,7 @@ fn config_drives_the_ping_and_timeout_deadlines() {
     let config = LinkConfig {
         ping_interval_ms: 50,
         timeout_ms: 120,
+        ..LinkConfig::default()
     };
     let mut a = link("a").with_config(config);
     let mut b = link("b").with_config(config);

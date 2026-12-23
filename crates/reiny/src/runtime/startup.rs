@@ -9,6 +9,7 @@ use crate::engine::{ChildEngineConfig, Engine, EngineChoice};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::shutdown::Shutdown;
 use crate::{ModuleContext, Result, RuntimeOptions, validate_segment};
+use anyhow::Context as _;
 
 struct LaunchInputs {
     engine: Arc<dyn Engine>,
@@ -93,15 +94,23 @@ impl ModuleContext {
 
 /// YAML is the format; `.toml` and `.json` are read by extension. All three deserialize into the
 /// same `toml::Table`, so the generated `config()` never sees the difference. A YAML `null` has no
-/// TOML counterpart and rejects the whole file.
-pub(super) fn parse_config(path: &Path, text: &str) -> Result<toml::Table> {
+/// TOML counterpart and rejects the whole file. Integers are `i64`; one that does not fit
+/// is an error. Limit: `serde_yaml` reads an integer of 2^128 or more (or below -2^127) as a
+/// float, which this does not catch.
+pub(crate) fn parse_config(path: &Path, text: &str) -> Result<toml::Table> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    Ok(match ext.as_deref() {
-        Some("toml") => text.parse::<toml::Table>()?,
-        Some("json") => serde_json::from_str(text)?,
-        _ => serde_yaml::from_str(text)?,
-    })
+    let table = || -> Result<toml::Table> {
+        Ok(match ext.as_deref() {
+            Some("toml") => text.parse::<toml::Table>()?,
+            Some("json") => {
+                crate::__config::check_json_integers(text, "")?;
+                serde_json::from_str(text)?
+            }
+            _ => serde_yaml::from_str(text)?,
+        })
+    };
+    table().with_context(|| format!("config {}", path.display()))
 }
