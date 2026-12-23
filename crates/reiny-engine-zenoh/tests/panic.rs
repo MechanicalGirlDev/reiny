@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use reiny_core::Qos;
 use reiny_engine::panic_conformance::{Panicking, exercise};
-use reiny_engine::{Engine, Key, Presence};
+use reiny_engine::{Engine, Key, Presence, QueryParams};
 use reiny_engine_zenoh::{Routed, Zenoh, zenoh};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
@@ -38,6 +38,26 @@ async fn pair() -> (Zenoh, Zenoh) {
     (Zenoh::from_session(first), Zenoh::from_session(second))
 }
 
+/// Wait until `engine` sees (`true`) or no longer sees (`false`) the token `key`.
+async fn until_seen(engine: &impl Engine, key: &Key, wanted: bool) {
+    let found = async {
+        loop {
+            let keys = engine
+                .alive(key, Duration::from_millis(500))
+                .await
+                .expect("alive");
+            if keys.is_empty() != wanted {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(
+        timeout(WAIT, found).await.is_ok(),
+        "token {key} seen: expected {wanted}"
+    );
+}
+
 fn shared(engine: impl Engine) -> Arc<dyn Engine> {
     Arc::new(engine)
 }
@@ -63,6 +83,69 @@ async fn a_panicking_watcher_ends_the_session() {
 async fn a_panicking_responder_ends_the_session() {
     let (engine, peer) = pair().await;
     exercise(Panicking::Query, (shared(engine), "a"), (shared(peer), "b")).await;
+}
+
+/// The delivery inside the host is a bus of its own, which the other hosts know nothing about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_inside_a_routed_host_is_seen_by_the_others() {
+    for kind in [Panicking::Sample, Panicking::Presence, Panicking::Query] {
+        let (engine, peer) = pair().await;
+        let engine = routed("one", engine);
+        let peer = routed("two", peer);
+        let token = Key::launch(DOMAIN, Some("a"));
+        let _token = engine.declare_alive(&token).expect("token");
+        until_seen(&peer, &token, true).await;
+
+        let key = Key::output(DOMAIN, "a", "loop", "Probe");
+        let _callback = match kind {
+            Panicking::Sample => {
+                let guard = engine
+                    .subscribe(&key, Box::new(|_| panic!("panicking callback")))
+                    .expect("subscriber");
+                let publisher = engine.publisher(&key, &Qos::DEFAULT).expect("publisher");
+                // `Err` if the callback is through before the other half is.
+                let _ = publisher.put(vec![0], None);
+                guard
+            }
+            Panicking::Presence => engine
+                .watch_alive(&token, Box::new(|_| panic!("panicking callback")))
+                .expect("watcher"),
+            Panicking::Query => {
+                let guard = engine
+                    .respond(&key, Box::new(|_| panic!("panicking callback")))
+                    .expect("responder");
+                let params = QueryParams {
+                    payload: Some(vec![0]),
+                    attachment: None,
+                    timeout: Duration::from_secs(1),
+                };
+                let mut replies = engine.query(&key, params).expect("query");
+                let _ = timeout(WAIT, replies.next()).await.expect("replies end");
+                guard
+            }
+        };
+
+        until_seen(&peer, &token, false).await;
+    }
+}
+
+/// Callbacks that could end the session must not keep it open.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_the_engine_closes_its_session_with_callbacks_declared() {
+    let (engine, peer) = pair().await;
+    let token = Key::launch(DOMAIN, Some("a"));
+    let key = Key::output(DOMAIN, "a", "loop", "Probe");
+    let _guards = (
+        engine.declare_alive(&token).expect("token"),
+        engine
+            .subscribe(&key, Box::new(|_| {}))
+            .expect("subscriber"),
+        engine.watch_alive(&token, Box::new(|_| {})).expect("watcher"),
+        engine.respond(&key, Box::new(|_| {})).expect("responder"),
+    );
+    until_seen(&peer, &token, true).await;
+    drop(engine);
+    until_seen(&peer, &token, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -105,26 +188,14 @@ async fn a_watching_peer_is_told_that_the_tokens_left() {
     assert!(matches!(left, Some(Presence::Left(_))), "{left:?}");
 }
 
-/// The history of a new watcher is replayed on the thread that declares it.
+/// The first watcher of a key is told of the tokens there are on the thread that declares it.
+/// (Later ones are told by a zenoh thread, like any other event.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_while_declaring_is_an_error() {
     let (engine, peer) = pair().await;
     let token_key = Key::launch(DOMAIN, Some("b"));
     let _token = peer.declare_alive(&token_key).unwrap();
-    while engine
-        .alive(&token_key, Duration::from_millis(500))
-        .await
-        .unwrap()
-        .is_empty()
-    {
-        sleep(Duration::from_millis(20)).await;
-    }
-    // Once to be told of the peer's token, so that the second watcher replays it at once.
-    let (seen_tx, mut seen) = mpsc::unbounded_channel();
-    let _first = engine
-        .watch_alive(&token_key, Box::new(move |e| drop(seen_tx.send(e))))
-        .unwrap();
-    timeout(WAIT, seen.recv()).await.unwrap().unwrap();
+    until_seen(&engine, &token_key, true).await;
 
     let declared = engine.watch_alive(&token_key, Box::new(|_| panic!("probe")));
     let publisher = engine.publisher(&Key::output(DOMAIN, "a", "out", "Probe"), &Qos::DEFAULT);
