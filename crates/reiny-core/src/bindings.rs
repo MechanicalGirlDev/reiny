@@ -50,7 +50,8 @@ pub enum Retention {
     /// Live samples only.
     #[default]
     Volatile,
-    /// Keep one sample for late subscribers.
+    /// Keep one sample for late subscribers. For state, not for commands: delivery is not
+    /// acknowledged, so a command that is sent once belongs in an RPC.
     Last,
 }
 

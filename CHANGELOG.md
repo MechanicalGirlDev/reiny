@@ -8,6 +8,21 @@
   whose build failed with `protoc failed: Missing input file`. `reiny-build` now
   generates nothing for a `schema.yaml` that declares no types.
 
+### CLI: what was accepted and then did not work
+
+- `reiny <dir>` and `reiny --config <file>` reject further arguments. They used to
+  be ignored, `--detach` included.
+- `bundle` leaves out directories that Cargo created, not every directory named
+  `target`.
+- `new` and `init` refuse, before writing, a module or `--publish` name that could
+  not be planned or built. `add` declares `motor-driver` as `motor_driver`.
+- `init` of an existing package writes `locked: false` when it added dependencies.
+- Bundled launchers and executables run through a symlink, and a bundle can be
+  bundled again.
+- `bundle` prints each build output directory it leaves out, and leaves out a
+  symlink called `target` instead of failing on it.
+- `bundle --include-system` also works on a bundle that is bundled again.
+
 ### Breaking: duplicate YAML keys and unknown port sections are errors
 
 These files were accepted before and now fail to load:
@@ -110,6 +125,19 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   report are restarted as before.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
+- `--log-level` without a value or with one that is not a level, and
+  `--zenoh-config`, `--connect` or `--zenoh-mode` without a value, now fail the
+  launch like the other flags. Before, the flag was dropped, and `--log-level`
+  also took the next argument with it. `EngineSource::take_arguments` returns a
+  `Result` for this.
+- A flag without its value no longer takes what stood behind one of reiny's own
+  flags: `--connect --domain lab input.txt` is an error, not an endpoint named
+  `input.txt`.
+- reiny's flags and the transport flags are read behind a `--` as before, since
+  the launcher appends its flags there for a module started by a wrapper. The new
+  errors apply there too: an application argument `--log-level x` behind `--` now
+  fails the launch.
+- `--log-level off` turns reiny's logging off. Before, it was ignored.
 
 ### Fixed
 

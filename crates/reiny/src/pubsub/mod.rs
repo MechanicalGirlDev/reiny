@@ -223,6 +223,8 @@ impl<T: Message + MessageType> Publisher<T> {
     ///
     /// Under `Block`, polling the future blocks while the send path is congested.
     /// This is congestion control, not guaranteed delivery.
+    /// `Ok` is never a delivery receipt, also for a latched publisher: send a command that must
+    /// arrive (stop, start, mode change) as an RPC and check its reply.
     /// The future is lazy, even though no engine today has an await point in here.
     pub async fn send(&self, message: T) -> Result<()> {
         std::future::ready(self.core.send(message.encode_to_vec())).await
@@ -424,8 +426,15 @@ impl Ring {
 /// # latched
 ///
 /// A latched input receives, per publisher, the live values in order and the publisher's retained
-/// value unless a live one supersedes it. Values are not numbered on the wire, so two things can
-/// happen:
+/// value unless a live one supersedes it. A late subscriber gets that last value while the
+/// publisher is still running.
+///
+/// This is for state, not for commands: with `latest(n)` buffering,
+/// several sources, a restart of the publisher, or just after joining, the subscriber can in rare
+/// cases miss a newer value or end on an older one. A command that is sent once (stop, start, mode
+/// change) belongs in an RPC whose reply is checked; `Ok` from a send is never a delivery receipt.
+///
+/// Values are not numbered on the wire, so in particular:
 ///
 /// - A retained value can repeat a live one, or be followed by an older one that was still on its
 ///   way when the retained value arrived.
