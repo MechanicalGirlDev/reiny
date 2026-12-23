@@ -502,3 +502,47 @@ fn include_system_applies_to_a_bundle_of_a_bundle() {
     assert!(dir.path().join("two/bin/node/libc.so.6").is_file());
     succeed(dir.path().join("two/bin/node/node"), dir.path(), &[]);
 }
+
+/// The libraries of a bundle are beside its executable, not where they were built.
+#[test]
+fn include_system_finds_the_libraries_a_bundle_carries() {
+    let dir = scratch();
+    let app = dir.path().join("app");
+    prebuilt(&app, "");
+    let lib = dir.path().join("lib");
+    write(&lib, "greet.c", "int greet(void) { return 0; }\n");
+    write(
+        &lib,
+        "main.c",
+        "int greet(void);\nint main(void) { return greet(); }\n",
+    );
+    succeed(
+        "cc",
+        &lib,
+        &["-shared", "-fPIC", "-o", "libgreet.so", "greet.c"],
+    );
+    std::fs::remove_file(app.join("bin/node")).unwrap();
+    let rpath = format!("-Wl,-rpath,{}", lib.display());
+    let node = app.join("bin/node");
+    succeed(
+        "cc",
+        &lib,
+        &[
+            "-o",
+            node.to_str().unwrap(),
+            "main.c",
+            "-L.",
+            "-lgreet",
+            &rpath,
+        ],
+    );
+    succeed(REINY, &app, &["bundle", ".", "--out", "../one"]);
+    assert!(dir.path().join("one/bin/node/libgreet.so").is_file());
+    std::fs::remove_dir_all(&lib).unwrap();
+    succeed(
+        REINY,
+        dir.path(),
+        &["bundle", "one", "--out", "two", "--include-system"],
+    );
+    succeed(dir.path().join("two/bin/node/node"), dir.path(), &[]);
+}
