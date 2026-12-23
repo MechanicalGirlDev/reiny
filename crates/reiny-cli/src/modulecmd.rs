@@ -130,7 +130,8 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
 }
 
 /// Make SIGTERM and SIGHUP stop the owner as SIGINT does. Unhandled, they kill it
-/// and leave every module running.
+/// and leave every module running. A SIGHUP that was ignored at start, as under
+/// `nohup`, stays ignored, and the modules inherit that.
 ///
 /// Only the owner listens. ctrlc's `termination` feature would change every command
 /// of the CLI, including a SIGHUP that `nohup` told them to ignore.
@@ -144,10 +145,12 @@ fn stop_on_termination(stop: Arc<AtomicBool>) -> Result<()> {
     // Registered before returning, so that no module starts without the handlers.
     let (mut terminate, mut hangup) = {
         let _entered = runtime.enter();
-        (
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::hangup())?,
-        )
+        let hangup = if ignored(libc::SIGHUP)? {
+            None
+        } else {
+            Some(signal(SignalKind::hangup())?)
+        };
+        (signal(SignalKind::terminate())?, hangup)
     };
     std::thread::Builder::new()
         .name("reiny-owner-signals".into())
@@ -155,12 +158,30 @@ fn stop_on_termination(stop: Arc<AtomicBool>) -> Result<()> {
             runtime.block_on(async {
                 tokio::select! {
                     _ = terminate.recv() => {}
-                    _ = hangup.recv() => {}
+                    () = async {
+                        match &mut hangup {
+                            Some(hangup) => drop(hangup.recv().await),
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                 }
             });
             stop.store(true, Ordering::SeqCst);
         })?;
     Ok(())
+}
+
+/// Whether `signal` is ignored in this process.
+#[cfg(unix)]
+fn ignored(signal: libc::c_int) -> std::io::Result<bool> {
+    // SAFETY: all-zero bytes are a valid `sigaction`.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: the null new action changes nothing, and `current` is a live place
+    // for the old one.
+    if unsafe { libc::sigaction(signal, std::ptr::null(), &raw mut current) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(current.sa_sigaction == libc::SIG_IGN)
 }
 
 #[derive(Serialize, Deserialize)]
