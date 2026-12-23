@@ -59,7 +59,8 @@ pub(super) fn bundle_nodes(
                 || entry.file_name() == ".reiny-bundle.json"
             {
                 continue;
-            } else if entry.path().is_dir() {
+            }
+            if entry.path().is_dir() {
                 copy_config_tree(&entry.path(), &destination.join(entry.file_name()))?;
             } else if entry.path().is_file() {
                 if entry.path() == node.executable {

@@ -216,7 +216,7 @@ fn init_of_a_locked_package_stays_buildable() {
     write(&dir, "src/main.rs", "fn main() {}\n");
     succeed(env!("CARGO"), &dir, &["generate-lockfile", "--offline"]);
     succeed(REINY, &dir, &["init"]);
-    let manifest = std::fs::read_to_string(&dir.join("main.yaml")).unwrap();
+    let manifest = std::fs::read_to_string(dir.join("main.yaml")).unwrap();
     assert!(manifest.contains("locked: false"), "{manifest}");
 }
 
