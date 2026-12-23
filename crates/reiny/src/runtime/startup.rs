@@ -76,8 +76,11 @@ impl ModuleContext {
     /// period after a drop leaves the child running.
     ///
     /// In a module that a deployment owner started (Unix), shutdown is also requested when the
-    /// owner process is gone, and **the process exits two seconds later**, without running
-    /// destructors, if it is still there. That is what `reiny stop` does to it.
+    /// owner process is gone, and **this process exits two seconds later** if it is still there,
+    /// without running destructors or `atexit` handlers. Only the process itself ends, unlike
+    /// with `reiny stop`, which kills the module's whole process group: owned children built
+    /// on the SDK notice by themselves, other owned children and ordinary subprocesses remain.
+    /// `open` fails if the owner is gone already.
     pub async fn open(opts: RuntimeOptions) -> Result<Self> {
         let shutdown = Shutdown::new();
         // Before the engine opens, which can take long: the owner may be gone by then.
@@ -98,6 +101,13 @@ impl ModuleContext {
         .await?;
         cloudy.configure_module(Some(inputs.bindings), inputs.report_path)?;
         cloudy.module.child_engine_config = inputs.child_engine_config;
+        // The owner may have died before or while the engine opened: the program must not go
+        // on and enable its hardware.
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !crate::managed::lease::owner_is_gone(),
+            "the deployment owner of this module is gone"
+        );
         Ok(cloudy)
     }
 }
@@ -105,7 +115,8 @@ impl ModuleContext {
 /// YAML is the format; `.toml` and `.json` are read by extension. All three deserialize into the
 /// same `toml::Table`, so the generated `config()` never sees the difference. A YAML `null` has no
 /// TOML counterpart and rejects the whole file. Integers are `i64`; one that does not fit
-/// is an error.
+/// is an error. Limit: `serde_yaml` reads an integer of 2^128 or more (or below -2^127) as a
+/// float, which this does not catch.
 pub(crate) fn parse_config(path: &Path, text: &str) -> Result<toml::Table> {
     let ext = path
         .extension()

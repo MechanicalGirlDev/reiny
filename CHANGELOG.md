@@ -5,14 +5,16 @@
 ### Modules stop when their deployment owner is gone
 
 On Unix, a module built on the SDK now requests shutdown when the owner process
-is killed or crashes, and exits two seconds later if it has not. Such modules
-used to keep running with no owner. A stopped or slow owner and network faults
+is killed or crashes, and exits two seconds later if it has not; only the module's
+own process is ended. `ModuleContext::open` fails if the owner is gone already.
+Such modules used to keep running with no owner. A stopped or slow owner and network faults
 change nothing. Modules without the SDK, with an older SDK, or behind a wrapper
 that closes inherited descriptors keep running as before. See
 `docs/modules.md`, "When the owner is gone".
 
-**Before updating to 0.12.0, run `reiny stop` on every deployment.** Modules that
-an owner of an older reiny left behind cannot be found.
+**Before updating to 0.12.0, run `reiny stop` on every deployment.** This release
+does not look for processes left without an owner: neither those an older reiny
+left nor those it leaves itself are found.
 
 ### `apply` and `stop` clear up after a dead owner
 
@@ -33,12 +35,19 @@ records, so what its owners left cannot be found.
   commit. An instance that is added or renamed later takes the pin in `lock.yaml`
   instead of fetching the ref again, and `reiny update` moves them together,
   including the records of removed modules.
+- A change of `path` alone keeps the pin too; 0.11.0 fetched the `ref` again. A
+  `path` that the pinned commit does not have, such as a module added to a
+  monorepo later, is therefore an error. It names the commit and `reiny update`.
 - A `lock.yaml` that already pins two commits for one URL and ref is now an error
-  naming both; run `reiny update`. The lock format is unchanged. Different
+  naming both and the `reiny update` command for the manifest in use. The lock
+  format is unchanged. Different
   spellings of a URL are not treated as the same repository.
 
 ### Breaking: `[config]` integers are `i64`
 
+- **Build every module again.** The conversion is in the generated code, so a
+  module built with 0.11.0 still turns `-3` into 18446744073709551613, without a
+  warning, also when a new launcher gives it the value.
 - Integer fields of the generated `config::Config` are `i64`, not `u64`. A negative
   default now builds, and a negative override such as `-3` arrives as `-3` instead of
   a huge positive number. Code that needs an unsigned value converts explicitly, for
@@ -46,6 +55,9 @@ records, so what its owners left cannot be found.
 - An integer outside `i64` in a configuration file or a component graph is an error
   naming the file or graph entry and the key. JSON used to round one beyond `u64` to
   a float.
+- Limit: in YAML, an integer of 2^128 or more (or below -2^127) is still read as a
+  float. In a `--config` file an integer field then warns and keeps its default;
+  as a `[config]` default in `schema.yaml` it makes an `f64` field.
 - Unchanged: floats stay floats, and an override of another type (an integer for a
   float field included) is warned about and keeps the default. No schema fingerprint,
   key or report changes.
@@ -54,7 +66,8 @@ records, so what its owners left cannot be found.
 
 - `reiny new <name>` without `--publish`, the command in the README, created a module
   whose build failed with `protoc failed: Missing input file`. `reiny-build` now
-  generates nothing for a `schema.yaml` that declares no types.
+  runs `protoc` only when `schema.yaml` declares types; `config::Config` and the
+  rest are generated either way.
 
 ### CLI: what was accepted and then did not work
 

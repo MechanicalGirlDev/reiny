@@ -114,3 +114,8 @@ mcap = "0.26"
 syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
+
+# The launcher hashes every binary it starts. Unoptimised, that takes most of the time of the
+# deployment tests, whose debug binaries have hundreds of megabytes.
+[profile.dev.package.sha2]
+opt-level = 3

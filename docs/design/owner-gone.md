@@ -23,9 +23,12 @@ covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
   timeout: only the end of the owner process closes `W`. It is close-on-exec, the
   owner creates it once and drops it only when it ends itself.
 - The SDK (`run_with` and `ModuleContext::open`, so every language) uses the
-  descriptor only if it is a pipe with the named device and inode. Anything else
-  is left alone: a mistake must leave a module running, not stop one.
-- On EOF it requests shutdown and ends the process if it is still there after 2 s.
+  descriptor only if it is a pipe with the named device and inode, and looks again
+  at its end of file, before anything is stopped. Anything else is left alone, with
+  one warning: a mistake must leave a module running, not stop one.
+- `open` fails if the owner is gone by the time it would return.
+- On EOF it requests shutdown and ends the process if it is still there after 2 s,
+  with `_exit`, so that no exit handler can keep it. Only that process ends.
   A library call that ends the process is right here only: the process is a module
   of the deployment, which `reiny stop` kills after the same 2 s.
 - A descriptor of its own, not stdin, which stays `/dev/null`.
@@ -36,7 +39,7 @@ covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 |---|---|
 | started by hand | no variable: unchanged |
 | module without the SDK, or with an older SDK | not notified; found by (b) |
-| wrapper that closes descriptors (Python `subprocess`, `multiprocessing` `spawn`, Node `child_process`) | not notified; found by (b) |
+| wrapper that closes descriptors (Python `subprocess`, `multiprocessing` `spawn`; Node `child_process` for low numbers) | not notified; found by (b) |
 | hosted component host | ends when its control connection does (run: gone within 12 ms of `SIGKILL`) |
 | Windows | the job object kills modules with the owner, not cooperatively (read in the code, not run) |
 | Ctrl+C of a first apply whose owner hangs | the CLI kills the owner, so SDK modules stop; others wait for (b) |

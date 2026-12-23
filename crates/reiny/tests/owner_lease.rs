@@ -4,13 +4,19 @@
 //! the owner and holds the only write end of the pipe, which the kernel closes when it dies.
 
 #![cfg(unix)]
-#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    // One list of what a child process of these tests can be.
+    clippy::too_many_lines
+)]
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -68,6 +74,37 @@ fn say(line: &str) {
 fn named_descriptor() -> i32 {
     let value = std::env::var(LEASE).unwrap();
     value.split(':').next().unwrap().parse().unwrap()
+}
+
+/// An `atexit` handler that never returns, as a driver library's or a C++ destructor's may.
+fn block_at_exit() {
+    extern "C" fn forever() {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+    // SAFETY: an ordinary function that lives as long as the program.
+    assert_eq!(unsafe { libc::atexit(forever) }, 0);
+}
+
+/// Put an ended pipe on every number that names the owner's pipe, as a program does that
+/// reuses numbers it takes for its own.
+fn replace_the_lease_descriptors() {
+    let value = std::env::var(LEASE).unwrap();
+    let (_, pipe) = value.split_once(':').unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    drop(write);
+    for number in 3..1024 {
+        // SAFETY: `fstat` only writes into the zeroed struct, or fails for a closed number.
+        let mut found: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if unsafe { libc::fstat(number, &raw mut found) } == 0
+            && format!("{}:{}", found.st_dev, found.st_ino) == pipe
+        {
+            // SAFETY: both are open descriptors; `dup2` replaces `number` atomically.
+            assert_eq!(unsafe { libc::dup2(read.as_raw_fd(), number) }, number);
+        }
+    }
 }
 
 fn serve_until_shutdown() {
@@ -139,6 +176,63 @@ fn helper() {
             Ok(())
         })
         .expect("clean exit"),
+        "blocking-atexit-ignores" => {
+            block_at_exit();
+            run_with(options(), |cloudy| async move {
+                say("up");
+                cloudy.shutdown().await;
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+            .expect("never returns");
+        }
+        "blocking-atexit-returns" => {
+            block_at_exit();
+            serve_until_shutdown();
+        }
+        "owner-already-gone" => {
+            let error = run_with(options(), |_| async {
+                say("main ran");
+                Ok(())
+            })
+            .expect_err("opened for an owner that is gone");
+            say(&format!("{error:#}"));
+        }
+        "nonblocking" => {
+            // SAFETY: changes only the status flags, which the SDK's duplicate shares.
+            unsafe { libc::fcntl(named_descriptor(), libc::F_SETFL, libc::O_NONBLOCK) };
+            serve_until_shutdown();
+        }
+        "late-context" => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let first = ModuleContext::open(options()).await.unwrap();
+                say("up");
+                first.shutdown().await;
+                assert!(ModuleContext::open(options()).await.is_err());
+                say("second refused");
+            });
+        }
+        "two-contexts" => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let first = ModuleContext::open(options()).await.unwrap();
+                let second = ModuleContext::open(options()).await.unwrap();
+                say("up");
+                first.shutdown().await;
+                say("first");
+                second.shutdown().await;
+                say("second");
+            });
+        }
+        "number-replaced" => run_with(options(), |cloudy| async move {
+            replace_the_lease_descriptors();
+            say("up");
+            cloudy.shutdown().await;
+            say("shutdown");
+            Ok(())
+        })
+        .expect("clean exit"),
         other => panic!("unknown mode {other}"),
     }
 }
@@ -147,6 +241,8 @@ struct Module {
     child: Child,
     lines: mpsc::Receiver<String>,
     seen: Vec<String>,
+    /// Everything else on stderr.
+    warnings: mpsc::Receiver<String>,
 }
 
 impl Module {
@@ -161,6 +257,20 @@ impl Module {
     }
 
     fn spawn_in(mode: &str, read: std::io::PipeReader, bundle: Option<&Path>) -> Self {
+        Self::start(mode, read, bundle, None)
+    }
+
+    /// Start a module whose variable names `pipe` as device and inode.
+    fn spawn_naming(mode: &str, read: std::io::PipeReader, pipe: &str) -> Self {
+        Self::start(mode, read, None, Some(pipe))
+    }
+
+    fn start(
+        mode: &str,
+        read: std::io::PipeReader,
+        bundle: Option<&Path>,
+        named: Option<&str>,
+    ) -> Self {
         let read = File::from(OwnedFd::from(read));
         let pipe = read.metadata().unwrap();
         let number = read.as_raw_fd();
@@ -168,7 +278,13 @@ impl Module {
         command
             .args(["--exact", "helper", "--nocapture", "--test-threads=1"])
             .env(MODE, mode)
-            .env(LEASE, format!("{number}:{}:{}", pipe.dev(), pipe.ino()))
+            .env(
+                LEASE,
+                named.map_or_else(
+                    || format!("{number}:{}:{}", pipe.dev(), pipe.ino()),
+                    |named| format!("{number}:{named}"),
+                ),
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if let Some(bundle) = bundle {
@@ -186,22 +302,25 @@ impl Module {
         let mut child = command.spawn().unwrap();
         let stderr = child.stderr.take().unwrap();
         let (sender, lines) = mpsc::channel();
+        let (other, warnings) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if let Some(said) = line.strip_prefix("LEASE-TEST ") {
-                    let _ = sender.send(said.to_owned());
-                }
+                let _ = match line.strip_prefix("LEASE-TEST ") {
+                    Some(said) => sender.send(said.to_owned()),
+                    None => other.send(line),
+                };
             }
         });
         Self {
             child,
             lines,
             seen: Vec::new(),
+            warnings,
         }
     }
 
     fn wait_for(&mut self, wanted: &str) {
-        while !self.seen.iter().any(|line| line == wanted) {
+        while !self.seen.iter().any(|line| line.starts_with(wanted)) {
             let line = self
                 .lines
                 .recv_timeout(PATIENCE)
@@ -274,12 +393,83 @@ fn nothing_happens_while_the_owner_holds_the_pipe() {
 }
 
 #[test]
-fn an_owner_already_gone_at_the_start_stops_the_module() {
+fn an_owner_already_gone_at_the_start_fails_the_open() {
     let (read, write) = std::io::pipe().unwrap();
     drop(write);
-    let mut module = Module::spawn_reading("cooperative", read);
+    let mut module = Module::spawn_reading("owner-already-gone", read);
+    module.wait_for("the deployment owner of this module is gone");
+    assert!(module.exit().success());
+    assert!(!module.seen.iter().any(|line| line == "main ran"));
+}
+
+#[test]
+fn an_exit_handler_that_never_returns_does_not_keep_the_module() {
+    // Once with a main that ignores the shutdown, once with one that returns into the
+    // handler.
+    for mode in ["blocking-atexit-ignores", "blocking-atexit-returns"] {
+        let (mut module, owner) = Module::spawn(mode);
+        module.wait_for("up");
+        let gone = Instant::now();
+        drop(owner);
+        assert_eq!(module.exit().code(), Some(1), "{mode}");
+        let took = gone.elapsed();
+        assert!(took >= Duration::from_secs(2), "{mode}: {took:?}");
+        assert!(took < Duration::from_secs(5), "{mode}: {took:?}");
+    }
+}
+
+#[test]
+fn a_nonblocking_pipe_is_still_watched() {
+    let (mut module, owner) = Module::spawn("nonblocking");
+    module.wait_for("up");
+    drop(owner);
     module.wait_for("shutdown");
     assert!(module.exit().success());
+}
+
+#[test]
+fn a_context_opened_after_the_owner_is_gone_is_refused() {
+    let (mut module, owner) = Module::spawn("late-context");
+    module.wait_for("up");
+    drop(owner);
+    module.wait_for("second refused");
+    assert!(module.exit().success());
+}
+
+#[test]
+fn every_context_of_a_process_is_shut_down() {
+    let (mut module, owner) = Module::spawn("two-contexts");
+    module.wait_for("up");
+    drop(owner);
+    module.wait_for("first");
+    module.wait_for("second");
+    assert!(module.exit().success());
+}
+
+#[test]
+fn another_file_put_on_the_number_stops_nothing() {
+    let (mut module, mut owner) = Module::spawn("number-replaced");
+    module.wait_for("up");
+    // Wake the watcher, so that its next read goes to the other file, which has ended. The
+    // write fails if the watcher had not begun its first read, which then finds that end.
+    drop(owner.write_all(b"noise"));
+    module.still_running_after(SETTLED);
+}
+
+#[test]
+fn a_lease_that_cannot_be_taken_is_said_once() {
+    let (read, owner) = std::io::pipe().unwrap();
+    // The number is right, the pipe it should name is not.
+    let mut module = Module::spawn_naming("two-contexts", read, "0:0");
+    module.wait_for("up");
+    drop(owner);
+    module.still_running_after(Duration::from_millis(500));
+    let warnings = module
+        .warnings
+        .try_iter()
+        .filter(|line| line.contains("cannot watch the deployment owner"))
+        .count();
+    assert_eq!(warnings, 1);
 }
 
 #[test]
@@ -290,8 +480,11 @@ fn a_descriptor_number_that_names_another_file_is_ignored() {
     module.still_running_after(SETTLED);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_owned_child_gets_the_lease() {
+    use std::os::unix::fs::PermissionsExt;
+
     let bundle = tempfile::tempdir().unwrap();
     let driver = bundle.path().join("driver");
     // Says whether the number it was told is the pipe it was told.
@@ -320,6 +513,7 @@ fn an_owned_child_gets_the_lease() {
     drop(owner);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_program_the_module_starts_does_not_get_the_lease() {
     let (mut module, owner) = Module::spawn("starts-a-program");

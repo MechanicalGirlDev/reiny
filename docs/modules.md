@@ -164,8 +164,10 @@ modules:
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
   `reiny update` moves it. All instances of a deployment that name the same
-  `git` URL and `ref` use one commit: a new or renamed instance takes the pin
-  the lock already has, `reiny update` moves every one of them together (it
+  `git` URL and `ref` use one commit: a new or renamed instance, and one whose
+  `path` alone changed, takes the pin the lock already has (so a `path` newer
+  than that commit needs `reiny update`). `reiny update` moves every one of
+  them together (it
   always updates the whole deployment), and a lock that already holds two
   commits for them is an error until `reiny update`. URLs are compared as
   resolved, so a trailing slash, a `.git` suffix or SSH instead of HTTPS make
@@ -910,17 +912,27 @@ only write end the owner holds, and its end of file can only mean that the owner
 process has ended. A stopped or slow owner and a network fault end nothing.
 
 - A module built on the SDK, in any language, requests shutdown, and its process
-  exits two seconds later if it is still there. Owned children get the pipe from
-  their host and do the same.
+  exits two seconds later if it is still there, without running destructors or
+  `atexit` handlers. Owned children get the pipe from their host and do the same.
+  `ModuleContext::open` fails if the owner is gone already.
+- **Only that process ends.** `reiny stop` kills a module's whole process group;
+  here owned children that are not built on the SDK and ordinary subprocesses of
+  a module that had to be ended by force remain until the next `apply` or `stop`.
 - A wrapper has to hand the descriptor on to the module. `sh`, `bash`, `env`,
   `nohup`, `setsid`, `timeout`, `stdbuf`, `uv run`, `cargo run`, Python's
   `os.exec*` and `os.system` do. Python's `subprocess` (unless
   `close_fds=False`) and `multiprocessing` with `spawn` or `forkserver` do not.
-  Node's `child_process` depends on the descriptor's number, which you cannot
-  rely on: Node keeps a descriptor from its children only if no free number above
-  15 lies below it.
+  Node's `child_process` may or may not: Node keeps a descriptor from its
+  children only if no free number above 15 lies below it. `sudo`, `docker run`,
+  `ssh` and `ros2 run` are not tested.
 - A module that did not get the descriptor, one without the SDK, and one built
   with an older SDK keep running until the next `apply` or `stop` (see below).
+  One that has the variable but cannot take the descriptor says so once.
+- A module built with an older SDK hands the descriptor on to everything it
+  starts. A program built on this SDK that it starts, such as an owned child, then
+  ends when the owner is gone while its host goes on.
+- If a module `exec`s another program after it opened its context, the watching
+  ends with it and the new program keeps running.
 - Programs that a module starts after it has opened its context do not get it.
 
 The process the owner started is the one that is watched; `reiny stop` of a live

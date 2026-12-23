@@ -2,6 +2,8 @@
 //! holds its only write end until the process ends, so that nothing but the end of that process
 //! closes it. See `docs/design/owner-gone.md`.
 
+#[cfg(unix)]
+use super::Context as _;
 use super::{Command, Result};
 
 /// Read by the SDK, as `<descriptor>:<device>:<inode>` of the pipe's read end.
@@ -22,13 +24,14 @@ impl OwnerLease {
         use std::os::fd::OwnedFd;
         use std::os::unix::fs::MetadataExt;
 
-        let (read, write) = std::io::pipe()?;
-        let read = std::fs::File::from(above_stdio(&OwnedFd::from(read))?);
+        let (read, write) = std::io::pipe().context("creating the pipe that modules watch")?;
+        // `try_clone` never gives a standard stream's number, which a child's would overwrite.
+        let read = std::fs::File::from(OwnedFd::from(read).try_clone()?);
         let pipe = read.metadata()?;
         Ok(Self {
             device: pipe.dev(),
             inode: pipe.ino(),
-            _write: above_stdio(&OwnedFd::from(write))?,
+            _write: OwnedFd::from(write).try_clone()?,
             read,
         })
     }
@@ -54,20 +57,6 @@ impl OwnerLease {
             });
         }
     }
-}
-
-/// A copy of `descriptor` that a child's standard streams cannot overwrite.
-#[cfg(unix)]
-fn above_stdio(descriptor: &std::os::fd::OwnedFd) -> Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-
-    // SAFETY: `descriptor` is open for the duration of the call.
-    let copy = unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-    if copy < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: `fcntl` has just created the descriptor, and nothing else owns it.
-    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
 /// Elsewhere the job object ends modules together with their owner.

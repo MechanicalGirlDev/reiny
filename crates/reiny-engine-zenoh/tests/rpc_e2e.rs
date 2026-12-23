@@ -14,6 +14,7 @@ use reiny::engine::conformance::{Standalone, cloudy_in};
 use reiny::{CallError, MessageType, ModuleContext, PresenceEvent, Service};
 use reiny_engine_zenoh::{Zenoh, zenoh};
 
+mod locator;
 mod peers;
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -83,17 +84,11 @@ impl Service for Cfg {
     type Response = Cfg;
 }
 
-const ENDPOINT: &str = "tcp/127.0.0.1:37449";
-
-async fn session(listen: bool) -> zenoh::Session {
+/// A peer session with multicast off that uses `endpoint` under `key`.
+async fn session(key: &str, endpoint: &str) -> zenoh::Session {
     let mut config = zenoh::Config::default();
-    let key = if listen {
-        "listen/endpoints"
-    } else {
-        "connect/endpoints"
-    };
     for (k, v) in [
-        (key, format!("[\"{ENDPOINT}\"]")),
+        (key, format!("[\"{endpoint}\"]")),
         ("scouting/multicast/enabled", "false".to_string()),
     ] {
         config
@@ -103,6 +98,16 @@ async fn session(listen: bool) -> zenoh::Session {
     zenoh::open(config)
         .await
         .unwrap_or_else(|e| panic!("opening zenoh session: {e}"))
+}
+
+/// A session listening on a port the kernel picks.
+async fn listen() -> zenoh::Session {
+    session("listen/endpoints", locator::LISTEN).await
+}
+
+/// A session connected to `hub`.
+async fn connect(hub: &zenoh::Session) -> zenoh::Session {
+    session("connect/endpoints", &locator::locator(hub)).await
 }
 
 async fn cloudy(session: zenoh::Session, id: &str) -> ModuleContext {
@@ -116,10 +121,10 @@ const PATIENCE: Duration = Duration::from_secs(5);
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines)] // one pass end to end (so as not to add another port), hence long
 async fn services_round_trip_presence_and_latched_coexistence() {
-    let hub = session(true).await;
+    let hub = listen().await;
     let server = cloudy(hub.clone(), "srv").await;
-    let client = cloudy(session(false).await, "cli").await;
-    let other = cloudy(session(false).await, "cli2").await;
+    let client = cloudy(connect(&hub).await, "cli").await;
+    let other = cloudy(connect(&hub).await, "cli2").await;
     peers::wait_peers(&hub, 2).await;
 
     // --- the server: b's value picks the behavior (normal / reply_err / dropped / held) ---
