@@ -243,6 +243,8 @@ impl<'a, S> RpcClientBuilder<'a, S> {
 
 /// Endpoints on a launch without module bindings. Only for testing engine implementations.
 pub trait Standalone {
+    /// Answer `@stop` as a managed module does, so an engine test can stop a launch.
+    fn conformance_stop_handler(&mut self) -> Result<()>;
     /// A publisher builder for the type `T`.
     fn publisher<T>(&self) -> PublisherBuilder<'_, T>;
     /// A subscriber builder for the type `T`.
@@ -266,6 +268,10 @@ pub trait Standalone {
 
 // Inherent methods win name resolution, so these forward without recursing.
 impl Standalone for ModuleContext {
+    fn conformance_stop_handler(&mut self) -> Result<()> {
+        self.install_stop_handler()
+    }
+
     fn publisher<T>(&self) -> PublisherBuilder<'_, T> {
         self.publisher()
     }
