@@ -294,10 +294,12 @@ impl SourceResolver {
     }
 
     fn is_damaged(&self, repo: &Path) -> bool {
-        git_path(repo).is_ok_and(|repo| {
-            self.git(&self.cache, &[&format!("--git-dir={repo}"), "fsck"])
-                .is_err()
-        }) && self.cancel.check().is_ok()
+        repo.exists()
+            && git_path(repo).is_ok_and(|repo| {
+                self.git(&self.cache, &[&format!("--git-dir={repo}"), "fsck"])
+                    .is_err()
+            })
+            && self.cancel.check().is_ok()
     }
 
     /// Acquire into a new repository. The old one comes back if that fails too, so an
