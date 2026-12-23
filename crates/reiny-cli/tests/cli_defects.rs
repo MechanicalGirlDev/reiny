@@ -80,6 +80,12 @@ fn bundle_leaves_out_only_cargo_output() {
     // A target directory that existed before Cargo used it has no tag.
     write(&app, "node/target/.rustc_info.json", "{}");
     write(&app, "node/target/debug/big", "");
+    // With CARGO_TARGET_DIR=out, reiny builds in out/cargo/<digest> and only that
+    // directory gets Cargo's tag.
+    let cache = "out/cargo/0123456789abcdef0123456789abcdef";
+    write(&app, &format!("{cache}/.rustc_info.json"), "{}");
+    write(&app, &format!("{cache}.lock"), "");
+    write(&app, "node/cargo/manifest.yaml", "x: 1\n");
     succeed(REINY, &app, &["bundle", ".", "--out", "../dist"]);
     let dist = dir.path().join("dist");
     assert!(dist.join("modules/node/assets/target/pose.yaml").is_file());
@@ -90,6 +96,8 @@ fn bundle_leaves_out_only_cargo_output() {
     assert!(!dist.join("sources/0/target").exists());
     assert!(!dist.join("sources/0/node/target").exists());
     assert!(!dist.join("modules/node/target").exists());
+    assert!(!dist.join("sources/0/out/cargo").exists());
+    assert!(dist.join("sources/0/node/cargo/manifest.yaml").is_file());
 }
 
 #[test]
