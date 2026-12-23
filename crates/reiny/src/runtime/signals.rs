@@ -136,7 +136,15 @@ fn received(name: &'static str, code: i32) {
         Response::Ignore => log_aside(move || {
             tracing::debug!("{name} received within {REPEAT_WINDOW:?} of the first; ignored");
         }),
-        Response::Exit => crate::managed::exit_now(code),
+        Response::Exit => {
+            log_aside(move || {
+                tracing::warn!(
+                    "{name} received; exiting at once with status {code}: owned children are \
+                     killed, nothing else is cleaned up"
+                );
+            });
+            crate::managed::exit_now(code)
+        }
     }
 }
 

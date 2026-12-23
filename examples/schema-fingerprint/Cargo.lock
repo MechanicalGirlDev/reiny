@@ -538,11 +538,11 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "flume",
+ "libc",
  "prost",
  "reiny-core",
  "reiny-engine",
  "reiny-macros",
- "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -551,6 +551,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]

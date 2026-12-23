@@ -56,18 +56,18 @@ pub(crate) fn is_listed(pid: u32) -> bool {
     running().contains_key(&pid)
 }
 
-/// Kill the owned children and exit, without running destructors.
+/// Kill the owned children and end the process, as [`leave`] does.
 pub(crate) fn exit_now(code: i32) -> ! {
-    // Held to the end: no child can be spawned behind this.
+    // Held to the end: no child can be spawned behind this. Nothing is logged while it is held.
     let children = running();
     #[cfg(unix)]
     for pid in children.keys() {
-        if let Some(pid) = i32::try_from(*pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-            && let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::KILL)
+        // Zero and negative numbers would signal whole process groups.
+        if let Ok(pid) = libc::pid_t::try_from(*pid)
+            && pid > 0
         {
-            tracing::debug!(?pid, %error, "owned child already gone");
+            // SAFETY: sends a signal and touches no memory. It fails if the child is gone.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
     // Elsewhere only the supervisors can; give them a moment.
@@ -78,7 +78,28 @@ pub(crate) fn exit_now(code: i32) -> ! {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    std::process::exit(code);
+    leave(code)
+}
+
+/// End the process without exit handlers or static destructors. `std::process::exit` runs them
+/// while the other threads are still running, and one that hangs would leave a process that no
+/// further signal can end. Output that is still buffered is lost.
+fn leave(code: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: ends the process at once; nothing of it is used afterwards.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+        let code = u32::try_from(code).unwrap_or(1);
+        // SAFETY: the pseudo handle of this process is always valid.
+        unsafe { TerminateProcess(GetCurrentProcess(), code) };
+        // Only reached if that failed. This runs no exit handlers either.
+        std::process::abort()
+    }
 }
 
 /// How a supervisor is asked to end its child.

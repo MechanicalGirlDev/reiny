@@ -3255,7 +3255,6 @@ dependencies = [
  "reiny-core",
  "reiny-engine",
  "reiny-macros",
- "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3264,6 +3263,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
