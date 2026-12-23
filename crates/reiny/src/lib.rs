@@ -212,8 +212,8 @@ const DUPLICATE_CHECK: Duration = Duration::from_millis(300);
 /// It ties together the engine ([`engine::Engine`]), our instance id, the namespace, and cooperative shutdown.
 /// Every data operation uses a declared port name and verifies its compiled type.
 pub struct ModuleContext {
-    // First, so that it is dropped first: it withdraws the readiness, and the mark of that
-    // has to be there before the engine, and the transport with it, goes.
+    // First, so that it is dropped first, while the engine is still there: it withdraws the
+    // readiness, with the mark of that, and then waits for the answer to `@stop`.
     module: managed::ModuleRuntime,
     engine: Arc<dyn Engine>,
     id: String,

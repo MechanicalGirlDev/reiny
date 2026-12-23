@@ -7,6 +7,8 @@ use crate::deployment::TerminalSubscription;
 mod connections;
 #[cfg(unix)]
 mod failed_starts;
+#[cfg(target_os = "linux")]
+mod lease;
 #[cfg(unix)]
 mod readiness;
 #[cfg(unix)]

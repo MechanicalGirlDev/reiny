@@ -336,6 +336,9 @@ pub struct Link<B, const N: usize, const FRAME: usize = 256> {
     calls_kept_by_caller: bool,
     data_seq: u8,
     req_seq: u8,
+    /// What keeps the link working goes ahead of queued data, see [`Link::prioritize`].
+    #[cfg(any(feature = "std", test))]
+    urgent_first: bool,
     now_ms: u32,
     last_rx_ms: u32,
     last_tx_ms: u32,
@@ -434,6 +437,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             calls_kept_by_caller: false,
             data_seq: 0,
             req_seq: 0,
+            #[cfg(any(feature = "std", test))]
+            urgent_first: false,
             now_ms: 0,
             last_rx_ms: 0,
             last_tx_ms: 0,
@@ -899,6 +904,21 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         None
     }
 
+    /// Say what time it is without deciding anything, so that what is fed next counts as received
+    /// now and not at the last tick.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn set_clock(&mut self, now_ms: u32) {
+        self.now_ms = now_ms;
+    }
+
+    /// For a driver whose application can keep the send buffer full: from here on Hello, Ping,
+    /// Reply and Error are queued ahead of the other frames, and Data leaves a sixteenth of the
+    /// buffer to the rest. The driver must drain whole frames ([`Link::drain_frame`]).
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn prioritize(&mut self) {
+        self.urgent_first = true;
+    }
+
     /// Forget the peer: nothing is sent to it until its next Hello.
     pub(crate) fn disconnect(&mut self) {
         self.connected = false;
@@ -1074,6 +1094,14 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             }
         }
         if !ack {
+            // The peer starts over. What is queued was meant for its previous run: it would drop
+            // that if it arrived before the HelloAck, which here goes ahead of it. Not only when
+            // `started_over`: a peer that never heard a Hello of ours restarts unnoticed by that,
+            // and a Hello sent twice costs only what was queued in between.
+            #[cfg(any(feature = "std", test))]
+            if self.urgent_first && was_connected {
+                self.discard_queued();
+            }
             let _ = self.queue_hello(true);
         } else if !was_connected {
             // The peer has answered our Hello and may send nothing for a while. Say at once
@@ -1210,29 +1238,27 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         self.emit_data(hash, len)
     }
 
-    /// Drop what is queued and not sent yet: everything, or only the answers to requests. For the
-    /// host driver, when a session of the peer ends: what was queued for it must not reach the next
-    /// one. The buffer must hold whole frames, as it does in a driver that drains all of it.
+    /// Drop what is queued and not sent yet, when a session of the peer ends: it must not reach
+    /// the next one. Only for a driver that drains whole frames.
     #[cfg(any(feature = "std", test))]
-    pub(crate) fn discard_queued(&mut self, answers_only: bool) {
-        if !answers_only {
-            self.tx_len = 0;
-            return;
-        }
-        let tx = &mut self.tx.as_mut()[..self.tx_len];
-        let (mut read, mut kept) = (0, 0);
-        while read < tx.len() {
-            let end = tx[read..]
-                .iter()
-                .position(|&b| b == DELIMITER)
-                .map_or(tx.len(), |at| read + at + 1);
-            if !wire::is_answer(&tx[read..end]) {
-                tx.copy_within(read..end, kept);
-                kept += end - read;
+    pub(crate) fn discard_queued(&mut self) {
+        // What the caller was told was accepted. Hello, Ping and answers belong to the session.
+        #[cfg(feature = "std")]
+        {
+            let queued = &self.tx.as_ref()[..self.tx_len];
+            let frames = queued
+                .split_inclusive(|&b| b == DELIMITER)
+                .filter(|frame| !wire::is_urgent(frame))
+                .count();
+            if frames > 0 {
+                tracing::warn!(
+                    frames,
+                    bytes = queued.len(),
+                    "link: data and requests not sent yet are discarded, the peer's session ended"
+                );
             }
-            read = end;
         }
-        self.tx_len = kept;
+        self.tx_len = 0;
     }
 
     /// The fingerprint the peer declares for `name` at an endpoint: with [`flags::SUB`], for what
@@ -1451,7 +1477,15 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         )
         .map_err(|_| Error::TooLarge)?;
         let tx = self.tx.as_mut();
-        if tx.len() - self.tx_len < wire::encoded_max(raw_len) {
+        let needed = wire::encoded_max(raw_len);
+        #[cfg(any(feature = "std", test))]
+        let needed = if self.urgent_first && kind == Kind::Data {
+            // Never so much that a frame that fits an empty buffer would be refused by it.
+            needed + (tx.len() / 16).min(tx.len().saturating_sub(needed))
+        } else {
+            needed
+        };
+        if tx.len() - self.tx_len < needed {
             self.stats.tx_full = self.stats.tx_full.wrapping_add(1);
             return Err(Error::Full);
         }
@@ -1459,7 +1493,27 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             .map_err(|_| Error::Full)?;
         self.tx_len += n;
         self.last_tx_ms = self.now_ms;
+        #[cfg(any(feature = "std", test))]
+        if self.urgent_first && !matches!(kind, Kind::Data | Kind::Request) {
+            self.move_ahead(n);
+        }
         Ok(())
+    }
+
+    /// Move the frame of `n` bytes at the end of the send buffer behind the urgent frames at its
+    /// head, ahead of everything else.
+    #[cfg(any(feature = "std", test))]
+    fn move_ahead(&mut self, n: usize) {
+        let tx = &mut self.tx.as_mut()[..self.tx_len];
+        let last = tx.len() - n;
+        let mut at = 0;
+        while at < last && wire::is_urgent(&tx[at..]) {
+            at += tx[at..]
+                .iter()
+                .position(|&b| b == DELIMITER)
+                .map_or(last - at, |end| end + 1);
+        }
+        tx[at..].rotate_right(n);
     }
 
     fn hello_payload(&mut self, ack: bool) -> Result<usize, Error> {
