@@ -13,6 +13,8 @@ use reiny_launch::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+mod spare;
+
 use crate::control::Control;
 use crate::modulecmd::{OwnerReady, Rendezvous};
 use crate::preparecmd::{self, BuildOptions, Protocol};
@@ -170,27 +172,49 @@ fn apply(
     })();
     // A controlled owner never survives any return path, even natural task completion.
     let mut result = result.map_err(|error| control.failure(error));
-    if !detach || result.is_err() {
-        let deadline = control.cancelled_at().unwrap_or_else(Instant::now) + STOP_DEADLINE;
-        if !stopped
-            && let Some(client) = &client
-            && let Err(error) = client.stop()
-            && owner.is_none()
-            && result.is_ok()
-        {
-            result = Err(error.context("stopping deployment"));
+    // A deployment this apply did not start can outlive its failure. `owner` is set
+    // only when this process started it, under the owner's exclusive lock.
+    let spared = match &client {
+        Some(client) if owner.is_none() && result.is_err() => {
+            spare::spare(|| client.status(), control, &prepared.root)
         }
-        if let Some(owner) = &mut owner
-            && let Err(error) = owner.reap(deadline.saturating_duration_since(Instant::now()))
-        {
-            result = Err(error.context("reaping deployment owner"));
-        }
+        _ => None,
+    };
+    if let Some(spared) = &spared {
+        result = result.map_err(|error| spared.annotate(error));
+    }
+    if spared.is_none() && (!detach || result.is_err()) {
+        let running = client.as_ref().filter(|_| !stopped);
+        result = stop_and_reap(result, running, owner.as_mut(), control);
     }
     result = match result {
         Ok(()) => control.check(),
         Err(error) => Err(control.failure(error)),
     };
     finish(protocol, result)
+}
+
+/// Stop the `running` deployment and wait for the owner this process started.
+fn stop_and_reap(
+    mut result: Result<()>,
+    running: Option<&DeploymentClient>,
+    mut owner: Option<&mut Owner>,
+    control: &Control,
+) -> Result<()> {
+    let deadline = control.cancelled_at().unwrap_or_else(Instant::now) + STOP_DEADLINE;
+    if let Some(client) = running
+        && let Err(error) = client.stop()
+        && owner.is_none()
+        && result.is_ok()
+    {
+        result = Err(error.context("stopping deployment"));
+    }
+    if let Some(owner) = &mut owner
+        && let Err(error) = owner.reap(deadline.saturating_duration_since(Instant::now()))
+    {
+        result = Err(error.context("reaping deployment owner"));
+    }
+    result
 }
 
 fn observe_ready(

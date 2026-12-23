@@ -1,7 +1,7 @@
-# ping-pong-fanout の cargo ワークスペース(独立ワークスペース)。
-# 1 つの ping と、複数インスタンスとして起動する 1 つの pong から成る。
+# Cargo workspace of ping-pong-fanout (independent workspace).
+# One ping and one pong that is started as several instances.
 #
-# `reiny` / `reiny-build` でそのままビルドできる(`cargo build`)。
+# Builds as is with `reiny` / `reiny-build` (`cargo build`).
 [workspace]
 resolver = "2"
 members = ["ping", "pong"]
@@ -16,7 +16,7 @@ authors = ["nop <noplab90@gmail.com>"]
 reiny = { path = "../../crates/reiny" }
 reiny-engine-zenoh = { path = "../../crates/reiny-engine-zenoh" }
 reiny-build = { path = "../../crates/reiny-build" }
-# 生成型は prost-derive 由来。利用側 crate に prost が要る(reiny と同一 0.14 で unify)。
+# Generated types come from prost-derive, so using crates need prost (unified with reiny's 0.14).
 prost = "0.14"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
