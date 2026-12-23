@@ -48,7 +48,17 @@ async fn assert_dead(engine: &LinkEngine) {
     assert!(sent.is_err(), "put returned Ok on a dead engine");
     assert!(!engine.host().is_connected());
     assert_eq!(engine.peer(), None);
-    assert_eq!(engine.alive(&launch(), WAIT).await.unwrap(), []);
+    // The delivery thread retracts presence after it has closed the link.
+    let launch = launch();
+    let retracted = async {
+        while !engine.alive(&launch, WAIT).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    assert!(
+        tokio::time::timeout(WAIT, retracted).await.is_ok(),
+        "presence stays"
+    );
 }
 
 /// Over UDP nothing tells the MCU but silence.
