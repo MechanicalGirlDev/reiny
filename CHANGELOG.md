@@ -71,9 +71,21 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   no longer watched the remaining ones.
 - An `apply` whose plan could not be saved left the owner observing the new plan
   while running the old one.
+- SIGTERM and SIGHUP sent to the deployment owner killed it and left every module
+  running. They now stop the deployment as SIGINT does (Unix). SIGKILL still
+  leaves them running.
+- A task that reported and ended between two observations of the owner had its
+  report ignored, which failed a deployment with a connection to that task.
+- Subscriptions whose client had gone kept counting against the owner's 64
+  connections, until the owner refused `status` and `stop`.
+- A module that did not answer its stop request delayed the requests to the
+  modules after it.
+- A damaged `.reiny/control.json` blocked `apply` even with no owner left.
 
 ### Breaking Rust API
 
+- `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
+  several threads at once.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
   Cargo-only struct. Update Rust struct literals to `BuildSpec::Cargo(CargoBuild)`
   or `BuildSpec::Command(CommandBuild)`; command builders declare their argv,
