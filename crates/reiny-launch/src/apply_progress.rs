@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::DeploymentStatus;
 
-/// Terminal outcome of a controlled apply, after its owned processes are reaped.
+/// Terminal outcome of an apply, after the processes it owns are reaped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyStatus {
@@ -12,7 +12,8 @@ pub enum ApplyStatus {
     Stopped,
     /// Startup, execution or cleanup failed.
     Failed,
-    /// The caller cancelled the deployment.
+    /// The caller cancelled the apply. A deployment that was already running is
+    /// not stopped.
     Cancelled,
 }
 
