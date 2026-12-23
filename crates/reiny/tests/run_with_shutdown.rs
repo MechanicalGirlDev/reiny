@@ -6,7 +6,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -247,6 +247,49 @@ fn beyond_one_run(mode: &str) {
                 .expect("clean exit");
             }
         }
+        _ => around_the_exit(mode),
+    }
+}
+
+/// An exit handler that never returns, as one of a C library may.
+extern "C" fn hang_at_exit() {
+    const LINE: &[u8] = b"LIFECYCLE at exit\n";
+    // SAFETY: writes a static buffer to stderr.
+    unsafe { libc::write(2, LINE.as_ptr().cast(), LINE.len()) };
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+fn hang_in_the_exit_handlers() {
+    // SAFETY: `hang_at_exit` lives as long as the process and does not unwind.
+    assert_eq!(unsafe { libc::atexit(hang_at_exit) }, 0);
+}
+
+/// The modes about how the process ends.
+fn around_the_exit(mode: &str) {
+    match mode {
+        "hanging-exit-handler" => {
+            hang_in_the_exit_handlers();
+            signalled("stubborn");
+        }
+        // The handler is met after main has returned, not by a forced exit.
+        "hanging-exit-handler-after-main" => {
+            hang_in_the_exit_handlers();
+            signalled("cleans");
+        }
+        // As "stubborn", with the log on stdout.
+        "stubborn-log" => {
+            let mut opts = options("m");
+            opts.install_tracing = true;
+            run_with(opts, |cloudy| async move {
+                say("ready");
+                cloudy.shutdown().await;
+                say("stopping");
+                std::future::pending().await
+            })
+            .expect("never returns");
+        }
         other => panic!("unknown mode {other}"),
     }
 }
@@ -276,7 +319,7 @@ impl Helper {
             .args(["--exact", "helper", "--nocapture"])
             .env(MODE, mode)
             .stdin(Stdio::piped())
-            .stdout(if mode == "blocked-log" {
+            .stdout(if mode.ends_with("-log") {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -505,6 +548,41 @@ fn a_run_started_while_the_process_is_stopping_stops_too() {
 #[test]
 fn a_log_that_is_not_drained_does_not_disarm_the_signals() {
     assert_eq!(forced_exit_code("blocked-log", "-TERM", "-TERM"), Some(143));
+}
+
+#[test]
+fn a_hanging_exit_handler_does_not_hold_up_a_forced_exit() {
+    let code = forced_exit_code("hanging-exit-handler", "-TERM", "-TERM");
+    assert_eq!(code, Some(143));
+}
+
+#[test]
+fn a_process_hanging_in_an_exit_handler_after_main_returned_can_be_forced() {
+    let mut helper = Helper::spawn("hanging-exit-handler-after-main");
+    helper.terminate();
+    helper.expect_line("released");
+    helper.expect_line("at exit");
+    assert_eq!(helper.exit_within(AFTER_WINDOW), None);
+    helper.terminate();
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert_eq!(status.code(), Some(143));
+}
+
+#[test]
+fn a_forced_exit_is_one_warning_in_the_log() {
+    let mut helper = Helper::spawn("stubborn-log");
+    helper.terminate();
+    helper.expect_line("stopping");
+    assert_eq!(helper.exit_within(AFTER_WINDOW), None);
+    helper.terminate();
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert_eq!(status.code(), Some(143));
+    let mut log = String::new();
+    let mut stdout = helper.child.stdout.take().expect("piped");
+    stdout.read_to_string(&mut log).expect("log");
+    let warnings: Vec<&str> = log.lines().filter(|line| line.contains("WARN")).collect();
+    assert_eq!(warnings.len(), 1, "{log}");
+    assert!(warnings[0].contains("exiting at once"), "{log}");
 }
 
 #[test]

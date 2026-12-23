@@ -35,6 +35,7 @@ tracing-subscriber = { workspace = true }
 
 # Forced exit on a second signal: kill the owned children by pid.
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
