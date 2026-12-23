@@ -1,7 +1,7 @@
-//! リーフのスキーマクレート。`Point` はここでだけ生成される。
+//! Leaf schema crate. `Point` is generated only here.
 //!
-//! `msg` 側の proto も `geometry.proto` を import するが、reiny-build がこのクレートの
-//! FQN 一覧を prost の `extern_path` に流し込むので、あちらでは生成されず
-//! `::pingpong_geometry::__pb::pingpong::Point` への参照になる。
+//! The `msg` protos import `geometry.proto` too, but reiny-build feeds this crate's list of
+//! FQNs into prost's `extern_path`, so it is not generated over there; it becomes a reference
+//! to `::pingpong_geometry::__pb::pingpong::Point`.
 
 reiny::schema!();
