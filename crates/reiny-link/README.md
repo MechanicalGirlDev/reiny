@@ -79,10 +79,10 @@ keyed by endpoint hash, so two ports carrying the same type remain independent.
 The bounded pending-call table refuses new calls when full and never replaces
 a live call when its sequence wraps.
 
-A request refused because the receiving side is not keeping up gets the error
-`busy` (`reiny_link::BUSY`); it was never handed to the application there.
-
 Bridge raw operations are internal transport implementation. Transport tools
 construct them with `Host::bridge`; a bridge host has no typed application ports.
+
+A request refused because the receiving side is not keeping up gets the error
+`busy` (`reiny_link::BUSY`); it was never handed to the application there.
 
 License: MIT
