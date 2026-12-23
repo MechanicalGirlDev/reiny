@@ -140,7 +140,7 @@ pub(crate) struct OwnerReady {
     pub(crate) pid: u32,
 }
 
-fn root_dir(path: &Path) -> Result<PathBuf> {
+pub(crate) fn root_dir(path: &Path) -> Result<PathBuf> {
     let path = if path.is_file() {
         path.parent()
             .filter(|parent| !parent.as_os_str().is_empty())
