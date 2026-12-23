@@ -539,3 +539,29 @@ fn a_failed_cache_initialisation_reports_why() {
         output_text(&output)
     );
 }
+
+/// Giving a module's name to another repository must not lose the pin its old record
+/// held for the instances that stay on the first one.
+#[test]
+fn a_name_reused_for_another_repository_keeps_the_old_pin_for_the_others() {
+    let (fixture, first, _) = Fixture::two_commits();
+    let other = fixture.dir.path().join("other");
+    write(
+        &other,
+        "main.yaml",
+        "version: 3\nrun: {provider: process, bin: node}\n",
+    );
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-qm", "one"]);
+    // `cam` is visited before `lidar` and replaces its record first.
+    write(
+        &fixture.app(),
+        "main.yaml",
+        &format!(
+            "{ROOT}modules:\n  cam: {{source: {{git: ../other, ref: main}}}}\n  lidar: {{source: {{git: ../remote, ref: main}}}}\n"
+        ),
+    );
+    fixture.plan();
+    assert_eq!(fixture.lock_commits()["robot/lidar"], first);
+}
