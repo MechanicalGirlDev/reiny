@@ -276,7 +276,9 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// - One within 0.5 s of the first is not counted, so that a parent that passes signals on (GNU
 ///   `timeout`, a wrapper script) does not turn one key press into two.
 /// - **A later one, of either kind, exits the process at once** with 130 (Ctrl+C) or 143
-///   (SIGTERM): owned children are killed, nothing else is cleaned up, no destructor runs.
+///   (SIGTERM). The owned children themselves are killed (not what they started; on Windows
+///   they can remain) and nothing else is cleaned up: no destructor and no exit handler runs,
+///   and output that is still buffered is lost.
 /// - Once every `run_with` has returned there is nothing to ask: a signal exits the process in
 ///   the same way, unless it is within 0.5 s of one that stopped them. Code that must not be cut
 ///   off by a single Ctrl+C belongs inside `user`.

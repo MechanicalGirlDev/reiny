@@ -121,6 +121,26 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - The contract (`Engine` and its values, `Local`) lives in `reiny-engine` and is
   still re-exported as `reiny::engine`.
 
+### A second Ctrl+C or SIGTERM forces the exit
+
+- A second Ctrl+C or SIGTERM exits a `run_with` process at once (exit 130 or
+  143). Before, it was ignored. A signal within 0.5 s of the first one is not
+  counted, so that a parent that passes signals on (GNU `timeout`, a wrapper)
+  does not force the exit; one that takes longer still does. After every
+  `run_with` has returned a single signal ends the process (before, it was
+  ignored).
+- A forced exit cleans up nothing. The owned children are killed, but not what
+  they started themselves (a shell script without `exec`), and on Windows an
+  owned child can remain. No destructor and no exit handler runs, and output
+  that is still buffered is lost.
+- Check when you update (modules get this when they are built again):
+  - Whatever stops your modules has to signal once and then wait for as long as
+    the cleanup takes. A supervisor that sends SIGINT and, one second later,
+    SIGTERM now skips the cleanup.
+  - A forced exit is a failed one. Under `restart: on_failure` or `always` the
+    module is started again although the old process skipped its cleanup, so
+    make hardware safe when a module starts, not only when it ends.
+
 ### Changed
 
 - A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
@@ -167,12 +187,6 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   could leave the process running with no signal handling, and an owned child was
   killed without its cooperative stop.
 - Ctrl+C and SIGTERM are subscribed before the main function starts.
-- A second Ctrl+C or SIGTERM exits a `run_with` process at once (exit 130 or
-  143): owned children are killed and nothing else is cleaned up. Before, it
-  was ignored. A signal within 0.5 s of the first one is not counted, so that a
-  parent that passes signals on (GNU `timeout`, a wrapper) does not force the
-  exit; one that takes longer still does. After every `run_with` has returned a
-  single signal ends the process (before, it was ignored).
 - Dropping an `OwnedChild`, or the context that spawned it, now asks the child to
   stop and kills it after one second, instead of killing it at once. `kill()`
   still kills at once, also during that second. A host that calls

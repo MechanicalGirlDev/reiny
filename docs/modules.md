@@ -680,13 +680,22 @@ is cleaned up, so hardware is left as it is. After several quick presses, press
 once more after 0.5 s to force the exit. Only signals count; a stop from the
 deployment owner does not.
 
+A forced exit kills the owned children themselves, not what they started: a shell
+script that runs its program without `exec` leaves that program behind, and on
+Windows an owned child itself can remain. Nothing else runs, neither destructors
+nor exit handlers, and output that is still buffered (the rest of a line, C
+stdio) is lost. The owner sees a failed process, so under `restart: on_failure` or
+`always` it starts the module again although the cleanup was skipped: make
+hardware safe when a module starts, too.
+
 The 0.5 s are for parents that pass signals on: GNU `timeout` signals both the
 module and its process group, and a wrapper script may forward what the module
 also got from the terminal. A parent that takes longer than 0.5 s to pass a
-signal on still forces the exit, and the cleanup is skipped. The owner runs each
-module in its own process group, so a terminal's Ctrl+C does not reach the
-modules of an `apply` or `run` (what the CLI does with it is described under
-'Cancelling apply').
+signal on still forces the exit, and the cleanup is skipped. So does a
+supervisor that sends SIGINT and then SIGTERM a second later: let it signal once
+and wait for as long as the cleanup takes. The owner runs each module in its own
+process group, so a terminal's Ctrl+C does not reach the modules of an `apply`
+or `run` (what the CLI does with it is described under 'Cancelling apply').
 
 Once every `run_with` in the process has returned, a single signal ends it the
 same way, unless it is within 0.5 s of one that stopped them; cleanup that must
