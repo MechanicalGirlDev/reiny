@@ -38,6 +38,9 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
     let client = DeploymentClient::find(&root)?.context("deployment has no live owner")?;
+    if path.is_file() {
+        refuse_another_deployment(path, &client)?;
+    }
     let state = client.stop()?;
     if json {
         print_json(&state)
@@ -45,6 +48,54 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&state)?);
         Ok(())
     }
+}
+
+/// `stop <file>` means the deployment that file declares. Only a file that plainly
+/// names another one is refused: stopping must not get harder because a file is
+/// broken, or because the owner does not say what it runs.
+fn refuse_another_deployment(manifest: &Path, client: &DeploymentClient) -> Result<()> {
+    let named = match declared_deployment(manifest) {
+        Ok(named) => named,
+        Err(error) => {
+            eprintln!(
+                "warning: no deployment name from {}: {error:#}; stopping the one running there",
+                manifest.display()
+            );
+            return Ok(());
+        }
+    };
+    let Ok(running) = client.status() else {
+        return Ok(());
+    };
+    if running.deployment == named {
+        return Ok(());
+    }
+    let directory = manifest
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .display()
+        .to_string();
+    let quote = if directory.contains(char::is_whitespace) {
+        "\""
+    } else {
+        ""
+    };
+    anyhow::bail!(
+        "{} declares deployment '{named}', but the deployment running in its directory is \
+         '{}'; nothing was stopped. To stop the running one: `reiny stop {quote}{directory}{quote}`",
+        manifest.display(),
+        running.deployment
+    )
+}
+
+fn declared_deployment(manifest: &Path) -> Result<String> {
+    let value: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(manifest)?)?;
+    value
+        .get("deployment")
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::to_owned)
+        .context("it declares no `deployment`")
 }
 
 pub(crate) fn supervise(path: &Path) -> Result<()> {

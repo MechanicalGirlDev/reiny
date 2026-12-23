@@ -873,3 +873,98 @@ fn ctrl_c_during_a_first_apply_cleans_up_everything() -> Result<()> {
     }
     Ok(())
 }
+
+/// `reiny` run inside the deployment directory, with exactly these arguments.
+fn reiny_in(deployment: &Deployment, arguments: &[&str]) -> Command {
+    let mut command = Command::new(BIN);
+    command.args(arguments).current_dir(deployment.root.path());
+    command
+}
+
+/// Another deployment's manifest beside the running one must not stop it.
+#[test]
+fn stop_with_the_manifest_of_another_deployment_is_refused() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let root = deployment.root.path().to_owned();
+    let main = std::fs::read_to_string(root.join("main.yaml"))?;
+    std::fs::write(root.join("sim.yaml"), main.replace(&deployment.name, "sim"))?;
+    let refused = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+    let message = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{message}");
+    assert_eq!(refused.stdout, [] as [u8; 0]);
+    let running = format!("'{}'", deployment.name);
+    for part in ["'sim'", &running, "nothing was stopped", "`reiny stop .`"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(alive(healthy)?);
+    assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
+    let owner = deployment.status()?.owner_pid;
+    let stopped = reiny_in(&deployment, &["stop", "main.yaml"]).output()?;
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    assert!(stderr(&stopped).is_empty(), "{}", stderr(&stopped));
+    assert!(!alive(healthy)?);
+    wait_gone(owner)
+}
+
+/// Stopping never gets harder: a file that cannot name a deployment stops what runs.
+#[test]
+fn stop_with_a_file_that_names_no_deployment_still_stops() -> Result<()> {
+    for (label, content) in [
+        ("broken", &b"version: 3\ndeployment: [\n"[..]),
+        (
+            "unnamed",
+            b"version: 3\nrun: {provider: local, bin: module}\n",
+        ),
+        ("twice", b"deployment: sim\ndeployment: sim\n"),
+        ("binary", b"\xff\xfe"),
+        ("unreadable", b"deployment: sim\n"),
+    ] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        let other = deployment.root.path().join("other.yaml");
+        std::fs::write(&other, content)?;
+        if label == "unreadable" {
+            std::fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o000))?;
+            if std::fs::read(&other).is_ok() {
+                // Permissions do not hold this user back.
+                continue;
+            }
+        }
+        let owner = deployment.status()?.owner_pid;
+        let stopped = reiny_in(&deployment, &["stop", "other.yaml"]).output()?;
+        assert!(stopped.status.success(), "{label}: {}", stderr(&stopped));
+        assert!(
+            stderr(&stopped).contains("warning:"),
+            "{label}: {}",
+            stderr(&stopped)
+        );
+        assert!(!alive(healthy)?, "{label}");
+        wait_gone(owner)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_with_a_manifest_during_an_apply() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("silent", Behaviour::Silent),
+    ])?;
+    let root = deployment.root.path().to_owned();
+    let main = std::fs::read_to_string(root.join("main.yaml"))?;
+    std::fs::write(root.join("sim.yaml"), main.replace(&deployment.name, "sim"))?;
+    let apply = spawn(&deployment, &["apply", "--ready-timeout", READY])?;
+    let silent = wait_started(&deployment, "silent")?;
+    let owner = deployment.status()?.owner_pid;
+    let refused = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(alive(healthy)? && alive(silent)?);
+    let stopped = reiny_in(&deployment, &["stop", "main.yaml"]).output()?;
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    assert!(!alive(healthy)? && !alive(silent)?);
+    finish(apply)?;
+    wait_gone(owner)
+}
