@@ -289,6 +289,14 @@ pub(super) fn compile_protos(
     let includes: Vec<_> = plan.includes.iter().map(|path| protoc_path(path)).collect();
 
     let descriptor_path = out_dir.join("reiny_descriptors.bin");
+    // protoc refuses to run without input. A catalog that declares no types of its own yet
+    // still builds, with nothing generated and an empty descriptor set.
+    if protos.is_empty() {
+        for path in [&descriptor_path, &out_dir.join("reiny_protos.rs")] {
+            std::fs::write(path, "").with_context(|| format!("writing {}", path.display()))?;
+        }
+        return Ok(prost_types::FileDescriptorSet::default());
+    }
     let mut config = prost_build::Config::new();
     config
         .out_dir(out_dir)

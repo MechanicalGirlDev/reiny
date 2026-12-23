@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A catalog without types builds
+
+- `reiny new <name>` without `--publish`, the command in the README, created a module
+  whose build failed with `protoc failed: Missing input file`. `reiny-build` now
+  generates nothing for a `schema.yaml` that declares no types.
+
 ### CLI: what was accepted and then did not work
 
 - `reiny <dir>` and `reiny --config <file>` reject further arguments. They used to
