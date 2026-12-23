@@ -13,7 +13,7 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
  owner SIGSTOPped, slow, network lost ─▶ W stays open ─▶ nothing happens
 
  next apply, or stop without an owner (holding both owner locks):
-   records + token ─▶ verify ─▶ @stop or SIGTERM ─▶ 2 s ─▶ SIGKILL ─▶ gone? ─▶ go on
+   records + token ─▶ verify ─▶ SIGTERM ─▶ 2 s ─▶ SIGKILL ─▶ gone? ─▶ go on
                                                                         └─▶ unsure: refuse
 ```
 
@@ -43,21 +43,46 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 
 ## (b) The next `apply` and `stop` remove what is left
 
-- Before the first spawn the owner writes a random token and, after each spawn,
-  `{module, boot id, pid, start time, process group}` to `.reiny/processes.json`
-  and to the global lock directory (another root may take over the deployment).
-  Cleared once reaped.
-- A leftover is a process whose boot id, pid and start time match a record, or
-  which carries the token and belongs to a recorded process group (covers a crash
-  between spawn and record). Never the name. It is signalled through a pidfd
-  opened before the check, so a reused pid cannot be hit. This needs `/proc` and
-  pidfd, so (b) is Linux only at first; elsewhere nothing changes.
-- Cooperative stop (`SIGTERM` for one without the SDK), 2 s, `SIGKILL`, then wait
-  at most 5 s. If it is still there, or cannot be checked, nothing is started and
-  the error names module and pid.
-- Concurrent applies: the owner locks serialize the sweep.
-- An owner older than this leaves no record, and an older CLI ignores one. Both
-  start a second copy as today. A newer SDK under an older owner sees no variable.
+Planned, not implemented. D1 and D2 are open.
+
+```
+ owner, holding both locks
+   ├─ before the first spawn: a random token, kept with the records
+   │  (.reiny/processes.json and the global lock directory)
+   └─ each spawn: env REINY_OWNER_TOKEN; record {module, boot id, pid, start time}
+
+ next apply, or stop without an owner: the records and /proc, own user only
+   record and token match ───────────────▶ SIGTERM ─ 2 s ─ SIGKILL ─ 5 s ─▶ gone: go on
+   record matches, environment unreadable ▶ D1                             └▶ refuse
+   token but no record ──────────────────▶ refuse, name the pid
+   in a recorded group, unreadable ──────▶ refuse, name the pid
+   anything else ────────────────────────▶ not touched
+```
+
+- A signal goes through a pidfd opened before the checks, so a reused pid cannot
+  be hit. Linux only; elsewhere `apply` and `stop` say that they cannot look.
+- The whole of `/proc` is searched for the token. A recorded process group is not
+  enough: a daemon that detached itself has a group of its own.
+- The token cannot be read from a process with file capabilities, from a
+  non-dumpable one, or from one that wrote over its environment. Such a process
+  without a record and outside the recorded groups **cannot be found**.
+- No bus `@stop` for leftovers: it is addressed to a namespace, not to a
+  process. `SIGTERM` is cooperative only for Rust modules under `run_with`, 0.11.0
+  included. A module with its own runtime around `ModuleContext::open`, and the
+  Python, Node and C bindings, die of it without a cooperative shutdown.
+- Owners up to 0.12.0 write no records: what they left cannot be found. Run
+  `reiny stop` before updating.
+
+Open:
+
+- **D1.** A recorded process whose environment cannot be read. Either refuse and
+  name the pid, as for every process that does not match in all four values, or
+  signal it: boot id, pid and start time already name exactly one process.
+  Recommended: signal, or every driver with file capabilities that the pipe did
+  not end has to be killed by hand.
+- **D2.** Whether an SDK process writes its own record when it starts. Without it,
+  SDK modules behind a wrapper that closes descriptors, and owned children, have
+  no record and are only named. Recommended: yes.
 
 ## Modules that now stop although they went on running
 
@@ -65,7 +90,7 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 2. The same when an owner was killed on purpose to keep its modules (for example
    to replace the `reiny` binary).
 3. A module that needs more than 2 s to stop is ended at 2 s.
-4. With (b): leftovers without the SDK or with an older one, at the next `apply`
+4. With (b): verified leftovers that the pipe did not end, at the next `apply`
    or `stop`.
 
 Unchanged: `SIGSTOP`, a slow owner, network faults, manual starts, `reiny stop`
