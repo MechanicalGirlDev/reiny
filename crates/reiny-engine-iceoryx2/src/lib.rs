@@ -212,8 +212,11 @@ pub struct Iceoryx2 {
     wake: Arc<Notifier<S>>,
     stop: Arc<AtomicBool>,
     /// The per-type request-response client (so a port is not created per query).
-    clients: Mutex<HashMap<String, Arc<RrPorts>>>,
+    clients: Mutex<HashMap<String, Arc<ClientSlot>>>,
 }
+
+/// The ports of one type, locked while they are being created.
+type ClientSlot = Mutex<Option<Arc<RrPorts>>>;
 
 struct RrPorts {
     client: Cli,
@@ -350,7 +353,11 @@ impl Iceoryx2 {
 
     fn rr_ports(&self, domain: &str, ty: &str) -> Result<Arc<RrPorts>> {
         let name = format!("{domain}/{ty}");
-        if let Some(ports) = lock(&self.clients).get(&name) {
+        // Concurrent first queries of a type wait for one creation: every extra client would take
+        // one of the service's `PORTS`. Other types are not held up.
+        let slot = Arc::clone(lock(&self.clients).entry(name).or_default());
+        let mut slot = lock(&slot);
+        if let Some(ports) = &*slot {
             return Ok(Arc::clone(ports));
         }
         let client = self
@@ -366,7 +373,7 @@ impl Iceoryx2 {
             .create()
             .map_err(err)?;
         let ports = Arc::new(RrPorts { client, notifier });
-        lock(&self.clients).insert(name, Arc::clone(&ports));
+        *slot = Some(Arc::clone(&ports));
         Ok(ports)
     }
 
