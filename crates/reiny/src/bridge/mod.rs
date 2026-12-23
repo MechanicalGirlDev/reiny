@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -21,6 +21,30 @@ use crate::engine::{
 use crate::{ModuleContext, Result};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A route that keeps failing is reported at most once per this interval.
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The failed publications of one route.
+#[derive(Default)]
+struct FailureLog {
+    failures: u64,
+    warned_at: Option<Instant>,
+}
+
+impl FailureLog {
+    /// Count one failure. Returns the total so far when it is time to warn.
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        self.failures += 1;
+        if self
+            .warned_at
+            .is_some_and(|at| now.duration_since(at) < FAILURE_LOG_INTERVAL)
+        {
+            return None;
+        }
+        self.warned_at = Some(now);
+        Some(self.failures)
+    }
+}
 
 /// Transport operations needed by declared bridges; does not grant a publisher or subscriber.
 #[derive(Clone)]
@@ -172,7 +196,9 @@ fn forward_ports(
                     publisher
                 };
                 let shutdown = into.shutdown_handle();
+                let port = name.clone();
                 bridge.tasks.push(tokio::spawn(async move {
+                    let mut failed = FailureLog::default();
                     loop {
                         let sample = tokio::select! {
                             biased;
@@ -182,9 +208,12 @@ fn forward_ports(
                                 None => break,
                             },
                         };
-                        if let Err(error) = publisher.send(sample.payload) {
-                            tracing::warn!(%error, "bridge publication failed");
-                            break;
+                        // The message is lost, the route is not: a full buffer or an oversized
+                        // message says nothing about the next one.
+                        if let Err(error) = publisher.send(sample.payload)
+                            && let Some(failures) = failed.record(Instant::now())
+                        {
+                            tracing::warn!(%error, %port, failures, "bridge publication failed");
                         }
                     }
                 }));

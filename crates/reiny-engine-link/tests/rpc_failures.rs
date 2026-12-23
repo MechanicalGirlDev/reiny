@@ -79,14 +79,14 @@ async fn connect() -> (Arc<Host>, LinkEngine) {
     (mcu, engine)
 }
 
-fn fp() -> Option<Vec<u8>> {
-    Some(Echo::SCHEMA_FINGERPRINT.to_le_bytes().to_vec())
+fn fp() -> Vec<u8> {
+    Echo::SCHEMA_FINGERPRINT.to_le_bytes().to_vec()
 }
 
 fn params(payload: Vec<u8>) -> QueryParams {
     QueryParams {
         payload: Some(payload),
-        attachment: fp(),
+        attachment: Some(fp()),
         timeout: WAIT,
     }
 }
@@ -103,7 +103,7 @@ async fn oversized_reply_is_reported_to_the_caller() {
                 // "x" gets an answer that fits, "big" one that does not.
                 let small = query.payload().is_some_and(|p| p.len() < 4);
                 let answer = if small { vec![] } else { vec![0; 8000] };
-                let sent = query.reply(&key, answer, fp());
+                let sent = query.reply(&key, answer, Some(fp()));
                 assert_eq!(sent.is_ok(), small);
             }),
         )

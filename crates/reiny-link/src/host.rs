@@ -178,6 +178,33 @@ impl Drop for CallReservation {
         }
     }
 }
+
+/// A request that is queued and not answered yet. Dropping it gives the correlation id back.
+pub struct PendingReply {
+    rx: oneshot::Receiver<Result<Vec<u8>, String>>,
+    _reservation: CallReservation,
+}
+
+impl PendingReply {
+    /// Wait for the response. Returns the response fingerprint and prost bytes, unchecked.
+    pub async fn wait(self, timeout: Duration) -> Result<(u64, Vec<u8>), CallError> {
+        let Self { rx, _reservation } = self;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(bytes))) => {
+                let schema = bytes
+                    .get(..8)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u64::from_le_bytes)
+                    .ok_or(CallError::Link(Error::SchemaMismatch))?;
+                Ok((schema, bytes[8..].to_vec()))
+            }
+            Ok(Ok(Err(message))) => Err(CallError::Remote(message)),
+            Ok(Err(_)) => Err(CallError::Closed),
+            Err(_) => Err(CallError::Timeout),
+        }
+    }
+}
+
 type Peer = Arc<Mutex<Option<(String, Vec<PeerType>)>>>;
 
 /// The host side of one link. Dropping it stops the driver too.
@@ -279,6 +306,12 @@ impl Host {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<(u64, Vec<u8>), CallError> {
+        self.start_call_raw(hash, &payload)?.wait(timeout).await
+    }
+
+    /// Queue a request now and wait for its response later: the first half of
+    /// [`Host::call_raw`], for callers that must know at once whether it could be sent.
+    pub fn start_call_raw(&self, hash: u32, payload: &[u8]) -> Result<PendingReply, CallError> {
         let (tx, rx) = oneshot::channel();
         let token = Arc::new(());
         let seq = {
@@ -286,7 +319,7 @@ impl Host {
             // the driver got to send it and take the reply in between, the reply would arrive
             // before the registration and be thrown away.
             let mut link = lock(&self.link);
-            let seq = link.request_raw(hash, &payload).map_err(|e| match e {
+            let seq = link.request_raw(hash, payload).map_err(|e| match e {
                 Error::NoPeerService => CallError::NoPeerService,
                 e => CallError::Link(e),
             })?;
@@ -300,7 +333,7 @@ impl Host {
             debug_assert!(previous.is_none(), "Link reserved a live correlation id");
             seq
         };
-        let _reservation = CallReservation {
+        let reservation = CallReservation {
             link: Arc::clone(&self.link),
             pending: Arc::clone(&self.pending),
             hash,
@@ -308,19 +341,10 @@ impl Host {
             token,
         };
         self.wake.notify_one();
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(bytes))) => {
-                let schema = bytes
-                    .get(..8)
-                    .and_then(|b| b.try_into().ok())
-                    .map(u64::from_le_bytes)
-                    .ok_or(CallError::Link(Error::SchemaMismatch))?;
-                Ok((schema, bytes[8..].to_vec()))
-            }
-            Ok(Ok(Err(message))) => Err(CallError::Remote(message)),
-            Ok(Err(_)) => Err(CallError::Closed),
-            Err(_) => Err(CallError::Timeout),
-        }
+        Ok(PendingReply {
+            rx,
+            _reservation: reservation,
+        })
     }
 
     /// Answer a [`HostEvent::Request`].

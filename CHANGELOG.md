@@ -41,6 +41,17 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
+  failed publication. The message is dropped, the route stays, and a warning with
+  the number of failures so far appears at most every 5 s.
+- `LinkEngine` calls subscriber and responder callbacks without holding its lock,
+  so a full subscriber no longer blocks publishing to the peer. A sample that is
+  being delivered while its subscriber is dropped may still reach the callback.
+- Over a link, a request that cannot be queued (too large, send buffer or pending
+  table full) is an engine error instead of `NoReply`, and a reply that cannot be
+  queued is reported to the caller as an error instead of nothing.
+- `reiny-link` adds `Host::start_call_raw` and `PendingReply`.
+
 - A failed `apply` no longer stops the modules of a deployment that was already
   running before it. It still exits non-zero with the same reasons and says how to
   stop the deployment. Modules changed or added by that `apply` keep running;
