@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Breaking: build every module again with 0.12.0
+
+Update the SDK dependency of every module to 0.12.0 and build it again. A module
+built with an older SDK leaves no mark when it withdraws its readiness, so the
+owner takes a fault for a lost connection. After one of these faults, a process
+that does not exit stays `Degraded` for ever, where 0.11.0 stopped it:
+
+- the context or a port handle is dropped;
+- a task that holds a port panics;
+- the main function returns an error while blocking work is left;
+- an owned child is lost or ends.
+
 ### Breaking: duplicate YAML keys and unknown port sections are errors
 
 These files were accepted before and now fail to load:
@@ -80,7 +92,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   ended owned child) still ends the module. A process that exits within 2 s is now
   judged by its exit status, so `restart` can apply; one that does not is stopped
   as before, with the error `application withdrew its readiness`, and
-  `suspend_deployment` acts. This needs a module built with this SDK.
+  `suspend_deployment` acts. This needs a module built with the 0.12.0 SDK (see
+  "build every module again" above).
 - A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
   failed publication. The message is dropped, the route stays, and a warning with
   the number of failures so far appears at most every 5 s. Failures not yet

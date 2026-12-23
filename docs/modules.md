@@ -764,6 +764,12 @@ its own exit, a rejected report, a connection that does not match, `reiny stop`,
 an `apply` that changes or removes it, or another module's failure under
 `suspend_deployment`. An unchanged `apply` keeps it as it is.
 
+The same holds for a wrapper (a shell script or a launcher that starts the module
+as a child) that lives on when the SDK process inside it dies without withdrawing
+anything, as when the OOM killer takes it: the module stays `Degraded` for as long
+as the wrapper runs, and `suspend_deployment` does not act. Let the wrapper `exec`
+the module, or end when the module does.
+
 The SDK also withdraws readiness itself, after a fault or at the end of a module:
 when the context or a port handle is dropped (the main function returns, fails or
 panics, or a task that holds a port panics), and when an owned child is lost or
@@ -776,10 +782,11 @@ does not start it again. So a module that lets go of a port has those 2 s to exi
 by itself.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
-with an SDK that does not write it, for a process that publishes its report
-without the SDK, and when the mark cannot be written, which the module logs. An
-older `reiny` ignores the mark. Component hosts report over their own protocol and
-are not concerned.
+with an SDK older than 0.12.0, for a process that publishes its report without the
+SDK, and when the SDK cannot write the mark, which the module logs: the report
+directory has become read-only or has been deleted. Build every module again with
+0.12.0. An older `reiny` ignores the mark. Component hosts report over their own
+protocol and are not concerned.
 
 While a module is `Degraded`, `apply` waits for `Ready` and fails at the ready
 timeout, listing the module; a foreground `apply` that was already following keeps
