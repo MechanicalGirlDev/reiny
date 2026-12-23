@@ -1,0 +1,69 @@
+# Reject Japanese and other non-Latin-script text in tracked files and in their names.
+# English and symbols (dashes, arrows, box drawing, Greek letters in formulas) are allowed.
+name: language
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: language-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: No Japanese text
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # The first alternative matches letters outside the Latin, Greek and Common scripts.
+      # The second adds what the first misses: CJK punctuation, the kana voiced sound marks,
+      # middle dot and long vowel mark, kanbun marks, enclosed and compatibility CJK
+      # (U+3200-33FF), and full-width and half-width forms.
+      # git grep exits 0 on a match, 1 on none, and above 1 on an error. -I skips binary files.
+      # The pattern only works on UTF-8, so text files in another encoding are rejected too.
+      # Limit: UTF-16 without a byte order mark looks binary to git and is not detected.
+      - name: Reject Japanese and other non-Latin-script text
+        env:
+          LC_ALL: C.UTF-8
+          PATTERN: '(?![\p{Latin}\p{Greek}\p{Common}])\p{L}|[\x{3000}-\x{303F}\x{3099}-\x{309C}\x{30FB}\x{30FC}\x{3190}-\x{319F}\x{3200}-\x{33FF}\x{FF00}-\x{FFEF}]'
+        run: |
+          failed=0
+
+          status=0
+          git grep -nIP "$PATTERN" -- ':/' || status=$?
+          case "$status" in
+            0) echo "::error::Write the text listed above in English."; failed=1 ;;
+            1) ;;
+            *) echo "::error::git grep failed with status $status."; exit "$status" ;;
+          esac
+
+          status=0
+          git -c core.quotePath=false ls-files | grep -P "$PATTERN" || status=$?
+          case "$status" in
+            0) echo "::error::Rename the files listed above in English."; failed=1 ;;
+            1) ;;
+            *) echo "::error::grep failed with status $status."; exit "$status" ;;
+          esac
+
+          # git lists the files it treats as text; each of them has to be valid UTF-8.
+          while IFS= read -r -d '' file; do
+            if [ -L "$file" ] || iconv -f UTF-8 -t UTF-8 -- "$file" >/dev/null 2>&1; then continue; fi
+            echo "::error::$file is not valid UTF-8. Save it as UTF-8, or mark it binary in .gitattributes."
+            failed=1
+          done < <(git grep -Ilz '' -- ':/')
+
+          # UTF-16 contains NUL bytes, so git treats it as binary: look for its byte order mark.
+          while IFS= read -r -d '' file; do
+            if [ -L "$file" ] || [ ! -f "$file" ]; then continue; fi
+            case "$(head -c 2 -- "$file" | od -An -tx1 | tr -d ' \n')" in
+              fffe | feff) echo "::error::$file is UTF-16. Save it as UTF-8."; failed=1 ;;
+            esac
+          done < <(git ls-files -z)
+
+          exit "$failed"

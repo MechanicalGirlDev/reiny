@@ -12,25 +12,25 @@ categories = ["network-programming", "embedded", "no-std"]
 
 [features]
 default = ["std", "serial"]
-# ホスト側: `Transport` trait・`Stream` / `Udp`・tokio で `Link` を回す `Host`。
+# Host side: the `Transport` trait, `Stream` / `Udp`, and `Host`, which drives a `Link` on tokio.
 std = ["dep:tokio", "dep:tracing", "prost/std", "cobs/std"]
-# `transport::serial::open`(tokio-serial)。`std` を含む。
+# `transport::serial::open` (tokio-serial). Includes `std`.
 serial = ["std", "dep:tokio-serial"]
 
 [dependencies]
 reiny-core = { path = "../reiny-core", version = "0.11.0" }
-# no_std の prost(alloc は要る)。ワークスペースの `prost` は std 前提なので継承しない。
+# no_std prost (alloc required). Not inherited: the workspace `prost` assumes std.
 prost = { version = "0.14", default-features = false }
-# フレーミング(COBS)と CRC-16/KERMIT。どちらも no_std、依存 0。
+# Framing (COBS) and CRC-16/KERMIT. Both work in no_std.
 cobs = { version = "0.5", default-features = false }
 crc = "3"
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
-# 既定 feature 空 + serialport を default-features = false で引くので libudev は要らない。
+# tokio-serial's default feature set is empty and it pulls serialport with default-features = false, so libudev is not needed.
 tokio-serial = { version = "5.5", optional = true }
 
 [dev-dependencies]
-# テスト用 wire 型を `#[derive(prost::Message)]` で書くため。
+# For writing test wire types with `#[derive(prost::Message)]`.
 prost = { version = "0.14", features = ["derive"] }
 tokio = { workspace = true }
 

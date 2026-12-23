@@ -2,10 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "==> reiny new ping --publish Ping   (新規ディレクトリ ping/ を作る)"
+echo "==> reiny new ping --publish Ping   (create a new directory ping/)"
 reiny new ping --publish Ping
 
 echo
-echo "    生成された ping/ の中身:"
+echo "    contents of the generated ping/:"
 echo "      ping/{Cargo.toml,main.yaml,schema.yaml,build.rs,proto/ping.proto,src/main.rs}"
-echo "    次は 02-init.sh(reiny init で pong を作る)。"
+echo "    next: 02-init.sh (create pong with reiny init)."
