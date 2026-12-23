@@ -49,6 +49,14 @@ const SERVER: &[StaticPort] = &[StaticPort {
 const N: usize = 4;
 type L = Link<[u8; 1024], N, 256>;
 
+fn client(config: LinkConfig) -> L {
+    let mut client = L::new("client", CLIENT, [0; 1024], [0; 1024])
+        .unwrap()
+        .with_config(config);
+    client.rpc_client::<Ask>("ask").unwrap();
+    client
+}
+
 struct Pair {
     client: L,
     server: L,
@@ -321,4 +329,252 @@ async fn a_host_call_outlives_the_reply_timeout_of_its_link() {
         .await;
     assert_eq!(reply.expect("reply").v, 7);
     serve.abort();
+}
+
+/// The server's Hello is sent again while it has not heard the client; two can be waiting when the
+/// client reads. The second is not a restart: the server goes on to serve the call made between
+/// them.
+#[test]
+fn a_second_hello_already_on_its_way_releases_nothing() {
+    let mut client = client(LinkConfig::default());
+    let mut server = server();
+    server.tick(0);
+    server.tick(1100); // the Hello again
+    client.tick(1100);
+    let mut buf = [0u8; 1024];
+    let n = server.drain(&mut buf);
+    client.feed(&buf[..n]);
+    let mut events = Vec::new();
+    let mut asked = None;
+    while let Some(event) = client.next() {
+        events.push(event);
+        if asked.is_none() && matches!(event, Event::Connected(_)) {
+            asked = Some(client.request::<Ask>("ask", &Ask { v: 2 }).unwrap());
+        }
+    }
+    // The server now reads the client's Hello, ack and request, in that order.
+    let mut served = Vec::new();
+    carry(&mut client, &mut server, &mut served);
+    let seq = served
+        .iter()
+        .find_map(|e| match e {
+            Event::Request(f) => Some(f.seq),
+            _ => None,
+        })
+        .expect("the server got the request");
+    server.reply::<Ask>("ask", seq, &Ask { v: 0 }).unwrap();
+    carry(&mut server, &mut client, &mut events);
+    assert!(
+        !events.iter().any(|e| matches!(e, Event::Unanswered { .. })),
+        "a live call was given up: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e, Event::Reply(_))),
+        "{events:?}"
+    );
+}
+
+/// Both sides have only exchanged their Hellos and acks: no Ping, no data.
+fn just_connected() -> (L, L) {
+    let mut client = client(LinkConfig::default());
+    let mut server = server();
+    client.tick(0);
+    server.tick(0);
+    carry(&mut client, &mut server, &mut Vec::new());
+    carry(&mut server, &mut client, &mut Vec::new());
+    carry(&mut client, &mut server, &mut Vec::new());
+    assert!(client.is_connected() && server.is_connected());
+    (client, server)
+}
+
+/// What a freshly booted server's first bytes do to the client.
+fn reboot(client: &mut L) -> (L, Vec<Event>) {
+    let mut server = server();
+    server.tick(0);
+    let mut events = Vec::new();
+    carry(&mut server, client, &mut events);
+    (server, events)
+}
+
+fn given_up(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::Unanswered { .. }))
+        .count()
+}
+
+#[test]
+fn a_restart_right_after_connecting_is_noticed() {
+    let (mut client, mut server) = just_connected();
+    client.request::<Ask>("ask", &Ask { v: 1 }).unwrap();
+    carry(&mut client, &mut server, &mut Vec::new());
+    let (_new, events) = reboot(&mut client);
+    assert_eq!(given_up(&events), 1, "{events:?}");
+}
+
+#[test]
+fn a_restart_whose_first_hello_is_lost_is_noticed_by_the_next() {
+    let (mut client, _old) = just_connected();
+    client.request::<Ask>("ask", &Ask { v: 1 }).unwrap();
+    let mut new = server();
+    new.tick(0);
+    assert!(new.drain(&mut [0u8; 1024]) > 0); // lost on the wire
+    new.tick(1100);
+    let mut events = Vec::new();
+    carry(&mut new, &mut client, &mut events);
+    assert_eq!(given_up(&events), 1, "{events:?}");
+}
+
+/// Restarting twice: the second time the new server has only acked, too.
+#[test]
+fn every_restart_is_noticed() {
+    let (mut client, _old) = just_connected();
+    for i in 0..3 {
+        client.request::<Ask>("ask", &Ask { v: i }).unwrap();
+        let (mut new, events) = reboot(&mut client);
+        assert_eq!(given_up(&events), 1, "restart {i}: {events:?}");
+        carry(&mut client, &mut new, &mut Vec::new());
+        carry(&mut new, &mut client, &mut Vec::new());
+    }
+}
+
+/// The limit of telling a restart from a repeated Hello: a server that never showed that it had
+/// heard us. The reply timeout ends the call instead.
+#[test]
+fn a_server_that_restarts_before_showing_it_heard_us_is_left_to_the_reply_timeout() {
+    let mut client = client(LinkConfig::default());
+    client.tick(0);
+    let (_first, _) = reboot(&mut client); // its ack never comes
+    client.request::<Ask>("ask", &Ask { v: 1 }).unwrap();
+    let (mut new, events) = reboot(&mut client);
+    assert_eq!(given_up(&events), 0, "{events:?}");
+    let mut events = Vec::new();
+    for t in 1..=110 {
+        events.extend(client.tick(t * 100));
+        new.tick(t * 100);
+        carry(&mut client, &mut new, &mut Vec::new());
+        carry(&mut new, &mut client, &mut events);
+    }
+    assert_eq!(given_up(&events), 1, "{events:?}");
+}
+
+/// A `Host` waits for each call itself and takes back the slot when it stops waiting. A new Hello
+/// of the peer must not free a slot that the `Host` still holds: the number would be handed out
+/// again.
+#[cfg(feature = "std")]
+mod host {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use reiny_link::transport::Stream;
+    use reiny_link::{CallError, Error, Event, Host, HostEvent, HostLink};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    use super::{Ask, CLIENT, L, server};
+
+    fn start() -> (Arc<Host>, DuplexStream) {
+        let mut link = HostLink::host("client", CLIENT).unwrap();
+        link.rpc_client::<Ask>("ask").unwrap();
+        let (a, b) = tokio::io::duplex(65536);
+        (Arc::new(Host::spawn(link, Stream(a))), b)
+    }
+
+    async fn say(server: &mut L, wire: &mut DuplexStream) {
+        let mut buf = [0u8; 1024];
+        let n = server.drain(&mut buf);
+        wire.write_all(&buf[..n]).await.unwrap();
+    }
+
+    /// Feed the server until the host has been quiet for a while, answering its requests.
+    async fn serve(server: &mut L, wire: &mut DuplexStream) {
+        let mut buf = [0u8; 1024];
+        while let Ok(read) =
+            tokio::time::timeout(Duration::from_millis(200), wire.read(&mut buf)).await
+        {
+            let mut rest = &buf[..read.unwrap()];
+            while !rest.is_empty() {
+                let taken = server.feed(rest);
+                rest = &rest[taken..];
+                while let Some(event) = server.next() {
+                    if let Event::Request(f) = event {
+                        server.reply::<Ask>("ask", f.seq, &Ask { v: 7 }).unwrap();
+                    }
+                }
+            }
+            say(server, wire).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_hello_leaves_a_live_call_of_a_host_alone() {
+        let (host, mut wire) = start();
+        let mut peer = server();
+        peer.tick(0);
+        say(&mut peer, &mut wire).await;
+        assert!(matches!(
+            host.recv().await,
+            Some(HostEvent::Connected { .. })
+        ));
+        // Sent before the server has read anything, and still on the way.
+        peer.tick(1100);
+        let mut hello = [0u8; 1024];
+        let n = peer.drain(&mut hello);
+        let call = tokio::spawn({
+            let host = Arc::clone(&host);
+            async move {
+                host.call::<Ask>("ask", &Ask { v: 1 }, Duration::from_secs(3))
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        wire.write_all(&hello[..n]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        serve(&mut peer, &mut wire).await;
+        assert_eq!(call.await.unwrap().expect("reply").v, 7);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restarted_peer_frees_no_slot_that_a_host_still_holds() {
+        let (host, mut wire) = start();
+        let mut old = server();
+        old.tick(0);
+        say(&mut old, &mut wire).await;
+        assert!(matches!(
+            host.recv().await,
+            Some(HostEvent::Connected { .. })
+        ));
+        // The server acks the host's Hello, so the host knows it was heard; requests stay open.
+        let mut buf = [0u8; 1024];
+        let n = wire.read(&mut buf).await.unwrap();
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            let taken = old.feed(rest);
+            rest = &rest[taken..];
+            while old.next().is_some() {}
+        }
+        say(&mut old, &mut wire).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Every slot of a `HostLink` holds a call that is still being waited for.
+        let waiting: Vec<_> = (0..64)
+            .map(|i| {
+                host.start_call_raw(
+                    reiny_link::wire::endpoint_hash("server", "ask"),
+                    &prost::Message::encode_to_vec(&Ask { v: i }),
+                )
+                .expect("a free slot")
+            })
+            .collect();
+        let mut new = server();
+        new.tick(0);
+        say(&mut new, &mut wire).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let next = host
+            .call::<Ask>("ask", &Ask { v: 99 }, Duration::from_millis(50))
+            .await;
+        assert!(
+            matches!(next, Err(CallError::Link(Error::TableFull))),
+            "a slot was freed under a waiting call: {next:?}"
+        );
+        drop(waiting);
+    }
 }
