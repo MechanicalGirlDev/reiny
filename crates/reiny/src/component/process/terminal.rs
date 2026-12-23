@@ -57,8 +57,29 @@ fn failure(code: FailureCode, phase: HostPhase) -> HostFailure {
 fn local_failure(error: HostError, phase: HostPhase) -> HostFailure {
     HostFailure {
         instance: error.instance,
+        message: diagnostic(&error.message),
         ..failure(code(error.code), phase)
     }
+}
+
+/// Longest diagnostic of one failure, in bytes.
+const MAX_DIAGNOSTIC_BYTES: usize = 1024;
+
+/// One bounded line: the owner retains it and prints it to a terminal.
+fn diagnostic(message: &str) -> String {
+    let mut line = String::new();
+    for character in message.chars() {
+        let character = if character.is_control() {
+            ' '
+        } else {
+            character
+        };
+        if line.len() + character.len_utf8() > MAX_DIAGNOSTIC_BYTES {
+            break;
+        }
+        line.push(character);
+    }
+    line
 }
 
 pub(super) async fn finish(
@@ -184,5 +205,18 @@ fn convert(outcome: LocalOutcome, primary: Option<HostFailure>, phase: HostPhase
                 instances,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_DIAGNOSTIC_BYTES, diagnostic};
+
+    #[test]
+    fn a_diagnostic_is_one_bounded_line() {
+        assert_eq!(diagnostic("open\nthe\u{1b}bus"), "open the bus");
+        // A two byte character never straddles the limit.
+        let long = format!("a{}", "\u{e9}".repeat(MAX_DIAGNOSTIC_BYTES));
+        assert_eq!(diagnostic(&long).len(), MAX_DIAGNOSTIC_BYTES - 1);
     }
 }
