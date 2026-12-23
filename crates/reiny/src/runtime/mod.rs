@@ -207,7 +207,8 @@ impl RuntimeOptions {
         }
 
         if let EngineChoice::Source(source) = &mut opts.engine {
-            source.take_arguments(&mut opts.extra_args);
+            // Behaviour unchanged for now: no source reports an error yet.
+            let _ = source.take_arguments(&mut opts.extra_args);
         }
         opts
     }

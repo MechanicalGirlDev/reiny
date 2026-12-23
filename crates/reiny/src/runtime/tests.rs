@@ -14,10 +14,11 @@ pub(crate) const CHILD_CONFIG: &str = "fake fabric";
 pub(crate) struct FakeSource;
 
 impl EngineSource for FakeSource {
-    fn take_arguments(&mut self, args: &mut Vec<String>) {
+    fn take_arguments(&mut self, args: &mut Vec<String>) -> crate::Result<()> {
         while let Some(at) = args.iter().position(|arg| arg == "--connect") {
             args.drain(at..args.len().min(at + 2));
         }
+        Ok(())
     }
 
     fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>> {

@@ -79,7 +79,7 @@ impl ZenohOptions {
 }
 
 impl EngineSource for ZenohOptions {
-    fn take_arguments(&mut self, args: &mut Vec<String>) {
+    fn take_arguments(&mut self, args: &mut Vec<String>) -> Result<()> {
         let mut rest = Vec::new();
         let mut file = None;
         let mut flags = Vec::new();
@@ -112,6 +112,7 @@ impl EngineSource for ZenohOptions {
         // A later override wins, so flags go first and what the program set stays in force.
         flags.append(&mut self.overrides);
         self.overrides = flags;
+        Ok(())
     }
 
     fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>> {
@@ -196,7 +197,7 @@ mod tests {
     fn parse(args: &[&str]) -> (ZenohOptions, Vec<String>) {
         let mut options = ZenohOptions::default();
         let mut args = args.iter().map(|s| (*s).to_string()).collect();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         (options, args)
     }
 
@@ -270,7 +271,7 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         let config = resolved(&options);
         std::fs::remove_file(&file).expect("remove config file");
         for (key, value) in isolation {
@@ -287,7 +288,7 @@ mod tests {
         let mut options = ZenohOptions::default();
         options.use_zenoh_file(Some(PathBuf::from("program.json5")));
         let mut args = ["--zenoh-config", "flag.json5"].map(String::from).to_vec();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         assert_eq!(args, Vec::<String>::new());
         assert!(
             matches!(options.source, Some(ZenohSource::File(p)) if p == *Path::new("program.json5"))
@@ -305,7 +306,7 @@ mod tests {
         let mut args = ["--zenoh-config", file.to_str().expect("UTF-8 path")]
             .map(String::from)
             .to_vec();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         let config = resolved(&options);
         std::fs::remove_file(&file).expect("remove config file");
         assert_eq!(
