@@ -435,6 +435,9 @@ impl Ring {
 ///   departure was seen counts as new. In both cases the last value received can be the old
 ///   publisher's, until the new one sends again.
 ///
+/// A publisher that leaves after sending does not take its value back. A sample of the right
+/// schema that cannot be decoded counts as delivered: the retained value is not used instead.
+///
 /// # cancel-safety
 ///
 /// [`Subscriber::recv`] / [`Subscriber::recv_envelope`] are **cancel-safe**: dropping one half-finished
@@ -566,34 +569,79 @@ impl RawSubscriber {
 /// The accepted live samples of one route that wait in the receive buffer.
 #[derive(Default)]
 struct Waiting {
-    total: usize,
-    /// How many of them, the oldest, were waiting when the publisher was seen to leave.
-    departed: usize,
+    /// Their arrival numbers, oldest first.
+    arrivals: VecDeque<u64>,
+    /// Those numbered below this were waiting when the publisher was last seen to leave.
+    departed: u64,
 }
 
-type Queued = Arc<Mutex<HashMap<Key, Waiting>>>;
-
-/// Uncount the oldest waiting sample of a route. `true` if it was from before a departure.
-fn uncount(queued: &mut HashMap<Key, Waiting>, key: &Key) -> bool {
-    let Some(waiting) = queued.get_mut(key) else {
-        return false;
-    };
-    let departed = waiting.departed > 0;
-    waiting.departed = waiting.departed.saturating_sub(1);
-    waiting.total -= 1;
-    if waiting.total == 0 {
-        queued.remove(key);
-    }
-    departed
+/// What waits in the receive buffer of a latched subscriber.
+#[derive(Default)]
+struct Buffered {
+    /// The number of the next sample. Never reused, so that it can be compared across routes
+    /// emptying and filling again.
+    next: u64,
+    routes: HashMap<Key, Waiting>,
 }
 
-/// Everything of this route that waits now is from before its publisher left.
-fn mark_departed(queued: Option<&Queued>, key: &Key) {
-    if let Some(queued) = queued
-        && let Some(waiting) = lock(queued).get_mut(key)
-    {
-        waiting.departed = waiting.total;
+type Queued = Arc<Mutex<Buffered>>;
+
+/// A sample taken out of the buffer.
+#[derive(Clone, Copy)]
+struct Taken {
+    arrival: u64,
+    /// The departure mark of its route at the time.
+    departed: u64,
+}
+
+impl Buffered {
+    fn add(&mut self, key: &Key) {
+        let waiting = self.routes.entry(key.clone()).or_default();
+        waiting.arrivals.push_back(self.next);
+        self.next += 1;
     }
+
+    /// Take the oldest waiting sample of a route.
+    fn take(&mut self, key: &Key) -> Option<Taken> {
+        let waiting = self.routes.get_mut(key)?;
+        let taken = Taken {
+            arrival: waiting.arrivals.pop_front()?,
+            departed: waiting.departed,
+        };
+        if waiting.arrivals.is_empty() {
+            self.routes.remove(key);
+        }
+        Some(taken)
+    }
+
+    /// Everything of this route that waits now is from before its publisher left.
+    fn mark_departed(&mut self, key: &Key) {
+        if let Some(waiting) = self.routes.get_mut(key) {
+            waiting.departed = self.next;
+        }
+    }
+
+    fn departed(&self, key: &Key) -> u64 {
+        self.routes.get(key).map_or(0, |waiting| waiting.departed)
+    }
+}
+
+/// One latched query in flight.
+struct LatchedQuery {
+    key: Key,
+    /// The departure mark when it was made: samples that arrived before it are older than the
+    /// reply.
+    departed: u64,
+    /// The publisher has left since. Its reply is dropped once anything of the route is handed out.
+    outdated: bool,
+    replies: Box<dyn RawReplies>,
+}
+
+/// A reply waiting for the live samples of its route.
+struct Held {
+    /// The query's departure mark. Handing out a sample that arrived later discards the reply.
+    departed: u64,
+    sample: Delivery,
 }
 
 /// Whether the layer above will hand this sample out. One it rejects must neither hide nor
@@ -613,8 +661,8 @@ struct Core {
     counters: Arc<Counters>,
     /// What is needed to fire the latched query again (the engine and the subscription key).
     engine: Arc<dyn Engine>,
-    /// The reply stream of the latched query in flight (fired on seeing presence), with its route.
-    latched: VecDeque<(Key, Box<dyn RawReplies>)>,
+    /// The latched queries in flight (fired on seeing presence).
+    latched: VecDeque<LatchedQuery>,
     /// Whether that reply stream is drained. True when none was ever fired.
     latched_done: bool,
     /// When latched, the stream watching publishers join and leave.
@@ -629,7 +677,7 @@ struct Core {
     queued: Option<Queued>,
     /// The latest reply of each route that has live samples waiting. Discarded when one of them
     /// is handed out, handed out itself when they are all gone without that.
-    held: HashMap<Key, Delivery>,
+    held: HashMap<Key, Held>,
     /// The fingerprint the layer above requires, if it checks one.
     expected: Option<u64>,
     /// Exact admitted routes, also checked on retained query replies.
@@ -678,13 +726,13 @@ impl Core {
                     if let Some(queued) = queued.as_mut()
                         && accepts(expected, &s)
                     {
-                        queued.entry(s.key.clone()).or_default().total += 1;
+                        queued.add(&s.key);
                     }
                     if let Some(evicted) = sink.push(s) {
                         if let Some(queued) = queued.as_mut()
                             && accepts(expected, &evicted)
                         {
-                            uncount(queued, &evicted.key);
+                            queued.take(&evicted.key);
                         }
                         counters.note_full(&label, true);
                     }
@@ -700,7 +748,7 @@ impl Core {
                     if let Some(queued) = arriving.as_ref()
                         && accepts(expected, &s)
                     {
-                        lock(queued).entry(s.key.clone()).or_default().total += 1;
+                        lock(queued).add(&s.key);
                     }
                     // The behaviour is unchanged — a full buffer still blocks the engine's thread,
                     // as zenoh's FifoChannel does. `try_send` runs first only so that it can be counted.
@@ -750,10 +798,11 @@ impl Core {
     /// The next sample — live, or a latched reply.
     ///
     /// A reply is dropped if a live sample of its route was handed out already, and held while one
-    /// waits here: it is discarded when that sample is handed out, and handed out itself if the
-    /// sample is evicted or not accepted. A publisher that leaves takes its held reply and its
-    /// unfinished queries with it, and what it left in the buffer no longer overrides a reply to a
-    /// later query, so that a restarted publisher's value comes after the old one.
+    /// waits here: it is discarded when that sample is handed out, and handed out itself if every
+    /// one is evicted. A newer reply takes its place. A publisher that leaves takes nothing with
+    /// it, but what it left in the buffer no longer discards a reply to a later query, so that a
+    /// restarted publisher's value comes after the old one, and its own late reply is dropped as
+    /// soon as anything of the route is handed out.
     /// A live sample that has not reached this buffer yet cannot be taken into account.
     ///
     /// Cancel-safe: a sample is taken off a channel or out of `held` only by the branch that
@@ -776,14 +825,7 @@ impl Core {
             ..
         } = self;
         loop {
-            // A route whose waiting samples are all gone, with its reply still held.
-            let ready = queued
-                .as_ref()
-                .filter(|_| !held.is_empty())
-                .and_then(|queued| {
-                    let queued = lock(queued);
-                    held.keys().find(|key| !queued.contains_key(key)).cloned()
-                });
+            let ready = releasable(queued.as_ref(), held);
             tokio::select! {
                 biased;
                 () = shutdown.wait() => return None,
@@ -795,7 +837,8 @@ impl Core {
                                 let params = QueryParams { payload: None, attachment: None, timeout: LATCHED_TIMEOUT };
                                 match engine.query(&k, params) {
                                     Ok(replies) => {
-                                        latched.push_back((k, replies));
+                                        let departed = queued.as_ref().map_or(0, |q| lock(q).departed(&k));
+                                        latched.push_back(LatchedQuery { key: k, departed, outdated: false, replies });
                                         *latched_done = false;
                                     }
                                     Err(e) => tracing::warn!(key = %k, error = %e, "latched get failed"),
@@ -804,22 +847,22 @@ impl Core {
                         }
                         Some(engine::Presence::Left(k)) => {
                             queried.remove(&k);
-                            seen.remove(&k);
-                            held.remove(&k);
-                            latched.retain(|(key, _)| *key != k);
+                            depart(latched, &k, seen.remove(&k));
                             *latched_done = latched.is_empty();
-                            mark_departed(queued.as_ref(), &k);
+                            if let Some(queued) = queued {
+                                lock(queued).mark_departed(&k);
+                            }
                         }
                         None => *presence_done = true,
                     }
                 }
                 key = std::future::ready(ready.clone()), if ready.is_some() => {
-                    if let Some(sample) = key.and_then(|key| held.remove(&key)) {
-                        return Some(sample);
+                    if let Some(reply) = key.and_then(|key| held.remove(&key)) {
+                        return Some(reply.sample);
                     }
                 }
                 // Drain the latched replies first (the stream is short-lived, so nothing starves).
-                reply = recv_reply(latched.front_mut().map(|(_, replies)| replies)), if !*latched_done => {
+                reply = recv_reply(latched.front_mut().map(|q| &mut q.replies)), if !*latched_done => {
                     let Some(reply) = reply else {
                         latched.pop_front();
                         *latched_done = latched.is_empty();
@@ -832,26 +875,28 @@ impl Core {
                         || seen.contains(&sample.key) {
                         continue;
                     }
-                    if queued.as_ref().is_some_and(|q| lock(q).contains_key(&sample.key)) {
-                        held.insert(sample.key.clone(), sample);
-                        continue;
+                    let departed = latched.front().map_or(0, |query| query.departed);
+                    if let Some(sample) = admit(sample, departed, *expected, queued.as_ref(), held) {
+                        return Some(sample);
                     }
-                    held.remove(&sample.key);
-                    return Some(sample);
                 }
                 sample = chan.recv() => {
                     let sample = sample?; // channel closed
                     let accepted = accepts(*expected, &sample);
-                    let departed = accepted
-                        && queued.as_ref().is_some_and(|q| uncount(&mut lock(q), &sample.key));
+                    let taken = queued
+                        .as_ref()
+                        .filter(|_| accepted)
+                        .and_then(|q| lock(q).take(&sample.key));
                     if sample.key.chunk.is_some()
                         || !keys.iter().any(|key| key.matches(&sample.key)) {
                         continue;
                     }
                     // Only remembered while watching for latched (so a late "most recent" can be dropped).
-                    if accepted && !departed {
-                        held.remove(&sample.key);
-                        if !*presence_done {
+                    if accepted {
+                        supersede(&sample.key, taken, latched, held);
+                        *latched_done = latched.is_empty();
+                        let current = taken.is_none_or(|taken| taken.arrival >= taken.departed);
+                        if current && !*presence_done {
                             seen.insert(sample.key.clone());
                         }
                     }
@@ -859,6 +904,65 @@ impl Core {
                 }
             }
         }
+    }
+}
+
+/// The publisher of `key` has left: its unfinished queries are outdated, and are dropped at once
+/// if a live value of it was handed out already.
+fn depart(latched: &mut VecDeque<LatchedQuery>, key: &Key, delivered: bool) {
+    if delivered {
+        latched.retain(|query| query.key != *key);
+        return;
+    }
+    for query in latched.iter_mut().filter(|query| query.key == *key) {
+        query.outdated = true;
+    }
+}
+
+/// A route whose waiting samples are all gone, with its reply still held.
+fn releasable(queued: Option<&Queued>, held: &HashMap<Key, Held>) -> Option<Key> {
+    if held.is_empty() {
+        return None;
+    }
+    let queued = lock(queued?);
+    held.keys()
+        .find(|key| !queued.routes.contains_key(key))
+        .cloned()
+}
+
+/// A latched reply: handed out now, or held while a live sample of its route waits.
+fn admit(
+    sample: Delivery,
+    departed: u64,
+    expected: Option<u64>,
+    queued: Option<&Queued>,
+    held: &mut HashMap<Key, Held>,
+) -> Option<Delivery> {
+    // One the layer above rejects takes no held value's place.
+    if !accepts(expected, &sample) {
+        return Some(sample);
+    }
+    if queued.is_some_and(|queued| lock(queued).routes.contains_key(&sample.key)) {
+        held.insert(sample.key.clone(), Held { departed, sample });
+        return None;
+    }
+    held.remove(&sample.key);
+    Some(sample)
+}
+
+/// A live sample of `key` is being handed out: drop the retained values it is newer than.
+fn supersede(
+    key: &Key,
+    taken: Option<Taken>,
+    latched: &mut VecDeque<LatchedQuery>,
+    held: &mut HashMap<Key, Held>,
+) {
+    latched.retain(|query| !(query.outdated && query.key == *key));
+    if held
+        .get(key)
+        .is_some_and(|reply| taken.is_none_or(|taken| taken.arrival >= reply.departed))
+    {
+        held.remove(key);
     }
 }
 
