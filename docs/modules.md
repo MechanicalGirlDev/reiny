@@ -716,6 +716,19 @@ resets both, even when nothing changed, and so does a new owner.
 report timeout and a rejected report never restart. A spawn error on the very
 first start is not retried, as before.
 
+A process has 30 s from its start to become ready for the first time, and is
+stopped and `Failed` if it does not. The limit ends there. If it loses readiness
+later, the process keeps running: the module and the deployment are `Degraded`,
+their `error` says since when, and both return to `Ready` when readiness does.
+This is no failure, so neither `restart` nor `on_failure` applies; what still
+ends such a module is its own exit, a rejected report, a connection that does not
+match, or `reiny stop`. An `apply` keeps an unchanged `Degraded` module as it is,
+so a module that stays `Degraded` is restarted only after `reiny stop`. While it
+is, `apply` waits for `Ready` and fails at the ready timeout, listing the module;
+a foreground `apply` that was already following keeps running. A host with an
+owned child is different: when the child's readiness is lost the host shuts
+itself down, and its exit is handled like any other.
+
 A module given up during `apply` makes `apply` fail. While another module is
 running or waiting to restart, `apply` keeps waiting, so this happens after the
 ready timeout and the error lists every `Failed` module with its reason. If none

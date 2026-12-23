@@ -163,6 +163,15 @@ impl OwnedProcess {
         }
     }
 
+    /// Make the process as old as if it had been started `by` earlier.
+    #[cfg(test)]
+    pub(super) fn age(&mut self, by: std::time::Duration) -> Result<()> {
+        if let ProcessObservation::Module { started, .. } = &mut self.observation {
+            *started = started.checked_sub(by).context("clock too young")?;
+        }
+        Ok(())
+    }
+
     pub(super) fn terminate(&mut self) -> Result<()> {
         let killed = match self.child.start_kill() {
             Ok(()) => Ok(()),

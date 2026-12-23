@@ -41,6 +41,13 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- **Losing readiness after the first `Ready` no longer stops a module.** The 30 s
+  limit counts only until a process has been ready once. Afterwards a loss leaves
+  the process running and shows the module and the deployment as `Degraded`, with
+  the time, until readiness returns. It used to stop the module for good once it
+  was 30 s old. `restart` and `on_failure`, including `suspend_deployment`, do not
+  act on it, and a module that stays `Degraded` has to be restarted with
+  `reiny stop` and `apply`.
 - A failed `apply` no longer stops the modules of a deployment that was already
   running before it. It still exits non-zero with the same reasons and says how to
   stop the deployment. Modules changed or added by that `apply` keep running;

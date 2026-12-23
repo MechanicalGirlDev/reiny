@@ -34,7 +34,7 @@ impl Deployment {
     fn start_with(script: &str, configure: impl FnOnce(&mut RunSpec)) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let prepared = one_module(root.path(), script, configure)?;
-        Self::own(root, prepared)
+        Self::own(root, prepared, &NoProcesses)
     }
 
     /// Start `module` running `script` and one more module per `(name, script)`.
@@ -49,17 +49,40 @@ impl Deployment {
             node.run.args = vec!["-c".into(), (*script).into()];
             prepared.nodes.push(node);
         }
-        Self::own(root, prepared)
+        Self::own(root, prepared, &NoProcesses)
     }
 
-    fn own(root: TempDir, prepared: PreparedDeployment) -> Result<Self> {
+    pub(super) fn observed(
+        script: &str,
+        observer: &'static dyn ModuleObserver,
+        configure: impl FnOnce(&mut RunSpec),
+    ) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let prepared = one_module(root.path(), script, configure)?;
+        Self::own(root, prepared, observer)
+    }
+
+    /// Make the running process as old as if it had been started `by` earlier.
+    pub(super) fn age(&mut self, by: Duration) -> Result<()> {
+        self.owner
+            .children
+            .get_mut(&self.name)
+            .context("no running process")?
+            .age(by)
+    }
+
+    fn own(
+        root: TempDir,
+        prepared: PreparedDeployment,
+        observer: &'static dyn ModuleObserver,
+    ) -> Result<Self> {
         let name = prepared.nodes[0].namespace.clone();
-        let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
+        let mut owner = Owner::new(prepared, observer, BTreeMap::new())?;
         owner.reconcile()?;
         Ok(Self { root, owner, name })
     }
 
-    fn module(&self) -> &crate::ModuleStatus {
+    pub(super) fn module(&self) -> &crate::ModuleStatus {
         &self.owner.status.modules[&self.name]
     }
 
@@ -88,7 +111,7 @@ impl Deployment {
     }
 
     /// Start the scheduled retry. A start that fails at once schedules the next one here.
-    fn retry_now(&mut self) -> Result<Option<Duration>> {
+    pub(super) fn retry_now(&mut self) -> Result<Option<Duration>> {
         let due = self.owner.retries.get_mut(&self.name).context("no retry")?;
         *due = Instant::now();
         let observed = Instant::now();

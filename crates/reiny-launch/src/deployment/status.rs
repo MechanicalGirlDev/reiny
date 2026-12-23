@@ -12,7 +12,8 @@ pub enum DeploymentPhase {
     Ready,
     /// Stop was requested; owned process trees have not yet been reaped.
     Stopping,
-    /// At least one desired process is unavailable or restarting.
+    /// At least one desired process is unavailable, restarting, or has lost its
+    /// readiness after being ready.
     Degraded,
     /// Failure policy stopped the deployment until explicit apply.
     Suspended,
