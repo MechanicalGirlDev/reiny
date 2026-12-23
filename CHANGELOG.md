@@ -102,8 +102,12 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   retained value, or repeats one of them. While a live sample of a source waits to
   be received, its retained reply is held, and delivered only if that sample is
   evicted, even if the publisher has left by then. After a publisher restarts, its
-  retained value comes after what the old one left unread. A sample of the right
-  schema that cannot be decoded counts as delivered.
+  retained value comes after what the old one left unread. A sample or reply that
+  cannot be decoded supersedes nothing.
+- With `latest(n)`, a latched subscriber keeps the retained value while a waiting
+  sample repeats it, also if the publisher has left, and uses it if that sample is
+  evicted.
+- `reiny-engine` adds `Payload::wire` and `Payload::same_value`.
 - Concurrent sends of one latched publisher retain the value that was published
   last. They are now serialized.
 - A named input warns once per source about a sample of another schema.

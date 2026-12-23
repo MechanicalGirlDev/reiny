@@ -1017,10 +1017,11 @@ async fn a_shared_value_that_waits_behind_is_recognised() {
     let mut input = receiver
         .subscriber::<Seq>()
         .latched()
-        .latest(2)
+        .latest(3)
         .build()
         .expect("subscriber");
-    // Both samples wait before the subscriber looks at anything, so the reply is held.
+    // A sample of "b" is read first: the reply of "a" then arrives while its samples wait.
+    filler.send(Seq { value: 100 }).await.expect("send");
     for value in [1, 2] {
         publisher
             .send_shared(Arc::new(Seq { value }))
@@ -1029,8 +1030,11 @@ async fn a_shared_value_that_waits_behind_is_recognised() {
     }
     settle().await;
     let mut got = Vec::new();
-    got.extend(timeout(PATIENCE, input.recv()).await.expect("first"));
-    for value in [100, 101] {
+    for _ in 0..2 {
+        got.extend(timeout(PATIENCE, input.recv()).await.expect("first"));
+        settle().await;
+    }
+    for value in [101, 102, 103] {
         filler.send(Seq { value }).await.expect("send");
     }
     settle().await;
