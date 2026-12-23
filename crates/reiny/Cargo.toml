@@ -11,7 +11,7 @@ keywords = ["ipc", "pubsub", "distributed", "actor", "launch"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-# `engine::conformance` を公開する。他エンジンのクレートが dev-dependency で使う(テスト専用)。
+# Exposes `engine::conformance`, used by other engine crates as a dev-dependency (test only).
 conformance = ["reiny-engine/conformance"]
 
 [dependencies]
@@ -19,7 +19,7 @@ reiny-core = { path = "../reiny-core", version = "0.11.0", features = ["bindings
 reiny-engine = { path = "../reiny-engine", version = "0.11.0" }
 reiny-macros = { path = "../reiny-macros", version = "0.11.0" }
 prost = { workspace = true }
-# 購読の Fifo バッファ(有界、満杯で送信側がブロック)。zenoh の FifoChannel と同じ実装。
+# Fifo buffer for subscriptions (bounded; the sender blocks when full). Same as zenoh's FifoChannel.
 flume = "0.12"
 tokio = { workspace = true }
 toml = { workspace = true }
