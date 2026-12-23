@@ -403,3 +403,20 @@ fn a_child_dropped_with_its_runtime_leaves_the_forced_exit_list() {
     drop(runtime);
     assert!(!crate::managed::owned::is_listed(child.id()));
 }
+
+// Once a child is reaped its pid may be reused, so a forced exit must not signal it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reaped_child_leaves_the_forced_exit_list() {
+    let directory = Directory::new();
+    let (_host, mut child, stdin) =
+        spawn_fixture(Arc::new(Local::new()), &directory, host_bindings()).await;
+    assert!(crate::managed::owned::is_listed(child.id()));
+    // The fixture exits by itself once its input ends.
+    drop(stdin);
+    timeout(PATIENCE, child.wait())
+        .await
+        .expect("bounded exit")
+        .expect("reaped");
+    assert!(!crate::managed::owned::is_listed(child.id()));
+}
