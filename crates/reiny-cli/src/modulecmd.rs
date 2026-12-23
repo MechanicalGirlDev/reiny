@@ -38,8 +38,11 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
     let client = DeploymentClient::find(&root)?.context("deployment has no live owner")?;
-    if path.is_file() {
-        refuse_another_deployment(path, &client)?;
+    if path.is_file()
+        && let Some(warning) =
+            refuse_another_deployment(path, &root, || Ok(client.status()?.deployment))?
+    {
+        eprintln!("warning: {warning}");
     }
     let state = client.stop()?;
     if json {
@@ -53,48 +56,53 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
 /// `stop <file>` means the deployment that file declares. Only a file that plainly
 /// names another one is refused: stopping must not get harder because a file is
 /// broken, or because the owner does not say what it runs.
-fn refuse_another_deployment(manifest: &Path, client: &DeploymentClient) -> Result<()> {
+fn refuse_another_deployment(
+    manifest: &Path,
+    root: &Path,
+    running: impl FnOnce() -> Result<String>,
+) -> Result<Option<String>> {
     let named = match declared_deployment(manifest) {
         Ok(named) => named,
         Err(error) => {
-            eprintln!(
-                "warning: no deployment name from {}: {error:#}; stopping the one running there",
+            return Ok(Some(format!(
+                "no deployment name from {}: {error:#}; stopping the one running there",
                 manifest.display()
-            );
-            return Ok(());
+            )));
         }
     };
-    let Ok(running) = client.status() else {
-        return Ok(());
+    let running = match running() {
+        Ok(running) => running,
+        Err(error) => {
+            return Ok(Some(format!(
+                "the owner does not say which deployment it runs: {error:#}; \
+                 stopping it without comparing with '{named}'"
+            )));
+        }
     };
-    if running.deployment == named {
-        return Ok(());
+    if running == named {
+        return Ok(None);
     }
-    let directory = manifest
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .display()
-        .to_string();
-    let quote = if directory.contains(char::is_whitespace) {
-        "\""
-    } else {
-        ""
-    };
     anyhow::bail!(
         "{} declares deployment '{named}', but the deployment running in its directory is \
-         '{}'; nothing was stopped. To stop the running one: `reiny stop {quote}{directory}{quote}`",
+         '{}'; nothing was stopped. To stop the running one: `reiny stop {}`",
         manifest.display(),
-        running.deployment
+        running,
+        reiny_launch::shell_word(&root.display().to_string())
     )
 }
 
 fn declared_deployment(manifest: &Path) -> Result<String> {
-    let value: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(manifest)?)?;
-    value
-        .get("deployment")
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::to_owned)
+    /// Typed as the loader reads it: `deployment: 2` is the name "2".
+    #[derive(serde::Deserialize)]
+    struct Declared {
+        deployment: Option<String>,
+    }
+    let text = std::fs::read_to_string(manifest)?;
+    // The loader refuses a duplicate key anywhere, which the typed read would skip.
+    serde_yaml::from_str::<serde_yaml::Value>(&text)?;
+    serde_yaml::from_str::<Declared>(&text)?
+        .deployment
+        .filter(|name| !name.is_empty())
         .context("it declares no `deployment`")
 }
 
@@ -262,4 +270,56 @@ pub(crate) fn root_dir(path: &Path) -> Result<PathBuf> {
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(root: &Path) -> Result<PathBuf> {
+        let path = root.join("sim.yaml");
+        std::fs::write(&path, "deployment: sim\n")?;
+        Ok(path)
+    }
+
+    #[test]
+    fn a_stop_that_cannot_compare_the_names_goes_on_with_a_warning() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let sim = manifest(directory.path())?;
+        let warning =
+            refuse_another_deployment(&sim, directory.path(), || anyhow::bail!("no answer"))?
+                .context("silent")?;
+        assert!(
+            warning.contains("no answer") && warning.contains("'sim'"),
+            "{warning}"
+        );
+        Ok(())
+    }
+
+    /// The command in the refusal is pasted into a shell.
+    #[cfg(unix)]
+    #[test]
+    fn the_printed_stop_command_names_the_directory_for_a_shell() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for name in ["plain", "two words", "nop's $robot;x", r"back\slash"] {
+            let root = directory.path().join(name);
+            std::fs::create_dir(&root)?;
+            let sim = manifest(&root)?;
+            let refused = refuse_another_deployment(&sim, &root, || Ok("robot".into()));
+            let message = refused.err().context("another deployment")?.to_string();
+            let word = message
+                .split_once("`reiny stop ")
+                .and_then(|(_, rest)| rest.strip_suffix('`'))
+                .context("no command")?;
+            let read = std::process::Command::new("sh")
+                .args(["-c", &format!("printf %s {word}")])
+                .output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&read.stdout),
+                root.display().to_string(),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
 }

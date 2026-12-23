@@ -88,16 +88,35 @@ fn update_command(manifest: Option<&Path>) -> String {
     let Some(manifest) = manifest else {
         return "reiny update".to_owned();
     };
-    let path = manifest.display().to_string();
+    format!(
+        "reiny update {}",
+        shell_word(&manifest.display().to_string())
+    )
+}
+
+/// `path` as one argument of a command that is printed to be pasted: on Unix, sh and
+/// fish read it alike.
+#[must_use]
+pub fn shell_word(path: &str) -> String {
     let plain = |c: char| {
         c.is_alphanumeric() || "/._-+".contains(c) || (cfg!(windows) && "\\:?".contains(c))
     };
-    if path.chars().all(plain) {
-        format!("reiny update {path}")
+    if !path.is_empty() && path.chars().all(plain) {
+        path.to_owned()
     } else if cfg!(windows) {
-        format!("reiny update \"{path}\"")
+        format!("\"{path}\"")
     } else {
-        format!("reiny update '{}'", path.replace('\'', r"'\''"))
+        // fish reads `\` inside single quotes as an escape, so it stays outside, like `'`.
+        let mut word = String::from("'");
+        for c in path.chars() {
+            if matches!(c, '\'' | '\\') {
+                word.extend(['\'', '\\', c, '\'']);
+            } else {
+                word.push(c);
+            }
+        }
+        word.push('\'');
+        word
     }
 }
 
@@ -697,6 +716,32 @@ mod tests {
             update_command(Some(Path::new("/srv/nop's robot/sim.yaml"))),
             r"reiny update '/srv/nop'\''s robot/sim.yaml'"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quoted_word_is_one_argument_for_sh() -> Result<()> {
+        for text in [
+            "/srv/robot",
+            "/srv/nop's robot",
+            r"/srv/a\b",
+            r"/srv/end\",
+            "/srv/$HOME;x|y&z",
+            "/srv/(*?)[a]{b,c}",
+            "/srv/two\nlines",
+            "~",
+            "-x",
+            "",
+        ] {
+            let script = format!("printf '%s|' {}", shell_word(text));
+            let read = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output()?;
+            assert_eq!(String::from_utf8_lossy(&read.stdout), format!("{text}|"));
+        }
+        // sh would read a backslash inside quotes as it stands; fish would not.
+        assert_eq!(shell_word(r"a\b"), r"'a'\\'b'");
+        Ok(())
     }
 
     #[test]

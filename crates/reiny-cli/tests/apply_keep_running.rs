@@ -894,7 +894,8 @@ fn stop_with_the_manifest_of_another_deployment_is_refused() -> Result<()> {
     assert_eq!(refused.status.code(), Some(1), "{message}");
     assert_eq!(refused.stdout, [] as [u8; 0]);
     let running = format!("'{}'", deployment.name);
-    for part in ["'sim'", &running, "nothing was stopped", "`reiny stop .`"] {
+    let command = format!("`reiny stop {}`", std::fs::canonicalize(&root)?.display());
+    for part in ["'sim'", &running, "nothing was stopped", &command] {
         assert!(message.contains(part), "{part}: {message}");
     }
     assert!(alive(healthy)?);
@@ -918,6 +919,8 @@ fn stop_with_a_file_that_names_no_deployment_still_stops() -> Result<()> {
         ),
         ("twice", b"deployment: sim\ndeployment: sim\n"),
         ("binary", b"\xff\xfe"),
+        ("empty", b"deployment: ''\n"),
+        ("doubled", b"deployment: sim\nversion: 3\nversion: 3\n"),
         ("unreadable", b"deployment: sim\n"),
     ] {
         let mut deployment = Deployment::new()?;
@@ -966,5 +969,27 @@ fn stop_with_a_manifest_during_an_apply() -> Result<()> {
     assert!(stopped.status.success(), "{}", stderr(&stopped));
     assert!(!alive(healthy)? && !alive(silent)?);
     finish(apply)?;
+    wait_gone(owner)
+}
+
+/// The loader reads `deployment: 2` as the name "2", so `stop` has to as well.
+#[test]
+fn stop_reads_the_deployment_name_as_the_loader_does() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let other = deployment.root.path().join("other.yaml");
+    for name in ["2", "true", "1.5"] {
+        std::fs::write(&other, format!("version: 3\ndeployment: {name}\n"))?;
+        let refused = reiny_in(&deployment, &["stop", "other.yaml"]).output()?;
+        let message = stderr(&refused);
+        assert_eq!(refused.status.code(), Some(1), "{name}: {message}");
+        assert!(message.contains(&format!("'{name}'")), "{message}");
+        assert!(alive(healthy)?);
+    }
+    // A directory is not a manifest: nothing to compare and nothing to warn about.
+    let owner = deployment.status()?.owner_pid;
+    let stopped = reiny_in(&deployment, &["stop", "."]).output()?;
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    assert!(stderr(&stopped).is_empty(), "{}", stderr(&stopped));
     wait_gone(owner)
 }
