@@ -354,7 +354,8 @@ impl Iceoryx2 {
     fn rr_ports(&self, domain: &str, ty: &str) -> Result<Arc<RrPorts>> {
         let name = format!("{domain}/{ty}");
         // Concurrent first queries of a type wait for one creation: every extra client would take
-        // one of the service's `PORTS`. Other types are not held up.
+        // one of the service's `PORTS`. A type whose port exists already is not held up; creating
+        // a port for another type may wait, because opening its service holds the node lock.
         let slot = Arc::clone(lock(&self.clients).entry(name).or_default());
         let mut slot = lock(&slot);
         if let Some(ports) = &*slot {
