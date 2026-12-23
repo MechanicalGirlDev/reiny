@@ -78,7 +78,10 @@ impl Engine for Zenoh {
             publisher = publisher.congestion_control(congestion);
         }
         let publisher = publisher.wait().map_err(anyhow::Error::msg)?;
-        Ok(Box::new(ZenohPublisher { end: self.end(), publisher }))
+        Ok(Box::new(ZenohPublisher {
+            end: self.end(),
+            publisher,
+        }))
     }
 
     fn subscribe(&self, key: &Key, on_sample: Callback<Sample>) -> Result<Guard> {
