@@ -24,6 +24,9 @@ use crate::now_unix_ns;
 use reiny_core::{CongestionControl, Qos};
 
 /// The in-process bus. A clone points at the same bus.
+///
+/// Awaiting a reply or [`Engine::alive`] needs a tokio runtime with time enabled
+/// (`Builder::enable_time` or `enable_all`, as reiny's own runtime has); without it they panic.
 #[derive(Clone)]
 pub struct Local {
     tx: mpsc::UnboundedSender<Op>,

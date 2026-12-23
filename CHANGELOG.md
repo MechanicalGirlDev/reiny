@@ -68,16 +68,18 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 ### Fixed
 
 - A latched subscriber no longer follows queued live samples with an older
-  retained value, or repeats one of them. A retained reply is dropped while a live
-  sample of its source is waiting to be received.
+  retained value, or repeats one of them. While a live sample of a source waits to
+  be received, its retained reply is held, and delivered only if that sample is
+  evicted or has another schema. After a publisher restarts, its retained value
+  comes after what the old one left unread.
 - Concurrent sends of one latched publisher retain the value that was published
   last. They are now serialized.
 - A named input warns once per source about a sample of another schema.
 - `Local` honours the timeout of `alive` while a full subscriber holds its
-  delivery thread.
+  delivery thread. `alive` therefore needs a tokio runtime with time enabled, as
+  awaiting a query reply already did.
 - A query timeout too large for the clock no longer panics in `Local` and the
   iceoryx2 engine; it is cut to 30 years.
-
 - An owner that rejected an `apply` after stopping modules stayed `Stopping` and
   no longer watched the remaining ones.
 - An `apply` whose plan could not be saved left the owner observing the new plan

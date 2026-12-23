@@ -242,7 +242,16 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
         latched: bool,
         latest: Option<usize>,
     ) -> Result<Self> {
-        let core = Core::declare(engine, shutdown, T::TYPE_NAME, sources, latched, latest)?;
+        let schema = Some(T::SCHEMA_FINGERPRINT);
+        let core = Core::declare(
+            engine,
+            shutdown,
+            T::TYPE_NAME,
+            sources,
+            latched,
+            latest,
+            schema,
+        )?;
         let caps = engine.caps();
 
         // Input presence identifies our declared input name rather than any output it consumes.
@@ -412,6 +421,20 @@ impl Ring {
 /// `recv` returns `None` on shutdown (Ctrl+C / SIGTERM / [`crate::ModuleContext::shutdown_now`]), so a
 /// `while let Some(m) = sub.recv().await` loop falls out of its own accord.
 ///
+/// # latched
+///
+/// A latched input receives, per publisher, the live values in order and the publisher's retained
+/// value unless a live one supersedes it. Values are not numbered on the wire, so two things can
+/// happen:
+///
+/// - A retained value can repeat a live one, or be followed by an older one that was still on its
+///   way when the retained value arrived.
+/// - After a publisher restarts, its retained value comes after what the old one left unread, as
+///   long as the subscriber was told that the old one left. It is **not** told if the new one
+///   appears before the old one is gone, and a sample of the old one that arrives after the
+///   departure was seen counts as new. In both cases the last value received can be the old
+///   publisher's, until the new one sends again.
+///
 /// # cancel-safety
 ///
 /// [`Subscriber::recv`] / [`Subscriber::recv_envelope`] are **cancel-safe**: dropping one half-finished
@@ -491,7 +514,8 @@ impl RawSubscriber {
         latest: Option<usize>,
         input: Option<(&Key, u64)>,
     ) -> Result<Self> {
-        let core = Core::declare(engine, shutdown, ty, sources, latched, latest)?;
+        let expected = input.map(|(_, schema)| schema);
+        let core = Core::declare(engine, shutdown, ty, sources, latched, latest, expected)?;
         let (presence, expected_schema) = match input {
             Some((key, schema)) => (
                 Some(engine.declare_alive(&key.with_chunk(SUB_CHUNK))?),
@@ -539,25 +563,44 @@ impl RawSubscriber {
     }
 }
 
-/// How many live samples of each route are waiting in the receive buffer.
-type Queued = Arc<Mutex<HashMap<Key, usize>>>;
+/// The accepted live samples of one route that wait in the receive buffer.
+#[derive(Default)]
+struct Waiting {
+    total: usize,
+    /// How many of them, the oldest, were waiting when the publisher was seen to leave.
+    departed: usize,
+}
 
-fn count_queued(queued: Option<&Queued>, key: &Key) {
-    if let Some(queued) = queued {
-        *lock(queued).entry(key.clone()).or_default() += 1;
+type Queued = Arc<Mutex<HashMap<Key, Waiting>>>;
+
+/// Uncount the oldest waiting sample of a route. `true` if it was from before a departure.
+fn uncount(queued: &mut HashMap<Key, Waiting>, key: &Key) -> bool {
+    let Some(waiting) = queued.get_mut(key) else {
+        return false;
+    };
+    let departed = waiting.departed > 0;
+    waiting.departed = waiting.departed.saturating_sub(1);
+    waiting.total -= 1;
+    if waiting.total == 0 {
+        queued.remove(key);
+    }
+    departed
+}
+
+/// Everything of this route that waits now is from before its publisher left.
+fn mark_departed(queued: Option<&Queued>, key: &Key) {
+    if let Some(queued) = queued
+        && let Some(waiting) = lock(queued).get_mut(key)
+    {
+        waiting.departed = waiting.total;
     }
 }
 
-fn count_taken(queued: Option<&Queued>, key: &Key) {
-    if let Some(queued) = queued {
-        let mut queued = lock(queued);
-        if let Some(n) = queued.get_mut(key) {
-            *n -= 1;
-            if *n == 0 {
-                queued.remove(key);
-            }
-        }
-    }
+/// Whether the layer above will hand this sample out. One it rejects must neither hide nor
+/// replace a retained value.
+fn accepts(expected: Option<u64>, sample: &Delivery) -> bool {
+    expected
+        .is_none_or(|schema| attachment_fingerprint(sample.attachment.as_deref()) == Some(schema))
 }
 
 /// What a typed and a raw subscriber share: the subscription, its receive buffer, and latched's
@@ -570,8 +613,8 @@ struct Core {
     counters: Arc<Counters>,
     /// What is needed to fire the latched query again (the engine and the subscription key).
     engine: Arc<dyn Engine>,
-    /// The reply stream of the latched query in flight (fired on seeing presence).
-    latched: VecDeque<Box<dyn RawReplies>>,
+    /// The reply stream of the latched query in flight (fired on seeing presence), with its route.
+    latched: VecDeque<(Key, Box<dyn RawReplies>)>,
     /// Whether that reply stream is drained. True when none was ever fired.
     latched_done: bool,
     /// When latched, the stream watching publishers join and leave.
@@ -582,9 +625,13 @@ struct Core {
     queried: HashSet<Key>,
     /// The sources a live sample has already been delivered from. A latched reply arriving later is dropped.
     seen: HashSet<Key>,
-    /// The live samples not yet taken out of `chan`, only when latched. A latched reply for a route
-    /// that has one is dropped, being no newer than it.
+    /// The live samples not yet taken out of `chan`, only when latched.
     queued: Option<Queued>,
+    /// The latest reply of each route that has live samples waiting. Discarded when one of them
+    /// is handed out, handed out itself when they are all gone without that.
+    held: HashMap<Key, Delivery>,
+    /// The fingerprint the layer above requires, if it checks one.
+    expected: Option<u64>,
     /// Exact admitted routes, also checked on retained query replies.
     keys: Vec<Key>,
     shutdown: Shutdown,
@@ -599,6 +646,7 @@ impl Core {
         keys: Vec<Key>,
         latched: bool,
         latest: Option<usize>,
+        expected: Option<u64>,
     ) -> Result<Self> {
         let caps = engine.caps();
         if keys.iter().any(|key| key.source.is_none()) && !caps.wildcard_source {
@@ -624,9 +672,20 @@ impl Core {
                 Chan::Ring(ring),
                 Box::new(move |s: Delivery| {
                     counters.note_received();
-                    count_queued(arriving.as_ref(), &s.key);
+                    // Locked across the push, so that `recv` never sees the new sample with the
+                    // evicted one still counted: nothing would wake it to look again.
+                    let mut queued = arriving.as_ref().map(|queued| lock(queued));
+                    if let Some(queued) = queued.as_mut()
+                        && accepts(expected, &s)
+                    {
+                        queued.entry(s.key.clone()).or_default().total += 1;
+                    }
                     if let Some(evicted) = sink.push(s) {
-                        count_taken(arriving.as_ref(), &evicted.key);
+                        if let Some(queued) = queued.as_mut()
+                            && accepts(expected, &evicted)
+                        {
+                            uncount(queued, &evicted.key);
+                        }
                         counters.note_full(&label, true);
                     }
                 }),
@@ -638,7 +697,11 @@ impl Core {
                 Chan::Fifo(rx),
                 Box::new(move |s: Delivery| {
                     counters.note_received();
-                    count_queued(arriving.as_ref(), &s.key);
+                    if let Some(queued) = arriving.as_ref()
+                        && accepts(expected, &s)
+                    {
+                        lock(queued).entry(s.key.clone()).or_default().total += 1;
+                    }
                     // The behaviour is unchanged — a full buffer still blocks the engine's thread,
                     // as zenoh's FifoChannel does. `try_send` runs first only so that it can be counted.
                     if let Err(flume::TrySendError::Full(s)) = tx.try_send(s) {
@@ -677,14 +740,24 @@ impl Core {
             queried: HashSet::new(),
             seen: HashSet::new(),
             queued,
+            held: HashMap::new(),
+            expected,
             keys,
             shutdown,
         })
     }
 
-    /// The next sample — live, or a latched reply from a source that has no live sample delivered or
-    /// queued here. A live sample that has not reached this buffer yet cannot be taken into account.
-    /// Cancel-safe: no sample taken off a channel is held across an await point.
+    /// The next sample — live, or a latched reply.
+    ///
+    /// A reply is dropped if a live sample of its route was handed out already, and held while one
+    /// waits here: it is discarded when that sample is handed out, and handed out itself if the
+    /// sample is evicted or not accepted. A publisher that leaves takes its held reply and its
+    /// unfinished queries with it, and what it left in the buffer no longer overrides a reply to a
+    /// later query, so that a restarted publisher's value comes after the old one.
+    /// A live sample that has not reached this buffer yet cannot be taken into account.
+    ///
+    /// Cancel-safe: a sample is taken off a channel or out of `held` only by the branch that
+    /// returns or stores it, with no await in between.
     async fn recv(&mut self) -> Option<Delivery> {
         let Self {
             chan,
@@ -696,11 +769,21 @@ impl Core {
             queried,
             seen,
             queued,
+            held,
+            expected,
             shutdown,
             keys,
             ..
         } = self;
         loop {
+            // A route whose waiting samples are all gone, with its reply still held.
+            let ready = queued
+                .as_ref()
+                .filter(|_| !held.is_empty())
+                .and_then(|queued| {
+                    let queued = lock(queued);
+                    held.keys().find(|key| !queued.contains_key(key)).cloned()
+                });
             tokio::select! {
                 biased;
                 () = shutdown.wait() => return None,
@@ -712,44 +795,65 @@ impl Core {
                                 let params = QueryParams { payload: None, attachment: None, timeout: LATCHED_TIMEOUT };
                                 match engine.query(&k, params) {
                                     Ok(replies) => {
-                                        latched.push_back(replies);
+                                        latched.push_back((k, replies));
                                         *latched_done = false;
                                     }
                                     Err(e) => tracing::warn!(key = %k, error = %e, "latched get failed"),
                                 }
                             }
                         }
-                        Some(engine::Presence::Left(k)) => { queried.remove(&k); seen.remove(&k); }
+                        Some(engine::Presence::Left(k)) => {
+                            queried.remove(&k);
+                            seen.remove(&k);
+                            held.remove(&k);
+                            latched.retain(|(key, _)| *key != k);
+                            *latched_done = latched.is_empty();
+                            mark_departed(queued.as_ref(), &k);
+                        }
                         None => *presence_done = true,
                     }
                 }
+                key = std::future::ready(ready.clone()), if ready.is_some() => {
+                    if let Some(sample) = key.and_then(|key| held.remove(&key)) {
+                        return Some(sample);
+                    }
+                }
                 // Drain the latched replies first (the stream is short-lived, so nothing starves).
-                reply = recv_reply(latched.front_mut()), if !*latched_done => {
+                reply = recv_reply(latched.front_mut().map(|(_, replies)| replies)), if !*latched_done => {
                     let Some(reply) = reply else {
                         latched.pop_front();
                         *latched_done = latched.is_empty();
                         continue;
                     };
                     let Ok(sample) = reply else { continue };
-                    // latest-wins: drop a late reply from a source whose live samples we already hold.
+                    // latest-wins: drop a late reply from a source whose live samples we delivered.
                     if !keys.iter().any(|key| key.matches(&sample.key))
                         || sample.key.chunk.is_some()
-                        || seen.contains(&sample.key)
-                        || queued.as_ref().is_some_and(|q| lock(q).contains_key(&sample.key)) {
+                        || seen.contains(&sample.key) {
                         continue;
                     }
+                    if queued.as_ref().is_some_and(|q| lock(q).contains_key(&sample.key)) {
+                        held.insert(sample.key.clone(), sample);
+                        continue;
+                    }
+                    held.remove(&sample.key);
                     return Some(sample);
                 }
                 sample = chan.recv() => {
                     let sample = sample?; // channel closed
-                    count_taken(queued.as_ref(), &sample.key);
+                    let accepted = accepts(*expected, &sample);
+                    let departed = accepted
+                        && queued.as_ref().is_some_and(|q| uncount(&mut lock(q), &sample.key));
                     if sample.key.chunk.is_some()
                         || !keys.iter().any(|key| key.matches(&sample.key)) {
                         continue;
                     }
                     // Only remembered while watching for latched (so a late "most recent" can be dropped).
-                    if !*presence_done {
-                        seen.insert(sample.key.clone());
+                    if accepted && !departed {
+                        held.remove(&sample.key);
+                        if !*presence_done {
+                            seen.insert(sample.key.clone());
+                        }
                     }
                     return Some(sample);
                 }
@@ -880,6 +984,7 @@ mod tests {
                 State::TYPE_NAME,
                 vec![key.clone()],
                 true,
+                None,
                 None,
             )
             .expect("latched subscriber");

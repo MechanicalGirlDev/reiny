@@ -231,6 +231,16 @@ impl Write for Log {
 /// `Subscriber::recv` rustdoc: a sample "of another schema" is warned about and skipped.
 #[tokio::test]
 async fn named_input_warns_about_a_wrong_schema_sample() {
+    // With only one dispatcher registered, `tracing` decides a new callsite's interest from the
+    // thread that reaches it first; a parallel test without a subscriber would switch ours off.
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        )
+    });
+    std::sync::LazyLock::force(&SECOND);
     let log = Log::default();
     let writer = log.clone();
     let _trace = tracing::subscriber::set_default(
@@ -606,6 +616,8 @@ async fn restart(latest: Option<usize>, script: impl FnOnce(&Source)) -> Vec<u32
     // Sees the leave and the join, and takes the sample ahead (with `latest(1)`: the old one).
     got.extend(sub.poll_once().await);
     settle().await;
+    // Queries are answered in the order they were made: the one to "other" comes first.
+    other.reply(100);
     script(&new);
     settle().await;
     got.extend(sub.rest().await);
@@ -646,6 +658,7 @@ async fn a_reply_from_before_the_restart_is_dropped() {
     assert_eq!(sub.next().await, Some(5));
     // The stream it belongs to may be gone already, so the reply may be refused.
     let _ = stale_query.reply(&key, Seq { value: 4 }.encode_to_vec(), Some(stamp()));
+    settle().await;
     new.reply(6);
     assert_eq!(sub.rest().await, [6]);
 }
