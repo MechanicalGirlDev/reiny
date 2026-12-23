@@ -883,10 +883,16 @@ impl Owner<'_> {
             if node.run.kind == RunKind::Task && success {
                 // The task may have written its report after the last poll, and
                 // whatever consumes it is checked against that report.
-                let report = match read_report(&report_path, node)? {
-                    Some(Ok(report)) => Some(report),
-                    Some(Err(error)) => return self.failed(name, &format!("{error:#}"), false),
-                    None => None,
+                let report = match read_report(&report_path, node) {
+                    Ok(Some(Ok(report))) => Some(report),
+                    Ok(Some(Err(error))) => {
+                        return self.failed(name, &format!("{error:#}"), false);
+                    }
+                    Ok(None) => None,
+                    Err(error) => {
+                        let error = format!("reading the module readiness report: {error:#}");
+                        return self.failed(name, &error, false);
+                    }
                 };
                 let status = self
                     .status

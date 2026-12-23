@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wildcard_presence_merges_owners_and_guard_drop_withdraws_both_transports() -> Result<()> {
-    let pair = Pair::open(37472).await?;
+    let pair = Pair::open().await?;
     let pattern = Key::launch(DOMAIN, None);
     let a = Key::launch(DOMAIN, Some(A));
     let b = Key::launch(DOMAIN, Some(B));

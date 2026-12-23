@@ -79,15 +79,21 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - An `apply` whose plan could not be saved left the owner observing the new plan
   while running the old one.
 - SIGTERM and SIGHUP sent to the deployment owner killed it and left every module
-  running. They now stop the deployment as SIGINT does (Unix). SIGKILL still
-  leaves them running.
+  running. They now stop the deployment as SIGINT does (Unix). A SIGHUP ignored
+  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still leave the
+  modules running.
 - A task that reported and ended between two observations of the owner had its
-  report ignored, which failed a deployment with a connection to that task.
+  report ignored, which failed a deployment with a connection to that task. Such
+  a task with an invalid report now fails; it used to be `Completed`.
 - Subscriptions whose client had gone kept counting against the owner's 64
   connections, until the owner refused `status` and `stop`.
 - A module that did not answer its stop request delayed the requests to the
-  modules after it.
+  modules after it. With several of them, a module could by accident get more
+  than the promised 2 s of grace; it no longer does.
 - A damaged `.reiny/control.json` blocked `apply` even with no owner left.
+- The iceoryx2 engine creates one client port per type when the first queries of
+  that type run at the same time. Before, each could create its own and exceed the
+  service's limit of 16.
 
 ### Breaking Rust API
 

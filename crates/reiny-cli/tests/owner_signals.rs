@@ -45,6 +45,17 @@ struct Run {
 
 impl Run {
     fn start() -> Self {
+        Self::launch(Command::new(REINY))
+    }
+
+    /// As under `nohup`: the CLI, and so its owner, starts with SIGHUP ignored.
+    fn start_with_hangup_ignored() -> Self {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", "trap '' HUP; exec \"$0\" \"$@\"", REINY]);
+        Self::launch(shell)
+    }
+
+    fn launch(mut command: Command) -> Self {
         let root = tempfile::tempdir().unwrap();
         let path = root.path();
         let nanos = SystemTime::now()
@@ -80,7 +91,7 @@ impl Run {
                 .success()
         );
         let log = std::fs::File::create(path.join("cli.log")).unwrap();
-        let cli = Command::new(REINY)
+        let cli = command
             .args(["run", ".", "--ready-timeout", "30"])
             .current_dir(path)
             .stdin(Stdio::null())
@@ -156,4 +167,28 @@ fn sigterm_stops_the_owner_and_its_modules() {
 #[test]
 fn sighup_stops_the_owner_and_its_modules() {
     owner_stops_in_order_on("-HUP");
+}
+
+#[test]
+fn an_ignored_sighup_stays_ignored_for_the_owner_and_its_modules() {
+    let run = Run::start_with_hangup_ignored();
+    assert!(
+        eventually(|| run.module().is_some() && run.state()["owner_pid"].is_u64()),
+        "module did not start: {}",
+        read(&run.root.path().join("cli.log"))
+    );
+    let module = run.module().unwrap();
+    let owner = u32::try_from(run.state()["owner_pid"].as_u64().unwrap()).unwrap();
+
+    assert!(signal("-HUP", owner));
+    assert!(signal("-HUP", module));
+    // Nothing announces an ignored signal; a handled one stops well within this.
+    std::thread::sleep(Duration::from_secs(2));
+
+    assert!(signal("-0", owner), "the owner ended on an ignored SIGHUP");
+    assert!(
+        signal("-0", module),
+        "the module ended on an ignored SIGHUP"
+    );
+    assert_ne!(run.state()["phase"], "stopped");
 }

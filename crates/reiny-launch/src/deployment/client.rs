@@ -1,9 +1,9 @@
 use std::fs::TryLockError;
 
 use super::{
-    Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind, FileLock,
-    IO_TIMEOUT, OpenOptions, Path, PreparedDeployment, Request, Response, Result, START_GRACE,
-    STATUS_VERSION, TcpStream, bail, ensure, read_frame, write_frame,
+    Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind, IO_TIMEOUT,
+    OpenOptions, Path, PreparedDeployment, Request, Response, Result, START_GRACE, STATUS_VERSION,
+    TcpStream, bail, ensure, read_frame, write_frame,
 };
 
 /// An authenticated connection capability for one owner incarnation.
@@ -173,8 +173,13 @@ fn root_is_owned(root: &Path) -> Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    match FileLock::new(file) {
-        Ok(_released_at_once) => Ok(false),
+    // Shared, so that two readers do not take each other for an owner.
+    match file.try_lock_shared() {
+        // Unlocked, not just closed: a forked child may still hold the descriptor.
+        Ok(()) => {
+            file.unlock()?;
+            Ok(false)
+        }
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }

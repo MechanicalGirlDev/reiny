@@ -37,15 +37,28 @@ struct Pair {
 }
 
 impl Pair {
-    async fn open(port: u16) -> Result<Self> {
-        let mut sessions = Vec::new();
+    /// The left side listens on a port the kernel picks and the right side connects to it, so
+    /// concurrent runs on one host never collide.
+    async fn open() -> Result<Self> {
+        let mut sessions: Vec<zenoh::Session> = Vec::new();
         for path in ["listen/endpoints", "connect/endpoints"] {
+            let endpoint = match sessions.first() {
+                None => "tcp/127.0.0.1:0".to_owned(),
+                Some(left) => left
+                    .info()
+                    .locators()
+                    .await
+                    .into_iter()
+                    .map(|locator| locator.to_string())
+                    .find(|locator| locator.starts_with("tcp/127.0.0.1:"))
+                    .context("loopback locator")?,
+            };
             let mut config = zenoh::Config::default();
             config
                 .insert_json5("scouting/multicast/enabled", "false")
                 .map_err(anyhow::Error::msg)?;
             config
-                .insert_json5(path, &format!(r#"["tcp/127.0.0.1:{port}"]"#))
+                .insert_json5(path, &format!(r#"["{endpoint}"]"#))
                 .map_err(anyhow::Error::msg)?;
             sessions.push(
                 timeout(WAIT, zenoh::open(config))
