@@ -593,8 +593,10 @@ mod host {
         // Every slot of a `HostLink` holds a call that is still being waited for.
         let waiting: Vec<_> = (0..64)
             .map(|i| {
-                host.start_call_raw(
+                host.start_call_raw_as(
                     reiny_link::wire::endpoint_hash("server", "ask"),
+                    <Ask as reiny_core::MessageType>::TYPE_NAME,
+                    Some(<Ask as reiny_core::MessageType>::SCHEMA_FINGERPRINT),
                     &prost::Message::encode_to_vec(&Ask { v: i }),
                 )
                 .expect("a free slot")
