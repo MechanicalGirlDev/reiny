@@ -279,12 +279,13 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 ///   (SIGTERM). The owned children themselves are killed (not what they started; on Windows
 ///   they can remain) and nothing else is cleaned up: no destructor and no exit handler runs,
 ///   and output that is still buffered is lost.
-/// - Once every `run_with` has returned there is nothing to ask: a signal exits the process in
-///   the same way, unless it is within 0.5 s of one that stopped them. Code that must not be cut
-///   off by a single Ctrl+C belongs inside `user`.
+/// - The same holds once every `run_with` has returned: the first signal ends nothing, so that
+///   it does not cut off what the program still does, and only a later one exits. A program that
+///   goes on for long after `run_with` therefore takes two key presses to stop.
 ///
-/// Signals are counted from the start again when a `run_with` starts while no other is running.
-/// One that starts while another is being stopped by a signal is asked to shut down at once.
+/// Signals are counted from the start again when a `run_with` starts while no other is running;
+/// one that came in between is forgotten. A `run_with` that starts while another is being
+/// stopped by a signal is asked to shut down at once.
 ///
 /// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
 /// children are asked to stop.

@@ -24,7 +24,7 @@ const LOG_PATIENCE: Duration = Duration::from_millis(100);
 /// What a signal does.
 #[derive(Debug, PartialEq, Eq)]
 enum Response {
-    /// The first one: the running `run_with`s have been asked to shut down.
+    /// The first one: the running `run_with`s, if there are any, have been asked to shut down.
     Shutdown,
     /// A copy of the first one.
     Ignore,
@@ -65,16 +65,14 @@ impl Watched {
         self.running.retain(|(other, _)| *other != id);
     }
 
-    /// `announce` is called for the signal that asks the runs to shut down, before they are
-    /// asked: they may end the process at once.
+    /// `announce` is called for the first signal, before the runs are asked: they may end the
+    /// process at once.
     fn signal(&mut self, now: Instant, announce: impl FnOnce()) -> Response {
         match self.first {
             Some(first) if now.saturating_duration_since(first) <= REPEAT_WINDOW => {
                 Response::Ignore
             }
             Some(_) => Response::Exit,
-            // Nothing is left to ask, so this does what it would do without reiny.
-            None if self.running.is_empty() => Response::Exit,
             None => {
                 announce();
                 self.first = Some(now);
@@ -117,13 +115,25 @@ pub(super) fn watch(shutdown: Shutdown) -> Registration {
 
 /// `code` is what the process exits with when this signal forces the exit.
 fn received(name: &'static str, code: i32) {
-    let response = watched().signal(Instant::now(), || {
+    let now = Instant::now();
+    let mut watched = watched();
+    // Only for the wording: once every `run_with` has returned there is nothing to shut down.
+    let asking = !watched.running.is_empty();
+    let response = watched.signal(now, || {
         log_aside(move || {
-            tracing::info!(
-                "{name} received; shutting down (another signal after {REPEAT_WINDOW:?} exits at once)"
-            );
+            if asking {
+                tracing::info!(
+                    "{name} received; shutting down (another signal after {REPEAT_WINDOW:?} exits at once)"
+                );
+            } else {
+                tracing::info!(
+                    "{name} received after run_with returned; the program goes on, and a second \
+                     Ctrl+C after {REPEAT_WINDOW:?} ends it at once"
+                );
+            }
         });
     });
+    drop(watched);
     match response {
         Response::Shutdown => {}
         Response::Ignore => log_aside(move || {
@@ -339,10 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn with_no_run_left_to_ask_the_first_signal_ends_the_process() {
-        let (mut watched, id, _) = one_run();
+    fn with_no_run_left_only_a_later_second_signal_ends_the_process() {
+        let (mut watched, id, shutdown) = one_run();
         watched.unregister(id);
-        assert_eq!(watched.signal(Instant::now(), || {}), Response::Exit);
+        let first = Instant::now();
+        assert_eq!(watched.signal(first, || {}), Response::Shutdown);
+        assert!(!shutdown.is_triggered());
+        assert_eq!(watched.signal(after(first, 500), || {}), Response::Ignore);
+        assert_eq!(watched.signal(after(first, 501), || {}), Response::Exit);
+        // A run that starts now knows nothing of it.
+        let next = Shutdown::new();
+        watched.register(next.clone());
+        assert!(!next.is_triggered());
     }
 
     #[test]

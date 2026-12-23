@@ -237,6 +237,17 @@ fn beyond_one_run(mode: &str) {
             say("ready");
             std::thread::sleep(Duration::from_secs(60));
         }
+        // Returns by itself; what follows is cleanup too. With the log on stdout.
+        "cleans-after-own-return-log" => {
+            let mut opts = options("m");
+            opts.install_tracing = true;
+            run_with(opts, |_| async { Ok(()) }).expect("run");
+            say("ready");
+            std::io::stdin()
+                .read_line(&mut String::new())
+                .expect("gate");
+            say("released");
+        }
         "run-twice" => {
             for _ in 0..2 {
                 run_with(options("m"), |cloudy| async move {
@@ -491,13 +502,31 @@ fn after_several_quick_signals_a_later_one_still_forces_the_exit() {
 }
 
 #[test]
-fn the_first_signal_after_run_with_returned_ends_the_process() {
+fn after_run_with_returned_only_a_later_second_signal_ends_the_process() {
     for (kind, code) in [("-TERM", 143), ("-INT", 130)] {
         let mut helper = Helper::spawn("returned");
+        helper.signal(kind);
+        assert_eq!(helper.exit_within(AFTER_WINDOW), None, "{kind}");
         helper.signal(kind);
         let status = helper.exit_within(PATIENCE);
         assert_eq!(status.and_then(|s| s.code()), Some(code), "{kind}");
     }
+}
+
+#[test]
+fn the_first_signal_does_not_cut_off_what_follows_a_run_that_returned_by_itself() {
+    let mut helper = Helper::spawn("cleans-after-own-return-log");
+    helper.signal("-INT");
+    assert_eq!(helper.exit_within(NOTICE), None);
+    helper.open_gate();
+    helper.expect_line("released");
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert!(status.success(), "{status:?}");
+    let mut log = String::new();
+    let mut stdout = helper.child.stdout.take().expect("piped");
+    stdout.read_to_string(&mut log).expect("log");
+    assert!(!log.contains("shutting down"), "{log}");
+    assert!(log.contains("second Ctrl+C"), "{log}");
 }
 
 #[test]

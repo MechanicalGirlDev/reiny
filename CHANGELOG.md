@@ -127,8 +127,10 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   143). Before, it was ignored. A signal within 0.5 s of the first one is not
   counted, so that a parent that passes signals on (GNU `timeout`, a wrapper)
   does not force the exit; one that takes longer still does. After every
-  `run_with` has returned a single signal ends the process (before, it was
-  ignored).
+  `run_with` has returned the same rule holds: the first signal ends nothing and
+  is logged, a second one more than 0.5 s later ends the process (before, both
+  were ignored). A program that goes on for long after `run_with` takes two key
+  presses to stop.
 - A forced exit cleans up nothing. The owned children are killed, but not what
   they started themselves (a shell script without `exec`), and on Windows an
   owned child can remain. No destructor and no exit handler runs, and output

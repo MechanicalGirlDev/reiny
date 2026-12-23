@@ -697,10 +697,13 @@ and wait for as long as the cleanup takes. The owner runs each module in its own
 process group, so a terminal's Ctrl+C does not reach the modules of an `apply`
 or `run` (what the CLI does with it is described under 'Cancelling apply').
 
-Once every `run_with` in the process has returned, a single signal ends it the
-same way, unless it is within 0.5 s of one that stopped them; cleanup that must
-survive one Ctrl+C belongs inside the main function. Windows watches Ctrl+C only;
-Ctrl+Break keeps the system's default and ends the process.
+The same holds once every `run_with` in the process has returned: the first
+signal ends nothing, so that it does not cut off what the program still does, and
+is only logged; one more than 0.5 s later ends the program. A program that goes on
+for long after `run_with` therefore takes two key presses to stop, and a
+supervisor that sends SIGTERM once has to follow it with SIGKILL. A new
+`run_with` starts the count again. Windows watches Ctrl+C only; Ctrl+Break keeps
+the system's default and ends the process.
 
 `run_with` (and so `#[reiny::main]`) requests shutdown however the main function
 ends, and waits at most 1.5 seconds for owned children before it drops the tokio
