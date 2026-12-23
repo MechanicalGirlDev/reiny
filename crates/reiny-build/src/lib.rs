@@ -203,10 +203,8 @@ impl Entry {
 
     /// The type path as seen from `__reiny_generated` (e.g. `__pb::ping::Ping`).
     fn type_path(&self) -> String {
-        let mut segs = vec!["__pb".to_string()];
-        segs.extend(self.package.iter().cloned());
-        segs.push(self.ident.clone());
-        segs.join("::")
+        let path = names::rust_path(self.package.iter().map(String::as_str), &self.ident);
+        format!("__pb::{path}")
     }
 }
 
@@ -528,7 +526,8 @@ fn project_infos(manifest: &Manifest) -> Vec<ProjectInfo> {
 // ---------------------------------------------------------------------------
 
 mod discovery;
-use discovery::{find_manifest, parse_manifest};
+mod names;
+use discovery::{find_manifest, parse_manifest, parse_yaml};
 mod ports;
 pub use ports::compile_ports;
 
@@ -1261,6 +1260,19 @@ fn validate_config(config: Option<&toml::Table>) -> Result<()> {
 /// Whether two different types were assigned the same topic segment (type name). Since type = topic, two
 /// different types sharing a segment collide on the wire. Reject that early.
 fn validate_no_topic_collision(entries: &[Entry], manifest_path: &Path) -> Result<()> {
+    let mut by_path: BTreeMap<String, String> = BTreeMap::new();
+    for e in entries {
+        if let Some(other) = by_path.insert(e.type_path(), e.fq_name())
+            && other != e.fq_name()
+        {
+            bail!(
+                "messages `{other}` and `{}` get the same Rust name `{}` ({})",
+                e.fq_name(),
+                e.type_path(),
+                manifest_path.display()
+            );
+        }
+    }
     // Complete protobuf name → the first type path seen.
     let mut by_segment: BTreeMap<String, String> = BTreeMap::new();
     for e in entries {

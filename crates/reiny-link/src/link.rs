@@ -1210,6 +1210,54 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         self.emit_data(hash, len)
     }
 
+    /// Drop what is queued and not sent yet: everything, or only the answers to requests. For the
+    /// host driver, when a session of the peer ends: what was queued for it must not reach the next
+    /// one. The buffer must hold whole frames, as it does in a driver that drains all of it.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn discard_queued(&mut self, answers_only: bool) {
+        if !answers_only {
+            self.tx_len = 0;
+            return;
+        }
+        let tx = &mut self.tx.as_mut()[..self.tx_len];
+        let (mut read, mut kept) = (0, 0);
+        while read < tx.len() {
+            let end = tx[read..]
+                .iter()
+                .position(|&b| b == DELIMITER)
+                .map_or(tx.len(), |at| read + at + 1);
+            if !wire::is_answer(&tx[read..end]) {
+                tx.copy_within(read..end, kept);
+                kept += end - read;
+            }
+            read = end;
+        }
+        self.tx_len = kept;
+    }
+
+    /// The fingerprint the peer declares for `name` at an endpoint: with [`flags::SUB`], for what
+    /// it takes from the output `hash`; with [`flags::SERVE`], for the server `hash`.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn peer_schema(&self, hash: u32, flag: u8, name: &str) -> Option<u64> {
+        if !self.connected {
+            return None;
+        }
+        self.hello()?
+            .entries()
+            .find(|e| {
+                e.name == name
+                    && e.flags & flag != 0
+                    && if flag == flags::SUB {
+                        e.sources
+                            .iter()
+                            .any(|s| wire::endpoint_hash(s.namespace, s.port) == hash)
+                    } else {
+                        e.hash == hash
+                    }
+            })
+            .map(|e| e.schema)
+    }
+
     /// Send the request type `S` and return the correlation id (`seq`). The response comes back as
     /// [`Event::Reply`] / [`Event::Error`].
     pub fn request<S: Service>(&mut self, name: &str, req: &S) -> Result<u8, Error> {

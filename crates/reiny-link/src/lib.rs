@@ -70,6 +70,7 @@ mod link;
 pub mod wire;
 
 pub use link::{Error, Event, Frame, ID_MAX, Link, LinkConfig, RemoteType, Stats};
+pub use reiny_core::BUSY;
 pub use reiny_core::{
     Descriptor, MessageType, PortDirection, PortType, Service, StaticEndpointAddress, StaticPort,
 };

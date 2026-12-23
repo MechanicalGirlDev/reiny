@@ -67,6 +67,12 @@ impl ModuleContext {
     ///
     /// Call inside a Tokio runtime. This entry point does not watch process signals;
     /// use [`crate::run_with`] to own the runtime and signal handling.
+    ///
+    /// With a runtime of your own, nothing waits for owned children: request shutdown and await
+    /// [`OwnedChild::wait`](crate::OwnedChild::wait) before returning, or the child is killed with
+    /// the runtime. Before starting the same child again, await `wait()` of the old one, or two
+    /// drivers can run at once for up to one second. A `process::exit` or a crash within that grace
+    /// period after a drop leaves the child running.
     pub async fn open(opts: RuntimeOptions) -> Result<Self> {
         let inputs = opts.resolve().await?;
         tracing::info!(id = %inputs.id, domain = %inputs.domain, "reiny launch up");

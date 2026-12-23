@@ -226,6 +226,9 @@ out:
   state: {type: robot.State, retention: last}
 ```
 
+`retention: last` is for state, not for commands: see
+[what `last` promises](#what-retention-last-and-replay-last-promise).
+
 The root supplies process hosts and assigns every full instance namespace:
 
 ```yaml
@@ -474,6 +477,21 @@ error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
 
+### What `retention: last` and `replay: last` promise
+
+With `retention: last` on the output and `replay: last` on the input, a
+subscriber that starts late gets the last value, while the publisher is still
+running. Values are not numbered, so:
+
+- the subscriber may see a value twice;
+- with `buffer: { latest: n }`, several sources, a restart of the publisher, or
+  just after joining, it can in rare cases miss a newer value or end on an older
+  one, until that source publishes again.
+
+Use it for state, not for commands. A command that is sent once (stop, start,
+mode change) belongs in an RPC whose reply the caller checks. `Ok` from a send is
+never a delivery receipt.
+
 ```yaml
 in:
   readings: { type: sensor.Reading, replay: last, buffer: { latest: 4 } }
@@ -642,8 +660,25 @@ The runtime directory must be absolute and writable. Keep the returned
 aggregates the child's verified endpoints into the host report.
 `child.kill().await` waits for reaping, not merely acknowledgement.
 Host shutdown first requests the child's cooperative stop and waits up to one
-second for exit before forcing termination. `child.wait().await` observes that
-reaped exit; explicit `kill()` remains a forced termination request.
+second for exit before forcing termination. Dropping the `OwnedChild` or the
+context does the same. `child.wait().await` observes that reaped exit. An explicit
+`child.kill().await` ends the child at once, also while that cooperative stop is
+under way.
+
+`run_with` (and so `#[reiny::main]`) requests shutdown however the main function
+ends, and waits at most 1.5 seconds for owned children before it drops the tokio
+runtime. With a runtime of your own (`ModuleContext::open`), call
+`cloudy.shutdown_now()` and await `child.wait()` before returning; otherwise the
+child is killed with the runtime. Before starting the same child again, await
+`wait()` of the old one, or two drivers can run at once for up to one second. A
+`process::exit` or a crash of the host within that grace period after a drop
+leaves the child running.
+
+Only owned children and `spawn_blocking` work are waited for. A task started with
+`tokio::spawn` is cut off when the main function ends, even if it has only just
+seen the shutdown. If such a task cleans up after shutdown (makes hardware safe,
+say), keep its `JoinHandle` and await it inside the main function, on every way
+out of it.
 
 The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 `artifact()` accepts only declared executable names from the frozen bundle.
@@ -651,6 +686,48 @@ The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 neither API searches a development directory. See
 [`owned-child`](../examples/owned-child/README.md) for an actual delegated
 publication and RPC server with a wired verification task.
+
+### A server that does not keep up
+
+A server holds 256 requests that its code has not received. A further request is
+answered at once with the error `busy`, and never reaches the handler; the
+engine's delivery thread does not wait, so subscriptions, `@ready` and `@stop`
+of the module keep arriving. A caller tells the cases apart as follows:
+
+| Outcome | Rust (`reiny::CallError`) | C ABI | Python |
+| --- | --- | --- | --- |
+| queue full, on the server or in a link host | `Busy` | `REINY_EXEC_BUSY` | `BusyError` |
+| error from the handler | `Remote(message)` | `REINY_EXEC_REMOTE_ERROR` | `RemoteError` |
+| no server, or the request was dropped | `NoReply` | `REINY_EXEC_NO_REPLY` | `NoReplyError` |
+| no answer in time | `Timeout` | `REINY_EXEC_TIMEOUT` | `DeadlineError` |
+
+`reiny service call` prints `the request queue of the server is full`
+and exits with status 1, like every other failed call.
+
+The wire carries one error text for it, so a handler that answers exactly `busy`
+reads as `Busy` too, also in the C ABI bindings. Do that only for a request you
+did not carry out.
+
+- **A request whose caller has already timed out stays in the queue and can
+  still be executed.** Do not assume that a timed-out command was not run.
+- **Sending a refused request again is not safe in general.** With two servers
+  for one call, the refusal of the full one can arrive although the other has
+  executed the request. Retry, after a delay, only what may run twice or what
+  has a single server.
+- A tight retry loop is answered at round-trip speed and spends the server's
+  delivery thread on refusals.
+- A server that moves something should check the age of a command: put its time
+  or a deadline into the request, and look at it before acting.
+- iceoryx2 allows 4 requests in flight per client and at most 16 clients per
+  request type, so its callers meet `Timeout` or a port limit before a queue of
+  256 fills.
+
+Over a link there is a second queue: a `reiny-link` host keeps 64 requests
+beyond its event channel while its application (or the engine's callback thread)
+does not take them, and refuses further ones the same way. Firmware receives the
+text in `Event::Error` and compares
+`link.error_message(&frame) == reiny_link::BUSY`; a program that uses
+`reiny_link::Host` directly gets `reiny_link::CallError::Busy`.
 
 ## CLI lifecycle
 

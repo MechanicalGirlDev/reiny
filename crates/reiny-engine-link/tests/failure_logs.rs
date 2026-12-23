@@ -13,7 +13,7 @@ use common::{Blob, PORTS, WAIT, blob, bridged, connect, next_command};
 use prost::Message;
 use reiny_core::MessageType;
 use reiny_engine::{Engine, Key, RawQuery};
-use reiny_link::{CallError, HostLink};
+use reiny_link::{CallError, Error, HostLink};
 
 static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
@@ -93,40 +93,60 @@ async fn losses_behind_a_stuck_subscriber_are_reported() {
     let (mcu, engine) = Box::pin(connect(link)).await;
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let gate = Mutex::new(gate);
+    let (entered_tx, entered) = std::sync::mpsc::channel();
     let _sub = engine
         .subscribe(
             &Key::output("lab", "mcu", "position", Blob::TYPE_NAME),
             Box::new(move |_| {
+                let _ = entered_tx.send(());
                 let _ = gate.lock().unwrap().recv();
             }),
         )
         .unwrap();
     assert!(mcu.send("position", &blob(0, 8)).unwrap());
-    tokio::time::sleep(Duration::from_millis(200)).await; // the callback holds it
+    entered.recv_timeout(WAIT).expect("callback blocked");
     for seq in 1..3000 {
         while mcu.send("position", &blob(seq, 8)).is_err() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
-    let mut refused = false;
-    for seq in 0..80 {
-        let answer = mcu
-            .call::<Blob>("ask", &blob(seq, 8), Duration::from_millis(20))
-            .await;
-        refused |= matches!(&answer, Err(CallError::Remote(m)) if m == "host busy");
+    // As many requests as the MCU can have open, all of which the host keeps.
+    let ask = reiny_link::wire::endpoint_hash("bridge", "ask");
+    let mut waiting = Vec::new();
+    while waiting.len() < 64 {
+        match mcu.start_call_raw(ask, &blob(1, 8).encode_to_vec()) {
+            Ok(pending) => waiting.push(pending),
+            Err(CallError::Link(Error::Full)) => tokio::task::yield_now().await,
+            Err(error) => panic!("{error}"),
+        }
     }
+    // The MCU gets a slot back; the host still holds that request, so the next one is one more.
+    waiting.pop();
+    let answer = loop {
+        match mcu.call::<Blob>("ask", &blob(2, 8), WAIT).await {
+            Err(CallError::Link(Error::Full)) => tokio::task::yield_now().await,
+            answer => break answer,
+        }
+    };
     drop(release);
-    assert!(refused, "no request was refused");
+    assert!(matches!(answer, Err(CallError::Busy)), "{answer:?}");
     // The first line comes with the first loss; the total, when the link ends.
     let early = lines("events are not being taken").len();
     assert!(early >= 1, "nothing logged while the link is up");
     drop(engine);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let logged = lines("events are not being taken");
     let total = format!("dropped_data={}", 3000 - 1 - 256 - 1024);
+    let logged = async {
+        while !lines("events are not being taken")
+            .iter()
+            .any(|line| line.contains(&total) && line.contains("refused_requests=1"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
     assert!(
-        logged.iter().any(|line| line.contains(&total)),
-        "{logged:?}"
+        tokio::time::timeout(WAIT, logged).await.is_ok(),
+        "{:?}",
+        lines("events are not being taken")
     );
 }
 

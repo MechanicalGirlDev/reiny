@@ -210,3 +210,21 @@ async fn an_error_answer_that_does_not_fit_still_ends_the_call() {
         "caller got {result:?}"
     );
 }
+
+/// A refusal of the other side stays a refusal across a link; it is not silence.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_answer_of_the_mcu_reaches_the_caller() {
+    let (mcu, engine) = connect().await;
+    let key = Key::output("lab", "mcu", "serve", Echo::TYPE_NAME);
+    let mut replies = engine.query(&key, params(vec![])).unwrap();
+    let Some(HostEvent::Request { hash, seq, .. }) = timeout(WAIT, mcu.recv()).await.unwrap()
+    else {
+        panic!("no request");
+    };
+    mcu.reply_err_raw(seq, hash, reiny_link::BUSY).unwrap();
+    let reply = timeout(WAIT, replies.next()).await.unwrap();
+    assert!(
+        matches!(&reply, Some(Err(m)) if m == reiny_link::BUSY.as_bytes()),
+        "the refusal was lost"
+    );
+}
