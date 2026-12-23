@@ -47,8 +47,9 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   killed without its cooperative stop.
 - Ctrl+C and SIGTERM are subscribed before the main function starts.
 - Dropping an `OwnedChild`, or the context that spawned it, now asks the child to
-  stop and kills it after one second, instead of killing it at once. `kill()` is
-  unchanged.
+  stop and kills it after one second, instead of killing it at once. `kill()`
+  still kills at once, also during that second. A host that calls
+  `process::exit` or crashes within it leaves the child running.
 - A failed `apply` no longer stops the modules of a deployment that was already
   running before it. It still exits non-zero with the same reasons and says how to
   stop the deployment. Modules changed or added by that `apply` keep running;

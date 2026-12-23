@@ -231,11 +231,14 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 ///
 /// Ctrl+C and SIGTERM are subscribed before `user` is called.
 ///
-/// However `user` ends (returning, failing or panicking), shutdown is then requested, so tasks
-/// waiting on [`ModuleContext::shutdown`] finish, and owned children are asked to stop. This
-/// waits for them for at most 1.5 seconds before the runtime is dropped; with no owned child
-/// still running it does not wait. Dropping the runtime still waits, without a bound, for
-/// `spawn_blocking` work that ignores the shutdown.
+/// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
+/// children are asked to stop.
+///
+/// Only two things are waited for before the runtime is dropped: owned children, for at most 1.5
+/// seconds, and `spawn_blocking` work, without a bound. A task started with `tokio::spawn` is not:
+/// it is cut off when `user` ends, even if it has only just seen the shutdown. If such a task
+/// cleans up after shutdown (makes hardware safe, say), keep its `JoinHandle` and await it inside
+/// `user`, on every way out of it.
 pub fn run_with<F, Fut>(opts: RuntimeOptions, user: F) -> Result<()>
 where
     F: FnOnce(ModuleContext) -> Fut,
