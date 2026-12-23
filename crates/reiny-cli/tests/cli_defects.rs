@@ -7,8 +7,7 @@ use std::process::{Command, Output};
 
 const REINY: &str = env!("CARGO_BIN_EXE_reiny");
 
-const ROOT: &str =
-    "version: 3\ndeployment: robot\nproviders:\n  process: {type: process, bin_dir: bin}\n";
+const ROOT: &str = "version: 3\ndeployment: robot\nproviders:\n  process: {type: process, bin_dir: bin}\n  files: {type: artifact}\n";
 
 fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
@@ -69,7 +68,7 @@ fn bundle_leaves_out_only_cargo_output() {
     let app = dir.path().join("app");
     prebuilt(
         &app,
-        "resources:\n  goal: {source: assets/target/pose.yaml}\n",
+        "resources:\n  goal: {type: artifact.file, provider: files, source: assets/target/pose.yaml}\n",
     );
     write(&app, "node/assets/target/pose.yaml", "x: 1\n");
     write(
@@ -97,7 +96,10 @@ fn bundle_leaves_out_only_cargo_output() {
 fn a_resource_inside_cargo_output_is_still_refused() {
     let dir = scratch();
     let app = dir.path().join("app");
-    prebuilt(&app, "resources:\n  goal: {source: target/pose.yaml}\n");
+    prebuilt(
+        &app,
+        "resources:\n  goal: {type: artifact.file, provider: files, source: target/pose.yaml}\n",
+    );
     write(&app, "node/target/pose.yaml", "x: 1\n");
     write(&app, "node/target/.rustc_info.json", "{}");
     let output = run(REINY, &app, &["bundle", ".", "--out", "../dist"]);
@@ -203,20 +205,18 @@ fn add_refuses_a_dependency_it_cannot_name() {
 /// Initialising an existing package adds dependencies, so its lockfile must be updated.
 #[test]
 fn init_of_a_locked_package_stays_buildable() {
-    let dir = scratch();
+    let scratch = scratch();
+    // The temporary directory's own name starts with a dot, which cannot name a module.
+    let dir = scratch.path().join("existing");
     write(
-        dir.path(),
+        &dir,
         "Cargo.toml",
         "[package]\nname = \"existing\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
     );
-    write(dir.path(), "src/main.rs", "fn main() {}\n");
-    succeed(
-        env!("CARGO"),
-        dir.path(),
-        &["generate-lockfile", "--offline"],
-    );
-    succeed(REINY, dir.path(), &["init"]);
-    let manifest = std::fs::read_to_string(dir.path().join("main.yaml")).unwrap();
+    write(&dir, "src/main.rs", "fn main() {}\n");
+    succeed(env!("CARGO"), &dir, &["generate-lockfile", "--offline"]);
+    succeed(REINY, &dir, &["init"]);
+    let manifest = std::fs::read_to_string(&dir.join("main.yaml")).unwrap();
     assert!(manifest.contains("locked: false"), "{manifest}");
 }
 
