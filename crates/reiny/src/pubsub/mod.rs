@@ -26,6 +26,10 @@ use crate::engine::{
 use crate::shutdown::Shutdown;
 use crate::{Durability, History, MessageType, Qos, Result};
 
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "latched_tests.rs"]
+mod latched_tests;
 mod shared;
 
 /// The depth of the default receive buffer (Fifo). The same as zenoh's `API_DATA_RECEPTION_CHANNEL_SIZE`.
