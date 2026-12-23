@@ -205,7 +205,8 @@ impl Host {
     }
 
     /// Start running `link` over `transport`.
-    pub fn spawn<T: Transport + 'static>(link: HostLink, transport: T) -> Self {
+    pub fn spawn<T: Transport + 'static>(mut link: HostLink, transport: T) -> Self {
+        link.clear_reply_deadline();
         let link = Arc::new(Mutex::new(link));
         let wake = Arc::new(Notify::new());
         let (tx, events) = mpsc::channel(256);
@@ -516,6 +517,9 @@ fn convert(l: &HostLink, ev: Event, pending: &Pending, peer: &Peer) -> Option<Ho
             *lock(peer) = Some((id.clone(), types.clone()));
             Some(HostEvent::Connected { id, types })
         }
+        // Cannot happen for a deadline (cleared in `spawn`); a call released by a new session of
+        // the peer ends at its caller's own timeout.
+        Event::Unanswered { .. } => None,
         Event::Disconnected => {
             *lock(peer) = None;
             lock(pending).clear();

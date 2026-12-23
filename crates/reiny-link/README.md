@@ -79,6 +79,26 @@ keyed by endpoint hash, so two ports carrying the same type remain independent.
 The bounded pending-call table refuses new calls when full and never replaces
 a live call when its sequence wraps.
 
+### Calls that get no answer
+
+A `Link` gives up a request that has had no Reply or Error for
+`LinkConfig::reply_deadline_ms` (default 10 000, `0` = never): the slot is freed
+and `Event::Unanswered { hash, seq }` is returned by `tick` / `next`. The same
+happens to the open calls when the peer starts a new session. A link that goes
+`Disconnected` ends them without individual events. The server may still have
+executed, or still execute, such a request.
+
+- The deadline runs from the first `tick` after the request, so it is never
+  early; how late it fires depends on how often you call `tick`.
+- The number of an abandoned call is not used again for at least
+  `max(reply_deadline_ms, 10 000)` ms, so its late Reply is dropped. A Reply
+  that is later than that can be taken for a newer call's, but only if the
+  8-bit counter has also come round to the same number for the same service.
+  The wire has no session number that would rule this out.
+- If 256 calls are abandoned within that time, `request` returns `TableFull`
+  until numbers are free again.
+- `Host` has its own deadline per call and does not use this one.
+
 Bridge raw operations are internal transport implementation. Transport tools
 construct them with `Host::bridge`; a bridge host has no typed application ports.
 

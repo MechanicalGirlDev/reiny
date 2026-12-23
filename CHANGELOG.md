@@ -74,6 +74,12 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Breaking Rust API
 
+- `reiny_link::LinkConfig` adds `reply_deadline_ms` (default 10 000) and
+  `reiny_link::Event` adds `Unanswered { hash, seq }`. A `Link` now gives up a
+  request without an answer after that time, or when the peer starts a new
+  session, instead of holding its slot until the link drops. Update struct
+  literals with `..LinkConfig::default()` and add the match arm. `Host` is
+  unaffected. The wire format is unchanged.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
   Cargo-only struct. Update Rust struct literals to `BuildSpec::Cargo(CargoBuild)`
   or `BuildSpec::Command(CommandBuild)`; command builders declare their argv,
