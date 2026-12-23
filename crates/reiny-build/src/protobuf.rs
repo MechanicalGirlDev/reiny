@@ -254,7 +254,7 @@ fn emit_schema_metadata(meta: &PartMeta, fqns: &[String]) -> Result<()> {
     match env::var("CARGO_MANIFEST_LINKS") {
         Ok(links) if envify(&links) == want => {}
         Ok(links) => bail!(
-            "the links in the Cargo.toml of `{}` is `{links}`. reiny reads DEP_{want}_* on the \
+            "`links` in the Cargo.toml of `{}` is `{links}`. reiny reads DEP_{want}_* on the \
              dependent side, so set `links = \"{}\"`",
             meta.crate_name,
             meta.crate_name

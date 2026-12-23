@@ -7,5 +7,5 @@ echo "    (pack launch + dependency libraries + launch config + the renamed laun
 reiny bundle main.yaml --out dist --launcher ping-pong
 
 echo
-echo "    dist/ is self-contained. At the copy destination, this alone starts it:"
+echo "    dist/ is self-contained. Copy it anywhere; this is all it takes to start it:"
 echo "      cd dist && ./ping-pong          # reads the main.yaml next to it"

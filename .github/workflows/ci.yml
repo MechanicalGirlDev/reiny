@@ -1,5 +1,6 @@
 # CI for the reiny workspace (crates/): fmt / clippy / test.
 # examples.yml covers the example workspaces; this covers the SDK itself.
+# Without this workflow the SDK's own tests (e2e / bag / fingerprint included) do not run in CI.
 name: ci
 
 on:

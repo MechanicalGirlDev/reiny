@@ -4,7 +4,7 @@ package ping;
 
 // Ping: the ball that is broadcast.
 message Ping {
-  // Rally number. Matched against the seq of the returned Pong.
+  // Which ball this is. Matched against the seq of the returned Pong.
   uint64 seq = 1;
   // Send time (Unix seconds).
   int64 sent_unix = 2;

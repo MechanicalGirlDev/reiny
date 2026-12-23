@@ -70,7 +70,7 @@ undocumented_unsafe_blocks = "warn"
 # --- Lints relaxed because they are off-policy or noise in this repository ---
 # Repetition between crate and type names (e.g. reiny::ReinyError) is intentionally allowed.
 module_name_repetitions = "allow"
-# # Errors / # Panics sections on public fns are not required for now.
+# `# Errors` / `# Panics` sections on public fns are not required for now.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 

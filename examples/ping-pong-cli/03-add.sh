@@ -2,10 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "==> cd pong && reiny add ../ping   (pong → subscribes to Ping)"
+echo "==> cd pong && reiny add ../ping   (pong subscribes to Ping)"
 ( cd pong && reiny add ../ping )
 
-echo "==> cd ping && reiny add ../pong   (ping → subscribes to Pong)"
+echo "==> cd ping && reiny add ../pong   (ping subscribes to Pong)"
 ( cd ping && reiny add ../pong )
 
 for proj in ping pong; do

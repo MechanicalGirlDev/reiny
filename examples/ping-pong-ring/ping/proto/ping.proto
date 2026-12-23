@@ -5,7 +5,7 @@ package ping;
 
 // Ping: the ball hit once per round trip.
 message Ping {
-  // Rally number. Matched against the returned Pong's seq to follow the round trip.
+  // Which ball this is. Matched against the returned Pong's seq to follow the round trip.
   uint64 seq = 1;
   // Arbitrary message body.
   string message = 2;
