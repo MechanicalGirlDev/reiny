@@ -6,7 +6,7 @@
 //! for, is not one. They are watched on a thread of their own, so that a later one is taken even
 //! while the runtime is blocked or being dropped. The watch lasts as long as the process.
 
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::shutdown::Shutdown;
@@ -16,6 +16,10 @@ use crate::shutdown::Shutdown;
 /// and the forced exit would then skip the cooperative cleanup, the release of motors say. A
 /// copy that arrives later than this still forces the exit.
 const REPEAT_WINDOW: Duration = Duration::from_millis(500);
+
+/// How long a signal waits for its log line, so that the line is written before the process can
+/// end. A sink that is not drained delays the signal by this and no more.
+const LOG_PATIENCE: Duration = Duration::from_millis(100);
 
 /// What a signal does.
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +63,11 @@ impl Watched {
 
     fn unregister(&mut self, id: u64) {
         self.running.retain(|(other, _)| *other != id);
+    }
+
+    /// Whether the next signal is one that asks the runs to shut down.
+    fn has_yet_to_ask(&self) -> bool {
+        self.first.is_none() && !self.running.is_empty()
     }
 
     fn signal(&mut self, now: Instant) -> Response {
@@ -110,13 +119,20 @@ pub(super) fn watch(shutdown: Shutdown) -> Registration {
 
 /// `code` is what the process exits with when this signal forces the exit.
 fn received(name: &'static str, code: i32) {
-    let response = watched().signal(Instant::now());
-    match response {
-        Response::Shutdown => log_aside(move || {
+    let now = Instant::now();
+    let mut watched = watched();
+    // Before the runs are asked: they may end the process at once.
+    if watched.has_yet_to_ask() {
+        log_aside(move || {
             tracing::info!(
                 "{name} received; shutting down (another signal after {REPEAT_WINDOW:?} exits at once)"
             );
-        }),
+        });
+    }
+    let response = watched.signal(now);
+    drop(watched);
+    match response {
+        Response::Shutdown => {}
         Response::Ignore => log_aside(move || {
             tracing::debug!("{name} received within {REPEAT_WINDOW:?} of the first; ignored");
         }),
@@ -127,8 +143,16 @@ fn received(name: &'static str, code: i32) {
 /// Log on a thread of its own: a log sink that is not drained must not keep the next signal from
 /// being taken.
 fn log_aside(log: impl FnOnce() + Send + 'static) {
+    let (done, logged) = mpsc::channel::<()>();
+    let line = move || {
+        log();
+        drop(done);
+    };
     // Without a thread the line is lost, which is better than a deaf watch.
-    drop(std::thread::Builder::new().spawn(log));
+    if std::thread::Builder::new().spawn(line).is_ok() {
+        // Returns when the line is written, or when the patience runs out.
+        let _ = logged.recv_timeout(LOG_PATIENCE);
+    }
 }
 
 #[cfg(unix)]
