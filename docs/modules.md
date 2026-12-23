@@ -642,8 +642,15 @@ The runtime directory must be absolute and writable. Keep the returned
 aggregates the child's verified endpoints into the host report.
 `child.kill().await` waits for reaping, not merely acknowledgement.
 Host shutdown first requests the child's cooperative stop and waits up to one
-second for exit before forcing termination. `child.wait().await` observes that
-reaped exit; explicit `kill()` remains a forced termination request.
+second for exit before forcing termination. Dropping the `OwnedChild` or the
+context does the same. `child.wait().await` observes that reaped exit; explicit
+`kill()` remains a forced termination request.
+
+`run_with` (and so `#[reiny::main]`) requests shutdown however the main function
+ends, and waits at most 1.5 seconds for owned children before it drops the tokio
+runtime. With a runtime of your own (`ModuleContext::open`), call
+`cloudy.shutdown_now()` and await `child.wait()` before dropping the runtime;
+otherwise the child is killed with it.
 
 The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 `artifact()` accepts only declared executable names from the frozen bundle.

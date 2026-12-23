@@ -16,11 +16,20 @@ use crate::contract_io as config;
 use crate::engine::{Engine, Guard, Key, Presence, QueryParams, READY_CHUNK, STOP_CHUNK};
 use crate::{ModuleContext, Result};
 
+/// How a supervisor is asked to end its child.
+#[derive(Clone, Copy)]
+pub(super) enum Termination {
+    /// Ask the child to stop, and kill it after the grace period. What dropping does.
+    Cooperative,
+    /// [`OwnedChild::kill`].
+    Forced,
+}
+
 pub(super) struct ChildState {
     pub(super) ready: bool,
     pub(super) exited: bool,
     pub(super) report: Option<ModuleReport>,
-    pub(super) kill: mpsc::UnboundedSender<()>,
+    pub(super) kill: mpsc::UnboundedSender<Termination>,
     _watch: Guard,
 }
 
@@ -31,7 +40,11 @@ enum ProcessState {
     Failed(String),
 }
 
-/// An owned helper process. Dropping the handle requests termination; its supervisor reaps it.
+/// An owned helper process. Dropping the handle (or the host's [`ModuleContext`]) requests
+/// termination: the child gets its cooperative stop, then is killed after one second; the
+/// supervisor reaps it. That needs the tokio runtime to keep running. [`crate::run_with`] takes
+/// care of it; with a runtime of your own, request shutdown and await [`Self::wait`] before
+/// dropping the runtime, or the child is killed with it.
 ///
 /// Keep this handle alive while the helper implements delegated endpoints. [`Self::wait`] and
 /// [`Self::kill`] finish only after the child has been reaped, not merely after a stop request.
@@ -43,18 +56,18 @@ pub struct OwnedChild {
     ports: Arc<Mutex<Ports>>,
     ready: watch::Receiver<bool>,
     process: watch::Receiver<ProcessState>,
-    kill: mpsc::UnboundedSender<()>,
+    kill: mpsc::UnboundedSender<Termination>,
 }
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        self.request_kill();
+        self.request_kill(Termination::Cooperative);
     }
 }
 
 impl OwnedChild {
-    fn request_kill(&self) {
-        if self.kill.send(()).is_err() && matches!(*self.process.borrow(), ProcessState::Running) {
+    fn request_kill(&self, how: Termination) {
+        if self.kill.send(how).is_err() && matches!(*self.process.borrow(), ProcessState::Running) {
             tracing::warn!(
                 child = self.name,
                 pid = self.pid,
@@ -129,7 +142,7 @@ impl OwnedChild {
 
     /// Terminate the owned child and wait for reaping.
     pub async fn kill(&mut self) -> Result<ExitStatus> {
-        self.request_kill();
+        self.request_kill(Termination::Forced);
         self.wait().await
     }
 }
@@ -238,6 +251,8 @@ impl ModuleContext {
             .ports
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        // Taken before the shutdown check: whoever requests shutdown then sees this child.
+        let supervised = self.module.supervision.subscribe();
         anyhow::ensure!(
             !self.shutdown.is_triggered() && ports.ready.is_none(),
             "cannot spawn a child after readiness or shutdown"
@@ -292,7 +307,7 @@ impl ModuleContext {
         );
         drop(ports);
         self.child_monitor(name)
-            .start(&handle, process, kills, process_tx);
+            .start(&handle, process, kills, process_tx, supervised);
         Ok(OwnedChild {
             name: name.to_string(),
             pid,
@@ -303,6 +318,11 @@ impl ModuleContext {
             process: process_rx,
             kill,
         })
+    }
+
+    /// Resolves [`watch::Sender::closed`] once every owned child has been reaped.
+    pub(crate) fn supervision(&self) -> watch::Sender<()> {
+        self.module.supervision.clone()
     }
 
     fn child_monitor(&self, name: &str) -> ChildMonitor {
@@ -365,8 +385,9 @@ impl ChildMonitor {
         self,
         handle: &tokio::runtime::Handle,
         mut process: Child,
-        mut kills: mpsc::UnboundedReceiver<()>,
+        mut kills: mpsc::UnboundedReceiver<Termination>,
         process_tx: watch::Sender<ProcessState>,
+        supervised: watch::Receiver<()>,
     ) {
         handle.spawn(async move {
             let Self {
@@ -378,7 +399,10 @@ impl ChildMonitor {
             } = self;
             let status = tokio::select! {
                 result = process.wait() => result,
-                _ = kills.recv() => kill_and_reap(&mut process).await,
+                how = kills.recv() => match how {
+                    Some(Termination::Forced) => kill_and_reap(&mut process).await,
+                    _ => stop_and_reap(&mut process, &engine, &stop_key).await,
+                },
                 () = shutdown.wait() => stop_and_reap(&mut process, &engine, &stop_key).await,
             };
             if let Some(ports) = process_ports.upgrade() {
@@ -395,6 +419,7 @@ impl ChildMonitor {
                 Ok(status) => ProcessState::Exited(status),
                 Err(error) => ProcessState::Failed(error.to_string()),
             });
+            drop(supervised);
         });
     }
 }

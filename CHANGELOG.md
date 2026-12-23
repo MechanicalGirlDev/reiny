@@ -41,6 +41,14 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- `run_with` requests shutdown when the main function returns, fails or panics, and
+  then waits at most 1.5 seconds for owned children. Before, a main that failed
+  could leave the process running with no signal handling, and an owned child was
+  killed without its cooperative stop.
+- Ctrl+C and SIGTERM are subscribed before the main function starts.
+- Dropping an `OwnedChild`, or the context that spawned it, now asks the child to
+  stop and kills it after one second, instead of killing it at once. `kill()` is
+  unchanged.
 - A failed `apply` no longer stops the modules of a deployment that was already
   running before it. It still exits non-zero with the same reasons and says how to
   stop the deployment. Modules changed or added by that `apply` keep running;
