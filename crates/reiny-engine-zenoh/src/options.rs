@@ -380,4 +380,29 @@ mod tests {
             }
         }
     }
+
+    /// Only `--` starts a flag, as with reiny's own flags: a single `-` belongs to the value, and
+    /// a value that cannot be used fails the open.
+    #[test]
+    fn a_value_that_starts_with_a_single_dash_is_a_value() {
+        for value in ["-", "-dir/zenoh.json5"] {
+            let (options, rest) = parse(&["--zenoh-config", value, "--connect", value]);
+            assert!(rest.is_empty());
+            assert!(matches!(&options.source, Some(ZenohSource::File(p)) if p == Path::new(value)));
+            assert_eq!(options.overrides.len(), 1);
+        }
+    }
+
+    #[test]
+    fn every_missing_value_is_named() {
+        let mut args = ["--connect", "--zenoh-mode"].map(String::from).to_vec();
+        let error = ZenohOptions::default()
+            .take_arguments(&mut args)
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("--connect requires a value; --zenoh-mode requires a value")
+        );
+    }
 }

@@ -16,7 +16,12 @@ pub(crate) struct FakeSource;
 impl EngineSource for FakeSource {
     fn take_arguments(&mut self, args: &mut Vec<String>) -> crate::Result<()> {
         while let Some(at) = args.iter().position(|arg| arg == "--connect") {
-            args.drain(at..args.len().min(at + 2));
+            anyhow::ensure!(
+                args.get(at + 1)
+                    .is_some_and(|value| !value.starts_with("--")),
+                "--connect requires a value"
+            );
+            args.drain(at..at + 2);
         }
         anyhow::ensure!(
             !args.iter().any(|arg| arg == "--fake-broken"),
@@ -178,6 +183,19 @@ fn an_unreadable_log_level_is_an_error() {
     assert_eq!(argument_error(&["--log-level", "debug"]), "");
 }
 
+/// `off` was silently ignored before; it must neither fail the launch nor log at the default.
+#[test]
+fn log_level_off_turns_logging_off() {
+    let off = parse(&["--log-level", "OFF"]);
+    assert!(off.validate_arguments().is_ok());
+    assert_eq!(off.max_level(), tracing::level_filters::LevelFilter::OFF);
+    let later = parse(&["--log-level", "off", "--log-level", "debug"]);
+    assert_eq!(
+        later.max_level(),
+        tracing::level_filters::LevelFilter::DEBUG
+    );
+}
+
 #[test]
 fn an_error_of_the_engine_source_fails_the_launch() {
     let options = parse_with(FakeSource, &["--fake-broken"]);
@@ -188,4 +206,43 @@ fn an_error_of_the_engine_source_fails_the_launch() {
             .map(|error| error.to_string()),
         Some("--fake-broken is unusable".to_owned())
     );
+}
+
+/// reiny takes its own flags out first; what stood behind one of them must not become the value
+/// of the source's flag in front of it.
+#[test]
+fn a_flag_of_the_source_does_not_take_a_value_from_behind_a_flag_of_reiny() {
+    let options = parse_with(FakeSource, &["--connect", "--domain", "lab", "input.txt"]);
+    assert_eq!(options.domain, "lab");
+    assert_eq!(
+        options
+            .validate_arguments()
+            .err()
+            .map(|error| error.to_string()),
+        Some("--connect requires a value".to_owned())
+    );
+    let between = ["first", "--domain", "lab", "second"];
+    assert_eq!(parse(&between).extra_args, ["first", "second"]);
+    assert_eq!(
+        parse_with(FakeSource, &between).extra_args,
+        ["first", "second"]
+    );
+}
+
+#[test]
+fn arguments_after_a_double_dash_are_the_applications() {
+    let application = [
+        "--",
+        "--domain",
+        "other",
+        "--log-level",
+        "--fake-broken",
+        "--connect",
+    ];
+    let mut args = vec!["--domain", "lab"];
+    args.extend(application);
+    let options = parse_with(FakeSource, &args);
+    assert_eq!(options.domain, "lab");
+    assert!(options.validate_arguments().is_ok());
+    assert_eq!(options.extra_args, application);
 }

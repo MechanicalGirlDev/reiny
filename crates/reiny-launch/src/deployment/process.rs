@@ -196,3 +196,18 @@ impl Drop for OwnedProcess {
 fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
     args.split_at(args.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::split_at_double_dash;
+
+    /// reiny reads nothing behind a `--`, so the launcher's flags must stand in front of it.
+    #[test]
+    fn launcher_flags_go_in_front_of_a_double_dash() {
+        let args = ["run", "--", "x", "--"].map(String::from);
+        let (own, application) = split_at_double_dash(&args);
+        assert_eq!(own, ["run"]);
+        assert_eq!(application, ["--", "x", "--"]);
+        assert_eq!(split_at_double_dash(&args[..1]).0, ["run"]);
+    }
+}
