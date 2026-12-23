@@ -101,11 +101,26 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   table full) is an engine error instead of `NoReply`, and a reply that cannot be
   queued is reported to the caller as an error instead of nothing. If even that
   error does not fit the send buffer, it is logged and the caller times out.
-- `reiny-link` adds `Host::start_call_raw`, `PendingReply`,
-  `Host::send_raw_as`, `Host::start_call_raw_as`, `Host::recv_in_session`,
-  `Host::reply_raw_in_session` and `Host::reply_err_raw_in_session`, and logs
-  through `tracing` with the `std` feature. `Host::reply` and the other replies
-  without a session cannot tell that the peer has restarted.
+- `reiny-link` logs through `tracing` with the `std` feature. What it adds for
+  `reiny-engine-link` (`PendingReply`, `Host::send_raw_as`,
+  `start_call_raw_as`, `recv_in_session`, `reply_raw_in_session`,
+  `reply_err_raw_in_session`) is internal: hidden from the documentation, and it
+  may change. `Host::reply` and the other replies cannot tell that the peer has
+  restarted.
+- A `reiny-link` `Host` reads while it writes. An application that sent more than
+  the line carries could keep it from receiving, pinging and ticking, until it
+  took a live peer for gone and lost what was queued meanwhile, although `send`
+  had returned `Ok`. A firmware loop on `Link` was not affected. Now the excess
+  waits in the send buffer and is refused with `Full` once that is full. Hello,
+  Ping and replies go ahead of what waits there, so a reply can overtake data
+  sent before it, and data leaves a sixteenth of the buffer to them. What was
+  accepted can be up to about 1.4 s old when it leaves at 115200 baud and 16 s at
+  9600, plus what the serial driver of the system buffers. The one frame being
+  written when a session of the peer ends still goes out.
+- `Stream` no longer flushes a serial port: `flush` waits until the line has
+  carried everything and blocks the thread meanwhile. `Stream<T>` requires
+  `T: 'static`. A `Transport` of your own reads nothing while its `send` is under
+  way.
 - `run_with` requests shutdown when the main function returns, fails or panics, and
   then waits at most 1.5 seconds for owned children. Before, a main that failed
   could leave the process running with no signal handling, and an owned child was

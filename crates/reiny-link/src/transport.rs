@@ -2,8 +2,8 @@
 //!
 //! This is where the I/O that [`Link`](crate::Link) knows nothing about gets attached. A stream
 //! (serial / TCP / pty / `tokio::io::duplex`) only needs wrapping in [`Stream`]; datagrams use
-//! [`Udp`]. A carrier of your own joins by implementing the two methods `send` and `recv`, and
-//! should implement [`Transport::exchange`] too if `send` can take long.
+//! [`Udp`]. A carrier of your own joins by implementing the two methods `send` and `recv`.
+//! [`Host`](crate::Host) reads nothing while such a `send` is under way.
 
 use std::any::TypeId;
 use std::future::{Future, poll_fn};
@@ -15,7 +15,8 @@ use std::task::Poll;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{ToSocketAddrs, UdpSocket};
 
-/// What a [`Transport::exchange`] did.
+/// What a `Transport::exchange` did. Internal: may change in any release.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moved {
     /// This many bytes from the start of `out` were sent.
@@ -38,6 +39,8 @@ pub trait Transport: Send {
     /// Receive bytes. `Ok(0)` is EOF on a stream and an empty datagram on a datagram carrier.
     fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
+    /// Internal: may change in any release.
+    ///
     /// Send from `out` or receive into `buf`, whichever can happen first. With `out` empty, only
     /// receive. `receive_first` says which to try first when both can, so that a caller that
     /// alternates it starves neither direction.
@@ -47,6 +50,7 @@ pub trait Transport: Send {
     /// [`Transport::send`] and receives nothing meanwhile: implement this for a carrier whose
     /// `send` can take long. A datagram carrier sends all of `out` or nothing. With `out` empty
     /// the future may be dropped, so it must then lose nothing, as `recv` must not.
+    #[doc(hidden)]
     fn exchange(
         &mut self,
         out: &[u8],

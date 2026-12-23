@@ -31,7 +31,9 @@ With the `std` feature (default) the crate adds the host side: a `Transport`
 trait ("send bytes / receive bytes"), `Stream<T>` for anything
 `AsyncRead + AsyncWrite` (serial ports via `transport::serial::open`, TCP, pty),
 `Udp`, and `Host`, which drives a `Link` over a transport on tokio and gives
-you `send` / `call` / `recv`.
+you `send` / `call` / `recv`. `Host` reads while it writes: what you send faster
+than the line carries waits in its send buffer and then fails with `Full`. With a
+`Transport` of your own it reads nothing while your `send` is under way.
 
 Wire format and the reasoning: `docs/design/0.5.0.md` §3 in the repository.
 

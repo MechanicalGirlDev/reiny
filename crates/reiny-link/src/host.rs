@@ -189,6 +189,9 @@ impl Drop for CallReservation {
 }
 
 /// A request that is queued and not answered yet. Dropping it gives the correlation id back.
+///
+/// Internal to `reiny-engine-link`: may change in any release.
+#[doc(hidden)]
 #[must_use = "dropping it gives up on the reply"]
 pub struct PendingReply {
     rx: oneshot::Receiver<Result<Vec<u8>, String>>,
@@ -282,8 +285,8 @@ impl Host {
     /// full. Replies and pings go ahead of the data waiting there.
     ///
     /// Up to 256 + 1024 data events wait; beyond that the oldest one of the endpoint with the most
-    /// waiting is dropped and a warning logged, so the newest value of every endpoint arrives. Requests beyond 64 more are
-    /// answered with the error `host busy`.
+    /// waiting is dropped and a warning logged, so the newest value of every endpoint arrives.
+    /// Requests beyond 64 more are answered with the error `host busy`.
     ///
     /// A [`HostEvent::Connected`] or [`HostEvent::Disconnected`] ends the peer's session: requests
     /// of an ended one that still wait are not handed out.
@@ -291,8 +294,11 @@ impl Host {
         self.recv_in_session().await.map(|(_, event)| event)
     }
 
-    /// [`Host::recv`] with the number of the peer's session the event belongs to, for
-    /// [`Host::reply_raw_in_session`].
+    /// [`Host::recv`] with the number of the peer's session at the time the event moved into the
+    /// channel. Only for a [`HostEvent::Request`] is that the session it arrived in, which is what
+    /// [`Host::reply_raw_in_session`] wants.
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
     pub async fn recv_in_session(&self) -> Option<(u64, HostEvent)> {
         let mut events = self.events.lock().await;
         loop {
@@ -327,6 +333,8 @@ impl Host {
     /// checked against the peer's current Hello while the frame is queued. `Ok(false)` if the peer
     /// does not subscribe to `name` from this endpoint, [`Error::SchemaMismatch`] if it does with
     /// another fingerprint (`None` matches none).
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
     pub fn send_raw_as(
         &self,
         hash: u32,
@@ -377,13 +385,16 @@ impl Host {
     }
 
     /// Queue a request now and wait for its response later: the first half of
-    /// [`Host::call_raw`], for callers that must know at once whether it could be sent.
-    pub fn start_call_raw(&self, hash: u32, payload: &[u8]) -> Result<PendingReply, CallError> {
+    /// [`Host::call_raw`].
+    fn start_call_raw(&self, hash: u32, payload: &[u8]) -> Result<PendingReply, CallError> {
         self.queue_call(lock(&self.link), hash, payload)
     }
 
-    /// [`Host::start_call_raw`] for a request already encoded as `name` with the fingerprint
-    /// `schema`, checked like [`Host::send_raw_as`] against the server's current declaration.
+    /// Queue a request already encoded as `name` with the fingerprint `schema`, checked like
+    /// [`Host::send_raw_as`] against the server's current declaration, and wait for its response
+    /// later.
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
     pub fn start_call_raw_as(
         &self,
         hash: u32,
@@ -445,6 +456,8 @@ impl Host {
     /// [`Host::reply_raw`] for a request that [`Host::recv_in_session`] gave with `session`.
     /// `Ok(false)` if that session is over: the reply is thrown away, because the peer's new
     /// session may use the same `seq` for another request.
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
     pub fn reply_raw_in_session(
         &self,
         session: u64,
@@ -465,6 +478,8 @@ impl Host {
     }
 
     /// The error form of [`Host::reply_raw_in_session`].
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
     pub fn reply_err_raw_in_session(
         &self,
         session: u64,
@@ -485,8 +500,8 @@ impl Host {
 
     /// Answer a [`HostEvent::Request`].
     ///
-    /// This and the other `reply` methods without a session cannot tell whether the peer has
-    /// restarted since the request: if it may have, use [`Host::reply_raw_in_session`].
+    /// This and the other `reply` methods cannot tell whether the peer has restarted since the
+    /// request.
     pub fn reply<S: Service>(&self, name: &str, seq: u8, resp: &S::Response) -> Result<(), Error> {
         lock(&self.link).reply::<S>(name, seq, resp)?;
         self.wake.notify_one();
