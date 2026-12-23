@@ -207,6 +207,19 @@ mod tests {
     }
 
     #[test]
+    fn the_only_value_of_an_endpoint_is_not_dropped_for_a_new_endpoint() {
+        let mut backlog = Backlog::default();
+        backlog.push(data(2, 0)); // sent once, and now the oldest of all
+        for _ in 0..DATA_LIMIT {
+            backlog.push(data(1, 0));
+        }
+        backlog.push(data(3, 0));
+        let left = drain(&mut backlog);
+        assert_eq!(left.len(), DATA_LIMIT);
+        assert_eq!(left.first(), Some(&data(2, 0)));
+    }
+
+    #[test]
     fn requests_beyond_the_limit_are_refused_and_taken_again_after_a_pop() {
         let request = |seq| HostEvent::Request {
             hash: 3,
