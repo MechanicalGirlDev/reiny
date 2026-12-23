@@ -1449,3 +1449,65 @@ fn a_peer_that_missed_our_hello_gets_nothing_of_its_previous_run_either() {
         assert!(b.next().is_none(), "the old data arrived");
     }
 }
+
+/// The room kept for answers is never so large that a frame which fits an empty buffer is refused.
+#[test]
+fn a_frame_that_only_just_fits_is_taken_by_an_empty_buffer() {
+    let (mut a, mut b) = (link("sender"), link("receiver"));
+    a.publishes::<Pos>("position").unwrap();
+    b.subscribes::<Pos>("position").unwrap();
+    a.prioritize();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    let hash = wire::endpoint_hash("sender", "position");
+    // More than fifteen sixteenths of the 1024 bytes.
+    assert_eq!(a.send_raw(hash, &[1; 980]), Ok(true));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn what_a_second_hello_discards_is_logged() {
+    use std::sync::{Arc, Mutex};
+
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let written = Arc::<Mutex<Vec<u8>>>::default();
+    let into = written.clone();
+    let log = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Log(into.clone()))
+        .finish();
+    tracing::subscriber::with_default(log, || {
+        let (mut a, mut b) = (link("sender"), link("receiver"));
+        a.publishes::<Pos>("position").unwrap();
+        b.subscribes::<Pos>("position").unwrap();
+        a.prioritize();
+        connect(&mut a, &mut b);
+        settle(&mut a, &mut b);
+        assert_eq!(a.send("position", &Pos { x: 1 }), Ok(true));
+        assert_eq!(a.send("position", &Pos { x: 2 }), Ok(true));
+        let mut b = link("receiver");
+        b.subscribes::<Pos>("position").unwrap();
+        b.tick(1000);
+        let mut hello = [0; L::MAX_ENCODED];
+        let n = b.drain(&mut hello);
+        assert_eq!(a.feed(&hello[..n]), n);
+        assert!(matches!(a.next(), Some(Event::Connected(_))));
+    });
+    let log = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("discarded") && log.contains("frames=2"),
+        "{log:?}"
+    );
+}

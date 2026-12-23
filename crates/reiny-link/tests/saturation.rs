@@ -293,9 +293,9 @@ async fn a_silent_board_is_noticed_while_a_write_is_blocked() {
 }
 
 /// A carrier of its own that has only `send` and `recv`.
-struct Plain(Stream<DuplexStream>);
+struct Plain<T>(Stream<T>);
 
-impl Transport for Plain {
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for Plain<T> {
     const DATAGRAM: bool = false;
 
     fn send(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
@@ -376,4 +376,131 @@ async fn the_board_is_heard_over_a_line_that_is_always_ready() {
     while pc.send("command", &Blob { seq: 7 }) == Ok(true) {}
     let heard = states(&pc, Duration::from_millis(500)).await;
     assert!(heard > 5, "{heard} of about 10 states");
+}
+
+/// Send numbered commands as fast as they are taken until `stop`; returns how many were taken.
+fn counted_flood(pc: &Arc<Host>, stop: &Arc<AtomicBool>) -> tokio::task::JoinHandle<u32> {
+    let (pc, stop) = (pc.clone(), stop.clone());
+    tokio::spawn(async move {
+        let mut seq = 0;
+        while !stop.load(Ordering::Relaxed) {
+            match pc.send("command", &Blob { seq }) {
+                Ok(true) => seq += 1,
+                Err(Error::Full) => tokio::task::yield_now().await,
+                other => panic!("{other:?} after {seq} commands"),
+            }
+        }
+        seq
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carrier_with_only_send_and_recv_hears_the_board_while_it_keeps_sending() {
+    let (a, b) = tokio::io::duplex(256);
+    let told = Arc::<Board>::default();
+    let mut board = board(b, told.clone());
+    let pc = Arc::new(Host::spawn(pc_link(), Plain(Stream(a))));
+    connected(&pc, &mut board).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let flood = counted_flood(&pc, &stop);
+    // Longer than the 3 s after which a silent peer counts as gone.
+    let heard = states(&pc, Duration::from_millis(3600)).await;
+    assert!(heard > 36, "{heard} of about 72 states");
+    assert!(!told.lost.load(Ordering::Relaxed), "the board lost the PC");
+    stop.store(true, Ordering::Relaxed);
+    let taken = flood.await.unwrap();
+    // What was taken arrives, all of it and in order.
+    let arrived = async {
+        while told.commands.lock().unwrap().len() < taken as usize {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        () = arrived => {}
+        _ = states(&pc, Duration::from_secs(5)) => {}
+    }
+    let commands = told.commands.lock().unwrap();
+    assert_eq!(commands.len(), taken as usize, "commands are missing");
+    assert!(commands.iter().copied().eq(0..taken), "out of order");
+}
+
+/// A line that, once told to, has something to read at every moment: empty frames, which mean
+/// nothing.
+struct Chatter {
+    wire: DuplexStream,
+    noise: tokio::io::Repeat,
+    on: Arc<AtomicBool>,
+}
+
+impl AsyncRead for Chatter {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.on.load(Ordering::Relaxed) {
+            Pin::new(&mut self.noise).poll_read(cx, buf)
+        } else {
+            Pin::new(&mut self.wire).poll_read(cx, buf)
+        }
+    }
+}
+
+impl AsyncWrite for Chatter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.wire).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wire).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.wire).poll_shutdown(cx)
+    }
+}
+
+/// Reading first every time would leave nothing for writing.
+async fn writes_while_there_is_always_something_to_read<T: Transport + 'static>(
+    carrier: impl FnOnce(Chatter) -> T,
+) {
+    let (a, b) = tokio::io::duplex(256);
+    let told = Arc::<Board>::default();
+    let mut board = board(b, told.clone());
+    let on = Arc::<AtomicBool>::default();
+    let chatter = Chatter {
+        wire: a,
+        noise: tokio::io::repeat(0),
+        on: on.clone(),
+    };
+    let pc = Host::spawn(pc_link(), carrier(chatter));
+    connected(&pc, &mut board).await;
+    on.store(true, Ordering::Relaxed);
+    // The board's next state ends the read that is waiting on the wire.
+    sleep(Duration::from_millis(100)).await;
+    for seq in 0..20 {
+        assert_eq!(pc.send("command", &Blob { seq }), Ok(true));
+    }
+    // Well inside the 3 s after which the PC gives the board up, which it no longer hears.
+    timeout(Duration::from_secs(2), async {
+        while told.commands.lock().unwrap().len() < 20 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("nothing is written");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_that_always_has_bytes_to_read_is_still_written() {
+    writes_while_there_is_always_something_to_read(Stream).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carrier_that_always_has_bytes_to_read_is_still_written() {
+    writes_while_there_is_always_something_to_read(|wire| Plain(Stream(wire))).await;
 }
