@@ -88,7 +88,7 @@ pub(super) fn finalize_bundle(
     let destination = out.join(format!("{launcher_name}{}", std::env::consts::EXE_SUFFIX));
     copy_executable(&exe, &destination)?;
     let mut libs = Vec::new();
-    collect_libs(&exe, include_system, &mut libs)?;
+    collect_libs(&exe, None, include_system, &mut libs)?;
     for lib in libs {
         copy_file(
             &lib,
