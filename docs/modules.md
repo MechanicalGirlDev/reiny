@@ -844,6 +844,23 @@ Component deployments (`component_hosts`) are an exception: a changed `apply`
 stops every host before the owner admits the new plan. If that plan then fails,
 nothing that ran before it is still running.
 
+### Stopping during an `apply`
+
+`reiny stop` (or `DeploymentClient::stop`) wins over an `apply` in progress.
+Nothing is started after it, and the `apply` fails with `the deployment was
+stopped`.
+
+- While the `apply` is still preparing, it is cancelled as by Ctrl+C: running
+  builders are reaped and it exits 130. This covers a first `apply` too, although
+  `stop` then reports that the deployment has no live owner. The exception is
+  `--prepared` with a pipe instead of a file, which is not watched.
+- While the owner verifies the new plan, the running deployment is served as
+  usual. A `suspend_deployment` failure in that time refuses the `apply`.
+- While the owner stops the processes that the plan replaces, it answers nothing
+  until they have ended, at most 2 s plus the stop requests. A stop sent then is
+  handled right after, before anything is started. Restarts and `on_failure` wait
+  for the same time.
+
 ### Cancelling `apply`
 
 Ctrl+C during an `apply` (or `run`) that started the deployment stops everything

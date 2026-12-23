@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### `reiny stop` works while an `apply` is in progress
+
+- A `reiny stop` while a repeated `apply` was still preparing (building, verifying)
+  succeeded, and the `apply` then started the whole deployment again. It now
+  cancels that `apply`, its builders included, which exits 130. The same holds for
+  a first `apply`; `stop` still reports that there is no owner yet.
+- The owner verifies a new plan away from its loop, so `status`, failure handling
+  and `stop` go on meanwhile. A stop refuses the `apply`, and nothing is started
+  after it. It also refuses one that was still stopping the replaced processes.
+- A `suspend_deployment` failure during the verification refuses the `apply`.
+- A `wait_ready` from another client during the verification answers for the
+  deployment that is running.
+- `reiny_launch::StopRequests` is new; `DeploymentClient::stop` leaves a note in
+  `.reiny/stop-request` before it asks the owner.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same
