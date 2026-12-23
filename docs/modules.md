@@ -850,8 +850,8 @@ nothing that ran before it is still running.
 Nothing is started after it, and the `apply` fails with `the deployment was
 stopped`.
 
-- While the `apply` is still preparing, it is cancelled as by Ctrl+C: running
-  builders are reaped and it exits 130. This covers a first `apply` too, although
+- While the `apply` is still preparing, or waiting for readiness, it is cancelled
+  as by Ctrl+C: running builders are reaped and it exits 130. This covers a first `apply` too, although
   `stop` then reports that the deployment has no live owner. The exception is
   `--prepared` with a pipe instead of a file, which is not watched.
 - While the owner verifies the new plan, the running deployment is served as

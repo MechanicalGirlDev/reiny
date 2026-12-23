@@ -8,6 +8,8 @@
   succeeded, and the `apply` then started the whole deployment again. It now
   cancels that `apply`, its builders included, which exits 130. The same holds for
   a first `apply`; `stop` still reports that there is no owner yet.
+- An `apply` that a stop overtakes while it waits for readiness exits 130 and says
+  that the deployment was stopped.
 - The owner verifies a new plan away from its loop, so `status`, failure handling
   and `stop` go on meanwhile. A stop refuses the `apply`, and nothing is started
   after it. It also refuses one that was still stopping the replaced processes.
