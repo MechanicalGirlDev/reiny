@@ -336,9 +336,13 @@ impl Fixture {
             "version: 3\ndeployment: {name}\nproviders:\n  process: {{type: process, bin_dir: bin}}\nmodules:\n"
         );
         for (module, path) in modules {
-            text.push_str(&format!(
-                "  {module}: {{source: {{git: ../remote, ref: main, path: {path}}}}}\n"
-            ));
+            std::fmt::Write::write_fmt(
+                &mut text,
+                format_args!(
+                    "  {module}: {{source: {{git: ../remote, ref: main, path: {path}}}}}\n"
+                ),
+            )
+            .unwrap();
         }
         write(&self.app(), file, &text);
     }
