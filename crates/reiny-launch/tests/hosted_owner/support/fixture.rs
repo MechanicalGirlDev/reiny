@@ -7,10 +7,9 @@ pub(super) fn build(
     suspend: bool,
     address: std::net::SocketAddr,
 ) -> Result<(tempfile::TempDir, PreparedDeployment)> {
-    let executable = std::env::current_exe()?;
-    let root = tempfile::Builder::new()
-        .prefix("hosted-owner-")
-        .tempdir_in(executable.parent().context("test executable parent")?)?;
+    // Under TMPDIR, not beside the test executable: each case writes copies of it and syncs the
+    // owner's state, which stalls when `target/` is on a slow or network filesystem.
+    let root = tempfile::Builder::new().prefix("hosted-owner-").tempdir()?;
     std::fs::create_dir(root.path().join("bin"))?;
     std::fs::copy(
         std::env::current_exe()?,
