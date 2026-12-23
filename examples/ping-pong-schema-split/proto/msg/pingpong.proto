@@ -1,23 +1,23 @@
 syntax = "proto3";
 
-// [schema.msg] の proto。geometry を import するが、Point の Rust 型は
-// pingpong-geometry のものを extern_path 経由でそのまま使う(二重生成しない)。
+// Protos of schema_crates.msg. They import geometry, but the Rust type of Point is
+// pingpong-geometry's, used as is through extern_path (not generated twice).
 package pingpong;
 
-// 同じ package の別ファイル。include ディレクトリは geometry 区画が
-// cargo の links メタで渡してくるので、相対の平坦なパスで書ける。
+// Another file of the same package. The geometry part passes its include directory
+// through cargo's links metadata, so a flat relative path works.
 import "geometry.proto";
 
-// Ping: 1 往復ごとに送られる打球。
+// Ping: the ball hit once per round trip.
 message Ping {
   uint64 seq = 1;
   string message = 2;
   int64 sent_unix = 3;
-  // リーフ区画の型。ここが二重生成されていないことが、この example の要点。
+  // Type from the leaf part. That it is not generated twice is the point of this example.
   Point at = 4;
 }
 
-// Pong: 受け取った Ping への返球。
+// Pong: the return for a received Ping.
 message Pong {
   uint64 seq = 1;
   string message = 2;

@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn late_retained_queries_preserve_local_arc_and_remote_fingerprint() -> Result<()> {
-    let pair = Pair::open(37469).await?;
+    let pair = Pair::open().await?;
     let target = key(A);
     let (signal, ready) = query_signal(&pair.right, &target)?;
     let value = Arc::new(Probe { seq: 73 });
@@ -44,7 +44,7 @@ async fn late_retained_queries_preserve_local_arc_and_remote_fingerprint() -> Re
 
 #[tokio::test(flavor = "multi_thread")]
 async fn wildcard_rpc_invokes_each_owner_once_and_keeps_error_replies() -> Result<()> {
-    let pair = Pair::open(37470).await?;
+    let pair = Pair::open().await?;
     let (a_signal, a_ready) = query_signal(&pair.right, &key(A))?;
     let (b_signal, b_ready) = query_signal(&pair.left, &key(B))?;
     let (calls_tx, calls) = flume::unbounded();
@@ -96,7 +96,7 @@ async fn wildcard_rpc_invokes_each_owner_once_and_keeps_error_replies() -> Resul
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelled_merged_receive_keeps_later_replies_and_drops_cleanly() -> Result<()> {
-    let pair = Pair::open(37471).await?;
+    let pair = Pair::open().await?;
     let (signal, ready) = query_signal(&pair.left, &key(B))?;
     let (callback, held) = collector();
     let remote = pair.b.respond(&key(B), callback)?;

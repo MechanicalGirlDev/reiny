@@ -4,7 +4,7 @@ use reiny::engine::conformance::{Standalone, cloudy_in};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sdk_late_subscribers_use_the_production_retained_cache_then_stop() -> Result<()> {
-    let pair = Pair::open(37473).await?;
+    let pair = Pair::open().await?;
     let a = cloudy_in(pair.a.clone(), A, DOMAIN).await;
     let b = cloudy_in(pair.b.clone(), B, DOMAIN).await;
     let c = cloudy_in(pair.a.clone(), C, DOMAIN).await;
@@ -62,7 +62,7 @@ async fn sdk_late_subscribers_use_the_production_retained_cache_then_stop() -> R
 
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_query_merges_input_and_output_facets_across_placements() -> Result<()> {
-    let pair = Pair::open(37474).await?;
+    let pair = Pair::open().await?;
     let output = key(A).with_chunk("@schema/example.Probe");
     let input = Key::input(DOMAIN, B, "sink", "Probe").with_chunk("@schema/example.Probe");
     let (signal, ready) = query_signal(&pair.left, &input)?;
@@ -99,7 +99,7 @@ async fn schema_query_merges_input_and_output_facets_across_placements() -> Resu
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sdk_exact_routes_reject_other_sources_ports_and_fingerprints() -> Result<()> {
-    let pair = Pair::open(37476).await?;
+    let pair = Pair::open().await?;
     let b = cloudy_in(pair.b.clone(), B, DOMAIN).await;
     let c = cloudy_in(pair.a.clone(), C, DOMAIN).await;
     let target = Key::output(DOMAIN, A, "test", Probe::TYPE_NAME);
