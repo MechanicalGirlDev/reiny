@@ -942,3 +942,137 @@ fn reiny_stop_while_apply_waits_for_readiness_cancels_it() -> Result<()> {
     wait_gone(silent)?;
     Ok(())
 }
+
+/// Declare the queryable that shows when the owner asks `healthy` to stop.
+fn asked_to_stop(
+    deployment: &Deployment,
+) -> Result<zenoh::query::Queryable<zenoh::handlers::FifoChannelHandler<zenoh::query::Query>>> {
+    let key = format!(
+        "reiny/v3/{name}/{name}/healthy/@stop",
+        name = deployment.name
+    );
+    Ok(deployment
+        .session
+        .declare_queryable(key)
+        .wait()
+        .map_err(anyhow::Error::msg)?)
+}
+
+#[test]
+fn reiny_stop_succeeds_while_a_foreground_and_a_replacing_apply_run() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let mut foreground = spawn(
+        &deployment,
+        &["apply", "--events", "jsonl", "--ready-timeout", READY],
+    )?;
+    let mut events = BufReader::new(foreground.0.stdout.take().context("events")?).lines();
+    loop {
+        let line = events.next().context("apply ended early")??;
+        if serde_json::from_str::<Value>(&line)?["event"] == "ready" {
+            break;
+        }
+    }
+    let asked = asked_to_stop(&deployment)?;
+    deployment.describe(&[("healthy", Behaviour::Producer)])?;
+    let replacing = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    ensure!(
+        asked
+            .recv_timeout(PATIENCE)
+            .map_err(anyhow::Error::msg)?
+            .is_some(),
+        "the owner did not start replacing the module"
+    );
+
+    let stopped = deployment.command(&["stop"]).output()?;
+
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    events.for_each(drop);
+    let (code, message) = finish(foreground)?;
+    assert_eq!(code, Some(0), "{message}");
+    let (code, message) = finish(replacing)?;
+    assert_cancelled_by_stop(code, &message);
+    Ok(())
+}
+
+#[test]
+fn reiny_stop_succeeds_while_a_first_apply_waits_for_readiness() -> Result<()> {
+    for _ in 0..5 {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        let apply = spawn(
+            &deployment,
+            &["apply", "--detach", "--ready-timeout", READY],
+        )?;
+        let silent = wait_started(&deployment, "silent")?;
+
+        let stopped = deployment.command(&["stop"]).output()?;
+
+        ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+        finish(apply)?;
+        wait_gone(silent)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reiny_stop_with_an_unanswering_owner_says_that_it_may_still_run() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    signal("-STOP", &owner.to_string())?;
+    let stopped = deployment.command(&["stop"]).output();
+    signal("-CONT", &owner.to_string())?;
+    let stopped = stopped?;
+
+    let message = stderr(&stopped);
+    assert!(!stopped.status.success(), "{message}");
+    assert!(message.contains("may still be running"), "{message}");
+    assert!(!message.contains("will not start"), "{message}");
+    assert!(!message.contains("no live owner"), "{message}");
+    // The request stays with the owner, which handles it once it runs again.
+    wait_gone(healthy)?;
+    wait_gone(owner)
+}
+
+#[test]
+fn reiny_stop_where_nothing_is_recorded_promises_nothing() -> Result<()> {
+    let empty = tempfile::tempdir()?;
+
+    let stopped = Command::new(BIN).arg("stop").arg(empty.path()).output()?;
+
+    let message = stderr(&stopped);
+    assert!(!stopped.status.success(), "{message}");
+    assert!(message.contains("nothing was stopped"), "{message}");
+    assert!(!message.contains("will not start"), "{message}");
+    assert!(!empty.path().join(".reiny").exists());
+    Ok(())
+}
+
+/// A file system that hangs on the note must not hold back the stop: writing to a FIFO
+/// that nobody reads blocks for ever.
+#[test]
+fn reiny_stop_does_not_wait_for_a_note_that_cannot_be_written() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    let note = deployment.root.path().join(".reiny/stop-request");
+    ensure!(Command::new("mkfifo").arg(&note).status()?.success());
+    let stop = Running(
+        deployment
+            .command(&["stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+
+    wait_gone(healthy)?;
+    wait_gone(owner)?;
+    let (code, message) = finish(stop)?;
+    assert_eq!(code, Some(0), "{message}");
+    assert!(message.contains("may not notice this stop"), "{message}");
+    Ok(())
+}

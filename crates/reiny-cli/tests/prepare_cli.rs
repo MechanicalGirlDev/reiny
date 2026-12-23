@@ -981,3 +981,207 @@ async fn a_stop_while_a_first_apply_builds_starts_nothing() -> Result<()> {
     assert!(!fixture.root.path().join(".reiny/control.json").exists());
     Ok(())
 }
+
+/// How a running deployment ends while a repeated apply is being built.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Ends {
+    OwnerTerminated,
+    Suspended,
+    TaskCompleted,
+}
+
+/// Set one `run` field of the manifest that `Fixture::manifest` wrote.
+#[cfg(unix)]
+fn set_run(fixture: &Fixture, field: &str, value: &str) -> Result<()> {
+    let path = fixture.root.path().join("main.yaml");
+    let mut manifest: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    manifest["run"][field] = value.into();
+    std::fs::write(path, serde_yaml::to_string(&manifest)?)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn kill(signal: &str, pid: u32) -> Result<()> {
+    ensure!(
+        Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status()?
+            .success()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn wait_for(what: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = std::time::Instant::now() + DEADLINE;
+    while !done()? {
+        ensure!(std::time::Instant::now() < deadline, "waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+/// Let a gated builder and its child go on.
+#[cfg(unix)]
+async fn release(sockets: &mut [BufReader<tokio::net::TcpStream>]) -> Result<()> {
+    for socket in sockets {
+        socket.get_mut().write_all(b"g").await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn apply_overtaken_by(ends: Ends) -> Result<()> {
+    let fixture = Fixture::new()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let session = fabric()?;
+    let runtime = (listener.local_addr()?.to_string(), endpoint(&session)?);
+    let runtime = Some((runtime.0.as_str(), runtime.1.as_str()));
+    let _ready = session
+        .liveliness()
+        .declare_token(fixture.ready_key())
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    let describe = |gate: Option<String>| -> Result<()> {
+        fixture.manifest(gate, runtime)?;
+        match ends {
+            Ends::OwnerTerminated => Ok(()),
+            Ends::Suspended => set_run(&fixture, "on_failure", "suspend_deployment"),
+            Ends::TaskCompleted => set_run(&fixture, "kind", "task"),
+        }
+    };
+    describe(None)?;
+    let first = Cli::spawn("apply-source", &fixture)?;
+    let app = connection(&listener).await?;
+    first.finish("stopped", 0).await?;
+    describe(Some(gate.local_addr()?.to_string()))?;
+    let second = Cli::spawn("apply-source", &fixture)?;
+    let mut building = [connection(&gate).await?, connection(&gate).await?];
+    let client = reiny_launch::DeploymentClient::find(fixture.root.path())?.context("owner")?;
+    let status = client.status()?;
+    let finished = || -> Result<Option<reiny_launch::DeploymentPhase>> {
+        Ok(reiny_launch::last_status(fixture.root.path())?.map(|status| status.phase))
+    };
+    match ends {
+        Ends::OwnerTerminated => {
+            kill("-TERM", status.owner_pid)?;
+            closed(app).await?;
+            let endpoint = fixture.root.path().join(".reiny/control.json");
+            wait_for("the owner to exit", || Ok(!endpoint.exists())).await?;
+        }
+        Ends::Suspended => {
+            let module = status.modules.values().next().context("module")?;
+            kill("-KILL", module.pid.context("module PID")?)?;
+            wait_for("the suspension", || {
+                Ok(finished()? == Some(reiny_launch::DeploymentPhase::Suspended))
+            })
+            .await?;
+        }
+        Ends::TaskCompleted => {
+            drop(app);
+            wait_for("the task to finish", || {
+                Ok(finished()? == Some(reiny_launch::DeploymentPhase::Completed))
+            })
+            .await?;
+        }
+    }
+
+    release(&mut building).await?;
+
+    if matches!(ends, Ends::TaskCompleted) {
+        // A completed task is not run again for an unchanged plan.
+        second.finish("stopped", 0).await?;
+        client.stop()?;
+        return Ok(());
+    }
+    let events = second.finish("failed", 1).await?;
+    let error = events.last().context("terminal")?["error"].to_string();
+    ensure!(error.contains("while this apply was preparing"), "{error}");
+    ensure!(error.contains("nothing was started"), "{error}");
+    if matches!(ends, Ends::Suspended) {
+        ensure!(error.contains("suspended"), "{error}");
+        ensure!(error.contains("module cli:"), "{error}");
+        ensure!(
+            client.status()?.phase == reiny_launch::DeploymentPhase::Suspended,
+            "the refused apply changed the deployment"
+        );
+    } else {
+        assert!(reiny_launch::DeploymentClient::find(fixture.root.path())?.is_none());
+    }
+    // The next apply works.
+    describe(None)?;
+    let third = Cli::spawn("apply-source", &fixture)?;
+    let app = connection(&listener).await?;
+    third.finish("stopped", 0).await?;
+    reiny_launch::DeploymentClient::find(fixture.root.path())?
+        .context("owner")?
+        .stop()?;
+    closed(app).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_apply_starts_nothing_once_the_owner_was_terminated() -> Result<()> {
+    apply_overtaken_by(Ends::OwnerTerminated).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_apply_starts_nothing_once_the_deployment_was_suspended() -> Result<()> {
+    apply_overtaken_by(Ends::Suspended).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_apply_goes_on_when_the_tasks_ended_normally_meanwhile() -> Result<()> {
+    apply_overtaken_by(Ends::TaskCompleted).await
+}
+
+/// A pipe is read once: the apply is watched for a stop like any other.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stop_cancels_an_apply_of_a_prepared_plan_read_from_a_pipe() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let session = fabric()?;
+    let runtime = (listener.local_addr()?.to_string(), endpoint(&session)?);
+    let runtime = Some((runtime.0.as_str(), runtime.1.as_str()));
+    let ready = session
+        .liveliness()
+        .declare_token(fixture.ready_key())
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    fixture.manifest(None, runtime)?;
+    let first = Cli::spawn("apply-source", &fixture)?;
+    let app = connection(&listener).await?;
+    first.finish("stopped", 0).await?;
+    // A changed plan that never becomes ready, so that the apply waits.
+    set_run(&fixture, "kind", "task")?;
+    ready.undeclare().wait().map_err(anyhow::Error::msg)?;
+    fixture.prepare()?;
+    let plan = std::fs::read(fixture.prepared())?;
+    std::fs::remove_file(fixture.prepared())?;
+    ensure!(
+        Command::new("mkfifo")
+            .arg(fixture.prepared())
+            .status()?
+            .success()
+    );
+    let second = Cli::spawn("apply-detached", &fixture)?;
+    let pipe = fixture.prepared();
+    std::thread::spawn(move || std::fs::write(pipe, plan))
+        .join()
+        .map_err(|_| anyhow::anyhow!("writing the plan panicked"))??;
+    closed(app).await?;
+    let replaced = connection(&listener).await?;
+
+    let output = stop(&fixture).await?;
+
+    ensure!(output.status.success(), "stop: {output:?}");
+    let events = second.finish("cancelled", 130).await?;
+    let error = events.last().context("terminal")?["error"].to_string();
+    ensure!(error.contains("was stopped"), "{error}");
+    closed(replaced).await
+}
