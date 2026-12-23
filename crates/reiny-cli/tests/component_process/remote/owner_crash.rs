@@ -39,7 +39,7 @@ pub(super) async fn owner_crash(hosts: &Hosts, ssh: &Ssh, endpoint: &str) -> Res
     fixture.prepare().await?;
     let prepared_path = fixture.path().join("prepared.json");
     let prepared = PreparedDeployment::load_file(&prepared_path)?;
-    let targets = ssh.targets(&prepared, fixture.path())?;
+    let (targets, _control_ports) = ssh.targets(&prepared, fixture.path())?;
     let target_file = fixture.path().join("ssh.json");
     std::fs::write(&target_file, serde_json::to_vec(&targets)?)?;
     let mut child = tokio::process::Command::new(hosts.binaries.join("examples/ssh_owner"))

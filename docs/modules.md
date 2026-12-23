@@ -164,8 +164,10 @@ modules:
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
   `reiny update` moves it. All instances of a deployment that name the same
-  `git` URL and `ref` use one commit: a new or renamed instance takes the pin
-  the lock already has, `reiny update` moves every one of them together (it
+  `git` URL and `ref` use one commit: a new or renamed instance, and one whose
+  `path` alone changed, takes the pin the lock already has (so a `path` newer
+  than that commit needs `reiny update`). `reiny update` moves every one of
+  them together (it
   always updates the whole deployment), and a lock that already holds two
   commits for them is an error until `reiny update`. URLs are compared as
   resolved, so a trailing slash, a `.git` suffix or SSH instead of HTTPS make
