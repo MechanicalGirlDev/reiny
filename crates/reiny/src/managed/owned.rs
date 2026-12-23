@@ -79,10 +79,11 @@ pub(crate) fn exit_now(code: i32) -> ! {
     leave(code)
 }
 
-/// End the process without exit handlers or static destructors. `std::process::exit` runs them
-/// while the other threads are still running, and one that hangs would leave a process that no
-/// further signal can end. Output that is still buffered is lost.
-fn leave(code: i32) -> ! {
+/// End this process, and only it, without exit handlers or static destructors: every forced exit
+/// goes through here. `std::process::exit` runs those while the other threads are still running,
+/// and one that never returns (a driver library's, a C++ destructor's) would keep the process,
+/// with nothing but SIGKILL left to end it. Output that is still buffered is lost.
+pub(super) fn leave(code: i32) -> ! {
     #[cfg(unix)]
     // SAFETY: ends the process at once; nothing of it is used afterwards.
     unsafe {
