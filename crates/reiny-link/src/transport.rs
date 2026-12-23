@@ -266,3 +266,12 @@ pub mod serial {
         Ok(Stream(port))
     }
 }
+
+#[cfg(all(test, feature = "serial"))]
+mod tests {
+    #[test]
+    fn a_serial_port_is_not_flushed() {
+        assert!(!super::flushes::<tokio_serial::SerialStream>());
+        assert!(super::flushes::<tokio::io::DuplexStream>());
+    }
+}
