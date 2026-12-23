@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reiny_core::Qos;
+use reiny_core::{CongestionControl, Qos};
 use reiny_engine::panic_conformance::{Panicking, exercise};
 use reiny_engine::{Engine, Key, Presence, QueryParams};
 use reiny_engine_zenoh::{Routed, Zenoh, zenoh};
@@ -251,6 +251,11 @@ async fn a_panic_on_the_publishing_thread_fails_the_put() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dead_session_refuses_everything() {
     let (engine, peer) = pair().await;
+    // Dropping: an engine whose delivery is dead must not hold the test up.
+    let dropping = Qos {
+        congestion_control: CongestionControl::Drop,
+        ..Qos::DEFAULT
+    };
     let (held, ended) = std::sync::mpsc::channel::<()>();
     let quiet = Key::output(DOMAIN, "a", "quiet", "Probe");
     let _quiet = engine
@@ -266,9 +271,9 @@ async fn a_dead_session_refuses_everything() {
         .subscribe(&key, Box::new(|_| panic!("panicking callback")))
         .expect("subscriber");
     let publisher = engine
-        .publisher(&Key::output(DOMAIN, "a", "out", "Probe"), &Qos::DEFAULT)
+        .publisher(&Key::output(DOMAIN, "a", "out", "Probe"), &dropping)
         .expect("publisher");
-    let trigger = peer.publisher(&key, &Qos::DEFAULT).expect("peer publisher");
+    let trigger = peer.publisher(&key, &dropping).expect("peer publisher");
     timeout(WAIT, async {
         while publisher.put(vec![0], None).is_ok() {
             // Fails once the peer has noticed that nobody is left.

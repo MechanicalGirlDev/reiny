@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use iceoryx2::prelude::*;
-use reiny_core::Qos;
+use reiny_core::{CongestionControl, Qos};
 use reiny_engine::panic_conformance::{Panicking, exercise};
 use reiny_engine::{Engine, Key, QueryParams};
 use reiny_engine_iceoryx2::Iceoryx2;
@@ -50,6 +50,11 @@ async fn a_dead_engine_refuses_everything() {
     let open =
         || -> Arc<dyn Engine> { Arc::new(Iceoryx2::with_config(config.clone()).expect("engine")) };
     let (engine, peer) = (open(), open());
+    // Dropping: an engine whose delivery is dead must not hold the test up.
+    let dropping = Qos {
+        congestion_control: CongestionControl::Drop,
+        ..Qos::DEFAULT
+    };
     let (held, ended) = std::sync::mpsc::channel::<()>();
     let quiet = Key::output(DOMAIN, "a", "quiet", "Probe");
     let _quiet = engine
@@ -65,9 +70,9 @@ async fn a_dead_engine_refuses_everything() {
         .subscribe(&key, Box::new(|_| panic!("panicking callback")))
         .expect("subscriber");
     let publisher = engine
-        .publisher(&Key::output(DOMAIN, "a", "out", "Probe"), &Qos::DEFAULT)
+        .publisher(&Key::output(DOMAIN, "a", "out", "Probe"), &dropping)
         .expect("publisher");
-    let trigger = peer.publisher(&key, &Qos::DEFAULT).expect("peer publisher");
+    let trigger = peer.publisher(&key, &dropping).expect("peer publisher");
     timeout(WAIT, async {
         while publisher.put(vec![0], None).is_ok() {
             // Fails once the peer has noticed that nobody is left.

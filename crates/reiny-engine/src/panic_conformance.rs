@@ -35,7 +35,10 @@ pub async fn exercise(kind: Panicking, (engine, source): Side<'_>, (peer, peer_s
     let token_key = Key::launch(DOMAIN, Some(source));
     let _token = engine.declare_alive(&token_key).expect("token");
     let publisher = engine
-        .publisher(&Key::output(DOMAIN, source, "out", "Probe"), &Qos::DEFAULT)
+        .publisher(
+            &Key::output(DOMAIN, source, "out", "Probe"),
+            &dropping(engine.as_ref()),
+        )
         .expect("publisher");
     until_alive(peer.as_ref(), &token_key, true).await;
     publisher.put(vec![1], None).expect("put before the panic");
@@ -75,12 +78,9 @@ async fn trigger(
                     Box::new(|_| panic!("conformance: panicking callback")),
                 )
                 .expect("subscriber");
-            // Dropping: an engine whose delivery is dead must not hold the check up.
-            let mut qos = Qos::DEFAULT;
-            if peer.caps().congestion_control {
-                qos.congestion_control = CongestionControl::Drop;
-            }
-            let trigger = peer.publisher(&key, &qos).expect("peer publisher");
+            let trigger = peer
+                .publisher(&key, &dropping(peer.as_ref()))
+                .expect("peer publisher");
             while !dead() {
                 check();
                 // Fails where the peer is the engine itself and has noticed already.
@@ -127,6 +127,16 @@ async fn trigger(
             (callback, Vec::new())
         }
     }
+}
+
+/// Publishers that drop instead of waiting, where the engine can say so: an engine whose delivery
+/// is dead must not hold the check up.
+fn dropping(engine: &dyn Engine) -> Qos {
+    let mut qos = Qos::DEFAULT;
+    if engine.caps().congestion_control {
+        qos.congestion_control = CongestionControl::Drop;
+    }
+    qos
 }
 
 /// Wait until `peer` sees (`true`) or no longer sees (`false`) the token `key`. An engine that
