@@ -33,15 +33,18 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# Forced exit: kill the owned children by pid and leave without exit handlers.
 [target.'cfg(unix)'.dependencies]
+# Two uses: a forced exit (SIGKILL to the owned children, `_exit`) and the lease of the deployment
+# owner (descriptor flags and duplication).
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+# A forced exit ends the process with `TerminateProcess`.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"
 
 [lints]
 workspace = true

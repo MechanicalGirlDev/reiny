@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Modules stop when their deployment owner is gone
+
+On Unix, a module built on the SDK now requests shutdown when the owner process
+is killed or crashes, and exits two seconds later if it has not; only the module's
+own process is ended. `ModuleContext::open` fails if the owner is gone already.
+Such modules used to keep running with no owner. A stopped or slow owner and network faults
+change nothing. Modules without the SDK, with an older SDK, or behind a wrapper
+that closes inherited descriptors keep running as before. See
+`docs/modules.md`, "When the owner is gone".
+
+**Before updating to 0.12.0, run `reiny stop` on every deployment.** This release
+does not look for processes left without an owner: neither those an older reiny
+left nor those it leaves itself are found.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same
@@ -264,8 +278,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   while running the old one.
 - SIGTERM and SIGHUP sent to the deployment owner killed it and left every module
   running. They now stop the deployment as SIGINT does (Unix). A SIGHUP ignored
-  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still leave the
-  modules running.
+  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still kill only
+  the owner; see "When the owner is gone" above.
 - A task that reported and ended between two observations of the owner had its
   report ignored, which failed a deployment with a connection to that task. Such
   a task with an invalid report now fails; it used to be `Completed`.
