@@ -54,6 +54,10 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   could leave the process running with no signal handling, and an owned child was
   killed without its cooperative stop.
 - Ctrl+C and SIGTERM are subscribed before the main function starts.
+- A second Ctrl+C or SIGTERM exits a `run_with` process at once (exit 130 or
+  143): owned children are killed and nothing else is cleaned up. Before, it
+  was ignored. A parent that passes on a signal the process already got from
+  the terminal makes one key press count as two.
 - Dropping an `OwnedChild`, or the context that spawned it, now asks the child to
   stop and kills it after one second, instead of killing it at once. `kill()`
   still kills at once, also during that second. A host that calls

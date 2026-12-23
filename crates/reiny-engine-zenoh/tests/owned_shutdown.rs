@@ -9,7 +9,7 @@ use std::net::TcpListener;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -198,19 +198,7 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         let _ = host.wait();
         panic!("host never became ready");
     }
-    match variant {
-        "waits" | "returns" | "stubborn" => {
-            assert!(signal("-TERM", &host.id().to_string()), "SIGTERM");
-        }
-        // One Ctrl+C: host and child both get it, and the child gets its host's stop too.
-        "group" => assert!(signal("-INT", &format!("-{}", host.id())), "SIGINT"),
-        "forced" => {
-            assert!(signal("-TERM", &host.id().to_string()), "SIGTERM");
-            std::thread::sleep(Duration::from_millis(200));
-            assert!(signal("-TERM", &host.id().to_string()), "SIGTERM");
-        }
-        _ => {}
-    }
+    ask_to_end(variant, host.id());
     let deadline = Instant::now() + Duration::from_secs(10);
     while host.try_wait().expect("wait").is_none() {
         if Instant::now() > deadline {
@@ -235,20 +223,42 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         return millis < KILL_AT_ONCE_MS;
     }
     if variant == "forced" {
-        let pid = std::fs::read_to_string(marker.with_extension("pid")).expect("child pid");
-        let gone = !signal("-0", &pid);
-        if !gone {
-            signal("-KILL", &pid);
-        }
-        let code = host.wait().expect("status").code();
-        println!("owned child forced run {run}: host exit {code:?}, child gone {gone}");
-        return gone && code == Some(143);
+        return forced_exit(&mut host, &marker, run);
     }
     if variant == "stubborn" {
         let pid = std::fs::read_to_string(marker.with_extension("pid")).expect("child pid");
         return !signal("-0", &pid);
     }
     marker.exists()
+}
+
+/// Send the host the signals of this case; the ones ending by themselves get none.
+fn ask_to_end(variant: &str, pid: u32) {
+    match variant {
+        "waits" | "returns" | "stubborn" => {
+            assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
+        }
+        // One Ctrl+C: host and child both get it, and the child gets its host's stop too.
+        "group" => assert!(signal("-INT", &format!("-{pid}")), "SIGINT"),
+        "forced" => {
+            assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
+        }
+        _ => {}
+    }
+}
+
+/// Whether the forced exit of an ended host left no child, with the code of SIGTERM.
+fn forced_exit(host: &mut Child, marker: &Path, run: usize) -> bool {
+    let pid = std::fs::read_to_string(marker.with_extension("pid")).expect("child pid");
+    let gone = !signal("-0", &pid);
+    if !gone {
+        signal("-KILL", &pid);
+    }
+    let code = host.wait().expect("status").code();
+    println!("owned child forced run {run}: host exit {code:?}, child gone {gone}");
+    gone && code == Some(143)
 }
 
 fn signal(kind: &str, pid: &str) -> bool {

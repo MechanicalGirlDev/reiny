@@ -17,6 +17,7 @@ use crate::engine::{ChildEngineConfig, EngineChoice};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::{DEFAULT_DOMAIN, ModuleContext, Result};
 
+mod signals;
 mod startup;
 
 /// The environment variable key for giving the domain. The way to split systems apart without editing
@@ -229,7 +230,11 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// Build a tokio runtime, set up the engine and shutdown (Ctrl+C / SIGTERM), and run the caller's
 /// `async fn main(cloudy)`.
 ///
-/// Ctrl+C and SIGTERM are subscribed before `user` is called.
+/// Ctrl+C and SIGTERM are subscribed before `user` is called. The first asks for shutdown. **A
+/// second one, of either kind, exits the process at once** with 130 (Ctrl+C) or 143 (SIGTERM):
+/// owned children are killed, and nothing else is cleaned up, no destructor runs. That also holds
+/// after this has returned, until a later `run_with` starts. A parent that passes on a signal the
+/// process already got from the terminal makes one key press count as two.
 ///
 /// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
 /// children are asked to stop.
@@ -259,16 +264,10 @@ where
     let cloudy = rt.block_on(ModuleContext::open(opts))?;
     let shutdown = cloudy.shutdown_handle();
     let supervision = cloudy.supervision();
+    // Held until this returns, past the drop of the runtime; the watch itself outlives it.
+    let _signals = signals::watch(shutdown.clone());
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        rt.block_on(async {
-            let signal = termination_signal();
-            let on_signal = shutdown.clone();
-            tokio::spawn(async move {
-                signal.await;
-                on_signal.trigger();
-            });
-            user(cloudy).await
-        })
+        rt.block_on(async { user(cloudy).await })
     }));
 
     shutdown.trigger();
@@ -281,47 +280,6 @@ where
         }
     });
     outcome.unwrap_or_else(|panic| resume_unwind(panic))
-}
-
-/// Subscribe to the termination signals now and return the wait for the first one. A signal raised
-/// before that future is first polled is kept. On unix that is SIGINT and SIGTERM (what
-/// launchers, containers and systemd use). Where a signal cannot be subscribed to it never
-/// arrives: "cannot wait" must not mean "exit right now".
-#[cfg(unix)]
-fn termination_signal() -> impl Future<Output = ()> + Send {
-    use tokio::signal::unix::{Signal, SignalKind, signal};
-
-    async fn received(subscription: &mut Option<Signal>) {
-        if let Some(subscription) = subscription
-            && subscription.recv().await.is_some()
-        {
-            return;
-        }
-        std::future::pending::<()>().await;
-    }
-
-    let mut interrupt = signal(SignalKind::interrupt()).ok();
-    let mut terminate = signal(SignalKind::terminate()).ok();
-    async move {
-        tokio::select! {
-            () = received(&mut interrupt) => tracing::info!("Ctrl+C received; shutting down"),
-            () = received(&mut terminate) => tracing::info!("SIGTERM received; shutting down"),
-        }
-    }
-}
-
-#[cfg(windows)]
-fn termination_signal() -> impl Future<Output = ()> + Send {
-    let interrupt = tokio::signal::windows::ctrl_c();
-    async move {
-        if let Ok(mut interrupt) = interrupt
-            && interrupt.recv().await.is_some()
-        {
-            tracing::info!("Ctrl+C received; shutting down");
-            return;
-        }
-        std::future::pending().await
-    }
 }
 
 #[cfg(test)]

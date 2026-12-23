@@ -16,6 +16,54 @@ use crate::contract_io as config;
 use crate::engine::{Engine, Guard, Key, Presence, QueryParams, READY_CHUNK, STOP_CHUNK};
 use crate::{ModuleContext, Result};
 
+/// Every owned child of this process that has not been reaped, for [`exit_now`].
+static RUNNING: Mutex<BTreeMap<u32, mpsc::UnboundedSender<Termination>>> =
+    Mutex::new(BTreeMap::new());
+
+fn running() -> std::sync::MutexGuard<'static, BTreeMap<u32, mpsc::UnboundedSender<Termination>>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Spawn `command` and record it in [`RUNNING`], locked over the spawn so that a forced exit
+/// cannot miss the new child.
+fn spawn_registered(
+    command: &mut Command,
+    kill: &mpsc::UnboundedSender<Termination>,
+) -> Result<(Child, u32)> {
+    let mut live = running();
+    let process = command.spawn().context("spawning owned child")?;
+    let pid = process
+        .id()
+        .ok_or_else(|| anyhow::anyhow!("spawned child has no process id"))?;
+    live.insert(pid, kill.clone());
+    Ok((process, pid))
+}
+
+/// Kill the owned children and exit, without running destructors.
+pub(crate) fn exit_now(code: i32) -> ! {
+    // Held to the end: no child can be spawned behind this.
+    let children = running();
+    #[cfg(unix)]
+    for pid in children.keys() {
+        if let Some(pid) = i32::try_from(*pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            && let Err(error) = rustix::process::kill_process(pid, rustix::process::Signal::KILL)
+        {
+            tracing::debug!(?pid, %error, "owned child already gone");
+        }
+    }
+    // Elsewhere only the supervisors can; give them a moment.
+    #[cfg(not(unix))]
+    {
+        for kill in children.values() {
+            let _ = kill.send(Termination::Forced);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::process::exit(code);
+}
+
 /// How a supervisor is asked to end its child.
 #[derive(Clone, Copy)]
 pub(super) enum Termination {
@@ -296,11 +344,8 @@ impl ModuleContext {
             command.env_remove(CONFIG_DIR_ENV);
         }
         let (guard, ready) = self.watch_owned_child(name, &child_bindings.namespace)?;
-        let process = command.spawn().context("spawning owned child")?;
-        let pid = process
-            .id()
-            .ok_or_else(|| anyhow::anyhow!("spawned child has no process id"))?;
         let (kill, kills) = mpsc::unbounded_channel();
+        let (process, pid) = spawn_registered(command, &kill)?;
         let (process_tx, process_rx) = watch::channel(ProcessState::Running);
         ports.children.insert(
             name.to_string(),
@@ -396,6 +441,7 @@ impl ChildMonitor {
         process_tx: watch::Sender<ProcessState>,
         supervised: watch::Receiver<()>,
     ) {
+        let pid = process.id();
         handle.spawn(async move {
             let Self {
                 ports: process_ports,
@@ -414,6 +460,12 @@ impl ChildMonitor {
                     stop_and_reap(&mut process, &mut kills, &engine, &stop_key).await
                 }
             };
+            // Reaped, unless waiting failed; its pid must not be signalled any more.
+            if status.is_ok()
+                && let Some(pid) = pid
+            {
+                running().remove(&pid);
+            }
             if let Some(ports) = process_ports.upgrade() {
                 let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(child) = ports.children.get_mut(&name) {

@@ -647,6 +647,17 @@ context does the same. `child.wait().await` observes that reaped exit. An explic
 `child.kill().await` ends the child at once, also while that cooperative stop is
 under way.
 
+A first Ctrl+C or SIGTERM asks a `run_with` process to shut down. A second one,
+of either kind, exits it at once (130 or 143): its owned children are killed and
+nothing else is cleaned up, so hardware is left as it is. Only signals count; a
+stop from the deployment owner does not. The owner runs each module in its own
+process group, so a terminal's Ctrl+C does not reach the modules of an `apply` or
+`run` (what the CLI does with it is described under 'Cancelling apply'). Do not
+put a module behind a parent that passes on a signal the module also got from
+the terminal: the two cannot be told apart, and one key press then forces the
+exit. Windows watches Ctrl+C only; Ctrl+Break keeps the system's default and
+ends the process.
+
 `run_with` (and so `#[reiny::main]`) requests shutdown however the main function
 ends, and waits at most 1.5 seconds for owned children before it drops the tokio
 runtime. With a runtime of your own (`ModuleContext::open`), call

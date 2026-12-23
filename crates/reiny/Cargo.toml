@@ -33,6 +33,10 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+# Forced exit on a second signal: kill the owned children by pid.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 

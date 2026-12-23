@@ -20,6 +20,7 @@ mod bridging;
 mod dynamic;
 pub use dynamic::DeclaredPublisher;
 mod owned;
+pub(crate) use owned::exit_now;
 mod ports;
 mod report;
 pub use owned::OwnedChild;
