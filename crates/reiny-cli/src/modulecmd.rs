@@ -56,6 +56,8 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
         .context("installing owner stop handler")?;
+    #[cfg(unix)]
+    stop_on_termination(Arc::clone(&stop)).context("installing owner termination handler")?;
     let rendezvous = match std::env::var("REINY_OWNER_RENDEZVOUS") {
         Ok(value) => {
             Some(serde_json::from_str::<Rendezvous>(&value).context("reading owner rendezvous")?)
@@ -125,6 +127,40 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
             .map_err(|_| anyhow::anyhow!("parent lease reader panicked"))?;
     }
     result
+}
+
+/// Make SIGTERM and SIGHUP stop the owner as SIGINT does. Unhandled, they kill it
+/// and leave every module running.
+///
+/// Only the owner listens. ctrlc's `termination` feature would change every command
+/// of the CLI, including a SIGHUP that `nohup` told them to ignore.
+#[cfg(unix)]
+fn stop_on_termination(stop: Arc<AtomicBool>) -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // Registered before returning, so that no module starts without the handlers.
+    let (mut terminate, mut hangup) = {
+        let _entered = runtime.enter();
+        (
+            signal(SignalKind::terminate())?,
+            signal(SignalKind::hangup())?,
+        )
+    };
+    std::thread::Builder::new()
+        .name("reiny-owner-signals".into())
+        .spawn(move || {
+            runtime.block_on(async {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = hangup.recv() => {}
+                }
+            });
+            stop.store(true, Ordering::SeqCst);
+        })?;
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
