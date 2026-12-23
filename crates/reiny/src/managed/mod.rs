@@ -2,17 +2,19 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 use reiny_core::bindings::{
     EndpointContract, ModuleBindings, PortEndpoint, PortReport, ResponseReport,
 };
 
-use crate::engine::{ChildEngineConfig, Guard, Key, STOP_CHUNK};
+use crate::engine::{ChildEngineConfig, Guard, Key, RawQuery, STOP_CHUNK};
 use crate::{MessageType, ModuleContext, Result, Service, validate_segment};
 
 mod admission;
 pub(crate) use crate::shutdown::HostedEvent;
+use crate::shutdown::Shutdown;
 pub(crate) use admission::{HostedOptions, PreparedAdmission, ReadyAdmission};
 mod admission_error;
 pub(crate) use admission_error::AdmissionError;
@@ -44,6 +46,7 @@ pub(crate) struct ModuleRuntime {
     pub(crate) child_engine_config: Option<ChildEngineConfig>,
     ports: Arc<Mutex<Ports>>,
     stop: Option<Guard>,
+    stop_answers: StopAnswers,
     /// Every owned child's supervisor holds a receiver until the child is reaped.
     supervision: tokio::sync::watch::Sender<()>,
 }
@@ -60,6 +63,9 @@ impl Drop for ModuleRuntime {
                 );
             }
         }
+        drop(ports);
+        // Last: the module is no longer ready and its children have been told to stop.
+        self.stop_answers.wait();
     }
 }
 
@@ -161,6 +167,52 @@ impl Registration {
     }
 }
 
+/// How long the end of a module waits, in total, for its answers to `@stop`.
+const STOP_ANSWER_PATIENCE: Duration = Duration::from_millis(100);
+
+/// The answers to `@stop` that may still be on their way to the engine. The stop does not wait
+/// for them; only the end of the module does, so that the process does not end under them.
+#[derive(Clone, Default)]
+struct StopAnswers(Arc<Mutex<Vec<mpsc::Receiver<()>>>>);
+
+impl StopAnswers {
+    /// Trigger the shutdown, then answer on a thread of its own: a reply may block (a congested
+    /// link) or panic.
+    fn stop(&self, shutdown: &Shutdown, query: Box<dyn RawQuery>, key: Key) {
+        let (sending, sent) = mpsc::channel::<()>();
+        // Listed before the trigger, as the end of the module may follow at once.
+        self.pending().push(sent);
+        shutdown.trigger();
+        let thread = std::thread::Builder::new()
+            .name("reiny-stop-ack".into())
+            .spawn(move || {
+                // Dropped, ending the wait, when the reply returns or unwinds.
+                let _sending = sending;
+                if let Err(error) = query.reply(&key, b"ack".to_vec(), None) {
+                    tracing::warn!(%key, %error, "stop acknowledgement failed");
+                }
+            });
+        if let Err(error) = thread {
+            tracing::warn!(%error, "stop acknowledgement failed");
+        }
+    }
+
+    /// Wait until the replies have returned, [`STOP_ANSWER_PATIENCE`] at the most. Without a
+    /// `@stop` there is nothing to wait for. A reply that returned is in the engine's hands, not
+    /// necessarily on the wire.
+    fn wait(&self) {
+        let pending = std::mem::take(&mut *self.pending());
+        let deadline = Instant::now() + STOP_ANSWER_PATIENCE;
+        for sent in pending {
+            let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Vec<mpsc::Receiver<()>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl ModuleContext {
     fn port_lease(&self, live: Arc<()>) -> ManagedPort {
         ManagedPort::new(
@@ -194,14 +246,10 @@ impl ModuleContext {
         let key = Key::module(&self.domain, Some(&self.id), STOP_CHUNK);
         let reply_key = key.clone();
         let shutdown = self.shutdown.clone();
+        let answers = self.module.stop_answers.clone();
         self.module.stop = Some(self.engine.respond(
             &key,
-            Box::new(move |query| {
-                shutdown.trigger();
-                if let Err(error) = query.reply(&reply_key, b"ack".to_vec(), None) {
-                    tracing::warn!(key = %reply_key, %error, "stop acknowledgement failed");
-                }
-            }),
+            Box::new(move |query| answers.stop(&shutdown, query, reply_key.clone())),
         )?);
         Ok(())
     }

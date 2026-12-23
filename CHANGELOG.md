@@ -303,6 +303,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `PreparedDeployment` file verification APIs. The CLI adds versioned
   `prepare`, `apply --prepared`, and `capabilities --json` contracts.
 
+### A stopping module no longer exits under its answer to `@stop`
+
+A module could end before its acknowledgement had been sent. The shutdown is still
+triggered first and at once, the reply now runs on a thread of its own, and dropping
+the `ModuleContext` (after your cleanup, if you hold it that long) waits at most 100 ms
+for it. Without a `@stop` there is no wait. A forced exit does not run destructors and
+so does not wait either. Delivery is still not guaranteed: zenoh 1.10.1 flushes what is
+queued when a session closes, but drops the batch it is writing at that moment.
+
 ## 0.11.0 - 2026-10-14
 
 **Breaking Rust API and communication contracts.** Upgrade the SDK, CLI,
