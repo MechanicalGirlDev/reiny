@@ -1,10 +1,13 @@
-//! Real deployments of three component hosts, and the observations made on them.
+//! Real deployments of component hosts, and the observations made on them.
+
+// Two test binaries share this module, and each uses a part of it.
+#![allow(dead_code)]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -188,7 +191,7 @@ impl Net {
     }
 }
 
-fn ports(send: &[&str], recv: &[&str], call: &[&str], serve: &[&str]) -> Settings {
+pub(crate) fn ports(send: &[&str], recv: &[&str], call: &[&str], serve: &[&str]) -> Settings {
     let owned = |ports: &[&str]| ports.iter().map(|port| (*port).to_owned()).collect();
     Settings {
         send: owned(send),
@@ -199,42 +202,90 @@ fn ports(send: &[&str], recv: &[&str], call: &[&str], serve: &[&str]) -> Setting
     }
 }
 
-/// `(component, host, ports, wiring of its inputs)`.
-fn graph() -> [(&'static str, &'static str, Settings, Value); 4] {
-    [
-        (
-            "source",
-            PRODUCER,
-            ports(&["data"], &["ack"], &[], &["calc"]),
-            json!({"ack": {"from": "receiver.ack"}}),
-        ),
-        (
-            "receiver",
-            CONSUMER,
-            ports(&["ack"], &["data"], &["lost", "far"], &["near"]),
-            json!({
-                "data": {"from": "source.data"},
-                "lost": {"from": "source.calc"},
-                "far": {"from": "beat.calc"},
-            }),
-        ),
-        (
-            "worker",
-            CONSUMER,
-            ports(&["work"], &["beat", "ack"], &["near"], &[]),
-            json!({
-                "beat": {"from": "beat.beat"},
-                "ack": {"from": "receiver.ack"},
-                "near": {"from": "receiver.near"},
-            }),
-        ),
-        (
-            "beat",
-            STEADY,
-            ports(&["beat"], &["work"], &[], &["calc"]),
-            json!({"work": {"from": "worker.work"}}),
-        ),
-    ]
+#[derive(Clone)]
+pub(crate) struct Part {
+    pub(crate) name: &'static str,
+    pub(crate) host: &'static str,
+    pub(crate) settings: Settings,
+    /// The wiring of its inputs.
+    pub(crate) inputs: Value,
+}
+
+/// What a deployment declares.
+#[derive(Clone)]
+pub(crate) struct Layout {
+    /// The hosts that take part in the bus. The others are silent stand-ins on an isolated
+    /// transport, only there to complete the graph.
+    pub(crate) real: Vec<&'static str>,
+    pub(crate) parts: Vec<Part>,
+    /// Hosts with `on_failure: suspend_deployment`.
+    pub(crate) suspend: Vec<&'static str>,
+    pub(crate) resource: bool,
+}
+
+impl Layout {
+    pub(crate) fn new(real: &[&'static str], other_schema: bool) -> Self {
+        let part = |name, host, settings, inputs| Part {
+            name,
+            host,
+            settings,
+            inputs,
+        };
+        let mut layout = Self {
+            real: real.to_vec(),
+            parts: vec![
+                part(
+                    "source",
+                    PRODUCER,
+                    ports(&["data"], &["ack"], &[], &["calc"]),
+                    json!({"ack": {"from": "receiver.ack"}}),
+                ),
+                part(
+                    "receiver",
+                    CONSUMER,
+                    ports(&["ack"], &["data"], &["lost", "far"], &["near"]),
+                    json!({
+                        "data": {"from": "source.data"},
+                        "lost": {"from": "source.calc"},
+                        "far": {"from": "beat.calc"},
+                    }),
+                ),
+                part(
+                    "worker",
+                    CONSUMER,
+                    ports(&["work"], &["beat", "ack"], &["near"], &[]),
+                    json!({
+                        "beat": {"from": "beat.beat"},
+                        "ack": {"from": "receiver.ack"},
+                        "near": {"from": "receiver.near"},
+                    }),
+                ),
+                part(
+                    "beat",
+                    STEADY,
+                    ports(&["beat"], &["work"], &[], &["calc"]),
+                    json!({"work": {"from": "worker.work"}}),
+                ),
+            ],
+            suspend: Vec::new(),
+            resource: false,
+        };
+        if other_schema {
+            // The edges from `source`, on both of their ends.
+            layout.part("source").settings.other = vec!["data".into(), "calc".into()];
+            layout.part("receiver").settings.other = vec!["data".into(), "lost".into()];
+        }
+        layout
+    }
+
+    // A test names only the components it declared.
+    #[allow(clippy::panic)]
+    pub(crate) fn part(&mut self, name: &str) -> &mut Part {
+        self.parts
+            .iter_mut()
+            .find(|part| part.name == name)
+            .unwrap_or_else(|| panic!("no component {name}"))
+    }
 }
 
 fn leaf(settings: &Settings) -> Value {
@@ -267,21 +318,44 @@ fn leaf(settings: &Settings) -> Value {
     leaf
 }
 
-/// One deployment of the whole graph. The hosts in `real` take part in the bus; the others
-/// are silent stand-ins on an isolated transport, only there to complete the graph.
+/// One deployment of a graph in its own directory, like one machine.
 pub(crate) struct Deployment {
     root: PathBuf,
 }
 
 impl Deployment {
-    pub(crate) fn start(net: &Net, label: &str, real: &[&str], other_schema: bool) -> Result<Self> {
+    pub(crate) fn start(
+        net: &Net,
+        label: &str,
+        real: &[&'static str],
+        other_schema: bool,
+    ) -> Result<Self> {
+        let deployment = Self::new(net, label)?;
+        deployment.prepare(net, &Layout::new(real, other_schema))?;
+        deployment.apply().map_err(|error| {
+            let logs = HOSTS.map(|host| [host, &deployment.log_tail(host)].join("\n"));
+            error.context(logs.join("\n"))
+        })?;
+        Ok(deployment)
+    }
+
+    pub(crate) fn new(net: &Net, label: &str) -> Result<Self> {
         let root = net.scratch.path().join(label);
         std::fs::create_dir(&root)?;
         std::fs::create_dir(root.join("tmp"))?;
+        Ok(Self { root })
+    }
+
+    /// Write the manifests of `layout` and freeze them for the next `apply`.
+    pub(crate) fn prepare(&self, net: &Net, layout: &Layout) -> Result<()> {
+        let root = &self.root;
         let mut providers = serde_json::Map::new();
         let mut hosts = serde_json::Map::new();
-        for host in HOSTS {
-            let listening = real.contains(&host);
+        let mut placement = serde_json::Map::new();
+        let mut modules = serde_json::Map::new();
+        for part in &layout.parts {
+            let host = part.host;
+            let listening = layout.real.contains(&host);
             let listen: Vec<_> = listening
                 .then(|| net.listen[host].clone())
                 .into_iter()
@@ -308,65 +382,65 @@ impl Deployment {
                     "zenoh_config": format!("{host}.json"),
                 }),
             );
+            let policy = if layout.suspend.contains(&host) {
+                "suspend_deployment"
+            } else {
+                "report"
+            };
             hosts.insert(
                 host.into(),
-                json!({"provider": host, "bin": "peer-host", "on_failure": "report"}),
+                json!({"provider": host, "bin": "peer-host", "on_failure": policy}),
             );
-        }
-        let mut placement = serde_json::Map::new();
-        let mut modules = serde_json::Map::new();
-        for (component, host, mut settings, inputs) in graph() {
+            let component = part.name;
             placement.insert(format!("loss/{component}"), host.into());
-            modules.insert(component.into(), json!({"source": component, "in": inputs}));
+            modules.insert(
+                component.into(),
+                json!({"source": component, "in": part.inputs}),
+            );
             let directory = root.join(component);
-            std::fs::create_dir(&directory)?;
+            std::fs::create_dir_all(&directory)?;
             std::fs::write(
                 directory.join("main.yaml"),
-                serde_yaml::to_string(&leaf(&settings))?,
+                serde_yaml::to_string(&leaf(&part.settings))?,
             )?;
-            if real.contains(&host) {
+            let mut settings = part.settings.clone();
+            if listening {
                 settings.events.clone_from(&net.events.address);
-            }
-            // The edges from `source`, on both of their ends.
-            if other_schema && component == "source" {
-                settings.other = vec!["data".into(), "calc".into()];
-            }
-            if other_schema && component == "receiver" {
-                settings.other = vec!["data".into(), "lost".into()];
             }
             std::fs::write(directory.join("settings.toml"), toml::to_string(&settings)?)?;
         }
-        std::fs::write(
-            root.join("main.yaml"),
-            serde_yaml::to_string(&json!({
-                "version": 4,
-                "deployment": "loss",
-                "domain": net.domain,
-                "providers": providers,
-                "component_hosts": hosts,
-                "placement": placement,
-                "modules": modules,
-            }))?,
-        )?;
-        let deployment = Self { root };
-        let prepared = deployment.root.join("prepared.json");
-        deployment.cli(&[
+        let mut manifest = json!({
+            "version": 4,
+            "deployment": "loss",
+            "domain": net.domain,
+            "providers": providers,
+            "component_hosts": hosts,
+            "placement": placement,
+            "modules": modules,
+        });
+        if layout.resource {
+            std::fs::write(root.join("table.bin"), b"table")?;
+            manifest["providers"]["files"] = json!({"type": "artifact"});
+            manifest["resources"] = json!({"table": {"type": "artifact.file", "provider": "files", "source": "table.bin"}});
+        }
+        std::fs::write(root.join("main.yaml"), serde_yaml::to_string(&manifest)?)?;
+        let prepared = root.join("prepared.json");
+        if prepared.exists() {
+            std::fs::remove_file(&prepared)?;
+        }
+        self.cli(&[
             "prepare".as_ref(),
-            deployment.root.as_os_str(),
+            root.as_os_str(),
             "--out".as_ref(),
             prepared.as_os_str(),
         ])?;
-        deployment.apply().map_err(|error| {
-            let logs = HOSTS.map(|host| [host, &deployment.log_tail(host)].join("\n"));
-            error.context(logs.join("\n"))
-        })?;
-        Ok(deployment)
+        Ok(())
     }
 
-    /// Start what `start` prepared. A live owner with a failed host restarts every host.
-    pub(crate) fn apply(&self) -> Result<()> {
+    /// Apply what was last prepared and wait for readiness; returns the diagnostics.
+    pub(crate) fn apply(&self) -> Result<String> {
         let prepared = self.root.join("prepared.json");
-        self.cli(&[
+        let output = self.cli(&[
             "apply".as_ref(),
             "--prepared".as_ref(),
             prepared.as_os_str(),
@@ -374,10 +448,10 @@ impl Deployment {
             "--ready-timeout".as_ref(),
             "40".as_ref(),
         ])?;
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stderr).into_owned())
     }
 
-    fn cli(&self, arguments: &[&std::ffi::OsStr]) -> Result<Vec<u8>> {
+    fn cli(&self, arguments: &[&std::ffi::OsStr]) -> Result<Output> {
         let output = Command::new(env!("CARGO_BIN_EXE_reiny"))
             .args(arguments)
             // The owner lock of a deployment name is per temporary directory. Separate ones
@@ -392,12 +466,12 @@ impl Deployment {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        Ok(output.stdout)
+        Ok(output)
     }
 
     pub(crate) fn status(&self) -> Result<Value> {
         let output = self.cli(&["status".as_ref(), self.root.as_os_str(), "--json".as_ref()])?;
-        Ok(serde_json::from_slice(&output)?)
+        Ok(serde_json::from_slice(&output.stdout)?)
     }
 
     pub(crate) fn stop(&self) -> Result<Value> {

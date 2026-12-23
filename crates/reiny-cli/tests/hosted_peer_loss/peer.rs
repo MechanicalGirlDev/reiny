@@ -207,6 +207,10 @@ pub(crate) struct Settings {
     pub(crate) serve: Vec<String>,
     /// Ports compiled against the other schema of the same type name.
     pub(crate) other: Vec<String>,
+    /// Changes nothing but the component's fingerprint.
+    pub(crate) revision: u32,
+    pub(crate) fail_prepare: bool,
+    pub(crate) prepare_millis: u64,
 }
 
 struct Factory;
@@ -293,6 +297,10 @@ impl Node {
 impl Component for Node {
     fn prepare<'a>(&'a mut self, context: &'a ComponentContext) -> ComponentFuture<'a> {
         Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(self.settings.prepare_millis)).await;
+            if self.settings.fail_prepare {
+                return Err(std::io::Error::other("told to fail preparation").into());
+            }
             // The reason reaches the owner only as a code; the host log keeps the text.
             self.open(context)
                 .inspect_err(|error| eprintln!("{}: {error:#}", context.id()))?;

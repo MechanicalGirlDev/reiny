@@ -1,0 +1,309 @@
+//! What each kind of change does to the processes of a running component deployment.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+
+use super::fixture::{
+    CONSUMER, DEADLINE, Deployment, HOSTS, Layout, Net, PRODUCER, Part, STEADY, ports, signal, wait,
+};
+
+/// The flows between and inside the two hosts that a change of `source` does not reach.
+const KEPT: [(&str, &str); 4] = [
+    ("receiver", "call:far"),
+    ("worker", "recv:beat"),
+    ("worker", "recv:ack"),
+    ("beat", "recv:work"),
+];
+const ALL: [(&str, &str); 7] = [
+    ("receiver", "recv:data"),
+    ("receiver", "call:lost"),
+    ("source", "recv:ack"),
+    ("receiver", "call:far"),
+    ("worker", "recv:beat"),
+    ("worker", "recv:ack"),
+    ("beat", "recv:work"),
+];
+const SINK: &str = "sink";
+
+/// Which process serves a host: PID, host generation and graph generation of its session.
+type Process = (u64, u64, u64);
+
+fn processes(status: &Value) -> Result<BTreeMap<String, Process>> {
+    status["component_hosts"]
+        .as_object()
+        .context("component hosts")?
+        .iter()
+        .filter(|(_, host)| !host["pid"].is_null())
+        .map(|(name, host)| {
+            let number = |field: &str| host[field].as_u64().context("host number");
+            Ok((
+                name.clone(),
+                (
+                    number("pid")?,
+                    number("generation")?,
+                    number("graph_generation")?,
+                ),
+            ))
+        })
+        .collect()
+}
+
+struct Live<'a> {
+    net: &'a Net,
+    deployment: &'a Deployment,
+}
+
+impl Live<'_> {
+    fn processes(&self) -> Result<BTreeMap<String, Process>> {
+        processes(&self.deployment.status()?)
+    }
+
+    fn change(&self, layout: &Layout) -> Result<String> {
+        self.deployment.prepare(self.net, layout)?;
+        self.deployment.apply()
+    }
+
+    /// The hosts in `replaced` run in new processes and every other one in its old one.
+    fn replaced(&self, before: &BTreeMap<String, Process>, replaced: &[&str]) -> Result<()> {
+        let status = self.deployment.status()?;
+        let after = processes(&status)?;
+        for (host, process) in before {
+            let now = after.get(host);
+            if replaced.contains(&host.as_str()) {
+                ensure!(
+                    now.is_some_and(|now| now.0 != process.0),
+                    "{host} was not replaced: {status}"
+                );
+            } else {
+                ensure!(now == Some(process), "{host} was not kept: {status}");
+            }
+        }
+        ensure!(status["phase"] == "ready", "not ready: {status}");
+        Ok(())
+    }
+
+    /// `source`'s host is gone and the others are the processes they were.
+    fn only_producer_lost(&self, before: &BTreeMap<String, Process>) -> Result<()> {
+        let status = self.deployment.status()?;
+        let after = processes(&status)?;
+        ensure!(
+            !after.contains_key(PRODUCER)
+                && after.get(CONSUMER) == before.get(CONSUMER)
+                && after.get(STEADY) == before.get(STEADY),
+            "the unaffected hosts did not keep running: {status}"
+        );
+        ensure!(
+            status["phase"] == "degraded"
+                && !status["component_hosts"][PRODUCER]["error"].is_null(),
+            "the failure is not reported: {status}"
+        );
+        self.net.events.grows(&KEPT, 3)
+    }
+
+    fn all_stopped(&self) -> Result<()> {
+        wait("every host to stop", || Ok(self.processes()?.is_empty()))
+    }
+}
+
+/// `apply` must fail, and say why.
+fn refused(apply: Result<String>, reason: &str) -> Result<()> {
+    let Err(error) = apply else {
+        bail!("apply was accepted, expected: {reason}");
+    };
+    let error = format!("{error:#}");
+    ensure!(error.contains(reason), "expected {reason:?} in: {error}");
+    Ok(())
+}
+
+pub(super) fn only_the_affected_hosts_are_replaced() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+
+    let before = live.processes()?;
+    layout.part("beat").settings.revision = 1;
+    live.change(&layout)?;
+    live.replaced(&before, &[STEADY])?;
+    net.events.grows(&ALL, 3)?;
+    println!("a changed host is replaced alone: passed");
+
+    let before = live.processes()?;
+    layout.resource = true;
+    live.change(&layout)?;
+    live.replaced(&before, &[])?;
+    let resources = main.status()?["resources"].clone();
+    ensure!(
+        resources.as_object().is_some_and(|shown| shown.len() == 1),
+        "the new resources are not shown: {resources}"
+    );
+    println!("changed resources alone restart nothing and are adopted: passed");
+
+    signal(net.events.pid("source").context("source")?, "-KILL")?;
+    wait("the crash to be seen", || {
+        Ok(!live.processes()?.contains_key(PRODUCER))
+    })?;
+    main.apply()?;
+    live.replaced(&before, &[PRODUCER])?;
+    net.events.grows(&ALL, 3)?;
+    println!("the same plan again restarts only the failed host: passed");
+
+    let before = live.processes()?;
+    layout.part("source").settings.fail_prepare = true;
+    refused(live.change(&layout), "producer")?;
+    live.only_producer_lost(&before)?;
+    refused(main.apply(), "producer")?;
+    live.only_producer_lost(&before)?;
+    layout.part("source").settings.fail_prepare = false;
+    live.change(&layout)?;
+    live.replaced(&before, &[PRODUCER])?;
+    net.events.grows(&ALL, 3)?;
+    println!("a host that fails to prepare leaves the others running: passed");
+
+    let before = live.processes()?;
+    layout.part("source").settings.other = vec!["data".into()];
+    refused(live.change(&layout), "fingerprint")?;
+    live.only_producer_lost(&before)?;
+    layout.part("source").settings.other.clear();
+    live.change(&layout)?;
+    live.replaced(&before, &[PRODUCER])?;
+    println!("a graph that does not match leaves the others running: passed");
+
+    // A kept host fails while another is being replaced: its own policy decides.
+    let before = live.processes()?;
+    layout.part("source").settings.prepare_millis = 4000;
+    main.prepare(&net, &layout)?;
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        wait("the replacement to start", || {
+            Ok(live
+                .processes()?
+                .get(PRODUCER)
+                .is_some_and(|now| Some(now) != before.get(PRODUCER)))
+        })?;
+        net.events.exit("beat")?;
+        apply.join().map_err(|_| anyhow::anyhow!("apply thread"))
+    })?;
+    refused(applied, "steady")?;
+    let after = live.processes()?;
+    let status = main.status()?;
+    ensure!(
+        !after.contains_key(STEADY)
+            && after.get(CONSUMER) == before.get(CONSUMER)
+            && status["component_hosts"][PRODUCER]["phase"] == "running",
+        "losing a kept host disturbed the replacement: {status}"
+    );
+    let before = after;
+    main.apply()?;
+    live.replaced(&before, &[])?;
+    ensure!(live.processes()?.contains_key(STEADY), "steady is not back");
+    println!("a kept host failing during a replacement is restarted by the next apply: passed");
+
+    let stopped = main.stop()?;
+    ensure!(
+        stopped["phase"] == "stopped" && processes(&stopped)?.is_empty(),
+        "stop left hosts: {stopped}"
+    );
+    Ok(())
+}
+
+fn sink() -> Part {
+    let mut settings = ports(&[], &["beat"], &[], &[]);
+    settings.revision = 0;
+    Part {
+        name: SINK,
+        host: SINK,
+        settings,
+        inputs: json!({"beat": {"from": "beat.beat"}}),
+    }
+}
+
+pub(super) fn what_reaches_every_host() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let warning = "restarts every component host";
+
+    let before = live.processes()?;
+    layout.parts.push(sink());
+    let said = live.change(&layout)?;
+    ensure!(said.contains(warning), "nothing announced: {said}");
+    live.replaced(&before, &HOSTS)?;
+    println!("an added host restarts every host and says so: passed");
+
+    let before = live.processes()?;
+    layout.parts.pop();
+    let said = live.change(&layout)?;
+    ensure!(!said.contains(warning), "announced without cause: {said}");
+    ensure!(
+        !live.processes()?.contains_key(SINK),
+        "the removed host is still there"
+    );
+    let mut kept = before.clone();
+    kept.remove(SINK);
+    live.replaced(&kept, &[])?;
+    println!("a removed host is stopped and no other: passed");
+
+    let before = live.processes()?;
+    layout.part("worker").host = STEADY;
+    let said = live.change(&layout)?;
+    ensure!(said.contains(warning), "nothing announced: {said}");
+    live.replaced(&before, &HOSTS)?;
+    println!("a moved component restarts every host and says so: passed");
+
+    // With `suspend_deployment` on the failing host, everything stops.
+    layout.suspend = vec![PRODUCER];
+    live.change(&layout)?;
+    layout.part("source").settings.fail_prepare = true;
+    let started = Instant::now();
+    refused(live.change(&layout), "producer")?;
+    ensure!(started.elapsed() < DEADLINE);
+    live.all_stopped()?;
+    println!("a failing suspend_deployment host stops everything: passed");
+
+    layout.part("source").settings.fail_prepare = false;
+    layout.suspend = vec![STEADY];
+    live.change(&layout)?;
+    let before = live.processes()?;
+    layout.part("source").settings.prepare_millis = 4000;
+    main.prepare(&net, &layout)?;
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        wait("the replacement to start", || {
+            Ok(live
+                .processes()?
+                .get(PRODUCER)
+                .is_some_and(|now| Some(now) != before.get(PRODUCER)))
+        })?;
+        net.events.exit("beat")?;
+        apply.join().map_err(|_| anyhow::anyhow!("apply thread"))
+    })?;
+    refused(applied, "steady")?;
+    live.all_stopped()?;
+    println!(
+        "a kept suspend_deployment host failing during a replacement stops everything: passed"
+    );
+
+    layout.part("source").settings.prepare_millis = 0;
+    layout.suspend = vec![CONSUMER];
+    live.change(&layout)?;
+    layout.part("source").settings.other = vec!["data".into()];
+    refused(live.change(&layout), "fingerprint")?;
+    live.all_stopped()?;
+    println!("a mismatch with suspend_deployment anywhere stops everything: passed");
+    Ok(())
+}
