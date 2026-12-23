@@ -412,6 +412,16 @@ impl Owner<'_> {
                         self.status.error.as_deref().unwrap_or("not ready")
                     )));
                 }
+                // No component host is restarted, so an admitted graph stays as it is.
+                DeploymentPhase::Degraded
+                    if self.hosted.as_ref().is_some_and(hosted::Hosted::admitted) =>
+                {
+                    return Some(Err(anyhow::anyhow!(
+                        "deployment {:?}: {}",
+                        self.status.phase,
+                        self.status.error.as_deref().unwrap_or("not ready")
+                    )));
+                }
                 DeploymentPhase::Starting | DeploymentPhase::Degraded => {}
             },
             Action::WaitRevision { revision, .. } if self.status.revision > revision => {
@@ -482,6 +492,12 @@ impl Owner<'_> {
                 self.remote.is_empty(),
                 "remote apply requires stopping and exact-generation reconciliation"
             );
+            if self.hosted.is_some()
+                && !prepared.components.is_empty()
+                && self.replace_hosts(&prepared)?
+            {
+                return Ok(());
+            }
             self.stop_all()?;
             super::remote::refuse_unresolved(&self.desired.root)?;
             self.hosted = None;
@@ -1037,5 +1053,6 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
 
 mod attempts;
 mod connections;
+mod replace;
 #[cfg(test)]
 mod tests;

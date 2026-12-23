@@ -57,7 +57,58 @@ impl Session {
     }
 }
 
+pub(super) fn suspends(desired: &PreparedDeployment, name: &str) -> bool {
+    desired
+        .component_hosts
+        .get(name)
+        .is_some_and(|host| host.spec.on_failure == crate::FailurePolicy::SuspendDeployment)
+}
+
 impl Hosted {
+    /// The graph being admitted does not fit together, or its hosts are out of reach.
+    pub(super) fn reject(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+        name: &str,
+        error: &str,
+    ) -> Result<()> {
+        // As between processes: with `suspend_deployment` anywhere, a mismatch next to
+        // running hosts stops them all, not only the new end.
+        if !self.kept.is_empty()
+            && desired
+                .component_hosts
+                .keys()
+                .any(|host| suspends(desired, host))
+        {
+            record(deployment, name, error)?;
+            return self.stop_all(
+                desired,
+                deployment,
+                StopReason::DeploymentFailure,
+                DeploymentPhase::Suspended,
+            );
+        }
+        self.fail(desired, deployment, name, error)
+    }
+
+    /// Stop the hosts being admitted and leave the kept ones running.
+    fn abandon_admission(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+    ) -> Result<()> {
+        self.admission = Admission::Active;
+        deployment.phase = DeploymentPhase::Degraded;
+        let stop = (StopReason::AdmissionAborted, Instant::now() + STOP_GRACE);
+        for name in desired.component_hosts.keys() {
+            if !self.kept.contains(name) {
+                self.request_stop(deployment, name, stop)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn fail(
         &mut self,
         desired: &PreparedDeployment,
@@ -65,54 +116,46 @@ impl Hosted {
         name: &str,
         error: &str,
     ) -> Result<()> {
-        let status = deployment
-            .component_hosts
-            .get_mut(name)
-            .context("failed host status missing")?;
-        if status.error.is_none() {
-            status.error = Some(error.to_owned());
-        } else if !status
-            .cleanup_errors
-            .iter()
-            .any(|existing| existing == error)
+        record(deployment, name, error)?;
+        // A host that was asked to stop has nothing left to decide.
+        if self
+            .sessions
+            .get(name)
+            .is_some_and(|session| session.stop_requested)
         {
-            status.cleanup_errors.push(error.to_owned());
+            return Ok(());
         }
-        for instance in deployment
-            .components
-            .values_mut()
-            .filter(|instance| instance.host == name)
-        {
-            instance.error.get_or_insert_with(|| error.to_owned());
-        }
-        deployment
-            .error
-            .get_or_insert_with(|| format!("{name}: {error}"));
         match self.admission {
-            Admission::Preparing | Admission::Committing | Admission::Activating => self.stop_all(
-                desired,
-                deployment,
-                StopReason::AdmissionAborted,
-                DeploymentPhase::Failed,
-            ),
-            Admission::Active => {
-                let policy = desired
-                    .component_hosts
-                    .get(name)
-                    .context("failed host missing")?
-                    .spec
-                    .on_failure;
-                match policy {
-                    crate::FailurePolicy::Report => {
-                        deployment.phase = DeploymentPhase::Degraded;
-                        self.stop_one(deployment, name)
-                    }
-                    crate::FailurePolicy::SuspendDeployment => self.stop_all(
+            Admission::Preparing | Admission::Committing | Admission::Activating
+                if self.kept.is_empty() =>
+            {
+                self.stop_all(
+                    desired,
+                    deployment,
+                    StopReason::AdmissionAborted,
+                    DeploymentPhase::Failed,
+                )
+            }
+            Admission::Preparing | Admission::Committing | Admission::Activating
+                if !self.kept.contains(name) && !suspends(desired, name) =>
+            {
+                self.abandon_admission(desired, deployment)
+            }
+            // An admitted or kept host, and any host that stops the deployment.
+            Admission::Preparing
+            | Admission::Committing
+            | Admission::Activating
+            | Admission::Active => {
+                if suspends(desired, name) {
+                    self.stop_all(
                         desired,
                         deployment,
                         StopReason::DeploymentFailure,
                         DeploymentPhase::Suspended,
-                    ),
+                    )
+                } else {
+                    deployment.phase = DeploymentPhase::Degraded;
+                    self.stop_one(deployment, name)
                 }
             }
             Admission::Aborting(_) | Admission::Finished => Ok(()),
@@ -144,7 +187,7 @@ impl Hosted {
         )
     }
 
-    fn request_stop(
+    pub(super) fn request_stop(
         &mut self,
         deployment: &mut DeploymentStatus,
         name: &str,
@@ -158,6 +201,7 @@ impl Hosted {
             return Ok(());
         }
         session.stop_deadline = Some(stop.1);
+        session.stop_requested = true;
         session.listener = None;
         session.nonce = None;
         session.phase = Phase::Stopping;
@@ -275,4 +319,31 @@ impl Hosted {
         session.phase = Phase::Terminal;
         Ok(())
     }
+}
+
+fn record(deployment: &mut DeploymentStatus, name: &str, error: &str) -> Result<()> {
+    let status = deployment
+        .component_hosts
+        .get_mut(name)
+        .context("failed host status missing")?;
+    if status.error.is_none() {
+        status.error = Some(error.to_owned());
+    } else if !status
+        .cleanup_errors
+        .iter()
+        .any(|existing| existing == error)
+    {
+        status.cleanup_errors.push(error.to_owned());
+    }
+    for instance in deployment
+        .components
+        .values_mut()
+        .filter(|instance| instance.host == name)
+    {
+        instance.error.get_or_insert_with(|| error.to_owned());
+    }
+    deployment
+        .error
+        .get_or_insert_with(|| format!("{name}: {error}"));
+    Ok(())
 }

@@ -30,6 +30,9 @@ impl Hosted {
         launcher: &mut ProcessLauncher,
     ) -> Result<()> {
         for name in desired.component_hosts.keys() {
+            if self.sessions.contains_key(name) {
+                continue;
+            }
             if let Err(error) =
                 self.spawn_one(desired, deployment, launcher, name, targets.get(name))
             {
@@ -126,6 +129,7 @@ impl Hosted {
                 startup_deadline: self.deadline,
                 stop_deadline: None,
                 stop_reason: None,
+                stop_requested: false,
                 failure: None,
                 remote,
                 gate,

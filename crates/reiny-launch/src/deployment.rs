@@ -109,6 +109,7 @@ mod process;
 mod remote;
 mod status;
 pub use client::{DeploymentClient, StopSubscription, TerminalSubscription, last_status};
+pub use hosted::restarts_every_component_host;
 use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
     receive, reply, write_frame,

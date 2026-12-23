@@ -25,7 +25,8 @@ pub use artifacts::{BuildKind, BuildSpec, CargoBuild, CommandBuild};
 pub use deployment::{
     ComponentHostStatus, ComponentStatus, DeploymentClient, DeploymentPhase, DeploymentStatus,
     ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget, StopSubscription,
-    TerminalSubscription, last_status, reconcile_remote, remote_ownership, serve, serve_remote,
+    TerminalSubscription, last_status, reconcile_remote, remote_ownership,
+    restarts_every_component_host, serve, serve_remote,
 };
 pub use modules::{
     ArtifactResource, DeploymentPlan, ExecutableModule, FailurePolicy, ModuleCall, ModuleError,

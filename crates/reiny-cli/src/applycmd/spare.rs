@@ -60,8 +60,8 @@ pub(super) fn spare(
                 .any(|host| host.pid.is_some()) =>
         {
             Some(
-                "so apply did not stop it; changing a component deployment restarts every \
-                 component host, so the processes running now may be new",
+                "so apply did not stop it; component hosts that the new plan does not affect \
+                 keep running, and the others may be new or stopped",
             )
         }
         Ok(status) if status.modules.values().any(|module| module.pid.is_some()) => {
@@ -191,7 +191,7 @@ mod tests {
     #[test]
     fn running_component_hosts_may_have_been_restarted() -> Result<()> {
         let note = note("degraded", None, Some(7))?.unwrap_or_default();
-        assert!(note.contains("restarts every component host"), "{note}");
+        assert!(note.contains("may be new or stopped"), "{note}");
         Ok(())
     }
 

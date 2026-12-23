@@ -16,6 +16,7 @@ mod assignment;
 mod channel;
 mod codec;
 mod events;
+mod replace;
 mod shutdown;
 mod spawn;
 mod status;
@@ -55,6 +56,8 @@ struct Session {
     startup_deadline: Instant,
     stop_deadline: Option<Instant>,
     stop_reason: Option<StopReason>,
+    /// The owner asked for the stop, before the host reported an outcome of its own.
+    stop_requested: bool,
     failure: Option<String>,
     remote: Option<super::remote::RemoteOwnership>,
     gate: Option<super::remote::Gate>,
@@ -68,6 +71,8 @@ pub(super) struct Hosted {
     admission: Admission,
     deadline: Instant,
     digest: String,
+    /// Hosts of an earlier admission that a replacement leaves running.
+    kept: BTreeSet<String>,
 }
 
 impl Hosted {
@@ -79,6 +84,7 @@ impl Hosted {
             admission: Admission::Preparing,
             deadline: Instant::now() + START_GRACE,
             digest: super::digest(&serde_json::to_vec(prepared)?),
+            kept: BTreeSet::new(),
         })
     }
 
@@ -117,4 +123,5 @@ pub(super) fn validate(prepared: &crate::PreparedDeployment) -> Result<()> {
     Ok(())
 }
 
+pub use replace::restarts_every_component_host;
 pub(super) use status::install;

@@ -1,0 +1,85 @@
+//! A changed `apply` of a component deployment that leaves some hosts running.
+
+use super::{
+    Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, atomic_json, digest, hosted,
+};
+
+impl Owner<'_> {
+    /// Replace the affected component hosts. `false` if no host can stay, which leaves the
+    /// plan to the caller, to be applied to the whole deployment.
+    pub(super) fn replace_hosts(&mut self, prepared: &PreparedDeployment) -> Result<bool> {
+        // A host that has just exited must not count as running.
+        self.observe_hosted()?;
+        if let Some(reason) = hosted::restarts_every_component_host(&self.status, prepared) {
+            tracing::warn!("apply restarts every component host: {reason}");
+            return Ok(false);
+        }
+        let keep = self
+            .hosted
+            .as_ref()
+            .context("missing hosted owner state")?
+            .unaffected(prepared, &self.status);
+        if keep.is_empty() {
+            return Ok(false);
+        }
+        let digest = digest(&serde_json::to_vec(prepared)?);
+        // Saved before anything stops, so that a failure here leaves every host running.
+        self.retire(&[], prepared)?;
+        self.status.error = None;
+        self.status.phase = DeploymentPhase::Starting;
+        let running = self.hosted.as_mut().context("missing hosted owner state")?;
+        running.retire(&mut self.status, keep.clone())?;
+        while self.hosted.as_ref().is_some_and(hosted::Hosted::retiring) {
+            self.observe_hosted()?;
+            self.publish()?;
+            std::thread::park_timeout(TICK);
+        }
+        if self.hosted.as_ref().is_some_and(hosted::Hosted::abandoned) {
+            self.observer.configure(&self.desired)?;
+            atomic_json(&self.cache.join("prepared.json"), &self.desired)?;
+            anyhow::bail!(
+                "the deployment stopped while its hosts were being replaced, and nothing new was \
+                 started: {}",
+                self.status.error.as_deref().unwrap_or("unknown failure")
+            );
+        }
+        let hosts = self.status.component_hosts.clone();
+        let components = self.status.components.clone();
+        self.desired = prepared.clone();
+        self.install_desired_status();
+        self.status
+            .component_hosts
+            .extend(hosts.into_iter().filter(|(name, _)| keep.contains(name)));
+        self.status.components.extend(
+            components
+                .into_iter()
+                .filter(|(_, component)| keep.contains(&component.host)),
+        );
+        // What failed in a retired host went with it; a kept one may have failed meanwhile.
+        self.status.error = self
+            .status
+            .component_hosts
+            .iter()
+            .find_map(|(name, host)| Some(format!("{name}: {}", host.error.as_ref()?)));
+        self.graph_generation = self
+            .graph_generation
+            .checked_add(1)
+            .context("graph generation exhausted")?;
+        let running = self.hosted.as_mut().context("missing hosted owner state")?;
+        running.adopt(
+            &self.desired,
+            &mut self.status,
+            self.graph_generation,
+            digest,
+        );
+        running.spawn(
+            &self.desired,
+            &mut self.status,
+            &self.remote,
+            &mut self.launcher,
+        )?;
+        self.observe()?;
+        self.publish()?;
+        Ok(true)
+    }
+}
