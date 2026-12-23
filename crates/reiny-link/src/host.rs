@@ -273,9 +273,13 @@ impl Host {
     /// The next event, or `None` once the driver has stopped. Cancel-safe (no event pulled from the
     /// channel is ever held across an await point).
     ///
-    /// The driver does not wait for this to be called: it keeps sending, pinging and reading, so
-    /// sends and [`Host::call`] work however far behind the consumer is. Up to 256 + 1024 data
-    /// events wait; beyond that the oldest one of the endpoint with the most waiting is dropped and
+    /// The driver does not wait for this to be called: a consumer that is behind does not stop it
+    /// from sending, pinging and reading, so sends and [`Host::call`] work however far behind it is.
+    /// Sending can stop it: the driver writes out everything queued before it reads or ticks again,
+    /// so while the send buffer is kept filled faster than the line carries, it receives and pings
+    /// nothing, and may then take the peer for gone.
+    ///
+    /// Up to 256 + 1024 data events wait; beyond that the oldest one of the endpoint with the most waiting is dropped and
     /// a warning logged, so the newest value of every endpoint arrives. Requests beyond 64 more are
     /// answered with the error `host busy`.
     ///

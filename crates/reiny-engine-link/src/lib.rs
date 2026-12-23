@@ -15,10 +15,11 @@
 //! | respond | A Request goes only to its declared destination server. Dropping it sends `Error("no reply")` |
 //!
 //! Subscriber and responder callbacks run one at a time on a thread of the engine's own. One that
-//! does not return holds up what is delivered after it; the driver goes on sending and keeps what
-//! arrives, within [`Host::recv`](reiny_link::Host::recv)'s limits, and replies to `query` do not
-//! wait in that line. Presence watchers are different: they run under the engine's lock, so one that
-//! does not return can block `put`, `query` and declarations, and one that calls them can deadlock.
+//! does not return holds up what is delivered after it, not the driver: that keeps what arrives,
+//! within [`Host::recv`](reiny_link::Host::recv)'s limits, and replies to `query` do not wait in
+//! that line. Presence watchers are different: they run under the engine's lock, so one that does
+//! not return can block `query`, declarations and, once the peer is gone or no longer subscribes,
+//! `put`; one that calls them can deadlock.
 //!
 //! See [`LinkEngine`] for what a sender can rely on.
 //!
@@ -56,8 +57,13 @@ use reiny_link::{CallError, Error, Host, HostEvent, PeerType};
 /// - A consumer more than about 1280 messages behind loses the oldest data of the endpoint with the
 ///   most waiting. The newest value of every endpoint is kept.
 /// - `put` and `query` are checked against what the peer declares now, even while the callbacks
-///   are behind. Requests of a peer that has restarted since are not served, and their replies are
-///   thrown away.
+///   are behind.
+/// - Requests of a peer that has restarted since are dropped if they have not been delivered to a
+///   responder yet. One that has been delivered can still be executed (a server of the SDK keeps it
+///   queued until `recv`); its reply is thrown away.
+/// - Sending faster than the line carries for a long time also holds up reading and pinging (see
+///   [`Host::recv`](reiny_link::Host::recv)): what is put meanwhile can be lost although it
+///   returned `Ok`.
 /// - A subscriber, responder or watcher that panics on the delivery thread ends the engine: the
 ///   link is closed so that the peer notices, and `put` fails. Start a new engine to go on.
 pub struct LinkEngine {

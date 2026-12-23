@@ -85,10 +85,12 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   peer, so the newest value of every endpoint arrives, and a warning with the
   totals appears at most every 5 s. A request beyond 64 more is answered with
   `host busy`.
-- A restart or disconnection of the peer ends its session: its requests that
-  still wait are not served, replies to requests of an earlier session are not
-  sent, and nothing still queued for it goes to the next one (after a restart with
-  the same contract, only replies are discarded).
+- A restart or disconnection of the peer ends its session: its requests that have
+  not been delivered yet are dropped, replies to requests of an earlier session
+  are not sent, and nothing still queued for it goes to the next one (after a
+  restart with the same contract, only replies are discarded). A request already
+  delivered to a responder, such as one waiting in the queue of an SDK server, can
+  still be executed.
 - `LinkEngine` checks publications and requests against what the peer declares
   now, even while its callbacks are behind.
 - While the peer is gone but the callbacks have not been told yet, a publication
