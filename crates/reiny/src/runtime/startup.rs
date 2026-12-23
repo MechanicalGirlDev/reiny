@@ -95,7 +95,8 @@ impl ModuleContext {
 /// YAML is the format; `.toml` and `.json` are read by extension. All three deserialize into the
 /// same `toml::Table`, so the generated `config()` never sees the difference. A YAML `null` has no
 /// TOML counterpart and rejects the whole file. Integers are `i64`; one that does not fit
-/// is an error.
+/// is an error. Limit: `serde_yaml` reads an integer of 2^128 or more (or below -2^127) as a
+/// float, which this does not catch.
 pub(crate) fn parse_config(path: &Path, text: &str) -> Result<toml::Table> {
     let ext = path
         .extension()

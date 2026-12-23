@@ -622,3 +622,80 @@ fn a_branch_named_like_a_commit_still_resolves() {
         "{text}"
     );
 }
+
+/// A module added to a monorepo after the pinned commit: the pin stays, and the
+/// error says which commit is pinned and how to move it.
+#[test]
+fn a_path_younger_than_the_pin_names_the_commit_and_the_way_out() {
+    let fixture = Fixture::new();
+    fixture.plan();
+    let pinned = fixture.head();
+    write(
+        &fixture.remote(),
+        "sub/main.yaml",
+        "version: 3\nrun: {provider: process, bin: node}\n",
+    );
+    fixture.advance_remote();
+    fixture.deployment("main.yaml", "robot", &[("cam", "."), ("lidar", "sub")]);
+    let manifest = fixture.app().join("main.yaml").canonicalize().unwrap();
+    let command = format!("reiny update {}", manifest.display());
+    let before = fixture.lock();
+    let output = fixture.reiny(&["plan", "."]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    for part in ["'sub'", &pinned, &command] {
+        assert!(stderr.contains(part), "{part}: {}", output_text(&output));
+    }
+    assert_eq!(fixture.lock(), before);
+    let output = fixture.reiny(&["update", "."]).output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    fixture.plan();
+}
+
+/// Without a pin, moving the lock cannot help, so the error does not suggest it.
+#[test]
+fn a_path_missing_from_a_fresh_fetch_does_not_suggest_update() {
+    let fixture = Fixture::new();
+    fixture.deployment("main.yaml", "robot", &[("cam", "nowhere")]);
+    let output = fixture.reiny(&["plan", "."]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        stderr.contains("'nowhere'") && !stderr.contains("reiny update"),
+        "{}",
+        output_text(&output)
+    );
+    // The same while moving the pin that is already at the newest commit.
+    fixture.deployment("main.yaml", "robot", &[("cam", ".")]);
+    fixture.plan();
+    fixture.deployment("main.yaml", "robot", &[("cam", "nowhere")]);
+    let output = fixture.reiny(&["update", "."]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        stderr.contains("'nowhere'") && !stderr.contains("reiny update"),
+        "{}",
+        output_text(&output)
+    );
+}
+
+/// The command in the message has to reach this deployment, not `main.yaml`.
+#[test]
+fn the_update_command_of_a_disagreement_names_the_manifest() {
+    let (fixture, _, second) = Fixture::two_commits();
+    fixture.add_record("robot/lidar", &second);
+    fixture.deployment("sim.yaml", "robot", &[("cam", "."), ("lidar", ".")]);
+    let manifest = fixture.app().join("sim.yaml").canonicalize().unwrap();
+    let command = format!("`reiny update {}`", manifest.display());
+    let output = fixture.reiny(&["plan", "sim.yaml"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        stderr.contains(&command),
+        "{command}: {}",
+        output_text(&output)
+    );
+    let manifest = manifest.to_str().unwrap();
+    let output = fixture.reiny(&["update", manifest]).output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+}

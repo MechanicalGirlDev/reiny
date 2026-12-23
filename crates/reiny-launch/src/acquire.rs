@@ -35,13 +35,14 @@ const REPOSITORY_VARIABLES: [&str; 13] = [
 ];
 
 fn disagreement(
+    update: &str,
     (url, reference): &(String, String),
     (first, first_commit): (&str, &str),
     (second, second_commit): (&str, &str),
 ) -> anyhow::Error {
     anyhow::anyhow!(
         "lock.yaml holds two commits for '{url}' at ref '{reference}': {first} uses \
-         {first_commit} and {second} uses {second_commit}; run `reiny update` to move \
+         {first_commit} and {second} uses {second_commit}; run `{update}` to move \
          both to one commit"
     )
 }
@@ -81,6 +82,25 @@ struct Lock {
     modules: BTreeMap<String, Record>,
 }
 
+/// The command that moves the pins of the deployment declared in `manifest`, as a
+/// shell reads it: without a path, `reiny update` reads `main.yaml`.
+fn update_command(manifest: Option<&Path>) -> String {
+    let Some(manifest) = manifest else {
+        return "reiny update".to_owned();
+    };
+    let path = manifest.display().to_string();
+    let plain = |c: char| {
+        c.is_alphanumeric() || "/._-+".contains(c) || (cfg!(windows) && "\\:?".contains(c))
+    };
+    if path.chars().all(plain) {
+        format!("reiny update {path}")
+    } else if cfg!(windows) {
+        format!("reiny update \"{path}\"")
+    } else {
+        format!("reiny update '{}'", path.replace('\'', r"'\''"))
+    }
+}
+
 /// A transaction holding the root lock until resolution is finished or dropped.
 pub(crate) struct SourceResolver {
     root: PathBuf,
@@ -97,6 +117,8 @@ pub(crate) struct SourceResolver {
     deployment: String,
     failed: bool,
     cancel: CancelToken,
+    /// The selected runtime manifest, for the command that errors suggest.
+    pub(crate) manifest: Option<PathBuf>,
 }
 
 impl SourceResolver {
@@ -160,6 +182,7 @@ impl SourceResolver {
             deployment: String::new(),
             failed: false,
             cancel: cancel.clone(),
+            manifest: None,
         })
     }
 
@@ -235,7 +258,12 @@ impl SourceResolver {
         };
         let pinned = match (self.resolved.get(&key), held) {
             (Some((other, chosen)), Some((holder, commit))) if *chosen != commit => {
-                return Err(disagreement(&key, (other, chosen), (&holder, &commit)));
+                return Err(disagreement(
+                    &update_command(self.manifest.as_deref()),
+                    &key,
+                    (other, chosen),
+                    (&holder, &commit),
+                ));
             }
             (Some((_, chosen)), _) => Some(chosen.clone()),
             (None, held) => held.map(|(_, commit)| commit),
@@ -252,7 +280,7 @@ impl SourceResolver {
         let module = checkout
             .join(&source.path)
             .canonicalize()
-            .context("Git module path does not exist")?;
+            .with_context(|| self.missing_path(source, &url, &commit))?;
         ensure!(
             module.starts_with(&checkout),
             "Git module path escapes its checkout"
@@ -268,6 +296,28 @@ impl SourceResolver {
             },
         );
         Ok(module)
+    }
+
+    /// Why the module is not in the checkout of `commit`. A pin from the lock may be
+    /// older than the path, which only moving the pin helps.
+    fn missing_path(&self, source: &GitSource, url: &str, commit: &str) -> String {
+        let message = format!(
+            "Git module path '{}' does not exist at commit {commit} of '{url}'",
+            source.path.display()
+        );
+        let locked = !self.update
+            && self.deployment_records().any(|(_, record)| {
+                record.url == url && record.reference == source.reference && record.commit == commit
+            });
+        if !locked {
+            return message;
+        }
+        format!(
+            "{message}, which lock.yaml pins for ref '{}'; if the path was added later, \
+             run `{}` (it moves every Git pin of the deployment)",
+            source.reference,
+            update_command(self.manifest.as_deref())
+        )
     }
 
     /// Loaded records of this deployment, including those of modules it no longer has.
@@ -288,6 +338,7 @@ impl SourceResolver {
         };
         if let Some((other, record)) = records.find(|(_, record)| record.commit != pin.commit) {
             return Err(disagreement(
+                &update_command(self.manifest.as_deref()),
                 key,
                 (first, &pin.commit),
                 (other, &record.commit),
@@ -645,6 +696,19 @@ fn explain_ref(reference: &str, error: anyhow::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_update_command_survives_a_shell() {
+        assert_eq!(
+            update_command(Some(Path::new("/srv/robot/sim.yaml"))),
+            "reiny update /srv/robot/sim.yaml"
+        );
+        assert_eq!(
+            update_command(Some(Path::new("/srv/nop's robot/sim.yaml"))),
+            r"reiny update '/srv/nop'\''s robot/sim.yaml'"
+        );
+    }
 
     #[test]
     fn only_a_broken_repository_counts_as_damaged() -> Result<()> {

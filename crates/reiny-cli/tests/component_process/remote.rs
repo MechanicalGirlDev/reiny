@@ -30,7 +30,22 @@ impl ModuleObserver for Observer {
     }
 }
 
+/// A loopback port held by a socket that is bound and does not listen. `sshd` sets `SO_REUSEADDR`
+/// and so can listen there, while no port-0 bind on this host is given the port in the meantime.
+/// Releasing the port instead would let another process take it before `sshd` does.
+fn reserve_port() -> Result<(tokio::net::TcpSocket, u16)> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    )))?;
+    let port = socket.local_addr()?.port();
+    Ok((socket, port))
+}
+
 struct Ssh {
+    _reserved: tokio::net::TcpSocket,
     root: tempfile::TempDir,
     child: tokio::process::Child,
     drain: tokio::task::JoinHandle<()>,
@@ -63,8 +78,7 @@ impl Ssh {
         )?
         .trim()
         .to_owned();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
+        let (reserved, port) = reserve_port()?;
         let config = format!(
             "ListenAddress 127.0.0.1\nPort {port}\nHostKey {}\nPidFile {}\nAuthorizedKeysFile {}\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nAllowUsers {user}\nAllowTcpForwarding yes\nGatewayPorts no\nLogLevel VERBOSE\n",
             root.path().join("host").display(),
@@ -72,7 +86,6 @@ impl Ssh {
             root.path().join("authorized_keys").display()
         );
         std::fs::write(root.path().join("sshd_config"), config)?;
-        drop(listener);
         let mut child = tokio::process::Command::new("/usr/sbin/sshd")
             .args(["-D", "-e", "-f"])
             .arg(root.path().join("sshd_config"))
@@ -106,6 +119,7 @@ impl Ssh {
             .collect::<Vec<_>>()
             .join(" ");
         Ok(Self {
+            _reserved: reserved,
             root,
             child,
             drain,
@@ -119,7 +133,7 @@ impl Ssh {
         &self,
         prepared: &PreparedDeployment,
         root: &Path,
-    ) -> Result<BTreeMap<String, SshTarget>> {
+    ) -> Result<(BTreeMap<String, SshTarget>, Vec<tokio::net::TcpSocket>)> {
         let mut targets = BTreeMap::new();
         let mut reservations = Vec::new();
         for (name, host) in &prepared.component_hosts {
@@ -138,9 +152,8 @@ impl Ssh {
                     configs.insert(local.clone(), destination);
                 }
             }
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let control_port = listener.local_addr()?.port();
-            reservations.push(listener);
+            let (reserved, control_port) = reserve_port()?;
+            reservations.push(reserved);
             let executable = bundle.join(host.executable.file_name().context("host executable")?);
             targets.insert(
                 name.clone(),
@@ -159,7 +172,8 @@ impl Ssh {
                 },
             );
         }
-        Ok(targets)
+        // The caller holds the control ports for as long as `sshd` may be asked to forward them.
+        Ok((targets, reservations))
     }
 
     async fn finish(mut self) -> Result<()> {

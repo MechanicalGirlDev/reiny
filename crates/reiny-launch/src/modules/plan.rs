@@ -75,11 +75,13 @@ impl DeploymentPlan {
                 *config = absolute(&root, config);
             }
         }
+        let mut resolver = match cancel {
+            Some(cancel) => SourceResolver::open_with(&root, update, cancel)?,
+            None => SourceResolver::open(&root, update)?,
+        };
+        resolver.manifest = Some(root_manifest.clone());
         let mut loader = Loader {
-            resolver: match cancel {
-                Some(cancel) => SourceResolver::open_with(&root, update, cancel)?,
-                None => SourceResolver::open(&root, update)?,
-            },
+            resolver,
             instances: BTreeMap::new(),
             source_stack: Vec::new(),
         };
