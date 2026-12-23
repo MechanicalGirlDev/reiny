@@ -125,7 +125,7 @@ fn add_in(dir: &Path, dep_path: &Path) -> Result<()> {
         .with_context(|| format!("reading {}", manifest.display()))?;
     let mut doc: Value =
         serde_yaml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
-    let name = dependency_key(&doc, &project.name, &path)?;
+    let name = dependency_key(&doc, dir, &project.name, &path)?;
     if insert_dependency(&mut doc, &name, &version, &path)? {
         std::fs::write(&manifest, serde_yaml::to_string(&doc)?)?;
         println!("added schema dependency '{name}' (YAML formatting normalized)");
@@ -137,24 +137,32 @@ fn add_in(dir: &Path, dep_path: &Path) -> Result<()> {
 
 /// The key under `schema.dependencies` for a project: it becomes a Rust module, so
 /// `motor-driver` is declared as `motor_driver`.
-fn dependency_key(doc: &Value, project: &str, path: &str) -> Result<String> {
+fn dependency_key(doc: &Value, dir: &Path, project: &str, path: &str) -> Result<String> {
     let key = project.replace('-', "_");
     // `type`, `self` or `1x` cannot be a module name.
     syn::parse_str::<syn::Ident>(&key).with_context(|| {
         format!("project '{project}' cannot be a dependency name; rename it in {path}/schema.yaml")
     })?;
-    if key != project {
-        let declared = &doc["schema"]["dependencies"];
-        if !declared[project].is_null() {
-            bail!("schema.dependencies.{project} is not a Rust identifier; rename it to '{key}'");
-        }
-        if let Some(other) = declared[key.as_str()]["path"].as_str()
-            && other != path
-        {
-            bail!("schema.dependencies.{key} already names {other}");
-        }
+    let declared = &doc["schema"]["dependencies"];
+    if key != project && !declared[project].is_null() {
+        bail!("schema.dependencies.{project} is not a Rust identifier; rename it to '{key}'");
+    }
+    // An existing entry is the user's own and stays, unless it is another project:
+    // then this dependency would silently be left out.
+    if let Some(other) = declared[key.as_str()]["path"].as_str()
+        && let Some(name) = declared_project(&dir.join(other))
+        && name != project
+    {
+        bail!("schema.dependencies.{key} already names project '{name}' at {other}");
     }
     Ok(key)
+}
+
+/// The project name of the catalog in `directory`, when there is one to read.
+fn declared_project(directory: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(directory.join("schema.yaml")).ok()?;
+    let manifest: DepManifest = serde_yaml::from_str(&text).ok()?;
+    Some(manifest.schema?.project?.name)
 }
 
 fn insert_dependency(doc: &mut Value, name: &str, version: &str, path: &str) -> Result<bool> {
