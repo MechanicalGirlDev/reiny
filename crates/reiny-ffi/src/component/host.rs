@@ -225,7 +225,11 @@ export!(reiny_exec_process_host_run(registry: u64, startup_ns: u64, stop_ns: u64
         startup: budget(startup_ns)?, shutdown: budget(stop_ns)?, frame: budget(frame_ns)?, instances: max_instances,
     };
     let bootstrap = reiny::component::process::Bootstrap::read(&mut std::io::stdin().lock()).map_err(failure)?;
-    let outcome = reiny::component::process::ProcessHost::run(bootstrap, registry, limits).map_err(failure)?;
+    #[cfg(feature = "zenoh")]
+    let source: Option<Box<dyn reiny::engine::EngineSource>> = Some(Box::new(reiny_engine_zenoh::ZenohOptions::default()));
+    #[cfg(not(feature = "zenoh"))]
+    let source: Option<Box<dyn reiny::engine::EngineSource>> = None;
+    let outcome = reiny::component::process::ProcessHost::run(bootstrap, registry, limits, source).map_err(failure)?;
     out.write(reservation.publish(Object::Buffer(serde_json::to_vec(&outcome).map_err(failure)?))?);
     Ok(())
 });

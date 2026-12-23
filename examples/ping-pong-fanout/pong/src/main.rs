@@ -5,7 +5,7 @@ use reiny::prelude::*;
 use crate::dependencies::ping::Ping;
 use crate::exported_types::Pong;
 
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let pongs = cloudy.output::<Pong>("pong")?;
     let mut pings = cloudy.input::<Ping>("ping")?;

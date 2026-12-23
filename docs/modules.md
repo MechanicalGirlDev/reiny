@@ -293,7 +293,7 @@ Map size is bounded by the host's instance limit and the protocol frame limit.
 Owned publications remain mirrored non-atomically to Local and Zenoh, including
 when all declared consumers are local. Shared native values retain their Arc
 identity on local delivery, but the mirrored network publication still encodes.
-RoutedZenoh does **not** provide zero-serialization hosted publication. A failed publish
+Routed network transport does **not** provide zero-serialization hosted publication. A failed publish
 may already have reached one transport and must not be retried as a transaction.
 Control presence, retained queries and RPC responders remain visible on both
 transports; current liveliness is never used to infer absence of remote readers.
@@ -335,8 +335,8 @@ input sources are local before constructing components.
 Local-only data, presence and RPC endpoints are deliberately **not visible to
 network bus tools or other hosts**. Owner control uses its existing private
 channel. This explicit isolation is not automatic route thinning. Local-only
-ProcessHosts work without the SDK's `zenoh` feature and never open a Zenoh
-session. Older host binaries reject the protocol's `local` variant; no fallback
+ProcessHosts need no engine crate (`ProcessHost::run(.., None)`) and never open a
+network session. Older host binaries reject the protocol's `local` variant; no fallback
 or capability negotiation is attempted.
 
 Within such a host, matching native SDK `send_shared` / `recv_shared` types can
@@ -582,7 +582,7 @@ Schema generation does not authorize publishing, subscribing or RPC. The SDK
 exposes only named data endpoints and no underlying engine/session.
 
 ```rust,ignore
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let out = cloudy.output::<Relayed>("relayed")?;
     let mut incoming = cloudy.input::<Ping>("ping")?;
@@ -696,6 +696,72 @@ Finite task deployments also return successfully when every task is completed
 and reaped; the owner remains available for later `apply`. Task completion
 does not restart even with `restart: always`. Failed tasks and unexpected
 service exits obey the restart policy.
+
+A start fails when the process ends before the owner has accepted a valid
+readiness report from it, whatever its exit status. Under `restart: on_failure`
+or `always`, a module is started 3 times in total: the owner waits 2 s after the
+first failed start and 8 s after the second, and gives up after the third. The
+module then stays `Failed`; its status error shows the exit status, that the
+owner gave up after 3 starts, and the path of `stderr.log`. A module that exits
+at once is therefore given up after about 10 s plus its start times, including
+one that exits on purpose to wait for a device or a peer. To keep waiting, it
+has to call `ready()` first.
+
+An accepted report resets the count. A module that ends after an accepted report
+is restarted without limit, with a delay that doubles from 200 ms to 25.6 s.
+Every earlier restart, including one after a failed start, counts toward that
+doubling, which starts over once a reported process has run for a minute. `apply`
+resets both, even when nothing changed, and so does a new owner.
+`on_failure: suspend_deployment` acts on the first failure. A readiness or
+report timeout and a rejected report never restart. A spawn error on the very
+first start is not retried, as before.
+
+A module given up during `apply` makes `apply` fail. While another module is
+running or waiting to restart, `apply` keeps waiting, so this happens after the
+ready timeout and the error lists every `Failed` module with its reason. If none
+is, `apply` fails at once with the error of one of them.
+
+What a failed `apply` leaves behind depends on who started the deployment:
+
+- An `apply` that started it stops the whole deployment.
+- An `apply` on a deployment that was already running does not stop the modules
+  still running. It exits non-zero with the same reasons and says how to stop the
+  deployment with `reiny stop`. A failed module stays `Failed`, and there is no
+  rollback, so a module changed or added by this `apply` keeps running in its new
+  version. A module that had not become ready when the ready timeout ended is
+  still stopped by the owner 30 s after its start.
+- If no module is left running and the deployment is `Suspended` or `Failed`,
+  `apply` ends the owner, so the next `apply` starts afresh and runs completed
+  tasks again. While another module keeps running the owner stays, and an
+  unchanged completed task is not run again. If no module runs but the owner may
+  still restart one, the owner stays too.
+- If the owner rejects the new plan after it has stopped the removed and changed
+  modules, those stay stopped until the next `apply`.
+
+A connection whose two ends report different types, schemas or policies cannot
+carry data:
+
+- On the first desired state of an owner, every module is stopped once all are
+  ready.
+- After a later `apply`, each end that is not *kept* is stopped alone, as soon as
+  both ends have reported, and stays `Failed` with the reason. A module is kept if
+  it has completed, or is unchanged, running or about to be restarted, and has
+  once reported with all its inputs matching. So an unchanged module is not kept
+  if it is `Failed` or was never checked: a controller still waiting for one
+  sensor is stopped together with that sensor if the sensor then reports another
+  schema, even if the controller works with its other sensors.
+- If both ends are kept, nothing happens until every module is ready, and then
+  every module is stopped. This takes a kept module that restarts with another
+  schema, or a changed producer whose own inputs match and that reports while its
+  kept consumer is restarting, followed by another `apply`.
+- With `on_failure: suspend_deployment` on any module, every module is stopped
+  instead of one end, at the same moment as above.
+
+Component deployments (`component_hosts`) are an exception: a changed `apply`
+stops every host before the owner admits the new plan. If that plan then fails,
+nothing that ran before it is still running.
+
+Ctrl+C or a cancel command during `apply` still stops the deployment.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same

@@ -73,7 +73,7 @@ distribution, add `--release` and use `target/release` everywhere below.
 | Linux | `target/debug/libreiny_ffi.so` | the `.so` |
 | macOS | `target/debug/libreiny_ffi.dylib` | the `.dylib` |
 
-`--no-default-features` builds a local-only SDK, with no Zenoh dependency.
+`--no-default-features` builds a local-only SDK without `reiny-engine-zenoh`.
 `Session.open` then returns an error; it never silently substitutes a local bus.
 The `lib`, `cdylib`, and `staticlib` crate types support Rust, dynamic foreign
 loading, and native static linking respectively.

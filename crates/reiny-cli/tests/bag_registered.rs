@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use prost::Message;
-use reiny::zenoh::{self, Wait};
 use reiny::{Descriptor, MessageType};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
@@ -44,15 +44,18 @@ fn bag_sdk_publisher_fixture() -> Result<()> {
     control.set_read_timeout(Some(DEADLINE))?;
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
-        let mut options = reiny::RuntimeOptions::new("producer");
+        let zenoh = reiny_engine_zenoh::ZenohOptions {
+            overrides: vec![
+                ("connect/endpoints".into(), format!("[\"{endpoint}\"]")),
+                ("scouting/multicast/enabled".into(), "false".into()),
+                ("mode".into(), "\"client\"".into()),
+            ],
+            ..Default::default()
+        };
+        let mut options = reiny::RuntimeOptions::new("producer", zenoh);
         options.domain = domain;
         options.module_bindings = Some(publisher_bindings()?);
         options.install_tracing = false;
-        options.zenoh_overrides = vec![
-            ("connect/endpoints".into(), format!("[\"{endpoint}\"]")),
-            ("scouting/multicast/enabled".into(), "false".into()),
-            ("mode".into(), "\"client\"".into()),
-        ];
         let context = reiny::ModuleContext::open(options).await?;
         let first = context.output::<Probe>("first")?;
         let wrong = context.output::<Probe>("wrong")?;

@@ -11,7 +11,7 @@ anyhow = "1"
 prost = "0.14"
 prost-types = "0.14"
 reiny-build = { path = "../../crates/reiny-build", default-features = false, features = ["descriptors"] }
-reiny = { path = "../../crates/reiny", default-features = false }
+reiny = { path = "../../crates/reiny" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [build-dependencies]

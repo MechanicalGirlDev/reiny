@@ -7,13 +7,14 @@ authors.workspace = true
 
 [dependencies]
 reiny.workspace = true
-# 共有スキーマクレート。型(Ping/Pong)はここから来る。prost は不要(型を使うだけ)。
+reiny-engine-zenoh.workspace = true
+# Shared schema crate. The types (Ping/Pong) come from here. No prost needed (types are only used).
 pingpong-schema.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [build-dependencies]
-# 消費モード: proto は再コンパイルせず、pingpong-schema を shared_types として再エクスポートする
-# 薄い生成物だけを出す(reiny-build がパッケージ名で消費モードと判定)。
+# Consumer mode: protos are not recompiled; only a thin output re-exporting pingpong-schema as
+# shared_types is generated (reiny-build picks consumer mode from the package name).
 reiny-build.workspace = true

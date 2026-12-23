@@ -2,6 +2,76 @@
 
 ## Unreleased
 
+### Breaking: transports are separate engine crates
+
+`reiny` no longer depends on any transport and has no `zenoh` feature. An
+application depends on the engine crate it wants and names it. Wire format,
+keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
+
+| Before | After |
+| --- | --- |
+| `#[reiny::main]` | `#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]` |
+| `reiny::engine::{Zenoh, Routed}` | `reiny_engine_zenoh::{Zenoh, Routed}` |
+| `reiny::zenoh`, `reiny::ZenohSource` | `reiny_engine_zenoh::{zenoh, ZenohSource}` |
+| `RuntimeOptions::new(id)` | `RuntimeOptions::new(id, engine)`; `engine` is a source (`ZenohOptions`) or an `Arc` of a built engine |
+| `RuntimeOptions::from_args(id)` | `RuntimeOptions::from_args(id, engine)` |
+| `options.engine = Some(e)`, `options.with_engine(e)` | pass `e` to `new` / `from_args` |
+| `options.zenoh = source` | `RuntimeOptions::new(id, ZenohOptions { source: Some(source), ..Default::default() })` |
+| `options.zenoh_overrides` | `ZenohOptions.overrides`, set before the options are built |
+| `RuntimeOptions::{use_zenoh_file, override_zenoh, zenoh_config}` | the same methods on `ZenohOptions` |
+| `ProcessHost::run(bootstrap, registry, limits)` | `ProcessHost::run(bootstrap, registry, limits, Some(Box::new(ZenohOptions::default())))`; `None` serves `Local` only |
+| crate `reiny-iceoryx2` | crate `reiny-engine-iceoryx2` |
+| `reiny_link::LinkEngine`, feature `engine` of `reiny-link` | `reiny_engine_link::LinkEngine` |
+| `reiny = { default-features = false }` | `reiny = "..."` |
+
+- A launch without an engine no longer compiles.
+- `from_args` hands the transport flags to the source, so `extra_args` holds only
+  what is left. With a built engine they stay in `extra_args`.
+- As in 0.11, what code sets wins over the flags: set it on `ZenohOptions` before
+  `from_args`. `ZenohOptions::source` is an `Option`, and `--zenoh-config` fills it
+  only while it is `None`.
+  Assigning `zenoh_overrides` in 0.11 also dropped the flags for other keys; those
+  now still apply.
+- `TransportSettings::{Zenoh, RoutedZenoh}` are now `{Network, RoutedNetwork}`.
+  The wire text is still `zenoh` / `routed_zenoh`.
+- `reiny::engine::namespace_conformance` is now `reiny_engine::namespace_conformance`
+  (feature `conformance` of `reiny-engine`).
+- The contract (`Engine` and its values, `Local`) lives in `reiny-engine` and is
+  still re-exported as `reiny::engine`.
+
+### Changed
+
+- A failed `apply` no longer stops the modules of a deployment that was already
+  running before it. It still exits non-zero with the same reasons and says how to
+  stop the deployment. Modules changed or added by that `apply` keep running;
+  there is no rollback. While the owner stays, an unchanged completed task is not
+  run again. An `apply` that started the deployment, Ctrl+C and
+  `on_failure: suspend_deployment` stop modules as before. Component deployments
+  are an exception: a changed `apply` still stops every host first, so a failed one
+  leaves nothing of the old plan running.
+- After a repeated `apply`, a mismatched connection stops only its ends that are
+  not kept; they stay `Failed`. A kept module has completed, or is unchanged,
+  running or about to be restarted, and has once reported with all its inputs
+  matching. An unchanged module that was never checked is therefore stopped too,
+  for example a controller still waiting for a sensor that then reports another
+  schema. If both ends are kept, every module is still stopped once all are ready.
+- The deployment owner stops restarting a module after 3 consecutive starts that
+  ended before it accepted a valid readiness report, waiting 2 s and then 8 s
+  between them. This changes `restart: on_failure` and `always` for version 3
+  deployments, which were restarted without limit. A module that exits to wait
+  for a device or a peer is now given up after about 10 s. Recovering from a
+  single early failure takes 2 s instead of 200 ms. Crashes after an accepted
+  report are restarted as before.
+- A readiness wait that times out, as in `apply`, now names each `Failed` module
+  and its error.
+
+### Fixed
+
+- An owner that rejected an `apply` after stopping modules stayed `Stopping` and
+  no longer watched the remaining ones.
+- An `apply` whose plan could not be saved left the owner observing the new plan
+  while running the old one.
+
 ### Breaking Rust API
 
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the

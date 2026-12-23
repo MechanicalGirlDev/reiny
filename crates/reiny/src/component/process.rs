@@ -25,6 +25,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{ComponentFactory, ComponentRegistry};
+use crate::engine::EngineSource;
 
 use protocol::{FactoryRegistration, Nonce, SessionIdentity};
 /// Shared owner/host wire contract.
@@ -196,6 +197,9 @@ pub struct ProcessHost;
 impl ProcessHost {
     /// Serve exactly one owner connection. No reconnect or replay is permitted.
     ///
+    /// `engine_source` opens the transport the owner assigns. `None` serves
+    /// [`protocol::TransportSettings::Local`] only; any other assignment fails.
+    ///
     /// Call outside any Tokio runtime, on the executable's main/control thread.
     /// Return means local cleanup was attempted, not that every task joined.
     /// The caller must exit the executable, especially after `Unresponsive`.
@@ -203,6 +207,7 @@ impl ProcessHost {
         bootstrap: Bootstrap,
         registry: ProcessRegistry,
         limits: ProcessLimits,
+        engine_source: Option<Box<dyn EngineSource>>,
     ) -> Result<protocol::HostOutcome, ProcessError> {
         let now = std::time::Instant::now();
         if !bootstrap.address.ip().is_loopback()
@@ -219,7 +224,7 @@ impl ProcessHost {
             .enable_all()
             .build()
             .map_err(ProcessError::io)?;
-        // Zenoh requires a multithread-capable runtime even for control-side
+        // A transport may require a multithread-capable runtime even for control-side
         // transport construction. Keep its one control worker separate.
         let control = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -231,6 +236,7 @@ impl ProcessHost {
             registry,
             SessionResources {
                 limits,
+                engine_source,
                 workers: workers.handle().clone(),
             },
         ));
@@ -243,5 +249,6 @@ impl ProcessHost {
 
 struct SessionResources {
     limits: ProcessLimits,
+    engine_source: Option<Box<dyn EngineSource>>,
     workers: tokio::runtime::Handle,
 }

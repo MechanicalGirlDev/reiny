@@ -17,7 +17,8 @@ use reiny::bindings::{
     EndpointAddress, EndpointContract, MODULE_REPORT_VERSION, ModuleBindings, ModuleReport,
     PortEndpoint, PortKind, PortReport, ReceiveBuffer, Replay,
 };
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::ZenohOptions;
+use reiny_engine_zenoh::zenoh::{self, Wait};
 
 /// The key prefix and the side chunk names. Kept in step with reiny proper (verbatim, so `*` never sees them).
 pub(crate) const KEY_ROOT: &str = "reiny/v3";
@@ -62,12 +63,10 @@ impl BusArgs {
         std::sync::Arc<reiny::ModuleContext>,
     )> {
         let runtime = tokio::runtime::Runtime::new()?;
+        let engine = std::sync::Arc::new(reiny_engine_zenoh::Zenoh::from_session(session));
         let options = self
-            .runtime_options(&bindings.namespace)
-            .with_bindings(bindings)
-            .with_engine(std::sync::Arc::new(reiny::engine::Zenoh::from_session(
-                session,
-            )));
+            .runtime_options(&bindings.namespace, engine)
+            .with_bindings(bindings);
         let cloudy = runtime.block_on(reiny::ModuleContext::open(options))?;
         Ok((runtime, std::sync::Arc::new(cloudy)))
     }
@@ -81,7 +80,7 @@ impl BusArgs {
             &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
         )
         .with_context(|| format!("parsing {}", path.display()))?;
-        validate_bindings(&bindings, &self.runtime_options("reiny-cli").domain)?;
+        validate_bindings(&bindings, &self.domain())?;
         ensure!(
             self.runtime_id
                 .as_deref()
@@ -93,10 +92,26 @@ impl BusArgs {
 
     /// Map the fabric arguments onto the same `RuntimeOptions` a launch uses (so the defaults,
     /// `REINY_DOMAIN` and the json5-ification of `--connect` all take a launch's path). tracing is off:
-    pub(crate) fn runtime_options(&self, id: &str) -> RuntimeOptions {
-        let mut opts = RuntimeOptions::new(id).without_tracing();
+    pub(crate) fn runtime_options(
+        &self,
+        id: &str,
+        engine: impl Into<reiny::engine::EngineChoice>,
+    ) -> RuntimeOptions {
+        let mut opts = RuntimeOptions::new(id, engine).without_tracing();
         opts.configure_launch(self.domain.as_deref(), self.config.clone());
-        opts.use_zenoh_file(self.zenoh_config.clone());
+        opts
+    }
+
+    /// The domain a launch with these arguments would resolve.
+    pub(crate) fn domain(&self) -> String {
+        self.runtime_options("reiny-cli", self.zenoh_options())
+            .domain
+    }
+
+    /// The fabric arguments as zenoh options.
+    pub(crate) fn zenoh_options(&self) -> ZenohOptions {
+        let mut options = ZenohOptions::default();
+        options.use_zenoh_file(self.zenoh_config.clone());
         if !self.connect.is_empty() {
             let list = self
                 .connect
@@ -104,23 +119,22 @@ impl BusArgs {
                 .map(|e| format!("\"{e}\""))
                 .collect::<Vec<_>>()
                 .join(",");
-            opts.override_zenoh("connect/endpoints", format!("[{list}]"));
+            options.override_zenoh("connect/endpoints", format!("[{list}]"));
         }
         if let Some(m) = &self.zenoh_mode {
-            opts.override_zenoh("mode", format!("\"{m}\""));
+            options.override_zenoh("mode", format!("\"{m}\""));
         }
-        opts
+        options
     }
 
     /// Build a (zenoh session, resolved domain) pair from the fabric arguments.
     pub(crate) fn open(&self) -> Result<(zenoh::Session, String)> {
-        let opts = self.runtime_options("reiny-cli");
-        let config = opts.zenoh_config()?;
+        let config = self.zenoh_options().zenoh_config()?;
         let session = zenoh::open(config)
             .wait()
             .map_err(anyhow::Error::msg)
             .context("opening zenoh session")?;
-        Ok((session, opts.domain))
+        Ok((session, self.domain()))
     }
 }
 

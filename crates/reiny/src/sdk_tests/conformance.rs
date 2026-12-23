@@ -5,7 +5,7 @@
 //! engine is underneath.
 //! Someone adding an engine only has to pass this one: it is public behind the `conformance` feature,
 //! so another crate's tests can call `reiny::engine::conformance::{cloudy, exercise}`. `Local` runs
-//! in-process, `Zenoh` on loopback 37453 (apart from `e2e.rs`'s 37447 and `rpc_e2e.rs`'s 37449).
+//! in-process; each engine crate runs it from its own `tests/`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,10 +109,15 @@ const PATIENCE: Duration = Duration::from_secs(5);
 
 /// Build the launch `id` on top of `engine` (in the domain `conf`).
 pub async fn cloudy(engine: Arc<dyn Engine>, id: &str) -> ModuleContext {
+    cloudy_in(engine, id, DOMAIN).await
+}
+
+/// Build the launch `id` on top of `engine` in `domain`, with no module bindings.
+pub async fn cloudy_in(engine: Arc<dyn Engine>, id: &str, domain: &str) -> ModuleContext {
     ModuleContext::new(
         engine,
         id.to_string(),
-        DOMAIN.to_string(),
+        domain.to_string(),
         Shutdown::new(),
         None,
         Vec::new(),
@@ -494,37 +499,4 @@ impl ModuleContext {
         ids.sort();
         ids
     }
-}
-
-#[cfg(all(test, feature = "zenoh"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn zenoh() {
-    use crate::engine::Zenoh;
-
-    const ENDPOINT: &str = "tcp/127.0.0.1:37453";
-
-    async fn session(listen: bool) -> zenoh::Session {
-        let mut config = zenoh::Config::default();
-        let key = if listen {
-            "listen/endpoints"
-        } else {
-            "connect/endpoints"
-        };
-        for (k, v) in [
-            ("scouting/multicast/enabled", "false".to_string()),
-            (key, format!("[\"{ENDPOINT}\"]")),
-        ] {
-            config
-                .insert_json5(k, &v)
-                .unwrap_or_else(|e| panic!("zenoh config {k}: {e}"));
-        }
-        zenoh::open(config)
-            .await
-            .unwrap_or_else(|e| panic!("opening zenoh session: {e}"))
-    }
-
-    let a = cloudy(Arc::new(Zenoh::from_session(session(true).await)), "a").await;
-    let b = cloudy(Arc::new(Zenoh::from_session(session(false).await)), "b").await;
-    crate::e2e::wait_peers(a.session().expect("zenoh engine"), 1).await;
-    exercise(a, b).await;
 }

@@ -3,6 +3,13 @@ use std::net::TcpStream;
 use super::*;
 use crate::deployment::TerminalSubscription;
 
+#[cfg(unix)]
+mod connections;
+#[cfg(unix)]
+mod failed_starts;
+#[cfg(unix)]
+mod rejected_apply;
+
 struct NoProcesses;
 
 impl ModuleObserver for NoProcesses {

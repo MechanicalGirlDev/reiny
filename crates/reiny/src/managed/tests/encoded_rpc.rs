@@ -472,28 +472,3 @@ async fn encoded_client_preserves_response_failures_and_never_retries() -> crate
     drop(caller.call(Vec::new()));
     Ok(())
 }
-
-#[cfg(feature = "zenoh")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn encoded_rpc_zenoh_graph() -> crate::Result<()> {
-    let configure = |listen| {
-        let mut config = zenoh::Config::default();
-        config
-            .insert_json5("scouting/multicast/enabled", "false")
-            .map_err(anyhow::Error::msg)?;
-        config
-            .insert_json5(
-                if listen {
-                    "listen/endpoints"
-                } else {
-                    "connect/endpoints"
-                },
-                "[\"tcp/127.0.0.1:37591\"]",
-            )
-            .map_err(anyhow::Error::msg)?;
-        crate::Result::Ok(config)
-    };
-    let server = Arc::new(crate::engine::Zenoh::open(configure(true)?).await?);
-    let client = Arc::new(crate::engine::Zenoh::open(configure(false)?).await?);
-    exercise(server, client).await
-}

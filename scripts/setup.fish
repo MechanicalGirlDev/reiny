@@ -1,42 +1,42 @@
 #!/usr/bin/env fish
 #
-# reiny 開発環境のセットアップ (fish shell)
+# reiny development environment setup (fish shell)
 #
-# - Rust ツールチェイン (rust-toolchain.toml に固定) を用意する
-# - protoc はビルド時にクレートとして同梱されるため、別途インストール不要
-# - 依存をフェッチし、ビルドが通ることを確認する
+# - Prepare the Rust toolchain (pinned in rust-toolchain.toml)
+# - protoc is bundled as a crate at build time, so no separate install is needed
+# - Fetch dependencies and check that the build passes
 #
 
-# 何か失敗したら即終了する
+# Exit immediately if anything fails
 function __reiny_die
     echo $argv >&2
     exit 1
 end
 
-# リポジトリのルート (このスクリプトの 1 つ上の階層) へ移動する
+# Move to the repository root (one level above this script)
 set -l script_dir (cd (dirname (status --current-filename)); and pwd)
 set -l repo_root (cd "$script_dir/.."; and pwd)
-cd "$repo_root"; or __reiny_die "リポジトリのルートへ移動できませんでした"
+cd "$repo_root"; or __reiny_die "Could not change to the repository root"
 
-echo "==> reiny セットアップを開始します ($repo_root)"
+echo "==> Starting reiny setup ($repo_root)"
 
-# --- Rust ツールチェイン ---------------------------------------------------
+# --- Rust toolchain ---------------------------------------------------
 if not command -q rustup
-    echo "!! rustup が見つかりません。先に Rust をインストールしてください:" >&2
+    echo "!! rustup not found. Install Rust first:" >&2
     echo "     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
 end
 
-# rust-toolchain.toml に固定したチャンネルを明示的にインストールしておく
-echo "==> Rust ツールチェインを確認しています"
+# Explicitly install the channel pinned in rust-toolchain.toml
+echo "==> Checking the Rust toolchain"
 rustup show active-toolchain >/dev/null 2>&1; or true
 rustup toolchain install >/dev/null 2>&1; or true
 
-# --- 依存の取得とビルド確認 ------------------------------------------------
-echo "==> 依存クレートを取得しています (cargo fetch)"
-cargo fetch; or __reiny_die "cargo fetch に失敗しました"
+# --- Fetch dependencies and check the build ------------------------------------------------
+echo "==> Fetching dependency crates (cargo fetch)"
+cargo fetch; or __reiny_die "cargo fetch failed"
 
-echo "==> ワークスペースをビルドしています (cargo build)"
-cargo build; or __reiny_die "cargo build に失敗しました"
+echo "==> Building the workspace (cargo build)"
+cargo build; or __reiny_die "cargo build failed"
 
-echo "==> 完了しました。protoc は同梱バイナリを使うため追加インストールは不要です。"
+echo "==> Done. protoc uses the bundled binary, so no additional install is needed."

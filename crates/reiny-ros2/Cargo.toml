@@ -12,7 +12,7 @@ categories = ["network-programming", "asynchronous"]
 
 [features]
 default = ["jazzy"]
-# ROS 2 ディストリビューション(ros2-client に素通し)。
+# ROS 2 distribution (passed straight through to ros2-client).
 humble = ["ros2-client/humble"]
 iron = ["ros2-client/iron"]
 jazzy = ["ros2-client/jazzy"]
@@ -20,11 +20,11 @@ kilted = ["ros2-client/kilted"]
 lyrical = ["ros2-client/lyrical"]
 
 [dependencies]
-# `ModuleContext` と `Engine` の語彙だけ(zenoh は引かない)。
-reiny = { path = "../reiny", version = "0.11.0", default-features = false }
+# Only for the `ModuleContext` and `Engine` vocabulary (does not pull in zenoh).
+reiny = { path = "../reiny", version = "0.11.0" }
 ros2-client = { version = "0.12", default-features = false, features = ["dds"] }
 prost = { workspace = true }
-# `export_auto` / `import_auto`: descriptor 経由の動的 decode / encode と serde の橋渡し。
+# `export_auto` / `import_auto`: dynamic decode / encode via descriptors, bridged to serde.
 # Same major as reiny-cli (prost-reflect 0.16 = prost 0.14).
 prost-reflect = { version = "0.16", features = ["serde"] }
 serde = { workspace = true }

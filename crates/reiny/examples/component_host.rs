@@ -1,5 +1,5 @@
 //! Two registered components exchange one shared message through resolved named ports.
-//! Run with `cargo run -p reiny --no-default-features --example component_host`.
+//! Run with `cargo run -p reiny --example component_host`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

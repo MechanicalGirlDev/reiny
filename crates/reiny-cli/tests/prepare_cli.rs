@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::{ApplyEvent, PrepareEvent, PreparedDeployment};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};

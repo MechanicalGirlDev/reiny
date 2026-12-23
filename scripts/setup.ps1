@@ -1,40 +1,40 @@
 #!/usr/bin/env pwsh
 #
-# reiny 開発環境のセットアップ (Windows / PowerShell)
+# reiny development environment setup (Windows / PowerShell)
 #
-# - Rust ツールチェイン (rust-toolchain.toml に固定) を用意する
-# - protoc はビルド時にクレートとして同梱されるため、別途インストール不要
-# - 依存をフェッチし、ビルドが通ることを確認する
+# - Prepare the Rust toolchain (pinned in rust-toolchain.toml)
+# - protoc is bundled as a crate at build time, so no separate install is needed
+# - Fetch dependencies and check that the build passes
 #
 $ErrorActionPreference = 'Stop'
 
-# リポジトリのルート (このスクリプトの 1 つ上の階層) へ移動する
+# Move to the repository root (one level above this script)
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
-Write-Host "==> reiny セットアップを開始します ($RepoRoot)"
+Write-Host "==> Starting reiny setup ($RepoRoot)"
 
-# --- Rust ツールチェイン ---------------------------------------------------
+# --- Rust toolchain ---------------------------------------------------
 if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
     Write-Error @"
-rustup が見つかりません。先に Rust をインストールしてください:
-    https://rustup.rs/ から rustup-init.exe を実行
+rustup not found. Install Rust first:
+    Run rustup-init.exe from https://rustup.rs/
 "@
     exit 1
 }
 
-# rust-toolchain.toml に固定したチャンネルを明示的にインストールしておく
-Write-Host "==> Rust ツールチェインを確認しています"
+# Explicitly install the channel pinned in rust-toolchain.toml
+Write-Host "==> Checking the Rust toolchain"
 rustup show active-toolchain *> $null
 rustup toolchain install *> $null
 
-# --- 依存の取得とビルド確認 ------------------------------------------------
-Write-Host "==> 依存クレートを取得しています (cargo fetch)"
+# --- Fetch dependencies and check the build ------------------------------------------------
+Write-Host "==> Fetching dependency crates (cargo fetch)"
 cargo fetch
-if ($LASTEXITCODE -ne 0) { throw "cargo fetch に失敗しました" }
+if ($LASTEXITCODE -ne 0) { throw "cargo fetch failed" }
 
-Write-Host "==> ワークスペースをビルドしています (cargo build)"
+Write-Host "==> Building the workspace (cargo build)"
 cargo build
-if ($LASTEXITCODE -ne 0) { throw "cargo build に失敗しました" }
+if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-Write-Host "==> 完了しました。protoc は同梱バイナリを使うため追加インストールは不要です。"
+Write-Host "==> Done. protoc uses the bundled binary, so no additional install is needed."

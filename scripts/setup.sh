@@ -1,37 +1,37 @@
 #!/usr/bin/env bash
 #
-# reiny 開発環境のセットアップ (Linux / macOS)
+# reiny development environment setup (Linux / macOS)
 #
-# - Rust ツールチェイン (rust-toolchain.toml に固定) を用意する
-# - protoc はビルド時にクレートとして同梱されるため、別途インストール不要
-# - 依存をフェッチし、ビルドが通ることを確認する
+# - Prepare the Rust toolchain (pinned in rust-toolchain.toml)
+# - protoc is bundled as a crate at build time, so no separate install is needed
+# - Fetch dependencies and check that the build passes
 #
 set -euo pipefail
 
-# リポジトリのルート (このスクリプトの 1 つ上の階層) へ移動する
+# Move to the repository root (one level above this script)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "==> reiny セットアップを開始します (${REPO_ROOT})"
+echo "==> Starting reiny setup (${REPO_ROOT})"
 
-# --- Rust ツールチェイン ---------------------------------------------------
+# --- Rust toolchain ---------------------------------------------------
 if ! command -v rustup >/dev/null 2>&1; then
-    echo "!! rustup が見つかりません。先に Rust をインストールしてください:" >&2
+    echo "!! rustup not found. Install Rust first:" >&2
     echo "     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
 fi
 
-# rust-toolchain.toml に固定したチャンネルを明示的にインストールしておく
-echo "==> Rust ツールチェインを確認しています"
+# Explicitly install the channel pinned in rust-toolchain.toml
+echo "==> Checking the Rust toolchain"
 rustup show active-toolchain >/dev/null 2>&1 || true
 rustup toolchain install >/dev/null 2>&1 || true
 
-# --- 依存の取得とビルド確認 ------------------------------------------------
-echo "==> 依存クレートを取得しています (cargo fetch)"
+# --- Fetch dependencies and check the build ------------------------------------------------
+echo "==> Fetching dependency crates (cargo fetch)"
 cargo fetch
 
-echo "==> ワークスペースをビルドしています (cargo build)"
+echo "==> Building the workspace (cargo build)"
 cargo build
 
-echo "==> 完了しました。protoc は同梱バイナリを使うため追加インストールは不要です。"
+echo "==> Done. protoc uses the bundled binary, so no additional install is needed."

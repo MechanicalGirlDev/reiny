@@ -14,9 +14,12 @@ categories = ["network-programming", "no-std", "embedded"]
 bindings = ["dep:serde"]
 
 [dependencies]
-# no_std の prost(alloc は要る)。ワークスペースの `prost` は std 前提なので継承しない。
+# no_std prost (alloc required). Not inherited: the workspace `prost` assumes std.
 prost = { version = "0.14", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
+
+[dev-dependencies]
+serde_json = "1"
 
 [lints]
 workspace = true

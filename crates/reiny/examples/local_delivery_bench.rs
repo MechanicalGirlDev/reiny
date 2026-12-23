@@ -56,8 +56,7 @@ fn bindings(namespace: &str) -> ModuleBindings {
 }
 
 fn options(engine: &Arc<Local>, bindings: ModuleBindings) -> RuntimeOptions {
-    let mut options = RuntimeOptions::new(&bindings.namespace)
-        .with_engine(engine.clone())
+    let mut options = RuntimeOptions::new(&bindings.namespace, engine.clone())
         .with_bindings(bindings)
         .without_module_report();
     options.configure_launch(Some("local-delivery-bench"), None);

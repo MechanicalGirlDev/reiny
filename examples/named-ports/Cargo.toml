@@ -10,4 +10,5 @@ publish = false
 anyhow = "1"
 prost = "0.14"
 reiny = { path = "../../crates/reiny" }
+reiny-engine-zenoh = { path = "../../crates/reiny-engine-zenoh" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

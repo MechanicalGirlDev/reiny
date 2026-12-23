@@ -1,6 +1,6 @@
 //! Managed controller/physics stepping with explicit external input and feedback.
 //! Local startup and joined cleanup have no deadline; each step selects its budget.
-//! Run: `cargo run -p reiny --no-default-features --example component_steps`
+//! Run: `cargo run -p reiny --example component_steps`
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 

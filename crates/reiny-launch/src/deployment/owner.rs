@@ -3,7 +3,9 @@
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::contracts::{validate_connections, validate_report};
+use attempts::{Attempts, FAILED_START_LIMIT};
+
+use super::contracts::validate_report;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
@@ -60,7 +62,12 @@ struct Owner<'a> {
     locks: Vec<FileLock>,
     children: BTreeMap<String, OwnedProcess>,
     retries: BTreeMap<String, Instant>,
-    attempts: BTreeMap<String, u32>,
+    attempts: BTreeMap<String, Attempts>,
+    /// The fingerprint each module had when it last had a report and every input passed.
+    proven_fingerprints: BTreeMap<String, String>,
+    /// The modules that had proven themselves when the last `apply` left them as they
+    /// were; `None` before any `apply`.
+    kept_by_apply: Option<BTreeSet<String>>,
     graph_generation: u64,
     hosted: Option<hosted::Hosted>,
     remote: BTreeMap<String, remote::SshTarget>,
@@ -141,6 +148,8 @@ impl<'a> Owner<'a> {
             children: BTreeMap::new(),
             retries: BTreeMap::new(),
             attempts: BTreeMap::new(),
+            proven_fingerprints: BTreeMap::new(),
+            kept_by_apply: None,
             graph_generation: 0,
             hosted: None,
             remote,
@@ -419,7 +428,23 @@ impl Owner<'_> {
         waiter
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
-            .then(|| Err(anyhow::anyhow!("deployment wait timed out")))
+            .then(|| Err(self.wait_timeout_error()))
+    }
+
+    /// The timeout, followed by one line per module that is `Failed` at this moment.
+    fn wait_timeout_error(&self) -> anyhow::Error {
+        let failed: String = self
+            .status
+            .modules
+            .iter()
+            .filter(|(_, module)| module.phase == DeploymentPhase::Failed)
+            .filter_map(|(name, module)| Some(format!("\n  {name}: {}", module.error.as_ref()?)))
+            .collect();
+        if failed.is_empty() {
+            anyhow::anyhow!("deployment wait timed out")
+        } else {
+            anyhow::anyhow!("deployment wait timed out; failed modules:{failed}")
+        }
     }
 
     fn remove_endpoint(&self) -> Result<()> {
@@ -472,13 +497,13 @@ impl Owner<'_> {
             })
             .cloned()
             .collect();
-        self.stop_names(&removed)?;
-        // Stop with the old observer registry: removed namespaces and replaced
-        // providers may no longer be reachable through the new configuration.
-        self.observer.configure(&prepared)?;
-        atomic_json(&self.cache.join("prepared.json"), &prepared)?;
+        if let Err(error) = self.retire(&removed, &prepared) {
+            self.resume_observing();
+            return Err(error);
+        }
         self.desired = prepared;
         self.install_desired_status();
+        self.keep_proven_modules();
         self.retries.clear();
         self.attempts.clear();
         self.status.error = None;
@@ -486,6 +511,27 @@ impl Owner<'_> {
         self.reconcile()?;
         self.observe()?;
         self.publish()
+    }
+
+    /// Stop the `removed` processes and hand observation over to `prepared`.
+    fn retire(&mut self, removed: &[String], prepared: &PreparedDeployment) -> Result<()> {
+        self.stop_names(removed)?;
+        // Stop with the old observer registry: removed namespaces and replaced
+        // providers may no longer be reachable through the new configuration.
+        self.observer.configure(prepared)?;
+        atomic_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
+            if let Err(error) = self.observer.configure(&self.desired) {
+                tracing::error!(%error, "could not restore the observer of the running plan");
+            }
+        })
+    }
+
+    /// `stop_names` leaves the phase at `Stopping`, in which `observe` does nothing.
+    /// The deployment of a rejected apply keeps running, so it has to be watched.
+    fn resume_observing(&mut self) {
+        if self.status.phase == DeploymentPhase::Stopping {
+            self.status.phase = DeploymentPhase::Starting;
+        }
     }
 
     fn reconcile(&mut self) -> Result<()> {
@@ -518,8 +564,18 @@ impl Owner<'_> {
         Ok(())
     }
 
+    /// Stop the processes of `names` and show the deployment as `Stopping` meanwhile.
     fn stop_names(&mut self, names: &[String]) -> Result<()> {
-        let mut errors = Vec::new();
+        let announced = self.announce_stopping(names);
+        let ended = self.end_processes(names);
+        match (announced, ended) {
+            (Ok(()), ended) => ended,
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => Err(cleanup.context(format!("{error:#}"))),
+        }
+    }
+
+    fn announce_stopping(&mut self, names: &[String]) -> Result<()> {
         let stopping: Vec<_> = names
             .iter()
             .filter(|name| self.children.contains_key(*name))
@@ -534,10 +590,14 @@ impl Owner<'_> {
                     .context("missing stopping module status")?;
                 status.phase = DeploymentPhase::Stopping;
             }
-            if let Err(error) = self.publish() {
-                errors.push(format!("persisting stopping state: {error:#}"));
-            }
+            self.publish().context("persisting stopping state")?;
         }
+        Ok(())
+    }
+
+    /// Stop and reap the processes of `names`; the deployment phase is left alone.
+    fn end_processes(&mut self, names: &[String]) -> Result<()> {
+        let mut errors = Vec::new();
         for name in names {
             if self.children.contains_key(name)
                 && let Err(error) = self.observer.request_stop(name)
@@ -730,39 +790,21 @@ impl Owner<'_> {
                 self.failed(&name, &format!("{error:#}"), true)?;
             }
         }
-        let all_ready = self.status.modules.values().all(|status| {
-            matches!(
-                status.phase,
-                DeploymentPhase::Ready | DeploymentPhase::Completed
-            )
-        });
-        if all_ready {
-            if let Err(error) = validate_connections(&self.desired, &self.status) {
-                self.status.error = Some(format!("{error:#}"));
-                let suspend = self
-                    .desired
-                    .nodes
-                    .iter()
-                    .any(|node| node.run.on_failure == FailurePolicy::SuspendDeployment);
-                self.stop_all()?;
-                self.status.phase = if suspend {
-                    DeploymentPhase::Suspended
-                } else {
-                    DeploymentPhase::Failed
-                };
+        if self.enforce_connections()? {
+            return Ok(());
+        }
+        if self.all_modules_ready() {
+            self.status.phase = if !self.status.modules.is_empty()
+                && self
+                    .status
+                    .modules
+                    .values()
+                    .all(|status| status.phase == DeploymentPhase::Completed)
+            {
+                DeploymentPhase::Completed
             } else {
-                self.status.phase = if !self.status.modules.is_empty()
-                    && self
-                        .status
-                        .modules
-                        .values()
-                        .all(|status| status.phase == DeploymentPhase::Completed)
-                {
-                    DeploymentPhase::Completed
-                } else {
-                    DeploymentPhase::Ready
-                };
-            }
+                DeploymentPhase::Ready
+            };
         } else if self
             .status
             .modules
@@ -860,6 +902,8 @@ impl Owner<'_> {
                     };
                     if started.elapsed() >= Duration::from_mins(1) {
                         self.attempts.remove(name);
+                    } else if let Some(attempts) = self.attempts.get_mut(name) {
+                        attempts.report_accepted();
                     }
                 }
                 Err(error) => {
@@ -889,6 +933,7 @@ impl Owner<'_> {
             .modules
             .get_mut(name)
             .context("missing failed module status")?;
+        let report_accepted = status.report.is_some();
         status.phase = DeploymentPhase::Failed;
         status.pid = None;
         status.actual_fingerprint = None;
@@ -911,17 +956,51 @@ impl Owner<'_> {
             }
             FailurePolicy::Report => {
                 if restart {
-                    let attempt = self.attempts.entry(name.to_owned()).or_default();
-                    let delay =
-                        Duration::from_millis(200_u64.saturating_mul(1_u64 << (*attempt).min(7)));
-                    *attempt = attempt.saturating_add(1);
-                    self.retries.insert(name.to_owned(), Instant::now() + delay);
+                    self.schedule_restart(name, report_accepted)?;
                 }
             }
         }
         Ok(())
     }
+
+    fn schedule_restart(&mut self, name: &str, report_accepted: bool) -> Result<()> {
+        let attempts = self.attempts.entry(name.to_owned()).or_default();
+        let delay = if report_accepted {
+            Some(attempts.delay_after_crash())
+        } else {
+            attempts.delay_after_failed_start()
+        };
+        match delay {
+            Some(delay) => {
+                self.retries.insert(name.to_owned(), Instant::now() + delay);
+                Ok(())
+            }
+            None => self.record_give_up(name),
+        }
+    }
+
+    /// Extend the module's error with why it stays down and where its output is.
+    fn record_give_up(&mut self, name: &str) -> Result<()> {
+        let status = self
+            .status
+            .modules
+            .get_mut(name)
+            .context("missing given-up module status")?;
+        let log = self
+            .launcher
+            .directory(status.generation)
+            .join("stderr.log");
+        let error = status.error.take().context("missing failed start error")?;
+        status.error = Some(format!(
+            "{error}; gave up after {FAILED_START_LIMIT} starts without a readiness report; \
+             see {}",
+            log.display()
+        ));
+        Ok(())
+    }
 }
 
+mod attempts;
+mod connections;
 #[cfg(test)]
 mod tests;

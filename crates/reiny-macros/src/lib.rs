@@ -9,21 +9,27 @@
 //!    user code. (It is `crate::exported_types`, not `reiny::exported_types`, because types generated
 //!    for the downstream crate cannot be injected into the foreign `reiny::` namespace.)
 //! 2. **Start the runtime** — a synchronous `fn main` is emitted that runs the user's
-//!    `async fn main(cloudy: ModuleContext) -> reiny::Result<()>`, delegating the tokio runtime, the Zenoh
-//!    session and signal shutdown to `reiny::run_with`.
+//!    `async fn main(cloudy: ModuleContext) -> reiny::Result<()>`, delegating the tokio runtime, the engine
+//!    and signal shutdown to `reiny::run_with`.
 //!
-//! The one option is `#[reiny::main(tracing = false)]`, which stops reiny from installing a global
-//! `tracing_subscriber` (for launches that bring their own).
+//! `engine = <type>` is required: the engine the launch runs on, a type implementing
+//! `reiny::engine::MainEngine`. Today only `reiny_engine_zenoh::Zenoh` does.
+//! `tracing = false` stops reiny from installing a global `tracing_subscriber` (for launches that
+//! bring their own).
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::parse::Parser;
-use syn::{ItemFn, LitBool};
+use syn::{ItemFn, LitBool, Type};
 
 /// A launch's entry point. Put it on `async fn main(cloudy: ModuleContext) -> reiny::Result<()>`.
 ///
-/// `#[reiny::main(tracing = false)]` suppresses reiny's `tracing_subscriber` installation.
+/// `#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]` names the engine; there is no default.
+/// Today `Zenoh` is the only engine that implements `MainEngine`; other engines are passed to
+/// `RuntimeOptions::from_args` by a hand-written `main`.
+///
+/// `tracing = false` suppresses reiny's `tracing_subscriber` installation.
 /// `tracing_subscriber::try_init` **does not take precedence when it runs later**, so this is the
 /// only way for a launch with its own subscriber to avoid an ordering dependency on "install it
 /// before reiny does".
@@ -40,12 +46,16 @@ fn expand(attr: TokenStream2, item: TokenStream2) -> TokenStream2 {
 
 fn try_expand(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream2> {
     let mut install_tracing = true;
+    let mut engine: Option<Type> = None;
     let attr_parser = syn::meta::parser(|meta| {
         if meta.path.is_ident("tracing") {
             install_tracing = meta.value()?.parse::<LitBool>()?.value();
             Ok(())
+        } else if meta.path.is_ident("engine") {
+            engine = Some(meta.value()?.parse::<Type>()?);
+            Ok(())
         } else {
-            Err(meta.error("unknown #[reiny::main] option (only `tracing = false` is supported)"))
+            Err(meta.error("unknown #[reiny::main] option (expected `engine` or `tracing`)"))
         }
     });
     attr_parser.parse2(attr)?;
@@ -59,6 +69,14 @@ fn try_expand(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream
             "#[reiny::main] requires an `async fn`",
         ));
     }
+
+    let engine = engine.ok_or_else(|| {
+        syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "#[reiny::main] needs an engine: `#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]` \
+             (add the engine crate to Cargo.toml)",
+        )
+    })?;
 
     // Move the user's fn aside under a private name (its own name is irrelevant; by convention it
     // is `main`). Signature and body are reused verbatim.
@@ -77,13 +95,17 @@ fn try_expand(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStream
         #[allow(unused_imports)]
         pub use __reiny_generated::*;
 
-        // 2. The synchronous entry point. Runtime construction, the Zenoh session and signal
+        // 2. The synchronous entry point. Runtime construction, the engine and signal
         //    handling are all reiny's job.
         fn main() -> ::reiny::Result<()> {
             #(#attrs)*
             async fn __reiny_user_main(#inputs) #output #body
 
-            let mut __opts = ::reiny::RuntimeOptions::from_args(env!("CARGO_PKG_NAME"));
+            let mut __opts = ::reiny::RuntimeOptions::from_args(
+                env!("CARGO_PKG_NAME"),
+                <<#engine as ::reiny::engine::MainEngine>::Source
+                    as ::core::default::Default>::default(),
+            );
             __opts.install_tracing = #install_tracing;
             ::reiny::run_with(__opts, __reiny_user_main)
         }
@@ -104,7 +126,13 @@ mod tests {
         }
     }
 
-    fn expand_str(attr: TokenStream2, item: TokenStream2) -> String {
+    fn expand_str(attr: &TokenStream2, item: TokenStream2) -> String {
+        let engine = quote! { engine = my::Engine };
+        let attr = if attr.is_empty() {
+            engine
+        } else {
+            quote! { #engine, #attr }
+        };
         expand(attr, item).to_string()
     }
 
@@ -113,7 +141,7 @@ mod tests {
     /// resolves), and a *synchronous* `fn main` hands the user's fn to `reiny::run_with`.
     #[test]
     fn expands_to_include_plus_sync_main() {
-        let out = expand_str(TokenStream2::new(), user_main());
+        let out = expand_str(&TokenStream2::new(), user_main());
         assert!(out.contains("mod __reiny_generated"), "{out}");
         assert!(out.contains("reiny_generated.rs"), "{out}");
         assert!(out.contains("pub use __reiny_generated :: *"), "{out}");
@@ -139,7 +167,7 @@ mod tests {
                 Ok(())
             }
         };
-        let out = expand_str(TokenStream2::new(), item);
+        let out = expand_str(&TokenStream2::new(), item);
         assert!(out.contains("cloudy : ModuleContext"), "{out}");
         assert!(out.contains("let answer = 42"), "{out}");
         assert!(out.contains("the launch entry point"), "{out}");
@@ -150,13 +178,13 @@ mod tests {
     /// runtime as `RuntimeOptions::install_tracing`, so the literal has to land in the expansion.
     #[test]
     fn tracing_option_drives_install_tracing() {
-        let default = expand_str(TokenStream2::new(), user_main());
+        let default = expand_str(&TokenStream2::new(), user_main());
         assert!(default.contains("install_tracing = true"), "{default}");
 
-        let off = expand_str(quote! { tracing = false }, user_main());
+        let off = expand_str(&quote! { tracing = false }, user_main());
         assert!(off.contains("install_tracing = false"), "{off}");
 
-        let on = expand_str(quote! { tracing = true }, user_main());
+        let on = expand_str(&quote! { tracing = true }, user_main());
         assert!(on.contains("install_tracing = true"), "{on}");
     }
 
@@ -167,7 +195,7 @@ mod tests {
         let item = quote! {
             fn main(cloudy: ModuleContext) -> reiny::Result<()> { Ok(()) }
         };
-        let out = expand_str(TokenStream2::new(), item);
+        let out = expand_str(&TokenStream2::new(), item);
         assert!(out.contains("compile_error"), "{out}");
         assert!(out.contains("requires an `async fn`"), "{out}");
     }
@@ -176,7 +204,7 @@ mod tests {
     /// `tracing` would leave the launch installing a subscriber it asked not to have.
     #[test]
     fn rejects_unknown_option() {
-        let out = expand_str(quote! { tracing_ = false }, user_main());
+        let out = expand_str(&quote! { tracing_ = false }, user_main());
         assert!(out.contains("compile_error"), "{out}");
         assert!(out.contains("unknown #[reiny::main] option"), "{out}");
     }
@@ -184,7 +212,7 @@ mod tests {
     /// `tracing` takes a bool literal; anything else is a parse error, not a coercion.
     #[test]
     fn rejects_non_bool_tracing_value() {
-        let out = expand_str(quote! { tracing = "false" }, user_main());
+        let out = expand_str(&quote! { tracing = "false" }, user_main());
         assert!(out.contains("compile_error"), "{out}");
     }
 
@@ -192,7 +220,25 @@ mod tests {
     /// from a panic inside the macro.
     #[test]
     fn rejects_non_fn_item() {
-        let out = expand_str(TokenStream2::new(), quote! { struct NotAFn; });
+        let out = expand_str(&TokenStream2::new(), quote! { struct NotAFn; });
         assert!(out.contains("compile_error"), "{out}");
+    }
+
+    /// The engine is never chosen silently.
+    #[test]
+    fn missing_engine_is_a_compile_error() {
+        let out = expand(TokenStream2::new(), user_main()).to_string();
+        assert!(out.contains("compile_error"), "{out}");
+        assert!(out.contains("needs an engine"), "{out}");
+    }
+
+    #[test]
+    fn engine_option_names_the_engine_source() {
+        let out = expand_str(&TokenStream2::new(), user_main());
+        assert!(
+            out.contains("my :: Engine as :: reiny :: engine :: MainEngine"),
+            "{out}"
+        );
+        assert!(out.contains("RuntimeOptions :: from_args"), "{out}");
     }
 }

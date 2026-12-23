@@ -1,6 +1,6 @@
-# reiny 本体ワークスペース(crates/)の CI —— fmt / clippy / test。
-# examples.yml が example ワークスペースを見るのに対し、こちらは SDK 本体そのものを見る。
-# これが無いと、本体の 50 テスト(e2e / bag / 指紋を含む)は CI で一度も走らない。
+# CI for the reiny workspace (crates/): fmt / clippy / test.
+# examples.yml covers the example workspaces; this covers the SDK itself.
+# Without this workflow the SDK's own tests (e2e / bag / fingerprint included) do not run in CI.
 name: ci
 
 on:
@@ -20,7 +20,7 @@ on:
       - "rust-toolchain.toml"
       - ".github/workflows/ci.yml"
 
-# 同一 ref の古い実行はキャンセルして CI 時間を節約する。
+# Cancel older runs for the same ref to save CI time.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -39,7 +39,7 @@ jobs:
       - name: Install repository Rust toolchain (rustfmt, clippy)
         run: rustup component add rustfmt clippy
 
-      # protoc は protoc-bin-vendored で同梱されるため別途インストール不要。
+      # protoc is bundled through protoc-bin-vendored, so no separate install is needed.
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
@@ -47,31 +47,44 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all --check
 
-      # ローカルの pre-push と同じゲート。全 feature ではなく --all-targets で回す
-      # (reiny-build の compile/descriptors は既定 feature 経由で入る)。
+      # Uses --all-targets rather than all features
+      # (reiny-build's compile/descriptors come in through default features).
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # e2e(reiny/src/e2e.rs)と bag e2e(reiny-cli/tests/bag_e2e.rs)は実 zenoh を
-      # ループバック固定ポート(37447 / 37448、マルチキャスト off)で張るので、
-      # ネットワーク隔離された runner でも決定的に走る。
+      # e2e (reiny-engine-zenoh/tests/e2e.rs) and bag e2e (reiny-cli/tests/bag_e2e.rs) run real zenoh
+      # on fixed loopback ports with multicast off,
+      # so they are deterministic even on a network-isolated runner.
       - name: test
         run: cargo test --workspace
 
-      # `reiny` は zenoh 抜き(`Engine` trait + `Local` だけ)でも建つ約束 —— 他エンジンの
-      # クレートはその形に依存する。既定 feature 経由では検証されないので別に回す。
-      - name: reiny without zenoh
+      # reiny carries no transport. Building it alone must work and must not pull one in.
+      - name: reiny without a transport
         run: |
-          cargo clippy -p reiny --no-default-features --all-targets -- -D warnings
-          cargo test -p reiny --no-default-features
+          cargo clippy -p reiny --all-targets -- -D warnings
+          cargo test -p reiny
 
-      # `reiny bridge iceoryx2` は CLI の opt-in feature(Windows / macOS で libclang が要る)。
-      # Linux では建つことを固定する。
+      # Neither reiny nor reiny-engine may depend on a transport, whatever the feature or target.
+      - name: no transport under reiny or reiny-engine
+        run: |
+          failed=0
+          for crate in reiny reiny-engine; do
+            tree=$(cargo tree -p "$crate" --all-features --target all -e normal,build --prefix none)
+            if found=$(echo "$tree" | grep -E '^(zenoh|iceoryx2|reiny-link|reiny-engine-)'); then
+              echo "$crate depends on a transport:"
+              echo "$found" | sort -u
+              failed=1
+            fi
+          done
+          exit $failed
+
+      # `reiny bridge iceoryx2` is an opt-in CLI feature (needs libclang on Windows / macOS).
+      # Make sure it builds on Linux.
       - name: reiny-cli with iceoryx2
         run: cargo clippy -p reiny-cli --features iceoryx2 --all-targets -- -D warnings
 
-      # reiny-core / reiny-link は MCU で動く約束(no_std)。ホストの cargo test では std が
-      # 入ってしまうので、実際の thumb ターゲットで --no-default-features を建てて固定する。
+      # reiny-core / reiny-link promise to run on MCUs (no_std). std is present in a host cargo test,
+      # so build --no-default-features for a real thumb target.
       - name: no_std (thumbv7em-none-eabihf)
         run: |
           rustup target add thumbv7em-none-eabihf

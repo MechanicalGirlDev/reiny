@@ -7,7 +7,8 @@ authors.workspace = true
 
 [dependencies]
 reiny.workspace = true
-# スキーマクレート 2 つ。crate::shared_types は両方の和になるので、両方が要る。
+reiny-engine-zenoh.workspace = true
+# Two schema crates. crate::shared_types is the union of both, so both are needed.
 pingpong-geometry.workspace = true
 pingpong-msg.workspace = true
 tokio.workspace = true
