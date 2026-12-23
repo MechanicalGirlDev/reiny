@@ -64,6 +64,11 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   report are restarted as before.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
+- `--log-level` without a value or with one that is not a level, and
+  `--zenoh-config`, `--connect` or `--zenoh-mode` without a value, now fail the
+  launch like the other flags. Before, the flag was dropped, and `--log-level`
+  also took the next argument with it. `EngineSource::take_arguments` returns a
+  `Result` for this.
 
 ### Fixed
 

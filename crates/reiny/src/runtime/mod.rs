@@ -157,6 +157,8 @@ impl RuntimeOptions {
     /// `--module-bindings`. A source then takes its transport flags from the rest. A value the
     /// program set on the source wins over the flag for it.
     /// A built engine takes none.
+    /// One of these flags, or of the source's, without its value is an error, as is an
+    /// unreadable `--log-level`: the launch then fails to open.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
     /// strict would break every existing launch. Catching typos is the launch's argument parser's job.
@@ -195,20 +197,23 @@ impl RuntimeOptions {
                         None => opts.argument_errors.push(format!("{arg} requires a value")),
                     }
                 }
-                "--log-level" => {
-                    if let Some(v) = args.next()
-                        && let Ok(level) = Level::from_str(&v)
-                    {
-                        opts.log_level = level;
-                    }
-                }
+                "--log-level" => match args.next_if(|value| !value.starts_with("--")) {
+                    Some(value) => match Level::from_str(&value) {
+                        Ok(level) => opts.log_level = level,
+                        Err(_) => opts
+                            .argument_errors
+                            .push(format!("invalid --log-level value '{value}'")),
+                    },
+                    None => opts.argument_errors.push(format!("{arg} requires a value")),
+                },
                 _ => opts.extra_args.push(arg),
             }
         }
 
-        if let EngineChoice::Source(source) = &mut opts.engine {
-            // Behaviour unchanged for now: no source reports an error yet.
-            let _ = source.take_arguments(&mut opts.extra_args);
+        if let EngineChoice::Source(source) = &mut opts.engine
+            && let Err(error) = source.take_arguments(&mut opts.extra_args)
+        {
+            opts.argument_errors.push(error.to_string());
         }
         opts
     }

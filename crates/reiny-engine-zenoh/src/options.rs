@@ -84,17 +84,25 @@ impl EngineSource for ZenohOptions {
         let mut file = None;
         let mut flags = Vec::new();
         let mut connect: Vec<String> = Vec::new();
-        let mut incoming = std::mem::take(args).into_iter();
+        let mut missing = Vec::new();
+        let mut incoming = std::mem::take(args).into_iter().peekable();
         while let Some(arg) = incoming.next() {
+            if !matches!(
+                arg.as_str(),
+                "--zenoh-config" | "--connect" | "--zenoh-mode"
+            ) {
+                rest.push(arg);
+                continue;
+            }
+            let Some(value) = incoming.next_if(|value| !value.starts_with("--")) else {
+                missing.push(format!("{arg} requires a value"));
+                continue;
+            };
             match arg.as_str() {
-                "--zenoh-config" => file = incoming.next().map(PathBuf::from).or(file),
-                "--connect" => connect.extend(incoming.next()),
-                "--zenoh-mode" => {
-                    if let Some(mode) = incoming.next() {
-                        flags.push(("mode".to_string(), format!("\"{mode}\"")));
-                    }
-                }
-                _ => rest.push(arg),
+                "--zenoh-config" => file = Some(PathBuf::from(value)),
+                "--connect" => connect.push(value),
+                // The enclosing check limits this arm to --zenoh-mode.
+                _ => flags.push(("mode".to_string(), format!("\"{value}\""))),
             }
         }
         *args = rest;
@@ -112,6 +120,7 @@ impl EngineSource for ZenohOptions {
         // A later override wins, so flags go first and what the program set stays in force.
         flags.append(&mut self.overrides);
         self.overrides = flags;
+        anyhow::ensure!(missing.is_empty(), "{}", missing.join("; "));
         Ok(())
     }
 
