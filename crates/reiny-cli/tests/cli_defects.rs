@@ -112,6 +112,11 @@ fn a_resource_inside_cargo_output_is_still_refused() {
     write(&app, "node/target/.rustc_info.json", "{}");
     let output = run(REINY, &app, &["bundle", ".", "--out", "../dist"]);
     assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("excluded build/cache directory"),
+        "{}",
+        output_text(&output)
+    );
 }
 
 #[test]
@@ -172,7 +177,9 @@ fn init_refuses_a_directory_name_before_writing() {
 #[test]
 fn new_refuses_a_type_name_that_is_not_a_proto_identifier() {
     let dir = scratch();
-    for ty in ["My-Type", "1Type", "a.B", ""] {
+    for ty in [
+        "My-Type", "1Type", "a.B", "", "type", "self", "Self", "union", "_T",
+    ] {
         let output = run(REINY, dir.path(), &["new", "app", "--publish", ty]);
         assert!(!output.status.success(), "{ty:?}");
         assert!(!dir.path().join("app").exists(), "{ty:?} wrote files");
@@ -400,4 +407,98 @@ fn bundle_with_a_configured_target_directory_inside_the_deployment() {
 #[test]
 fn bundle_with_a_configured_target_directory_outside_the_deployment() {
     bundle_holds_exactly_the_sources(&TargetDir::Config("../../out"), true);
+}
+
+/// A project name that `check` would refuse as a dependency key is refused by `add`.
+#[test]
+fn add_refuses_a_name_that_is_not_a_rust_identifier_for_reiny_build() {
+    for name in ["union", "モーター"] {
+        let dir = scratch();
+        for project in ["dep", "planner"] {
+            succeed(REINY, dir.path(), &["new", project]);
+        }
+        let catalog = dir.path().join("dep/schema.yaml");
+        let text = std::fs::read_to_string(&catalog).unwrap();
+        assert!(text.contains("name: dep"), "{text}");
+        std::fs::write(
+            &catalog,
+            text.replace("name: dep", &format!("name: {name}")),
+        )
+        .unwrap();
+        let planner = dir.path().join("planner");
+        let before = std::fs::read_to_string(planner.join("schema.yaml")).unwrap();
+        let output = run(REINY, &planner, &["add", "../dep"]);
+        assert!(!output.status.success(), "{name}: {}", output_text(&output));
+        assert_eq!(
+            std::fs::read_to_string(planner.join("schema.yaml")).unwrap(),
+            before,
+            "{name}"
+        );
+    }
+}
+
+/// `target` is left out whatever it links to; it used to be skipped by name alone.
+#[test]
+fn a_target_symlink_does_not_stop_a_bundle() {
+    for linked in ["nowhere", "../../elsewhere"] {
+        let dir = scratch();
+        let app = dir.path().join("app");
+        prebuilt(&app, "");
+        write(dir.path(), "elsewhere/debug/big", "");
+        std::os::unix::fs::symlink(linked, app.join("node/target")).unwrap();
+        let output = run(REINY, &app, &["bundle", ".", "--out", "../dist"]);
+        assert!(
+            output.status.success(),
+            "{linked}: {}",
+            output_text(&output)
+        );
+        assert!(
+            dir.path()
+                .join("dist/sources/0/node/target")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("node/target"),
+            "{}",
+            output_text(&output)
+        );
+    }
+}
+
+#[test]
+fn bundle_names_the_directories_it_leaves_out() {
+    let dir = scratch();
+    let app = dir.path().join("app");
+    prebuilt(&app, "");
+    write(&app, "node/assets/.rustc_info.json", "{}");
+    write(&app, "node/assets/pose.yaml", "x: 1\n");
+    let cache = "out/cargo/0123456789abcdef0123456789abcdef";
+    write(&app, &format!("{cache}/.rustc_info.json"), "{}");
+    let output = run(REINY, &app, &["bundle", ".", "--out", "../dist"]);
+    assert!(output.status.success(), "{}", output_text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for left_out in ["app/node/assets", "app/out/cargo"] {
+        let lines = stderr
+            .lines()
+            .filter(|line| line.ends_with(left_out))
+            .count();
+        assert_eq!(lines, 1, "{left_out}: {}", output_text(&output));
+    }
+}
+
+#[test]
+fn include_system_applies_to_a_bundle_of_a_bundle() {
+    let dir = scratch();
+    let app = dir.path().join("app");
+    prebuilt(&app, "");
+    succeed(REINY, &app, &["bundle", ".", "--out", "../one"]);
+    assert!(!dir.path().join("one/bin/node/libc.so.6").exists());
+    succeed(
+        REINY,
+        dir.path(),
+        &["bundle", "one", "--out", "two", "--include-system"],
+    );
+    assert!(dir.path().join("two/bin/node/libc.so.6").is_file());
+    succeed(dir.path().join("two/bin/node/node"), dir.path(), &[]);
 }
