@@ -1398,7 +1398,7 @@ fn urgent_frames_stay_behind_the_hello_queued_before_them() {
     );
 }
 
-/// The HelloAck goes ahead of the queued data, so that data must not follow it: a peer that has
+/// The `HelloAck` goes ahead of the queued data, so that data must not follow it: a peer that has
 /// restarted would take what was sent to its previous run.
 #[test]
 fn a_restarted_peer_gets_nothing_that_was_queued_for_its_previous_run() {
