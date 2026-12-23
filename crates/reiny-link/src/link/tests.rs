@@ -1422,3 +1422,30 @@ fn a_restarted_peer_gets_nothing_that_was_queued_for_its_previous_run() {
     assert!(matches!(b.next(), Some(Event::Connected(_))));
     assert!(b.next().is_none(), "the old data arrived");
 }
+
+/// A peer that came up after we had said our Hello never acknowledges one, so nothing marks that it
+/// had heard us. Its restart must still be taken as one.
+#[test]
+fn a_peer_that_missed_our_hello_gets_nothing_of_its_previous_run_either() {
+    let (mut a, mut b) = (link("sender"), link("receiver"));
+    a.publishes::<Pos>("position").unwrap();
+    b.subscribes::<Pos>("position").unwrap();
+    a.prioritize();
+    a.tick(0);
+    let mut frame = [0; L::MAX_ENCODED];
+    assert!(a.drain(&mut frame) > 0, "our Hello, which nobody reads");
+    for restart in [false, true] {
+        if restart {
+            assert_eq!(a.send("position", &Pos { x: 1 }), Ok(true));
+            b = link("receiver");
+            b.subscribes::<Pos>("position").unwrap();
+        }
+        b.tick(1000);
+        let n = b.drain(&mut frame);
+        assert_eq!(a.feed(&frame[..n]), n);
+        assert!(matches!(a.next(), Some(Event::Connected(_))));
+        while pump(&mut a, &mut b) {}
+        assert!(matches!(b.next(), Some(Event::Connected(_))));
+        assert!(b.next().is_none(), "the old data arrived");
+    }
+}

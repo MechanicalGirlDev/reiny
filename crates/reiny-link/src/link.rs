@@ -1095,7 +1095,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         }
         if !ack {
             // The peer starts over. What is queued was meant for its previous run: it would drop
-            // that if it arrived before the HelloAck, which here goes ahead of it.
+            // that if it arrived before the HelloAck, which here goes ahead of it. Not only when
+            // `started_over`: a peer that never heard a Hello of ours restarts unnoticed by that,
+            // and a Hello sent twice costs only what was queued in between.
             #[cfg(any(feature = "std", test))]
             if self.urgent_first && was_connected {
                 self.discard_queued();
