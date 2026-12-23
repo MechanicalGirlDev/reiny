@@ -105,6 +105,22 @@ pub(super) fn warn(message: &str) {
     }
 }
 
+/// For the thread that keeps the time of the forced exit: a line on stderr if it can be written
+/// without waiting, and none otherwise. A pipe that takes anything takes a line this short.
+fn warn_without_waiting(message: &str) {
+    let line = format!("reiny: {message}\n");
+    let mut poll = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one live `pollfd` and no waiting.
+    if unsafe { libc::poll(&raw mut poll, 1, 0) } == 1 && poll.revents & libc::POLLOUT != 0 {
+        // SAFETY: the line is live for the length given; nothing to do if it is not taken.
+        unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
+    }
+}
+
 /// Request `shutdown` when the deployment owner of this process is gone. Without an owner's
 /// lease, nothing happens.
 pub(crate) fn watch(shutdown: &Shutdown) {
@@ -231,6 +247,7 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
         });
     if spawned.is_err() {
         lease.shut_down();
+        warn_without_waiting("the deployment owner is gone; stopping");
     }
     std::thread::sleep(EXIT_GRACE);
     // Only this process ends. Owned children built on the SDK watch the pipe themselves; other

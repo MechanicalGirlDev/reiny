@@ -181,6 +181,20 @@ fn fill_stderr() {
     std::mem::forget(read);
 }
 
+/// From here on no thread can be started. Only this process's own limit is lowered.
+#[cfg(target_os = "linux")]
+fn no_more_threads() {
+    // SAFETY: all-zero bytes are a valid `rlimit`.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: a live place for the limit, then a lower soft limit.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NPROC, &raw mut limit), 0);
+        limit.rlim_cur = 1;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NPROC, &raw const limit), 0);
+    }
+    assert!(std::thread::Builder::new().spawn(|| {}).is_err());
+}
+
 fn serve_until_shutdown() {
     run_with(options(), |cloudy| async move {
         say("up");
@@ -336,6 +350,16 @@ fn helper() {
             Ok(())
         })
         .expect("never returns"),
+        #[cfg(target_os = "linux")]
+        "no-more-threads" => run_with(options(), |cloudy| async move {
+            wait_for_the_read(&lease_numbers());
+            no_more_threads();
+            say("up");
+            cloudy.shutdown().await;
+            say("shutdown");
+            Ok(())
+        })
+        .expect("clean exit"),
         #[cfg(target_os = "linux")]
         "number-replaced-then-signalled" => run_with(options(), |cloudy| async move {
             let watcher = wait_for_the_read(&lease_numbers());
@@ -616,6 +640,24 @@ fn a_full_stderr_does_not_hold_back_the_forced_exit() {
         gone.elapsed() < Duration::from_secs(5),
         "{:?}",
         gone.elapsed()
+    );
+}
+
+/// Run as a user other than root, whom the thread limit does not bind.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_loss_is_said_and_acted_on_when_no_thread_can_be_started() {
+    let (mut module, owner) = Module::spawn("no-more-threads");
+    module.wait_for("up");
+    drop(owner);
+    module.wait_for("shutdown");
+    module.exit();
+    let warnings: Vec<_> = module.warnings.iter().collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|line| line.contains("the deployment owner is gone")),
+        "{warnings:?}"
     );
 }
 
