@@ -347,10 +347,12 @@ impl SourceResolver {
     }
 
     fn is_damaged(&self, repo: &Path) -> bool {
-        git_path(repo).is_ok_and(|repo| {
-            self.git(&self.cache, &[&format!("--git-dir={repo}"), "fsck"])
-                .is_err()
-        }) && self.cancel.check().is_ok()
+        repo.exists()
+            && git_path(repo).is_ok_and(|repo| {
+                self.git(&self.cache, &[&format!("--git-dir={repo}"), "fsck"])
+                    .is_err()
+            })
+            && self.cancel.check().is_ok()
     }
 
     /// Acquire into a new repository. The old one comes back if that fails too, so an
@@ -620,4 +622,27 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
         );
     }
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_broken_repository_counts_as_damaged() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let resolver = SourceResolver::open(directory.path(), false)?;
+        let repo = resolver.cache.join("repos/one");
+        assert!(!resolver.is_damaged(&repo), "there is nothing to rebuild");
+        resolver.initialize(&repo)?;
+        assert!(!resolver.is_damaged(&repo), "a sound repository");
+        fs::write(repo.join("HEAD"), "")?;
+        assert!(resolver.is_damaged(&repo));
+        resolver.cancel.cancel();
+        assert!(
+            !resolver.is_damaged(&repo),
+            "a cancelled check says nothing about the repository"
+        );
+        Ok(())
+    }
 }
