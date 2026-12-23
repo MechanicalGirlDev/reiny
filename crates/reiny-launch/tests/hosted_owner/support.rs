@@ -7,7 +7,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus, ModuleObserver};
+use reiny_launch::{
+    DeploymentClient, DeploymentPhase, DeploymentStatus, ModuleObserver, PreparedDeployment,
+};
 
 use super::{Event, EventKind, Fault, Fixture};
 
@@ -28,6 +30,7 @@ pub(super) struct Harness {
     // Stop and join the owner before deleting the files it still publishes.
     lifetime: Lifetime,
     _root: tempfile::TempDir,
+    prepared: PreparedDeployment,
     pub(super) client: DeploymentClient,
     sockets: Arc<Mutex<BTreeMap<String, TcpStream>>>,
     incoming: mpsc::Receiver<Event>,
@@ -47,6 +50,7 @@ impl Harness {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?;
         let (root, prepared) = fixture::build(fault, suspend, address)?;
+        let kept = prepared.clone();
         let sockets = Arc::new(Mutex::new(BTreeMap::new()));
         let shared_sockets = Arc::clone(&sockets);
         let listener_stop = Arc::new(AtomicBool::new(false));
@@ -91,12 +95,38 @@ impl Harness {
         let client = DeploymentClient::find(root.path())?.context("owner not listening")?;
         Ok(Self {
             _root: root,
+            prepared: kept,
             client,
             lifetime,
             sockets,
             incoming,
             received: Vec::new(),
         })
+    }
+
+    /// `apply` the running plan again, with a bundle that takes far longer to verify than
+    /// any test runs: a sparse file that the owner has to hash.
+    pub(super) fn apply_slowly(&self) -> Result<JoinHandle<Result<DeploymentStatus>>> {
+        let host = self
+            .prepared
+            .component_hosts
+            .values()
+            .next()
+            .context("no host")?;
+        std::fs::File::create(host.bundle_dir.join("slow"))?.set_len(64 << 30)?;
+        let client = self.client.clone();
+        let prepared = self.prepared.clone();
+        let apply = std::thread::spawn(move || client.apply(&prepared));
+        // Long enough for the owner to have the request.
+        std::thread::sleep(Duration::from_secs(1));
+        Ok(apply)
+    }
+
+    /// How many host processes have connected.
+    pub(super) fn connections(&mut self) -> usize {
+        self.events()
+            .filter(|event| event.kind == EventKind::Connected)
+            .count()
     }
 
     pub(super) fn phase(&self, phase: DeploymentPhase) -> Result<DeploymentStatus> {

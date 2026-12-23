@@ -212,12 +212,17 @@ impl Cli {
         let stderr = tempfile::NamedTempFile::new()?;
         let mut process = tokio::process::Command::new(BIN);
         configure(&mut process);
-        process.arg(if command == "apply-detached" {
+        process.arg(if command.starts_with("apply-") {
             "apply"
         } else {
             command
         });
-        if command == "prepare" {
+        if command == "apply-source" {
+            // Builds from the manifest, as an operator's repeated apply does.
+            process
+                .arg(fixture.root.path())
+                .args(["--ready-timeout", "20", "--detach"]);
+        } else if command == "prepare" {
             process
                 .arg(fixture.root.path())
                 .arg("--out")
@@ -233,7 +238,7 @@ impl Cli {
         process.args(["--events", "jsonl"]);
         if command == "apply-detached" {
             process.arg("--detach");
-        } else {
+        } else if command != "apply-source" {
             process.arg("--control-stdin");
         }
         let mut child = process
@@ -905,5 +910,74 @@ fn prepared_apply_rejects_build_flags_and_invalid_control_modes() -> Result<()> 
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(output.stdout, Vec::<u8>::new());
     }
+    Ok(())
+}
+
+async fn stop(fixture: &Fixture) -> Result<std::process::Output> {
+    Ok(tokio::process::Command::new(BIN)
+        .arg("stop")
+        .arg(fixture.root.path())
+        .output()
+        .await?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stop_while_an_apply_builds_keeps_the_deployment_stopped() -> Result<()> {
+    // Given a running deployment and a repeated apply that is still building.
+    let fixture = Fixture::new()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let session = fabric()?;
+    let runtime = (listener.local_addr()?.to_string(), endpoint(&session)?);
+    let runtime = Some((runtime.0.as_str(), runtime.1.as_str()));
+    let ready = session
+        .liveliness()
+        .declare_token(fixture.ready_key())
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    fixture.manifest(None, runtime)?;
+    let first = Cli::spawn("apply-source", &fixture)?;
+    let app = connection(&listener).await?;
+    first.finish("stopped", 0).await?;
+    fixture.manifest(Some(gate.local_addr()?.to_string()), runtime)?;
+    let second = Cli::spawn("apply-source", &fixture)?;
+    let builder = connection(&gate).await?;
+    let descendant = connection(&gate).await?;
+
+    // When the deployment is stopped.
+    let output = stop(&fixture).await?;
+    ensure!(output.status.success(), "stop: {output:?}");
+
+    // Then the apply is cancelled with its builder, and starts nothing.
+    let events = second.finish("cancelled", 130).await?;
+    let error = events.last().context("terminal")?["error"].to_string();
+    ensure!(error.contains("was stopped"), "{error}");
+    closed(builder).await?;
+    closed(descendant).await?;
+    closed(app).await?;
+    drop(ready);
+    assert!(reiny_launch::DeploymentClient::find(fixture.root.path())?.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_stop_while_a_first_apply_builds_starts_nothing() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    fixture.manifest(Some(gate.local_addr()?.to_string()), None)?;
+    let apply = Cli::spawn("apply-source", &fixture)?;
+    let builder = connection(&gate).await?;
+    let descendant = connection(&gate).await?;
+
+    // There is no owner to stop yet, which `stop` still reports.
+    let output = stop(&fixture).await?;
+    ensure!(!output.status.success(), "stop: {output:?}");
+
+    let events = apply.finish("cancelled", 130).await?;
+    let error = events.last().context("terminal")?["error"].to_string();
+    ensure!(error.contains("was stopped"), "{error}");
+    closed(builder).await?;
+    closed(descendant).await?;
+    assert!(!fixture.root.path().join(".reiny/control.json").exists());
     Ok(())
 }
