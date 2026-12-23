@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+### One commit per Git URL and ref
+
+- All instances of a deployment with the same `git` URL and `ref` use the same
+  commit. An instance that is added or renamed later takes the pin in `lock.yaml`
+  instead of fetching the ref again, and `reiny update` moves them together,
+  including the records of removed modules.
+- A `lock.yaml` that already pins two commits for one URL and ref is now an error
+  naming both; run `reiny update`. The lock format is unchanged. Different
+  spellings of a URL are not treated as the same repository.
+
+### Breaking: `[config]` integers are `i64`
+
+- Integer fields of the generated `config::Config` are `i64`, not `u64`. A negative
+  default now builds, and a negative override such as `-3` arrives as `-3` instead of
+  a huge positive number. Code that needs an unsigned value converts explicitly, for
+  example `Duration::from_millis(u64::try_from(cfg.delay_ms)?)`.
+- An integer outside `i64` in a configuration file or a component graph is an error
+  naming the file or graph entry and the key. JSON used to round one beyond `u64` to
+  a float.
+- Unchanged: floats stay floats, and an override of another type (an integer for a
+  float field included) is warned about and keeps the default. No schema fingerprint,
+  key or report changes.
+
+### A catalog without types builds
+
+- `reiny new <name>` without `--publish`, the command in the README, created a module
+  whose build failed with `protoc failed: Missing input file`. `reiny-build` now
+  generates nothing for a `schema.yaml` that declares no types.
+
+### CLI: what was accepted and then did not work
+
+- `reiny <dir>` and `reiny --config <file>` reject further arguments. They used to
+  be ignored, `--detach` included.
+- `bundle` leaves out directories that Cargo created, not every directory named
+  `target`.
+- `new` and `init` refuse, before writing, a module or `--publish` name that could
+  not be planned or built. `add` declares `motor-driver` as `motor_driver`.
+- `init` of an existing package writes `locked: false` when it added dependencies.
+- Bundled launchers and executables run through a symlink, and a bundle can be
+  bundled again.
+- `bundle` prints each build output directory it leaves out, and leaves out a
+  symlink called `target` instead of failing on it.
+- `bundle --include-system` also works on a bundle that is bundled again.
+
 ### Breaking: duplicate YAML keys and unknown port sections are errors
 
 These files were accepted before and now fail to load:
@@ -68,6 +112,45 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
+  failed publication. The message is dropped, the route stays, and a warning with
+  the number of failures so far appears at most every 5 s. Failures not yet
+  counted are reported when the route works again or ends.
+- `LinkEngine` calls subscriber and responder callbacks on a thread of its own,
+  without holding its lock. A subscriber that does not return no longer holds up
+  publishing to the peer, pings or `query` replies, on any tokio runtime. A sample
+  that is being delivered while its subscriber is dropped may still reach the
+  callback. Presence watchers still run under the lock.
+- A `LinkEngine` callback that panics on the delivery thread closes the link, so
+  that the peer notices, and publishing fails from then on.
+- A `reiny-link` `Host` no longer waits for `recv` before it reads, sends and
+  pings. Up to 1280 data events wait for a slow consumer; beyond that the oldest
+  of the endpoint with the most waiting is dropped instead of pushing back on the
+  peer, so the newest value of every endpoint arrives, and a warning with the
+  totals appears at most every 5 s. A request beyond 64 more is answered with
+  `busy` (`reiny_link::BUSY`; a `reiny` or `Host` caller gets `CallError::Busy`), the same
+  error as a full RPC server queue.
+- A restart or disconnection of the peer ends its session: its requests that have
+  not been delivered yet are dropped, replies to requests of an earlier session
+  are not sent, and nothing still queued for it goes to the next one (after a
+  restart with the same contract, only replies are discarded). A request already
+  delivered to a responder, such as one waiting in the queue of an SDK server, can
+  still be executed.
+- `LinkEngine` checks publications and requests against what the peer declares
+  now, even while its callbacks are behind.
+- While the peer is gone but the callbacks have not been told yet, a publication
+  over a link fails. Once they have been, it returns `Ok` and sends nothing, as
+  before: `Ok` is no delivery receipt. When the transport ends, `Host::send`
+  returns `Ok(false)`.
+- Over a link, a request that cannot be queued (too large, send buffer or pending
+  table full) is an engine error instead of `NoReply`, and a reply that cannot be
+  queued is reported to the caller as an error instead of nothing. If even that
+  error does not fit the send buffer, it is logged and the caller times out.
+- `reiny-link` adds `Host::start_call_raw`, `PendingReply`,
+  `Host::send_raw_as`, `Host::start_call_raw_as`, `Host::recv_in_session`,
+  `Host::reply_raw_in_session` and `Host::reply_err_raw_in_session`, and logs
+  through `tracing` with the `std` feature. `Host::reply` and the other replies
+  without a session cannot tell that the peer has restarted.
 - `run_with` requests shutdown when the main function returns, fails or panics, and
   then waits at most 1.5 seconds for owned children. Before, a main that failed
   could leave the process running with no signal handling, and an owned child was
@@ -117,6 +200,12 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   errors apply there too: an application argument `--log-level x` behind `--` now
   fails the launch.
 - `--log-level off` turns reiny's logging off. Before, it was ignored.
+- A server holding 256 unreceived requests answers a further one at once with
+  `busy` instead of blocking the delivery thread of the engine, which also
+  stalled the module's subscriptions and `@stop`. The caller gets
+  `CallError::Busy`. A queued request whose caller timed out is still executed,
+  as before. With iceoryx2 the queue cannot fill (4 requests in flight per
+  client).
 
 ### Fixed
 
@@ -124,8 +213,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   retained value, or repeats one of them. While a live sample of a source waits to
   be received, its retained reply is held, and delivered only if that sample is
   evicted, even if the publisher has left by then. After a publisher restarts, its
-  retained value comes after what the old one left unread. A sample of the right
-  schema that cannot be decoded counts as delivered.
+  retained value comes after what the old one left unread. A sample or reply that
+  cannot be decoded supersedes nothing.
 - Concurrent sends of one latched publisher retain the value that was published
   last. They are now serialized.
 - A named input warns once per source about a sample of another schema.
@@ -159,6 +248,25 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Breaking Rust API
 
+- `reiny::CallError` and `reiny_link::CallError` add `Busy`: an exhaustive
+  `match` needs the new arm. A handler that answers exactly `busy` reads as
+  `Busy` too, no longer as `Remote`.
+- The C ABI adds the status `REINY_EXEC_BUSY` (-17) and Python `BusyError`. It
+  is not a `RemoteError`: `except RemoteError` does not catch it, also when a
+  handler answered `busy`. No function signature changes. `reiny service call`
+  prints `the request queue of the server is full`.
+- `reiny_link::LinkConfig` adds `reply_timeout_ms` (default 10 000) and
+  `reiny_link::Event` adds `Unanswered { hash, seq }`. A `Link` now gives up a
+  request without an answer after that time, or when the peer starts a new
+  session, instead of holding its slot until the link drops. Update struct
+  literals with `..LinkConfig::default()`. A request given up this way may still
+  have been executed.
+- `reiny_link::Event` is `#[non_exhaustive]`: a `match` needs a `_` arm.
+- `Link::tick` returns `Unanswered` as well as `Disconnected`: do not discard
+  what it returns.
+- `Host` keeps waiting for each call until the timeout of that call, as before. A
+  link that connects through an ack now sends a Ping at once. The wire format is
+  unchanged.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the

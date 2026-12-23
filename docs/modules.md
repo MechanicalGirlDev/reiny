@@ -163,7 +163,13 @@ modules:
 - A Git source is `{ git: <url>, ref: <branch|tag|commit>, path: <subdir> }`.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
-  `reiny update` moves it. Fetching a module never runs a build, and Reiny
+  `reiny update` moves it. All instances of a deployment that name the same
+  `git` URL and `ref` use one commit: a new or renamed instance takes the pin
+  the lock already has, `reiny update` moves every one of them together (it
+  always updates the whole deployment), and a lock that already holds two
+  commits for them is an error until `reiny update`. URLs are compared as
+  resolved, so a trailing slash, a `.git` suffix or SSH instead of HTTPS make
+  a different URL with its own pin. Fetching a module never runs a build, and Reiny
   never falls back to a newer ref or an older executable when a fetch or build
   fails.
 - `in.<port>.from` names either a sibling's output (`relay.relayed`) or an
@@ -686,6 +692,48 @@ The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 neither API searches a development directory. See
 [`owned-child`](../examples/owned-child/README.md) for an actual delegated
 publication and RPC server with a wired verification task.
+
+### A server that does not keep up
+
+A server holds 256 requests that its code has not received. A further request is
+answered at once with the error `busy`, and never reaches the handler; the
+engine's delivery thread does not wait, so subscriptions, `@ready` and `@stop`
+of the module keep arriving. A caller tells the cases apart as follows:
+
+| Outcome | Rust (`reiny::CallError`) | C ABI | Python |
+| --- | --- | --- | --- |
+| queue full, on the server or in a link host | `Busy` | `REINY_EXEC_BUSY` | `BusyError` |
+| error from the handler | `Remote(message)` | `REINY_EXEC_REMOTE_ERROR` | `RemoteError` |
+| no server, or the request was dropped | `NoReply` | `REINY_EXEC_NO_REPLY` | `NoReplyError` |
+| no answer in time | `Timeout` | `REINY_EXEC_TIMEOUT` | `DeadlineError` |
+
+`reiny service call` prints `the request queue of the server is full`
+and exits with status 1, like every other failed call.
+
+The wire carries one error text for it, so a handler that answers exactly `busy`
+reads as `Busy` too, also in the C ABI bindings. Do that only for a request you
+did not carry out.
+
+- **A request whose caller has already timed out stays in the queue and can
+  still be executed.** Do not assume that a timed-out command was not run.
+- **Sending a refused request again is not safe in general.** With two servers
+  for one call, the refusal of the full one can arrive although the other has
+  executed the request. Retry, after a delay, only what may run twice or what
+  has a single server.
+- A tight retry loop is answered at round-trip speed and spends the server's
+  delivery thread on refusals.
+- A server that moves something should check the age of a command: put its time
+  or a deadline into the request, and look at it before acting.
+- iceoryx2 allows 4 requests in flight per client and at most 16 clients per
+  request type, so its callers meet `Timeout` or a port limit before a queue of
+  256 fills.
+
+Over a link there is a second queue: a `reiny-link` host keeps 64 requests
+beyond its event channel while its application (or the engine's callback thread)
+does not take them, and refuses further ones the same way. Firmware receives the
+text in `Event::Error` and compares
+`link.error_message(&frame) == reiny_link::BUSY`; a program that uses
+`reiny_link::Host` directly gets `reiny_link::CallError::Busy`.
 
 ## CLI lifecycle
 

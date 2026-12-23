@@ -30,6 +30,16 @@ pub use qos::{CongestionControl, Durability, History, Priority, Qos};
 
 use prost::Message;
 
+/// The text of the error reply that refuses a request because the receiving side's queue was
+/// full: an RPC server that does not keep up with its requests, or a `reiny-link` host whose
+/// application does not take its events. The request never reached the application there. That
+/// does not make a retry safe in general: with several RPC servers on one key, another may have
+/// executed it.
+///
+/// `reiny` and `reiny_link::Host` callers get `CallError::Busy` and never compare it. It is
+/// public for firmware, which reads the text of an `Event::Error` with `Link::error_message`.
+pub const BUSY: &str = "busy";
+
 /// Version of the canonical, transitive message-schema fingerprint contract.
 pub const SCHEMA_FINGERPRINT_VERSION: u16 = 2;
 

@@ -20,6 +20,9 @@ anyhow = { workspace = true }
 
 [dev-dependencies]
 prost = { workspace = true }
+# The CLI bridge (`reiny::bridge::forward`) and a server module (`conformance`) across a link.
+reiny = { path = "../reiny", version = "0.11.0", features = ["conformance"] }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

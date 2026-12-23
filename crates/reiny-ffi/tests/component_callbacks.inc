@@ -78,10 +78,11 @@ static int32_t run(void *instance, uint64_t context, uint64_t sink) {
     } else if (s->role == 0) {
         const uint8_t payload[] = {10, 3, 0, 255, 0};
         CHECK(reiny_exec_publisher_send(s->stream, bytes(payload, sizeof(payload))));
-        for (unsigned i = 0; i != 3; ++i) {
+        for (unsigned i = 0; i != 4; ++i) {
             uint64_t operation;
             CHECK(reiny_exec_rpc_call_start(s->rpc, bytes(payload, sizeof(payload)), NS, &operation));
-            check_reply(operation, i == 0 ? 0 : (i == 1 ? REINY_EXEC_REMOTE_ERROR : REINY_EXEC_NO_REPLY));
+            const int32_t expected_codes[] = {0, REINY_EXEC_REMOTE_ERROR, REINY_EXEC_BUSY, REINY_EXEC_NO_REPLY};
+            check_reply(operation, expected_codes[i]);
         }
         signal_value(s, &s->done);
     } else if (s->role == 1) {
@@ -98,14 +99,15 @@ static int32_t run(void *instance, uint64_t context, uint64_t sink) {
         CHECK(reiny_exec_message_copy(message, REINY_EXEC_SOURCE_PORT, payload, sizeof(payload), &size));
         assert(strcmp((const char *)payload, "outgoing") == 0);
         CHECK(reiny_exec_release(message));
-        for (unsigned i = 0; i != 3; ++i) {
+        for (unsigned i = 0; i != 4; ++i) {
             uint64_t request;
             CHECK(reiny_exec_rpc_server_receive(s->rpc, NS, &request));
             CHECK(reiny_exec_request_copy(request, payload, sizeof(payload), &size));
             assert(size == sizeof(expected) && memcmp(payload, expected, size) == 0);
-            if (i != 2) {
+            if (i != 3) {
                 const uint8_t response[] = {8, 7};
-                CHECK(reiny_exec_request_reply(request, i == 0 ? bytes(response, sizeof(response)) : text("application failure"), i));
+                const reiny_exec_bytes answer = i == 0 ? bytes(response, sizeof(response)) : text(i == 1 ? "application failure" : "busy");
+                CHECK(reiny_exec_request_reply(request, answer, i != 0));
                 assert(reiny_exec_request_reply(request, text("second reply"), 1) == REINY_EXEC_ALREADY_COMPLETED);
             }
             CHECK(reiny_exec_release(request));
