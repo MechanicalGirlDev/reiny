@@ -57,6 +57,9 @@ pub mod job;
 mod managed;
 mod pubsub;
 mod runtime;
+#[cfg(test)]
+#[path = "sdk_tests/busy.rs"]
+mod sdk_busy;
 #[cfg(any(test, feature = "conformance"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 #[path = "sdk_tests/conformance.rs"]
@@ -135,6 +138,48 @@ pub use toml as __toml;
 /// a wrong type shows up in the log instead of silently becoming the `[config]` default.
 #[doc(hidden)]
 pub mod __config {
+    use std::collections::BTreeMap;
+
+    use serde_json::value::RawValue;
+
+    /// Refuse an integer in `json`, found at `key`, that is not an `i64`. JSON has one
+    /// number type, and `serde_json` reads an integer beyond `u64` as a float, which
+    /// would round it without a word. Malformed text is left for the parser to report.
+    pub fn check_json_integers(json: &str, key: &str) -> anyhow::Result<()> {
+        check(json.trim_start(), key, 0)
+    }
+
+    fn check(json: &str, key: &str, depth: u8) -> anyhow::Result<()> {
+        // The parser refuses anything nested deeper than this.
+        if depth > 128 {
+            return Ok(());
+        }
+        match json.as_bytes().first() {
+            Some(b'{') => {
+                let map = serde_json::from_str::<BTreeMap<String, &RawValue>>(json);
+                for (name, value) in map.into_iter().flatten() {
+                    let dot = if key.is_empty() { "" } else { "." };
+                    check(value.get(), &format!("{key}{dot}{name}"), depth + 1)?;
+                }
+            }
+            Some(b'[') => {
+                let values = serde_json::from_str::<Vec<&RawValue>>(json);
+                for (index, value) in values.into_iter().flatten().enumerate() {
+                    check(value.get(), &format!("{key}[{index}]"), depth + 1)?;
+                }
+            }
+            Some(b'-' | b'0'..=b'9') if !json.trim_end().contains(['.', 'e', 'E']) => {
+                anyhow::ensure!(
+                    json.trim_end().parse::<i64>().is_ok(),
+                    "{key}: integer {} is outside the range of i64",
+                    json.trim_end()
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The key is in `[config]` but the value's type is not the declared one.
     pub fn warn_type(key: &str, expected: &str, value: &toml::Value) {
         tracing::warn!(
