@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Generated code follows prost's names, and imports are tracked
+
+- Messages such as `IMUData`, nested messages and camel-case or keyword packages
+  in `schema.yaml` now build; `reiny check` rejects two messages that get the same
+  Rust name.
+- Editing an imported `.proto` rebuilds. Previously the old type and schema
+  fingerprint stayed until a clean build.
+
 ### Breaking: transports are separate engine crates
 
 `reiny` no longer depends on any transport and has no `zenoh` feature. An
