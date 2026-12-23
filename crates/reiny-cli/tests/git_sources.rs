@@ -304,6 +304,21 @@ fn a_failed_fetch_keeps_the_cache() {
     assert!(marker.is_file(), "{}", output_text(&output));
 }
 
+/// Rebuilding needs the remote; without it the damaged cache is still there afterwards.
+#[test]
+fn a_damaged_cache_survives_an_unreachable_remote() {
+    let fixture = Fixture::new();
+    fixture.plan();
+    let repo = fixture.cached("repos");
+    std::fs::write(repo.join("marker"), "kept").unwrap();
+    std::fs::write(repo.join("HEAD"), "").unwrap();
+    std::fs::rename(fixture.remote(), fixture.dir.path().join("offline")).unwrap();
+    std::fs::create_dir(fixture.remote()).unwrap();
+    let output = fixture.reiny(&["update", "."]).output().unwrap();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(repo.join("marker").is_file(), "{}", output_text(&output));
+}
+
 #[test]
 fn a_checkout_with_a_broken_repository_is_materialised_again() {
     let fixture = Fixture::new();
