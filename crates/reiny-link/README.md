@@ -34,13 +34,19 @@ trait ("send bytes / receive bytes"), `Stream<T>` for anything
 you `send` / `call` / `recv`. `Host` reads while it writes: what you send faster
 than the line carries waits in its send buffer and then fails with `Full`. With a
 `Transport` of your own it looks for what has arrived between two `send`s and
-reads nothing while one is under way; your `recv` must be cancel safe.
+reads nothing while one is under way; your `recv` must be cancel safe. It also
+has to return what has arrived at its first poll: a `recv` that yields or sleeps
+first receives nothing while the application keeps sending, the peer is then
+taken for gone, and what is not sent yet is discarded.
 
 What a `Host` does not promise:
 
+- `Ok` is no proof of delivery: a disconnect, a restart or a second Hello of the
+  peer discards what has not gone out. The board must stop by itself when
+  commands stop coming.
 - A stop command has no priority. It waits behind the data already accepted:
-  measured on a pseudo-terminal with the sender faster than the line, 3 s at
-  115200 baud and 37 s at 9600.
+  measured on a pseudo-terminal with the sender faster than the line, about 3 to
+  4 s at 115200 baud and 37 s at 9600.
 - Keep the rate of commands below what the line carries.
 - `Full` means not sent. Do not ignore it: a request sent right after data that
   was refused can still get through, and would then run with the old target.

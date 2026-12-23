@@ -40,9 +40,12 @@ pub trait Transport: Send {
     /// Receive bytes. `Ok(0)` is EOF on a stream and an empty datagram on a datagram carrier.
     ///
     /// Must be cancel safe: a future dropped before it is done must not have taken anything from
-    /// the carrier. [`Host`](crate::Host) drops it when there is something to send, and while it
-    /// keeps sending it polls it only once between two sends, so what has arrived should be
-    /// returned by the first poll.
+    /// the carrier. [`Host`](crate::Host) drops it when there is something to send.
+    ///
+    /// While the application keeps sending, `Host` polls it only once between two sends, so it has
+    /// to return what has arrived at that first poll. One that yields or sleeps first receives
+    /// nothing for as long as the sending goes on: the peer is then taken for gone, and what is
+    /// not sent yet is discarded.
     fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
 
     /// Internal: may change in any release.

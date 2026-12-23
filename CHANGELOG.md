@@ -177,10 +177,12 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   carried everything and blocks the thread meanwhile. `Stream<T>` requires
   `T: 'static` (see the breaking changes). A `Transport` of your own is looked at
   between two `send`s and reads nothing while one is under way; its `recv` must
-  be cancel safe.
+  be cancel safe and return what has arrived at its first poll. A `recv` that
+  yields or sleeps first receives nothing while the application keeps sending,
+  the peer is then taken for gone, and what is not sent yet is discarded.
 - Over a link a stop command has no priority: it waits behind the data already
-  accepted, measured on a pseudo-terminal at up to 3 s at 115200 baud and 37 s at
-  9600. Keep the rate of commands below what the line carries. `Full` means not
+  accepted, measured on a pseudo-terminal at about 3 to 4 s at 115200 baud and
+  37 s at 9600. Keep the rate of commands below what the line carries. `Full` means not
   sent: do not ignore it, a request sent right after refused data can still get
   through and run with the old target. A call that timed out may still be
   executed. Have an emergency stop that does not depend on the link.
