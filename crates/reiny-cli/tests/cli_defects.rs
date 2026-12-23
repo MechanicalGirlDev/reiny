@@ -282,3 +282,122 @@ fn a_bundle_can_be_bundled_again() {
     succeed(REINY, dir.path(), &["plan", "three"]);
     succeed(dir.path().join("three/bin/node/node"), dir.path(), &[]);
 }
+
+/// Where the user's Cargo puts its output, seen from the deployment `app`.
+enum TargetDir {
+    Default,
+    /// `CARGO_TARGET_DIR`.
+    Env(&'static str),
+    /// `build.target-dir` in `.cargo/config.toml`.
+    Config(&'static str),
+}
+
+fn files(root: &Path, directory: &Path, found: &mut std::collections::BTreeSet<String>) {
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if path.ends_with(".reiny") {
+            continue;
+        }
+        if path.is_dir() {
+            files(root, &path, found);
+        } else {
+            found.insert(path.strip_prefix(root).unwrap().display().to_string());
+        }
+    }
+}
+
+/// Bundle a deployment that Cargo really builds: the bundle holds every source and
+/// runtime file and nothing that Cargo or reiny wrote while building.
+fn bundle_holds_exactly_the_sources(target: &TargetDir, cargo_build_first: bool) {
+    let dir = scratch();
+    let app = dir.path().join("app");
+    write(
+        &app,
+        "main.yaml",
+        &format!("{ROOT}modules:\n  node: {{source: node}}\n"),
+    );
+    write(
+        &app,
+        "node/main.yaml",
+        "version: 3\nrun: {provider: process, bin: node}\nbuild: {type: cargo, locked: false}\n",
+    );
+    write(
+        &app,
+        "node/Cargo.toml",
+        "[package]\nname = \"node\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    );
+    write(&app, "node/src/main.rs", "fn main() {}\n");
+    write(&app, "node/assets/target/pose.yaml", "x: 1\n");
+    write(&app, "node/cargo/notes.txt", "not a cache\n");
+    if let TargetDir::Config(path) = target {
+        write(
+            &app,
+            "node/.cargo/config.toml",
+            &format!("[build]\ntarget-dir = \"{path}\"\n"),
+        );
+    }
+    let mut expected = std::collections::BTreeSet::new();
+    files(&app, &app, &mut expected);
+    let environment = |command: &mut Command| {
+        command
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR");
+        if let TargetDir::Env(path) = target {
+            command.env("CARGO_TARGET_DIR", path);
+        }
+    };
+    if cargo_build_first {
+        let mut command = Command::new(env!("CARGO"));
+        command
+            .args(["build", "--offline"])
+            .current_dir(app.join("node"));
+        environment(&mut command);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", output_text(&output));
+    }
+    let mut command = Command::new(REINY);
+    command
+        .args(["bundle", ".", "--out", "../dist"])
+        .current_dir(&app);
+    environment(&mut command);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+
+    let sources = dir.path().join("dist/sources/0");
+    let mut bundled = std::collections::BTreeSet::new();
+    files(&sources, &sources, &mut bundled);
+    // Cargo writes the lockfile next to the manifest; it is a source file.
+    bundled.remove("node/Cargo.lock");
+    assert_eq!(bundled, expected);
+}
+
+#[test]
+fn bundle_with_the_default_target_directory() {
+    bundle_holds_exactly_the_sources(&TargetDir::Default, true);
+}
+
+#[test]
+fn bundle_with_a_target_directory_variable_inside_the_deployment() {
+    bundle_holds_exactly_the_sources(&TargetDir::Env("../out"), true);
+}
+
+#[test]
+fn bundle_with_only_reinys_own_cache_inside_the_deployment() {
+    // Relative to reiny's working directory, the deployment.
+    bundle_holds_exactly_the_sources(&TargetDir::Env("out"), false);
+}
+
+#[test]
+fn bundle_with_a_target_directory_variable_outside_the_deployment() {
+    bundle_holds_exactly_the_sources(&TargetDir::Env("../../out"), true);
+}
+
+#[test]
+fn bundle_with_a_configured_target_directory_inside_the_deployment() {
+    bundle_holds_exactly_the_sources(&TargetDir::Config("../out"), true);
+}
+
+#[test]
+fn bundle_with_a_configured_target_directory_outside_the_deployment() {
+    bundle_holds_exactly_the_sources(&TargetDir::Config("../../out"), true);
+}
