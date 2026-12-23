@@ -26,6 +26,9 @@ const DEADLINE: Duration = Duration::from_secs(15);
 
 #[path = "deployment/report_contract.rs"]
 mod report_contract;
+#[cfg(unix)]
+#[path = "deployment/task_report.rs"]
+mod task_report;
 
 // The fixture actually parses the supplied bindings path, writes its own report,
 // announces readiness over a separate observer transport, and obeys stop/exit.

@@ -9,7 +9,7 @@ use super::contracts::validate_report;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
-    ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, PathBuf, PreparedDeployment,
+    ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
     STOP_GRACE, SshTarget, TICK, Waiter, atomic_json, authenticated, digest, ensure, hosted,
     lock_file, nonce, private_directory, receive, remote, reply, validate_prepared,
@@ -841,6 +841,7 @@ impl Owner<'_> {
             .context("missing owned process")?;
         if let Some(exit) = process.poll_leader()? {
             let success = exit.success();
+            let report_path = process.module_readiness()?.0.to_owned();
             process.terminate()?;
             self.children.remove(name);
             let node = self
@@ -850,6 +851,13 @@ impl Owner<'_> {
                 .find(|node| node.namespace == name)
                 .context("missing desired module")?;
             if node.run.kind == RunKind::Task && success {
+                // The task may have written its report after the last poll, and
+                // whatever consumes it is checked against that report.
+                let report = match read_report(&report_path, node)? {
+                    Some(Ok(report)) => Some(report),
+                    Some(Err(error)) => return self.failed(name, &format!("{error:#}"), false),
+                    None => None,
+                };
                 let status = self
                     .status
                     .modules
@@ -859,6 +867,9 @@ impl Owner<'_> {
                 status.pid = None;
                 status.actual_fingerprint = None;
                 status.error = None;
+                if report.is_some() {
+                    status.report = report;
+                }
                 return Ok(());
             }
             let restart = match node.run.restart {
@@ -869,25 +880,14 @@ impl Owner<'_> {
         }
         let (path, started) = process.module_readiness()?;
         let ready = self.observer.ready(name)?;
-        let report = match std::fs::read(path) {
-            Ok(bytes) => Some(
-                serde_json::from_slice::<ModuleReport>(&bytes)
-                    .context("invalid module readiness report"),
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(report) = report {
-            let node = self
-                .desired
-                .nodes
-                .iter()
-                .find(|node| node.namespace == name)
-                .context("missing desired module")?;
-            match report.and_then(|report| {
-                validate_report(node, &report)?;
-                Ok(report)
-            }) {
+        let node = self
+            .desired
+            .nodes
+            .iter()
+            .find(|node| node.namespace == name)
+            .context("missing desired module")?;
+        if let Some(report) = read_report(path, node)? {
+            match report {
                 Ok(report) => {
                     let status = self
                         .status
@@ -998,6 +998,23 @@ impl Owner<'_> {
         ));
         Ok(())
     }
+}
+
+/// The report at `path`, checked against what `node` is bound to; `None` while the
+/// process has not written one.
+fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<ModuleReport>>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let report = serde_json::from_slice::<ModuleReport>(&bytes)
+        .context("invalid module readiness report")
+        .and_then(|report| {
+            validate_report(node, &report)?;
+            Ok(report)
+        });
+    Ok(Some(report))
 }
 
 mod attempts;
