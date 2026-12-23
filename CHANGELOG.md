@@ -11,6 +11,16 @@ These files were accepted before and now fail to load:
 - A top-level key of a `compile_ports` table that is neither a port section nor a
   key of `main.yaml` or `schema.yaml`, such as `rpc_server:`.
 
+### Git module sources stay inside their cache
+
+- Git run by the launcher no longer inherits repository variables such as `GIT_DIR`
+  or `GIT_INDEX_FILE`. Started from a Git hook, `update` could detach the caller's
+  own HEAD. `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` still reach Git.
+- A cache repository damaged by an interrupted run or power cut is rebuilt, and so
+  is a checkout whose `.git` cannot be opened. Other damage inside a checkout is not
+  detected. Previously a broken cache failed every time, and Git could then fetch
+  into the repository around the deployment.
+
 ### Generated code follows prost's names, and imports are tracked
 
 - Messages such as `IMUData`, nested messages and camel-case or keyword packages
