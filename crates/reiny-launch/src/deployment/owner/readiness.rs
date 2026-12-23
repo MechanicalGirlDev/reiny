@@ -56,10 +56,8 @@ impl Owner<'_> {
         Ok(match phase {
             Some(DeploymentPhase::Starting) if overdue => Some("application readiness timed out"),
             // A fault or the end of the module, and it has not exited within the grace of a
-            // stop. Before the deadline it is left as long as one that never was ready.
-            Some(DeploymentPhase::Degraded)
-                if overdue && withdrawn_for.is_some_and(|it| it >= STOP_GRACE) =>
-            {
+            // stop. It has been `Ready`, so the start deadline says nothing about it.
+            Some(DeploymentPhase::Degraded) if withdrawn_for.is_some_and(|it| it >= STOP_GRACE) => {
                 Some("application withdrew its readiness")
             }
             _ => None,

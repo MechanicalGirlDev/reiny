@@ -19,7 +19,7 @@ use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus, ModuleSt
 use serde_json::{Value, json};
 
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
-/// Past the 30 s for which the owner lets a fault before them wait, and a loaded machine.
+/// For the owner to act, on a loaded machine.
 const PATIENCE: Duration = Duration::from_secs(90);
 /// The script name of a module; `child` is its owned child.
 const EXECUTABLE: &str = "module";

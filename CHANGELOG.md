@@ -159,10 +159,12 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `apply`, or with an `apply` that changes it.
 - Readiness that the SDK withdraws itself (a dropped context or port, a lost or
   ended owned child) still ends the module. A process that exits within 2 s is now
-  judged by its exit status, so `restart` can apply; one that does not is stopped
-  as before, with the error `application withdrew its readiness`, and
-  `suspend_deployment` acts. This needs a module built with the 0.12.0 SDK (see
-  "build every module again" above).
+  judged by its exit status, so `restart` can apply; one that does not is stopped,
+  with the error `application withdrew its readiness`, and `suspend_deployment`
+  acts. Once a process has been ready this no longer waits until it is 30 s old: a
+  task that returns, or a module that sets itself up again, has the 2 s as well.
+  This needs a module built with the 0.12.0 SDK (see "build every module again"
+  above).
 - A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
   failed publication. The message is dropped, the route stays, and a warning with
   the number of failures so far appears at most every 5 s. Failures not yet

@@ -833,10 +833,11 @@ panics, or a task that holds a port panics), and when an owned child is lost or
 ends. Before it does, it leaves a mark beside the module report
 (`report.json.withdrawn`). A process that then exits is judged by its exit like
 any other. One that is still running after the 2 s a stop allows is stopped and
-`Failed`, and `on_failure: suspend_deployment` acts; within the first 30 s of the
-process this waits until they are over. As after a readiness timeout, `restart`
-does not start it again. So a module that lets go of a port has those 2 s to exit
-by itself.
+`Failed`, and `on_failure: suspend_deployment` acts, also within the first 30 s of
+the process once it has been ready; before that only the 30 s limit applies. As
+after a readiness timeout, `restart` does not start it again. So a module that
+lets go of a port, or a task that called `ready()` and returns, has those 2 s to
+exit by itself, or to call `ready()` again.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the

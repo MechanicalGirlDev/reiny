@@ -2,9 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP};
+use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP, assert_delay};
 use super::*;
-use crate::{FailurePolicy, RunSpec};
+use crate::{FailurePolicy, RunKind, RunSpec};
 
 /// Longer than the start deadline, which counts from the spawn.
 const PAST_DEADLINE: Duration = Duration::from_secs(31);
@@ -282,17 +282,67 @@ fn a_module_that_withdrew_and_stays_is_stopped_after_the_grace_of_a_stop() -> Re
 }
 
 #[test]
-fn a_withdrawal_before_the_start_deadline_is_stopped_when_it_passes() -> Result<()> {
+fn a_withdrawal_before_the_start_deadline_has_the_same_grace() -> Result<()> {
     let (mut deployment, switch) = ready(STAY_UP, |_| {})?;
     let pid = deployment.module().pid;
     withdraw(&mut deployment, switch)?;
-    deployment.age(STOP_GRACE)?;
-    deployment.owner.observe()?;
     assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
     assert_eq!(deployment.module().pid, pid);
-    deployment.age(PAST_DEADLINE)?;
+    deployment.age(STOP_GRACE)?;
     deployment.owner.observe()?;
     assert_stopped_for_withdrawing(&deployment);
+    assert!(deployment.owner.retries.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_before_the_start_deadline_suspends_a_suspend_deployment() -> Result<()> {
+    let (mut deployment, switch) = ready(STAY_UP, |run| {
+        run.on_failure = FailurePolicy::SuspendDeployment;
+    })?;
+    withdraw(&mut deployment, switch)?;
+    deployment.age(STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(deployment.owner.status.phase, DeploymentPhase::Suspended);
+    assert_stopped_for_withdrawing(&deployment);
+    Ok(())
+}
+
+#[test]
+fn a_mark_without_a_first_ready_leaves_the_start_deadline() -> Result<()> {
+    let (mut deployment, _switch) = start(STAY_UP, |_| {})?;
+    // The report is there, but the owner has never seen the module `Ready`.
+    deployment.accept_report()?;
+    std::fs::write(mark(&deployment), "")?;
+    deployment.owner.observe()?;
+    deployment.age(STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(deployment.module().phase, DeploymentPhase::Starting);
+    deployment.age(PAST_DEADLINE)?;
+    deployment.owner.observe()?;
+    assert_eq!(
+        deployment.module().error.as_deref(),
+        Some("application readiness timed out")
+    );
+    Ok(())
+}
+
+#[test]
+fn an_exit_within_the_grace_before_the_deadline_is_a_crash_after_a_report() -> Result<()> {
+    let (mut deployment, switch) = ready(EXIT_WHEN_TOLD, |_| {})?;
+    withdraw(&mut deployment, switch)?;
+    // The delay after a crash, not the longer one after a failed start.
+    assert_delay(deployment.exit_with(7)?, Duration::from_millis(200));
+    Ok(())
+}
+
+#[test]
+fn a_task_that_ends_within_the_grace_completes() -> Result<()> {
+    let (mut deployment, switch) = ready(EXIT_WHEN_TOLD, |run| run.kind = RunKind::Task)?;
+    withdraw(&mut deployment, switch)?;
+    assert!(deployment.exit_with(0)?.is_none(), "no restart");
+    assert_eq!(deployment.module().phase, DeploymentPhase::Completed);
+    assert_eq!(deployment.module().error, None);
     Ok(())
 }
 
