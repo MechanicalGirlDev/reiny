@@ -66,8 +66,11 @@ fn host_options() -> RuntimeOptions {
     options
 }
 
+/// In one write: the SDK's fallback writes past the lock of `stderr`, and would otherwise land
+/// in the middle of a line.
 fn say(line: &str) {
-    eprintln!("LEASE-TEST {line}");
+    let line = format!("LEASE-TEST {line}\n");
+    std::io::stderr().write_all(line.as_bytes()).unwrap();
 }
 
 /// The descriptor number the variable names.
