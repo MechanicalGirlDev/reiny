@@ -49,13 +49,19 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
-- **Losing readiness after the first `Ready` no longer stops a module.** The 30 s
-  limit counts only until a process has been ready once. Afterwards a loss leaves
-  the process running and shows the module and the deployment as `Degraded`, with
-  the time, until readiness returns. It used to stop the module for good once it
-  was 30 s old. `restart` and `on_failure`, including `suspend_deployment`, do not
-  act on it, and a module that stays `Degraded` has to be restarted with
-  `reiny stop` and `apply`.
+- **A module that loses readiness after its first `Ready` is no longer stopped for
+  that alone.** The 30 s limit counts only until a process has been ready once.
+  Afterwards a lost connection or a stalled process leaves it running and shows the
+  module and the deployment as `Degraded`, with the time, until readiness returns.
+  It used to stop the module for good once it was 30 s old. **Warning: a module
+  that hangs is not stopped any more**, and `restart` and `on_failure`, including
+  `suspend_deployment`, do not act on a mere loss. Restart it with `reiny stop` and
+  `apply`, or with an `apply` that changes it.
+- Readiness that the SDK withdraws itself (a dropped context or port, a lost or
+  ended owned child) still ends the module. A process that exits within 2 s is now
+  judged by its exit status, so `restart` can apply; one that does not is stopped
+  as before, with the error `application withdrew its readiness`, and
+  `suspend_deployment` acts. This needs a module built with this SDK.
 - `run_with` requests shutdown when the main function returns, fails or panics, and
   then waits at most 1.5 seconds for owned children. Before, a main that failed
   could leave the process running with no signal handling, and an owned child was
@@ -122,6 +128,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
+- `ModuleStatus` is `#[non_exhaustive]`, so that fields can be added later.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
   Cargo-only struct. Update Rust struct literals to `BuildSpec::Cargo(CargoBuild)`
   or `BuildSpec::Command(CommandBuild)`; command builders declare their argv,

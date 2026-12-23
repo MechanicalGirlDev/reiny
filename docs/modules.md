@@ -734,17 +734,38 @@ report timeout and a rejected report never restart. A spawn error on the very
 first start is not retried, as before.
 
 A process has 30 s from its start to become ready for the first time, and is
-stopped and `Failed` if it does not. The limit ends there. If it loses readiness
-later, the process keeps running: the module and the deployment are `Degraded`,
-their `error` says since when, and both return to `Ready` when readiness does.
-This is no failure, so neither `restart` nor `on_failure` applies; what still
-ends such a module is its own exit, a rejected report, a connection that does not
-match, or `reiny stop`. An `apply` keeps an unchanged `Degraded` module as it is,
-so a module that stays `Degraded` is restarted only after `reiny stop`. While it
-is, `apply` waits for `Ready` and fails at the ready timeout, listing the module;
-a foreground `apply` that was already following keeps running. A host with an
-owned child is different: when the child's readiness is lost the host shuts
-itself down, and its exit is handled like any other.
+stopped and `Failed` if it does not. The limit ends there. What a later loss of
+readiness means depends on who took the readiness away.
+
+A lost connection or a stalled process (network, `SIGSTOP`, load) leaves the
+process running: the module and the deployment are `Degraded`, their `error` says
+since when the owner has seen it, and both return to `Ready` when readiness does.
+This is no failure, so neither `restart` nor `on_failure`, `suspend_deployment`
+included, acts on it, and **a module that hangs keeps running**. What ends it is
+its own exit, a rejected report, a connection that does not match, `reiny stop`,
+an `apply` that changes or removes it, or another module's failure under
+`suspend_deployment`. An unchanged `apply` keeps it as it is.
+
+The SDK also withdraws readiness itself, after a fault or at the end of a module:
+when the context or a port handle is dropped (the main function returns, fails or
+panics, or a task that holds a port panics), and when an owned child is lost or
+ends. Before it does, it leaves a mark beside the module report
+(`report.json.withdrawn`). A process that then exits is judged by its exit like
+any other. One that is still running after the 2 s a stop allows is stopped and
+`Failed`, and `on_failure: suspend_deployment` acts; within the first 30 s of the
+process this waits until they are over. As after a readiness timeout, `restart`
+does not start it again. So a module that lets go of a port has those 2 s to exit
+by itself.
+
+Without a mark a loss counts as a lost connection. This is so for a module built
+with an SDK that does not write it, for a process that publishes its report
+without the SDK, and when the mark cannot be written, which the module logs. An
+older `reiny` ignores the mark. Component hosts report over their own protocol and
+are not concerned.
+
+While a module is `Degraded`, `apply` waits for `Ready` and fails at the ready
+timeout, listing the module; a foreground `apply` that was already following keeps
+running. A host whose owned child loses readiness shuts itself down.
 
 A module given up during `apply` makes `apply` fail. While another module is
 running or waiting to restart, `apply` keeps waiting, so this happens after the
