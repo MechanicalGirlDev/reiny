@@ -87,10 +87,13 @@ fn read_manifest(path: &Path) -> Result<ModuleManifest, ModuleError> {
         path: path.to_path_buf(),
         source,
     })?;
-    serde_yaml::from_str(&text).map_err(|source| ModuleError::Yaml {
-        path: path.to_path_buf(),
-        source,
-    })
+    // A typed map keeps the last of two equal keys; reading a `Value` first rejects them.
+    serde_yaml::from_str::<serde_yaml::Value>(&text)
+        .and_then(|_| serde_yaml::from_str(&text))
+        .map_err(|source| ModuleError::Yaml {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn invalid(module: impl Into<String>, message: impl Into<String>) -> ModuleError {

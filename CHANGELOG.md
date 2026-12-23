@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Breaking: duplicate YAML keys and unknown port sections are errors
+
+These files were accepted before and now fail to load:
+
+- A key written twice in any mapping of `main.yaml`, `schema.yaml`, `lock.yaml` or
+  a `compile_ports` table. The last one used to win without a word.
+- A top-level key of a `compile_ports` table that is neither a port section nor a
+  key of `main.yaml` or `schema.yaml`, such as `rpc_server:`.
+
+### Git module sources stay inside their cache
+
+- Git run by the launcher no longer inherits repository variables such as `GIT_DIR`
+  or `GIT_INDEX_FILE`. Started from a Git hook, `update` could detach the caller's
+  own HEAD. `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` still reach Git.
+- A cache repository damaged by an interrupted run or power cut is rebuilt, and so
+  is a checkout whose `.git` cannot be opened. Other damage inside a checkout is not
+  detected. Previously a broken cache failed every time, and Git could then fetch
+  into the repository around the deployment.
+
 ### Generated code follows prost's names, and imports are tracked
 
 - Messages such as `IMUData`, nested messages and camel-case or keyword packages
@@ -62,6 +81,44 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   judged by its exit status, so `restart` can apply; one that does not is stopped
   as before, with the error `application withdrew its readiness`, and
   `suspend_deployment` acts. This needs a module built with this SDK.
+- A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
+  failed publication. The message is dropped, the route stays, and a warning with
+  the number of failures so far appears at most every 5 s. Failures not yet
+  counted are reported when the route works again or ends.
+- `LinkEngine` calls subscriber and responder callbacks on a thread of its own,
+  without holding its lock. A subscriber that does not return no longer holds up
+  publishing to the peer, pings or `query` replies, on any tokio runtime. A sample
+  that is being delivered while its subscriber is dropped may still reach the
+  callback. Presence watchers still run under the lock.
+- A `LinkEngine` callback that panics on the delivery thread closes the link, so
+  that the peer notices, and publishing fails from then on.
+- A `reiny-link` `Host` no longer waits for `recv` before it reads, sends and
+  pings. Up to 1280 data events wait for a slow consumer; beyond that the oldest
+  of the endpoint with the most waiting is dropped instead of pushing back on the
+  peer, so the newest value of every endpoint arrives, and a warning with the
+  totals appears at most every 5 s. A request beyond 64 more is answered with
+  `host busy`.
+- A restart or disconnection of the peer ends its session: its requests that have
+  not been delivered yet are dropped, replies to requests of an earlier session
+  are not sent, and nothing still queued for it goes to the next one (after a
+  restart with the same contract, only replies are discarded). A request already
+  delivered to a responder, such as one waiting in the queue of an SDK server, can
+  still be executed.
+- `LinkEngine` checks publications and requests against what the peer declares
+  now, even while its callbacks are behind.
+- While the peer is gone but the callbacks have not been told yet, a publication
+  over a link fails. Once they have been, it returns `Ok` and sends nothing, as
+  before: `Ok` is no delivery receipt. When the transport ends, `Host::send`
+  returns `Ok(false)`.
+- Over a link, a request that cannot be queued (too large, send buffer or pending
+  table full) is an engine error instead of `NoReply`, and a reply that cannot be
+  queued is reported to the caller as an error instead of nothing. If even that
+  error does not fit the send buffer, it is logged and the caller times out.
+- `reiny-link` adds `Host::start_call_raw`, `PendingReply`,
+  `Host::send_raw_as`, `Host::start_call_raw_as`, `Host::recv_in_session`,
+  `Host::reply_raw_in_session` and `Host::reply_err_raw_in_session`, and logs
+  through `tracing` with the `std` feature. `Host::reply` and the other replies
+  without a session cannot tell that the peer has restarted.
 - `run_with` requests shutdown when the main function returns, fails or panics, and
   then waits at most 1.5 seconds for owned children. Before, a main that failed
   could leave the process running with no signal handling, and an owned child was
@@ -98,9 +155,36 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   report are restarted as before.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
+- `--log-level` without a value or with one that is not a level, and
+  `--zenoh-config`, `--connect` or `--zenoh-mode` without a value, now fail the
+  launch like the other flags. Before, the flag was dropped, and `--log-level`
+  also took the next argument with it. `EngineSource::take_arguments` returns a
+  `Result` for this.
+- A flag without its value no longer takes what stood behind one of reiny's own
+  flags: `--connect --domain lab input.txt` is an error, not an endpoint named
+  `input.txt`.
+- reiny's flags and the transport flags are read behind a `--` as before, since
+  the launcher appends its flags there for a module started by a wrapper. The new
+  errors apply there too: an application argument `--log-level x` behind `--` now
+  fails the launch.
+- `--log-level off` turns reiny's logging off. Before, it was ignored.
 
 ### Fixed
 
+- A latched subscriber no longer follows queued live samples with an older
+  retained value, or repeats one of them. While a live sample of a source waits to
+  be received, its retained reply is held, and delivered only if that sample is
+  evicted, even if the publisher has left by then. After a publisher restarts, its
+  retained value comes after what the old one left unread. A sample of the right
+  schema that cannot be decoded counts as delivered.
+- Concurrent sends of one latched publisher retain the value that was published
+  last. They are now serialized.
+- A named input warns once per source about a sample of another schema.
+- `Local` honours the timeout of `alive` while a full subscriber holds its
+  delivery thread. `alive` therefore needs a tokio runtime with time enabled, as
+  awaiting a query reply already did.
+- A query timeout too large for the clock no longer panics in `Local` and the
+  iceoryx2 engine; it is cut to 30 years.
 - Ctrl+C early in a first `apply --detach` could leave module processes running
   without an owner.
 - An owner that rejected an `apply` after stopping modules stayed `Stopping` and
