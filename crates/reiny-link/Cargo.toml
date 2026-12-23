@@ -33,6 +33,7 @@ tokio-serial = { version = "5.5", optional = true }
 # For writing test wire types with `#[derive(prost::Message)]`.
 prost = { version = "0.14", features = ["derive"] }
 tokio = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
