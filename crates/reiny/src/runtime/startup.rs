@@ -73,14 +73,22 @@ impl ModuleContext {
     /// the runtime. Before starting the same child again, await `wait()` of the old one, or two
     /// drivers can run at once for up to one second. A `process::exit` or a crash within that grace
     /// period after a drop leaves the child running.
+    ///
+    /// In a module that a deployment owner started (Unix), shutdown is also requested when the
+    /// owner process is gone, and **the process exits two seconds later**, without running
+    /// destructors, if it is still there. That is what `reiny stop` does to it.
     pub async fn open(opts: RuntimeOptions) -> Result<Self> {
+        let shutdown = Shutdown::new();
+        // Before the engine opens, which can take long: the owner may be gone by then.
+        #[cfg(unix)]
+        crate::managed::lease::watch(&shutdown);
         let inputs = opts.resolve().await?;
         tracing::info!(id = %inputs.id, domain = %inputs.domain, "reiny launch up");
         let mut cloudy = ModuleContext::new(
             inputs.engine,
             inputs.id,
             inputs.domain,
-            Shutdown::new(),
+            shutdown,
             inputs.config,
             inputs.extra_args,
         )

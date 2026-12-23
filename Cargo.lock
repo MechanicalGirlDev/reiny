@@ -3250,6 +3250,7 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "flume 0.12.0",
+ "libc",
  "prost",
  "reiny-core",
  "reiny-engine",
@@ -3258,6 +3259,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "sha2",
+ "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
@@ -3402,6 +3404,7 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.3",
+ "libc",
  "object",
  "process-wrap",
  "reiny-core",

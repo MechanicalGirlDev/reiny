@@ -97,6 +97,8 @@ impl Hosted {
             &directory,
             listener.local_addr()?.port(),
         )?;
+        // A host ends when its control connection does.
+        super::super::lease::withhold(&mut command);
         command
             .stdin(Stdio::from(reader))
             .stderr(File::create(directory.join("stderr.log"))?);

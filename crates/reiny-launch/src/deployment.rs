@@ -104,6 +104,7 @@ mod client;
 mod contracts;
 mod hosted;
 mod io;
+mod lease;
 mod owner;
 mod process;
 mod remote;
