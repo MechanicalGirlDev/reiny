@@ -47,8 +47,8 @@ pub trait Transport: Send {
     ///
     /// [`Host`](crate::Host) moves all its bytes through this, so that a line that is slow to take
     /// them does not keep it from reading. The default sends all of `out` with
-    /// [`Transport::send`] and receives nothing meanwhile: implement this for a carrier whose
-    /// `send` can take long. A datagram carrier sends all of `out` or nothing. With `out` empty
+    /// [`Transport::send`] and receives nothing meanwhile, which is what a carrier of your own
+    /// gets. A datagram carrier sends all of `out` or nothing. With `out` empty
     /// the future may be dropped, so it must then lose nothing, as `recv` must not.
     #[doc(hidden)]
     fn exchange(

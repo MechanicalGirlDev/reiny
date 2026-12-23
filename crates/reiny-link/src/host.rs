@@ -297,6 +297,7 @@ impl Host {
     /// [`Host::recv`] with the number of the peer's session at the time the event moved into the
     /// channel. Only for a [`HostEvent::Request`] is that the session it arrived in, which is what
     /// [`Host::reply_raw_in_session`] wants.
+    ///
     /// Internal to `reiny-engine-link`: may change in any release.
     #[doc(hidden)]
     pub async fn recv_in_session(&self) -> Option<(u64, HostEvent)> {
@@ -333,6 +334,7 @@ impl Host {
     /// checked against the peer's current Hello while the frame is queued. `Ok(false)` if the peer
     /// does not subscribe to `name` from this endpoint, [`Error::SchemaMismatch`] if it does with
     /// another fingerprint (`None` matches none).
+    ///
     /// Internal to `reiny-engine-link`: may change in any release.
     #[doc(hidden)]
     pub fn send_raw_as(
@@ -393,6 +395,7 @@ impl Host {
     /// Queue a request already encoded as `name` with the fingerprint `schema`, checked like
     /// [`Host::send_raw_as`] against the server's current declaration, and wait for its response
     /// later.
+    ///
     /// Internal to `reiny-engine-link`: may change in any release.
     #[doc(hidden)]
     pub fn start_call_raw_as(
@@ -456,6 +459,7 @@ impl Host {
     /// [`Host::reply_raw`] for a request that [`Host::recv_in_session`] gave with `session`.
     /// `Ok(false)` if that session is over: the reply is thrown away, because the peer's new
     /// session may use the same `seq` for another request.
+    ///
     /// Internal to `reiny-engine-link`: may change in any release.
     #[doc(hidden)]
     pub fn reply_raw_in_session(
@@ -478,6 +482,7 @@ impl Host {
     }
 
     /// The error form of [`Host::reply_raw_in_session`].
+    ///
     /// Internal to `reiny-engine-link`: may change in any release.
     #[doc(hidden)]
     pub fn reply_err_raw_in_session(

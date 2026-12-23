@@ -6,11 +6,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests may fail by panicking
 
-use std::sync::Arc;
+use std::future::Future;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use reiny_link::transport::Stream;
+use reiny_link::transport::{Stream, Transport};
 use reiny_link::{
     Error, Event, Host, HostEvent, HostLink, MessageType, PortDirection, PortType, Service,
     StaticEndpointAddress, StaticPort,
@@ -100,6 +102,10 @@ fn pc_link() -> HostLink {
 struct Board {
     /// Read nothing, as a board busy elsewhere.
     deaf: AtomicBool,
+    /// Send nothing.
+    mute: AtomicBool,
+    /// The commands received.
+    commands: Mutex<Vec<u32>>,
     /// Make one call to the PC.
     ask: AtomicBool,
     lost: AtomicBool,
@@ -138,6 +144,11 @@ fn board(wire: DuplexStream, told: Arc<Board>) -> mpsc::UnboundedReceiver<&'stat
                     let took = link.feed(rest);
                     rest = &rest[took..];
                     while let Some(event) = link.next() {
+                        if let Event::Data(frame) = &event
+                            && let Some(command) = link.decode::<Blob>(frame)
+                        {
+                            told.commands.lock().unwrap().push(command.seq);
+                        }
                         let _ = match event {
                             Event::Connected(_) => events.send("connected"),
                             Event::Reply(_) => events.send("reply"),
@@ -161,7 +172,10 @@ fn board(wire: DuplexStream, told: Arc<Board>) -> mpsc::UnboundedReceiver<&'stat
                 told.lost.store(true, Ordering::Relaxed);
             }
             let n = link.drain(&mut tx);
-            if n > 0 && to_wire.send(tx[..n].to_vec()).is_err() {
+            if n > 0
+                && !told.mute.load(Ordering::Relaxed)
+                && to_wire.send(tx[..n].to_vec()).is_err()
+            {
                 break;
             }
         }
@@ -255,4 +269,60 @@ async fn the_board_is_heard_while_a_write_is_blocked() {
     sleep(Duration::from_millis(100)).await;
     let heard = states(&pc, Duration::from_millis(500)).await;
     assert!(heard >= 5, "{heard} of about 10 states");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_board_is_noticed_while_a_write_is_blocked() {
+    let (a, b) = tokio::io::duplex(64);
+    let told = Arc::<Board>::default();
+    let mut board = board(b, told.clone());
+    let pc = Host::spawn(pc_link(), Stream(a));
+    connected(&pc, &mut board).await;
+    told.deaf.store(true, Ordering::Relaxed);
+    told.mute.store(true, Ordering::Relaxed);
+    for seq in 0..20 {
+        assert_eq!(pc.send("command", &Blob { seq }), Ok(true));
+    }
+    timeout(Duration::from_secs(5), async {
+        while !matches!(pc.recv().await, Some(HostEvent::Disconnected)) {}
+    })
+    .await
+    .expect("the silent board is still taken to be there");
+}
+
+/// A carrier of its own that has only `send` and `recv`.
+struct Plain(Stream<DuplexStream>);
+
+impl Transport for Plain {
+    const DATAGRAM: bool = false;
+
+    fn send(&mut self, bytes: &[u8]) -> impl Future<Output = io::Result<()>> + Send {
+        self.0.send(bytes)
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send {
+        self.0.recv(buf)
+    }
+}
+
+/// Its `send` may not be given up half-way when there is something new to send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_carrier_with_only_send_and_recv_loses_nothing_while_it_is_slow() {
+    let (a, b) = tokio::io::duplex(8);
+    let told = Arc::<Board>::default();
+    let mut board = board(b, told.clone());
+    let pc = Host::spawn(pc_link(), Plain(Stream(a)));
+    connected(&pc, &mut board).await;
+    for seq in 0..40 {
+        assert_eq!(pc.send("command", &Blob { seq }), Ok(true));
+        sleep(Duration::from_millis(2)).await;
+    }
+    timeout(Duration::from_secs(5), async {
+        while told.commands.lock().unwrap().len() < 40 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("commands are missing");
+    assert_eq!(*told.commands.lock().unwrap(), (0..40).collect::<Vec<_>>());
 }

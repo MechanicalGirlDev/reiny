@@ -1366,3 +1366,34 @@ fn answers_go_ahead_of_queued_data_and_have_room_left() {
     while a.feed(&first) == 0 {}
     assert!(matches!(a.next(), Some(Event::Reply(_))), "data went first");
 }
+
+/// Among themselves the urgent frames keep their order: a reply must not reach a peer before the
+/// `HelloAck` that makes it listen.
+#[test]
+fn urgent_frames_stay_behind_the_hello_queued_before_them() {
+    let mut b = link("server");
+    b.rpc_server::<Add>("addition").unwrap();
+    b.prioritize();
+    let mut a = link("caller");
+    a.rpc_client::<Add>("addition").unwrap();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    let first = a.request("addition", &Add { a: 1, b: 2 }).unwrap();
+    while pump(&mut a, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Request(_))));
+    // Queued and not drained: a second HelloAck, then the reply.
+    let mut c = link("caller");
+    c.rpc_client::<Add>("addition").unwrap();
+    c.tick(0);
+    c.tick(1000);
+    while pump(&mut c, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Connected(_))));
+    b.reply::<Add>("addition", first, &Sum { s: 3 }).unwrap();
+    let mut frame = [0; L::MAX_ENCODED];
+    let n = b.drain_frame(&mut frame).unwrap();
+    let len = wire::decode_in_place(&mut frame[..n - 1]).unwrap();
+    assert_eq!(
+        wire::parse(&frame[..len]).unwrap().0.kind,
+        wire::Kind::Hello
+    );
+}
