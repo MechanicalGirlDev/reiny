@@ -118,32 +118,67 @@ fn replace_the_lease_descriptors() {
 #[cfg(target_os = "linux")]
 fn close_the_lease_descriptors() {
     let numbers = lease_numbers();
-    let deadline = Instant::now() + PATIENCE;
-    while !is_read(&numbers) {
-        assert!(Instant::now() < deadline, "the watcher does not read");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_for_the_read(&numbers);
     for number in numbers {
         // SAFETY: the number is open, and what owns it never closes it again.
         assert_eq!(unsafe { libc::close(number) }, 0);
     }
 }
 
-/// Whether a thread of this process is inside `read` on one of `numbers`.
+/// The thread that is inside `read` on one of `numbers`, once there is one.
 #[cfg(target_os = "linux")]
-fn is_read(numbers: &[i32]) -> bool {
-    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
-    tasks.filter_map(Result::ok).any(|task| {
-        let Ok(syscall) = std::fs::read_to_string(task.path().join("syscall")) else {
-            return false;
-        };
+fn wait_for_the_read(numbers: &[i32]) -> i32 {
+    let reads = |task: std::fs::DirEntry| {
+        let syscall = std::fs::read_to_string(task.path().join("syscall")).ok()?;
         let mut fields = syscall.split_ascii_whitespace();
-        fields.next() == Some(&libc::SYS_read.to_string())
-            && fields
-                .next()
-                .and_then(|first| i32::from_str_radix(first.trim_start_matches("0x"), 16).ok())
-                .is_some_and(|number| numbers.contains(&number))
-    })
+        let read = fields.next() == Some(&libc::SYS_read.to_string());
+        let number = i32::from_str_radix(fields.next()?.trim_start_matches("0x"), 16).ok()?;
+        (read && numbers.contains(&number))
+            .then(|| task.file_name().to_str()?.parse().ok())
+            .flatten()
+    };
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+        if let Some(thread) = tasks.filter_map(Result::ok).find_map(reads) {
+            return thread;
+        }
+        assert!(Instant::now() < deadline, "the watcher does not read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Interrupt a `read` with a handled signal that restarts it, as `SIGCHLD` or a library's
+/// timer can: the kernel then looks the number up again.
+#[cfg(target_os = "linux")]
+fn restart_the_read(thread: i32) {
+    extern "C" fn ignore(_: libc::c_int) {}
+    // SAFETY: all-zero bytes are a valid `sigaction`.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = ignore as *const () as usize;
+    action.sa_flags = libc::SA_RESTART;
+    // SAFETY: an empty function that lives as long as the program.
+    let installed =
+        unsafe { libc::sigaction(libc::SIGUSR1, &raw const action, std::ptr::null_mut()) };
+    assert_eq!(installed, 0);
+    // SAFETY: a thread of this process.
+    let sent = unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), thread, libc::SIGUSR1) };
+    assert_eq!(sent, 0);
+}
+
+/// Put a pipe that is full and never read on stderr, as a log collector that hangs does.
+fn fill_stderr() {
+    let (read, write) = std::io::pipe().unwrap();
+    let chunk = [b'x'; 4096];
+    // SAFETY: writes of the given length from a live buffer into an open pipe.
+    unsafe {
+        libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+        while libc::write(write.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) > 0 {}
+        while libc::write(write.as_raw_fd(), chunk.as_ptr().cast(), 1) > 0 {}
+        libc::fcntl(write.as_raw_fd(), libc::F_SETFL, 0);
+        assert_eq!(libc::dup2(write.as_raw_fd(), 2), 2);
+    }
+    std::mem::forget(read);
 }
 
 fn serve_until_shutdown() {
@@ -291,6 +326,36 @@ fn helper() {
                 first.shutdown().await;
                 assert!(ModuleContext::open(options()).await.is_err());
                 say("second refused");
+            });
+        }
+        "full-stderr" => run_with(options(), |cloudy| async move {
+            say("up");
+            fill_stderr();
+            cloudy.shutdown().await;
+            std::future::pending::<()>().await;
+            Ok(())
+        })
+        .expect("never returns"),
+        #[cfg(target_os = "linux")]
+        "number-replaced-then-signalled" => run_with(options(), |cloudy| async move {
+            let watcher = wait_for_the_read(&lease_numbers());
+            replace_the_lease_descriptors();
+            restart_the_read(watcher);
+            say("up");
+            cloudy.shutdown().await;
+            say("shutdown");
+            Ok(())
+        })
+        .expect("clean exit"),
+        #[cfg(target_os = "linux")]
+        "number-replaced-then-opened" => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let _first = ModuleContext::open(options()).await.unwrap();
+                wait_for_the_read(&lease_numbers());
+                replace_the_lease_descriptors();
+                assert!(ModuleContext::open(options()).await.is_ok());
+                say("up");
             });
         }
         other => panic!("unknown mode {other}"),
@@ -536,6 +601,53 @@ fn another_file_put_on_the_number_stops_nothing() {
     // write fails if the watcher had not begun its first read, which then finds that end.
     drop(owner.write_all(b"noise"));
     module.still_running_after(SETTLED);
+}
+
+#[test]
+fn a_full_stderr_does_not_hold_back_the_forced_exit() {
+    let (mut module, owner) = Module::spawn("full-stderr");
+    module.wait_for("up");
+    // Until it has filled the pipe.
+    std::thread::sleep(Duration::from_millis(500));
+    let gone = Instant::now();
+    drop(owner);
+    assert_eq!(module.exit().code(), Some(1));
+    assert!(
+        gone.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        gone.elapsed()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_restarted_on_another_file_stops_nothing() {
+    let (mut module, _owner) = Module::spawn("number-replaced-then-signalled");
+    module.wait_for("up");
+    let warning = module.warnings.recv_timeout(PATIENCE).unwrap();
+    assert!(warning.contains("replaced the descriptor"), "{warning}");
+    module.still_running_after(SETTLED);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn another_file_on_the_number_does_not_fail_an_open() {
+    let (mut module, _owner) = Module::spawn("number-replaced-then-opened");
+    module.wait_for("up");
+    assert!(module.exit().success());
+}
+
+#[test]
+fn a_pipe_on_another_device_is_not_taken() {
+    let (read, owner) = std::io::pipe().unwrap();
+    let pipe = File::from(OwnedFd::from(read.try_clone().unwrap()))
+        .metadata()
+        .unwrap();
+    let named = format!("{}:{}", pipe.dev() + 1, pipe.ino());
+    let mut module = Module::spawn_naming("two-contexts", read, &named);
+    module.wait_for("up");
+    drop(owner);
+    module.still_running_after(Duration::from_millis(500));
 }
 
 #[test]
