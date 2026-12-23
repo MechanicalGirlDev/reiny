@@ -72,3 +72,12 @@ fn a_task_that_ends_without_a_report_still_completes() -> Result<()> {
     assert_eq!(module.report, None);
     Ok(())
 }
+
+#[test]
+fn an_unreadable_report_path_fails_the_task_and_not_the_owner() -> Result<()> {
+    let module = observe_finished_task(|_| Ok("mkdir \"$REINY_MODULE_REPORT\"".into()))?;
+    assert_eq!(module.phase, DeploymentPhase::Failed);
+    let error = module.error.context("no error")?;
+    assert!(error.contains("readiness report"), "{error}");
+    Ok(())
+}
