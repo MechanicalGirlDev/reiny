@@ -8,16 +8,30 @@
   succeeded, and the `apply` then started the whole deployment again. It now
   cancels that `apply`, its builders included, which exits 130. The same holds for
   a first `apply`; `stop` still reports that there is no owner yet.
-- An `apply` that a stop overtakes while it waits for readiness exits 130 and says
-  that the deployment was stopped.
+- An `apply` that began while the deployment was running now starts nothing if the
+  deployment has stopped or failed meanwhile, for whatever reason: a signal to the
+  owner, a `stop` of an older reiny, a `suspend_deployment` failure. It used to
+  start everything again and exit 0.
+- The cleanup of a failed or cancelled `apply`, and `DeploymentClient::stop`, cancel
+  an `apply` that is being prepared.
 - The owner verifies a new plan away from its loop, so `status`, failure handling
   and `stop` go on meanwhile. A stop refuses the `apply`, and nothing is started
   after it. It also refuses one that was still stopping the replaced processes.
 - A `suspend_deployment` failure during the verification refuses the `apply`.
 - A `wait_ready` from another client during the verification answers for the
   deployment that is running.
-- `reiny_launch::StopRequests` is new; `DeploymentClient::stop` leaves a note in
-  `.reiny/stop-request` before it asks the owner.
+- `reiny stop` says that the deployment may still be running when its owner does
+  not confirm the stop, and no longer promises what a preparing `apply` will do. A
+  stop that another one overtook reports success.
+- `apply --prepared` reads the plan once, so a plan from a pipe is watched for a
+  stop too.
+- New in `reiny_launch`: `stop(root)`, `StopNotice` and
+  `PreparedDeployment::from_slice`. A stop leaves a note in `.reiny/stop-request`
+  without waiting for it.
+- Mixed versions: an older `reiny stop` leaves no note, so it does not cancel a
+  preparation early; the `apply` still starts nothing if the deployment was running
+  when it began. An older `apply` ignores the note and can start the deployment
+  again after a stop.
 
 ### Modules stop when their deployment owner is gone
 

@@ -856,19 +856,32 @@ nothing that ran before it is still running.
 ### Stopping during an `apply`
 
 `reiny stop` (or `DeploymentClient::stop`) wins over an `apply` in progress.
-Nothing is started after it, and the `apply` fails with `the deployment was
-stopped`.
 
 - While the `apply` is still preparing, or waiting for readiness, it is cancelled
-  as by Ctrl+C: running builders are reaped and it exits 130. This covers a first `apply` too, although
-  `stop` then reports that the deployment has no live owner. The exception is
-  `--prepared` with a pipe instead of a file, which is not watched.
+  as by Ctrl+C: running builders are reaped and it exits 130. This covers a first
+  `apply` too, although `stop` then reports that the deployment has no live owner.
+- The cleanup of a failed or cancelled `apply` that stops its deployment uses the
+  same stop, so it cancels another `apply` that is being prepared.
+- With `--prepared` and a pipe, the deployment is known only once the whole plan has
+  been read. A stop before that is not seen, and the `apply` may start the
+  deployment again.
 - While the owner verifies the new plan, the running deployment is served as
   usual. A `suspend_deployment` failure in that time refuses the `apply`.
 - While the owner stops the processes that the plan replaces, it answers nothing
-  until they have ended, at most 2 s plus the stop requests. A stop sent then is
-  handled right after, before anything is started. Restarts and `on_failure` wait
-  for the same time.
+  until they have ended, up to about 4 s. A stop sent then is handled right after,
+  before anything is started. Restarts and `on_failure` wait for the same time, so
+  a `suspend_deployment` failure in it stops everything only after the new
+  processes have started.
+
+`reiny stop` says that the deployment may still be running when its owner does
+not confirm the stop.
+
+An `apply` that began while the deployment was running starts nothing if that
+deployment has stopped or failed by the time the new plan is handed to the owner,
+for whatever reason: a signal to the owner, a `stop` of an older reiny, a
+`suspend_deployment` failure. It fails with the reason, and the next `apply` works.
+This does not concern a first `apply`, a deployment that had stopped or failed
+before the `apply` began, or one whose tasks ended normally.
 
 ### Cancelling `apply`
 
