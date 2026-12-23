@@ -387,7 +387,7 @@ mod tests {
     fn a_value_that_starts_with_a_single_dash_is_a_value() {
         for value in ["-", "-dir/zenoh.json5"] {
             let (options, rest) = parse(&["--zenoh-config", value, "--connect", value]);
-            assert!(rest.is_empty());
+            assert_eq!(rest, Vec::<String>::new());
             assert!(matches!(&options.source, Some(ZenohSource::File(p)) if p == Path::new(value)));
             assert_eq!(options.overrides.len(), 1);
         }
