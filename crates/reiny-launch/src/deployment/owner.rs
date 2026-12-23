@@ -929,7 +929,8 @@ impl Owner<'_> {
                 DeploymentPhase::Ready | DeploymentPhase::Degraded
             )
         });
-        let overdue = !was_ready && started.elapsed() >= START_GRACE;
+        // A process that has been ready is never `Starting` again.
+        let overdue = started.elapsed() >= START_GRACE;
         match read_report(path, node)? {
             Some(Ok(report)) => {
                 self.status

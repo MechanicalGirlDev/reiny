@@ -126,6 +126,8 @@ fn a_missing_report_file_after_ready_does_not_stop_the_process() -> Result<()> {
     )?;
     deployment.age(PAST_DEADLINE)?;
     lose(&mut deployment, switch)?;
+    // And once more, now that it is already `Degraded`.
+    deployment.owner.observe()?;
     assert_eq!(deployment.module().phase, DeploymentPhase::Degraded);
     assert!(deployment.module().pid.is_some());
     Ok(())
