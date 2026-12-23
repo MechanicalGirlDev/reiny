@@ -278,12 +278,26 @@ async fn a_lost_peer_behind_a_stuck_subscriber_is_an_error_not_a_silent_ok() {
         Err(error) => Err(error),
     };
     let peer = engine.peer();
-    drop(stuck);
+    let mut stuck = stuck;
+    drop(stuck.release.take());
+    // What had arrived before the end is still delivered.
+    let seen: Vec<u32> =
+        std::iter::from_fn(|| stuck.seen.recv_timeout(Duration::from_secs(1)).ok()).collect();
+    assert_eq!(seen, (0..300).collect::<Vec<_>>());
     assert!(sent.is_err(), "put after the peer was gone returned Ok");
     assert!(matches!(ended, Ok(None)), "outstanding query: {ended:?}");
     assert_eq!(peer, None);
     // The server is gone: no replies, at once.
     assert!(matches!(reply, Ok(Ok(None))), "query: {reply:?}");
+}
+
+/// Dropping an engine that is waiting for events closes the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_an_idle_engine_closes_the_link() {
+    let (mcu, engine) = Box::pin(connect(link())).await;
+    drop(engine);
+    let (_, lost) = watch(&mcu, 0, Duration::from_secs(2)).await;
+    assert!(lost, "the MCU still sees a live host");
 }
 
 /// Dropping the engine neither waits for the callback nor leaves the link pretending to be alive.

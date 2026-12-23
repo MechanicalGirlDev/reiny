@@ -118,6 +118,8 @@ async fn losses_behind_a_stuck_subscriber_are_reported() {
     drop(release);
     assert!(refused, "no request was refused");
     // The first line comes with the first loss; the total, when the link ends.
+    let early = lines("events are not being taken").len();
+    assert!(early >= 1, "nothing logged while the link is up");
     drop(engine);
     tokio::time::sleep(Duration::from_millis(100)).await;
     let logged = lines("events are not being taken");
