@@ -2,8 +2,8 @@
 //! Ctrl+C does.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -14,58 +14,96 @@ use crate::control::Control;
 const POLL: Duration = Duration::from_millis(50);
 
 pub(super) struct StopWatch {
-    requests: Option<Arc<StopRequests>>,
     control: Control,
-    stopped: Arc<AtomicBool>,
-    watching: Arc<AtomicBool>,
+    note: Arc<Note>,
+}
+
+struct Note {
+    requests: Option<StopRequests>,
+    stopped: AtomicBool,
+    /// Held while looking, so that nothing is looked at after `hand_over` returns.
+    watching: Mutex<bool>,
+}
+
+impl Note {
+    /// Cancel the apply if a stop has arrived. One that is cancelled already stops the
+    /// deployment itself, and its own stop must not read as another's.
+    fn look(&self, control: &Control) {
+        let watching = self
+            .watching
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *watching
+            && control.check().is_ok()
+            && self.requests.as_ref().is_some_and(StopRequests::arrived)
+        {
+            self.stopped.store(true, Ordering::Release);
+            control.request(None);
+        }
+    }
+
+    fn watching(&self) -> bool {
+        *self
+            .watching
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl StopWatch {
     /// Watch the deployment of `root`, when the arguments name one.
     pub(super) fn start(root: Option<&Path>, control: &Control) -> Result<Self> {
-        let watch = Self {
-            requests: root.map(|root| Arc::new(StopRequests::watch(root))),
-            control: control.clone(),
-            stopped: Arc::default(),
-            watching: Arc::new(AtomicBool::new(true)),
-        };
-        if let Some(requests) = watch.requests.clone() {
+        let note = Arc::new(Note {
+            requests: root.map(StopRequests::watch),
+            stopped: AtomicBool::new(false),
+            watching: Mutex::new(true),
+        });
+        if note.requests.is_some() {
+            let note = Arc::clone(&note);
             let control = control.clone();
-            let stopped = Arc::clone(&watch.stopped);
-            let watching = Arc::clone(&watch.watching);
             std::thread::Builder::new()
                 .name("reiny-stop-watch".into())
                 .spawn(move || {
-                    while watching.load(Ordering::Acquire) {
-                        if requests.arrived() {
-                            stopped.store(true, Ordering::Release);
-                            control.request(None);
-                            return;
-                        }
+                    while note.watching() {
+                        note.look(&control);
                         std::thread::sleep(POLL);
                     }
                 })
                 .context("watching for a stop")?;
         }
-        Ok(watch)
+        Ok(Self {
+            control: control.clone(),
+            note,
+        })
+    }
+
+    pub(super) fn control(&self) -> &Control {
+        &self.control
+    }
+
+    /// Look for a stop now: the owner may answer before the watcher has seen it.
+    pub(super) fn settle(&self) {
+        self.note.look(&self.control);
     }
 
     /// Fail if a stop has arrived; asked right before the plan is handed to an owner.
     pub(super) fn check(&self) -> Result<()> {
-        if self.requests.as_ref().is_some_and(|it| it.arrived()) {
-            self.stopped.store(true, Ordering::Release);
-            self.control.request(None);
-        }
+        self.settle();
         self.control.check()
     }
 
-    /// The owner has the plan now, and takes stops from here.
+    /// Stops are no longer this apply's business: the deployment is ready, or the apply
+    /// is over and cleans up.
     pub(super) fn hand_over(&self) {
-        self.watching.store(false, Ordering::Release);
+        *self
+            .note
+            .watching
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
     }
 
     pub(super) fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        self.note.stopped.load(Ordering::Acquire)
     }
 
     /// Say why the apply was cancelled, if a stop did it.

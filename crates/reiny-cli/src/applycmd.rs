@@ -149,7 +149,6 @@ fn apply(
             client = DeploymentClient::find(&prepared.root)?;
             control.check()?;
         }
-        watch.hand_over();
         let client = client
             .as_ref()
             .context("owner rendezvous completed without a control endpoint")?;
@@ -159,7 +158,7 @@ fn apply(
             detach,
             timeout,
             &runtime,
-            control,
+            watch,
             protocol,
         )?;
         if detach {
@@ -183,6 +182,9 @@ fn apply(
         stopped = final_state.phase == DeploymentPhase::Stopped;
         Ok(())
     })();
+    watch.settle();
+    // The cleanup below stops the deployment itself.
+    watch.hand_over();
     // A controlled owner never survives any return path, even natural task completion.
     let mut result = result.map_err(|error| control.failure(error));
     // A deployment this apply did not start can outlive its failure or cancellation.
@@ -286,9 +288,10 @@ fn observe_ready(
     detach: bool,
     timeout: Duration,
     runtime: &tokio::runtime::Runtime,
-    control: &Control,
+    watch: &StopWatch,
     protocol: &Protocol,
 ) -> Result<(DeploymentStatus, Option<TerminalSubscription>)> {
+    let control = watch.control();
     // Register before Ready is exposed: another authenticated client may
     // immediately stop the owner and remove its listening endpoint.
     let stop_started = || match owner {
@@ -314,6 +317,7 @@ fn observe_ready(
         move || waited.wait_ready(timeout),
         stop_started,
     )?;
+    watch.hand_over();
     control.active(|| {
         protocol.emit(&ApplyEvent::Ready {
             status: ready.clone(),
