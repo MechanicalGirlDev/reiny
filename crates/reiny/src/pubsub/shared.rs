@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use prost::Message;
 
-use super::{Envelope, Publisher, Subscriber, decode, schema_matches};
-use crate::engine::Payload;
+use super::{Envelope, Publisher, Subscriber, decode, decodes_owned, schema_matches};
+use crate::engine::{Delivery, Payload};
 use crate::{MessageType, Result};
 
 impl<T: Message + MessageType + 'static> Publisher<T> {
@@ -41,7 +41,7 @@ impl<T: Message + Default + MessageType + 'static> Subscriber<T> {
     /// [`Self::recv_envelope`]. Never mutates or clones the protobuf value.
     pub async fn recv_shared_envelope(&mut self) -> Option<Envelope<Arc<T>>> {
         loop {
-            let sample = self.core.recv().await?;
+            let sample = self.core.recv(decodes_shared::<T>).await?;
             let source = sample.key.source.clone().unwrap_or_default();
             // Schema compatibility must be established before attempting downcast.
             if !schema_matches::<T>(&sample, &source, &mut self.warned) {
@@ -62,4 +62,10 @@ impl<T: Message + Default + MessageType + 'static> Subscriber<T> {
             });
         }
     }
+}
+
+/// [`super::Decodes`] for a shared receive, which takes a value of its own type as it is, without
+/// encoding it.
+fn decodes_shared<T: Message + Default + 'static>(sample: &Delivery) -> bool {
+    sample.payload.downcast::<T>().is_some() || decodes_owned::<T>(sample)
 }
