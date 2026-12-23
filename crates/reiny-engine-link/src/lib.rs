@@ -565,7 +565,15 @@ impl Engine for LinkEngine {
                     timestamp: now_unix_ns(),
                 })),
                 Err(CallError::Remote(message)) => Some(Err(message.into_bytes())),
-                Err(_) => None, // Timeout / Closed = no replies
+                Err(CallError::Busy) => Some(Err(reiny_link::BUSY.as_bytes().to_vec())),
+                // No replies. Listed, so that a new kind of failure has to be placed here.
+                Err(
+                    CallError::Timeout
+                    | CallError::Closed
+                    | CallError::NoPeerService
+                    | CallError::Decode(_)
+                    | CallError::Link(_),
+                ) => None,
             };
             let _ = tx.send(result);
         });

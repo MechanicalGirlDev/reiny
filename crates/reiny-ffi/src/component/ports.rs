@@ -1,7 +1,7 @@
 use super::{
-    Bytes, CLOSED, COMPLETED, Endpoint, Error, FAILURE, INVALID, Mutex, NO_REPLY, Object, REMOTE,
-    Reservation, SCHEMA, TIMEOUT, abi, boundary, budget, export, failure, insert, lock, object,
-    ordinary, runtime, variant, wait, watch, wrong,
+    BUSY, Bytes, CLOSED, COMPLETED, Endpoint, Error, FAILURE, INVALID, Mutex, NO_REPLY, Object,
+    REMOTE, Reservation, SCHEMA, TIMEOUT, abi, boundary, budget, export, failure, insert, lock,
+    object, ordinary, runtime, variant, wait, watch, wrong,
 };
 use abi::{copy_out, output};
 
@@ -9,6 +9,7 @@ fn call_error(error: &reiny::CallError) -> Error {
     let code = match error {
         reiny::CallError::NoReply => NO_REPLY,
         reiny::CallError::Timeout => TIMEOUT,
+        reiny::CallError::Busy => BUSY,
         reiny::CallError::Remote(_) => REMOTE,
         reiny::CallError::Schema { .. } | reiny::CallError::MissingSchema => SCHEMA,
         reiny::CallError::Decode(_) | reiny::CallError::Engine(_) => FAILURE,

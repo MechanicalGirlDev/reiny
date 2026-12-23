@@ -136,6 +136,10 @@ pub enum CallError {
     NoPeerService,
     /// No response arrived before the deadline.
     Timeout,
+    /// The receiving side did not keep up and refused the request: the request queue of a server
+    /// is full. An answer of exactly [`BUSY`](crate::BUSY) reads as this. Sending it again is not
+    /// safe in general: with several servers, another may have executed it.
+    Busy,
     /// The peer answered with `reply_err`.
     Remote(String),
     /// The response does not decode as `Response`.
@@ -151,6 +155,7 @@ impl fmt::Display for CallError {
         match self {
             Self::NoPeerService => f.write_str("peer does not serve this request type"),
             Self::Timeout => f.write_str("timed out waiting for a reply"),
+            Self::Busy => f.write_str("the request queue of the server is full"),
             Self::Remote(m) => write!(f, "peer replied with error: {m}"),
             Self::Decode(e) => write!(f, "undecodable reply: {e}"),
             Self::Link(e) => write!(f, "link: {e}"),
@@ -211,6 +216,7 @@ impl PendingReply {
                     .ok_or(CallError::Link(Error::SchemaMismatch))?;
                 Ok((schema, bytes[8..].to_vec()))
             }
+            Ok(Ok(Err(message))) if message == crate::BUSY => Err(CallError::Busy),
             Ok(Ok(Err(message))) => Err(CallError::Remote(message)),
             Ok(Err(_)) => Err(CallError::Closed),
             Err(_) => Err(CallError::Timeout),
@@ -248,6 +254,7 @@ impl Host {
 
     /// Start running `link` over `transport`.
     pub fn spawn<T: Transport + 'static>(mut link: HostLink, transport: T) -> Self {
+        link.keep_calls_for_caller();
         link.prioritize();
         let link = Arc::new(Mutex::new(link));
         let wake = Arc::new(Notify::new());
@@ -286,7 +293,7 @@ impl Host {
     ///
     /// Up to 256 + 1024 data events wait; beyond that the oldest one of the endpoint with the most
     /// waiting is dropped and a warning logged, so the newest value of every endpoint arrives.
-    /// Requests beyond 64 more are answered with the error `host busy`.
+    /// Requests beyond 64 more are answered with the error [`BUSY`](crate::BUSY).
     ///
     /// A [`HostEvent::Connected`] or [`HostEvent::Disconnected`] ends the peer's session: requests
     /// of an ended one that still wait are not handed out.
@@ -749,7 +756,7 @@ fn offer(
     }
     if let Some((hash, seq)) = backlog.push(event) {
         // A full send buffer leaves the peer to its own timeout; the refusal is counted anyway.
-        let _ = l.reply_err_raw(seq, hash, "host busy");
+        let _ = l.reply_err_raw(seq, hash, crate::BUSY);
     }
     while !backlog.is_empty() {
         let Ok(permit) = events.try_reserve() else {
@@ -801,6 +808,8 @@ fn convert(l: &HostLink, ev: Event, pending: &Pending, peer: &Peer) -> Option<Ho
             *lock(peer) = Some((id.clone(), types.clone()));
             Some(HostEvent::Connected { id, types })
         }
+        // Cannot happen: `spawn` keeps every call for its caller.
+        Event::Unanswered { .. } => None,
         Event::Disconnected => {
             *lock(peer) = None;
             lock(pending).clear();
@@ -1021,14 +1030,15 @@ mod tests {
     #[test]
     fn call_errors_describe_themselves() {
         assert!(CallError::Timeout.to_string().contains("timed out"));
+        assert!(CallError::Busy.to_string().contains("queue"));
         assert!(
             CallError::NoPeerService
                 .to_string()
                 .contains("does not serve")
         );
         assert_eq!(
-            CallError::Remote("busy".into()).to_string(),
-            "peer replied with error: busy"
+            CallError::Remote("refused".into()).to_string(),
+            "peer replied with error: refused"
         );
         assert!(CallError::Closed.to_string().contains("stopped"));
         assert!(

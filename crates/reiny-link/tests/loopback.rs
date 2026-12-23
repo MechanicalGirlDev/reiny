@@ -260,6 +260,7 @@ async fn silence_disconnects_the_host() {
     let config = LinkConfig {
         ping_interval_ms: 50,
         timeout_ms: 200,
+        ..LinkConfig::default()
     };
     // Say hello once by hand and then go quiet, keeping the stream open. Aborting a `Host` would
     // drop its transport, and the PC would see EOF instead of silence — a different code path.

@@ -158,6 +158,42 @@ fn transport_flags_go_to_the_engine_source_only() {
     );
 }
 
+/// Integers are i64: one that does not fit is an error naming file and key, never a
+/// float that rounds it. Floats stay floats.
+#[test]
+fn config_integers_outside_i64_are_refused() {
+    for (file, text, key) in [
+        ("c.json", r#"{"limit": 9223372036854775808}"#, "limit"),
+        ("c.json", r#"{"limit": 18446744073709551616}"#, "limit"),
+        ("c.json", r#"{"limit": -9223372036854775809}"#, "limit"),
+        (
+            "c.json",
+            r#"{"arm": {"gains": [1, 18446744073709551616]}}"#,
+            "arm.gains[1]",
+        ),
+        ("c.yaml", "limit: 9223372036854775808\n", "limit"),
+        ("c.yaml", "limit: -9223372036854775809\n", "limit"),
+        ("c.toml", "limit = 18446744073709551616\n", "limit"),
+    ] {
+        let error = parse_config(Path::new(file), text).expect_err(text);
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(file) && error.contains(key),
+            "{text}: {error}"
+        );
+    }
+    let table = parse_config(
+        Path::new("c.json"),
+        r#"{"most": 9223372036854775807, "least": -9223372036854775808,
+            "float": 18446744073709551616.0, "exponent": 1e30, "text": "18446744073709551616"}"#,
+    )
+    .expect("in range");
+    assert_eq!(table["most"].as_integer(), Some(i64::MAX));
+    assert_eq!(table["least"].as_integer(), Some(i64::MIN));
+    assert!(table["float"].is_float() && table["exponent"].is_float());
+    assert!(table["text"].is_str());
+}
+
 fn argument_error(args: &[&str]) -> String {
     parse(args)
         .validate_arguments()
