@@ -28,6 +28,17 @@ impl Service for Echo {
 
 const PORTS: &[StaticPort] = &[
     StaticPort {
+        name: "command",
+        direction: PortDirection::Input,
+        ty: Echo::TYPE_NAME,
+        schema: Echo::SCHEMA_FINGERPRINT,
+        sources: &[reiny_link::StaticEndpointAddress {
+            namespace: "host",
+            port: "command",
+        }],
+        response: None,
+    },
+    StaticPort {
         name: "serve",
         direction: PortDirection::RpcServer,
         ty: Echo::TYPE_NAME,
@@ -60,6 +71,7 @@ async fn connect() -> (Arc<Host>, LinkEngine) {
     let mut link = HostLink::host("mcu", PORTS).unwrap();
     link.rpc_server::<Echo>("serve").unwrap();
     link.rpc_client::<Echo>("echo").unwrap();
+    link.subscribes::<Echo>("command").unwrap();
     let (mcu_end, host_end) = tokio::io::duplex(65536);
     let mcu = Arc::new(Host::spawn(link, Stream(mcu_end)));
     let engine = LinkEngine::spawn(Host::bridge("host", Stream(host_end)).unwrap(), "lab");
@@ -161,4 +173,40 @@ async fn call_beyond_the_pending_table_is_not_reported_as_no_reply() {
             }
         }
     }
+}
+
+/// An error answer that cannot be queued leaves the request unanswered, so the short "no reply"
+/// still goes out when the query is dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn an_error_answer_that_does_not_fit_still_ends_the_call() {
+    let (mcu, engine) = connect().await;
+    let (tx, mut queries) = tokio::sync::mpsc::unbounded_channel();
+    let _server = engine
+        .respond(
+            &Key::output("lab", "host", "echo", Echo::TYPE_NAME),
+            Box::new(move |query| {
+                let _ = tx.send(query);
+            }),
+        )
+        .unwrap();
+    let publisher = engine
+        .publisher(
+            &Key::output("lab", "host", "command", Echo::TYPE_NAME),
+            &reiny_core::Qos::DEFAULT,
+        )
+        .unwrap();
+    let call = tokio::spawn(async move {
+        mcu.call::<Echo>("echo", &Echo { text: "x".into() }, WAIT)
+            .await
+    });
+    let query = timeout(WAIT, queries.recv()).await.unwrap().unwrap();
+    // On a current-thread runtime the driver cannot flush between these synchronous calls. Less
+    // than one 1 KiB frame is left afterwards.
+    while publisher.put(vec![0; 1024], Some(fp())).is_ok() {}
+    assert!(query.reply_err(vec![b'e'; 4000]).is_err(), "fits after all");
+    let result = timeout(WAIT, call).await.unwrap().unwrap();
+    assert!(
+        matches!(&result, Err(CallError::Remote(message)) if message == "no reply"),
+        "caller got {result:?}"
+    );
 }
