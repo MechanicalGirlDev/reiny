@@ -124,7 +124,18 @@ fn free_port() -> u16 {
 fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     let dir = root.join(format!("{variant}-{run}"));
     let bundle = dir.join("bundle");
-    let runtime = dir.join("runtime");
+    // Not under the target directory: the child's `ready()` syncs its report to disk, and on a
+    // network file system that has taken longer than the ten second readiness deadline.
+    let memory = Path::new("/dev/shm");
+    let runtime = if memory.is_dir() {
+        memory.to_path_buf()
+    } else {
+        std::env::temp_dir()
+    }
+    .join(format!(
+        "reiny-owned-{}-{variant}-{run}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&bundle).expect("bundle");
     std::fs::create_dir_all(&runtime).expect("runtime");
     std::fs::hard_link(std::env::current_exe().expect("exe"), bundle.join("driver")).expect("link");
@@ -193,6 +204,8 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(1200));
+    // Best effort: a few small files, left behind only when an attempt panics.
+    let _ = std::fs::remove_dir_all(&runtime);
     if variant.starts_with("kill") {
         let line = lines
             .recv_timeout(Duration::from_secs(5))
