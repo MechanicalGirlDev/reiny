@@ -7,7 +7,7 @@ use reiny::bindings::{ModuleReport, ReportEntry, ReportErrorCode, validate_graph
 use reiny_launch::{DeploymentPlan, PreparedDeployment};
 use serde_json::Value;
 
-use super::fixture::{Events, Fixture, Hosts, success};
+use super::fixture::{Events, Fixture, Hosts, describe, success};
 use super::{assert_reaped, check_ready};
 
 #[derive(Clone, Copy)]
@@ -129,11 +129,17 @@ pub(super) async fn admission(hosts: &Hosts, endpoint: &str) -> Result<()> {
             }
         );
         let output = fixture.apply().await?;
-        for role in ["sender", "receiver"] {
-            let _prepared = events.wait(role, "prepared").await?;
-        }
         let accepted = matches!(case, Case::Legacy | Case::Matching);
-        assert_eq!(output.status.success(), accepted);
+        // Judge the apply before waiting on host events: a host that never came
+        // up would otherwise surface only as a missing event.
+        let applied = describe(&output);
+        ensure!(output.status.success() == accepted, "{applied}");
+        for role in ["sender", "receiver"] {
+            let _prepared = events
+                .wait(role, "prepared")
+                .await
+                .with_context(|| applied.clone())?;
+        }
         let status = fixture.status().await?;
         check_reports(&prepared, &status, accepted)?;
         if accepted {
