@@ -18,6 +18,10 @@ impl EngineSource for FakeSource {
         while let Some(at) = args.iter().position(|arg| arg == "--connect") {
             args.drain(at..args.len().min(at + 2));
         }
+        anyhow::ensure!(
+            !args.iter().any(|arg| arg == "--fake-broken"),
+            "--fake-broken is unusable"
+        );
         Ok(())
     }
 
@@ -141,5 +145,47 @@ fn transport_flags_go_to_the_engine_source_only() {
     assert_eq!(
         parse(&args).extra_args,
         ["--connect", "tcp/1.2.3.4:7447", "--app"]
+    );
+}
+
+fn argument_error(args: &[&str]) -> String {
+    parse(args)
+        .validate_arguments()
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default()
+}
+
+/// `--log-level` without a value must not swallow the next flag: a launch would silently join
+/// the default domain.
+#[test]
+fn log_level_without_a_value_is_an_error_and_leaves_the_next_flag_alone() {
+    let args = ["--log-level", "--domain", "lab"];
+    assert_eq!(parse(&args).domain, "lab");
+    assert_eq!(argument_error(&args), "--log-level requires a value");
+    assert_eq!(
+        argument_error(&["--log-level"]),
+        "--log-level requires a value"
+    );
+}
+
+#[test]
+fn an_unreadable_log_level_is_an_error() {
+    assert_eq!(
+        argument_error(&["--log-level", "loud"]),
+        "invalid --log-level value 'loud'"
+    );
+    assert_eq!(argument_error(&["--log-level", "debug"]), "");
+}
+
+#[test]
+fn an_error_of_the_engine_source_fails_the_launch() {
+    let options = parse_with(FakeSource, &["--fake-broken"]);
+    assert_eq!(
+        options
+            .validate_arguments()
+            .err()
+            .map(|error| error.to_string()),
+        Some("--fake-broken is unusable".to_owned())
     );
 }

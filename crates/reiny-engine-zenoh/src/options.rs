@@ -353,4 +353,22 @@ mod tests {
         ]);
         assert_eq!(rest, ["--port", "1", "--x"]);
     }
+
+    /// reiny's own flags fail closed without a value. These must too: a launch meant to be
+    /// isolated would otherwise join the default (multicast scouting) fabric.
+    #[test]
+    fn a_transport_flag_without_a_value_is_an_error() {
+        for flag in ["--zenoh-config", "--connect", "--zenoh-mode"] {
+            for args in [vec![flag], vec![flag, "--other"]] {
+                let mut args: Vec<String> = args.into_iter().map(String::from).collect();
+                let kept: Vec<String> = args[1..].to_vec();
+                let error = ZenohOptions::default()
+                    .take_arguments(&mut args)
+                    .err()
+                    .map(|error| error.to_string());
+                assert_eq!(error, Some(format!("{flag} requires a value")));
+                assert_eq!(args, kept, "the next flag is left alone");
+            }
+        }
+    }
 }
