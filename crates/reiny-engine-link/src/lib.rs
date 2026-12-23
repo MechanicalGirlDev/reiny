@@ -316,11 +316,13 @@ fn run(
 /// A callback panicked and took the delivery thread with it. The link goes down too: a peer that
 /// still saw a healthy host would never act on the loss of communication.
 fn close(events: &Weak<Host>, dead: &AtomicBool, domain: &str, state: &Mutex<State>) {
-    tracing::error!("link: a callback panicked; closing the link");
     dead.store(true, Ordering::Release);
     if let Some(host) = events.upgrade() {
         host.abort();
     }
+    // After the link is closed, and caught: a log that cannot be written is one of the things that
+    // panics in a callback.
+    let _ = catch_unwind(|| tracing::error!("link: a callback panicked; closing the link"));
     let mut st = lock(state);
     let Some(peer) = st.peer.take() else {
         return;
