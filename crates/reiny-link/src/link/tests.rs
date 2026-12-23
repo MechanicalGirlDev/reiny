@@ -1325,3 +1325,44 @@ fn mismatched_response_metadata_rejects_the_entire_peer_contract() {
     assert!(!caller.is_connected());
     assert_eq!(caller.peer_types().count(), 0);
 }
+
+/// A driver that reads before its next tick must be able to say when it received: a frame must not
+/// be taken to have arrived at the previous tick.
+#[test]
+fn a_frame_fed_after_a_pause_counts_as_received_now() {
+    let (mut a, mut b) = (link("host"), link("mcu"));
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    b.tick(1000);
+    a.set_clock(2900);
+    while pump(&mut a, &mut b) {}
+    assert!(a.next().is_none());
+    assert_eq!(a.tick(3500), None, "heard 600 ms ago");
+}
+
+/// On a host whose application fills the send buffer, a reply neither is refused for lack of room
+/// nor waits behind the queued data.
+#[test]
+fn answers_go_ahead_of_queued_data_and_have_room_left() {
+    let (mut a, mut b) = (link("caller"), link("server"));
+    b.publishes::<Pos>("position").unwrap();
+    a.subscribes::<Pos>("position").unwrap();
+    a.rpc_client::<Add>("addition").unwrap();
+    b.rpc_server::<Add>("addition").unwrap();
+    b.prioritize();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    let seq = a.request("addition", &Add { a: 1, b: 2 }).unwrap();
+    while pump(&mut a, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Request(_))));
+    let mut queued = 0;
+    while b.send("position", &Pos { x: 1 }) == Ok(true) {
+        queued += 1;
+    }
+    assert!(queued > 10, "{queued}");
+    b.reply::<Add>("addition", seq, &Sum { s: 3 }).unwrap();
+    let mut first = [0; L::MAX_ENCODED];
+    b.drain_frame(&mut first).unwrap();
+    while a.feed(&first) == 0 {}
+    assert!(matches!(a.next(), Some(Event::Reply(_))), "data went first");
+}

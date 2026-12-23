@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests may fail by panicking
 
+use std::future::Future;
 use std::time::Duration;
 
 use reiny_link::transport::{Stream, Transport, Udp};
@@ -474,4 +475,36 @@ async fn named_endpoints_over_udp_loopback() {
     let b = Udp::bind("127.0.0.1:0").await.unwrap();
     let peer = b.local_addr().unwrap();
     exercise_named(a.with_peer(peer), b).await;
+}
+
+/// A carrier of its own that has only `send` and `recv`.
+struct Plain<T>(Stream<T>);
+
+impl<T> Transport for Plain<T>
+where
+    Stream<T>: Transport,
+{
+    const DATAGRAM: bool = false;
+
+    fn send(&mut self, bytes: &[u8]) -> impl Future<Output = std::io::Result<()>> + Send {
+        self.0.send(bytes)
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = std::io::Result<usize>> + Send {
+        self.0.recv(buf)
+    }
+}
+
+#[tokio::test]
+async fn a_carrier_with_only_send_and_recv_works() {
+    let (a, b) = tokio::io::duplex(4096);
+    exercise(Plain(Stream(a)), Plain(Stream(b))).await;
+}
+
+/// What a buffering stream holds back has to be flushed out of it.
+#[tokio::test]
+async fn a_buffered_stream_is_flushed() {
+    let (a, b) = tokio::io::duplex(4096);
+    let buffered = |s| Stream(tokio::io::BufStream::new(s));
+    exercise(buffered(a), buffered(b)).await;
 }
