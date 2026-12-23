@@ -49,6 +49,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- `run_with` requests shutdown when the main function returns, fails or panics, and
+  then waits at most 1.5 seconds for owned children. Before, a main that failed
+  could leave the process running with no signal handling, and an owned child was
+  killed without its cooperative stop.
+- Ctrl+C and SIGTERM are subscribed before the main function starts.
+- Dropping an `OwnedChild`, or the context that spawned it, now asks the child to
+  stop and kills it after one second, instead of killing it at once. `kill()`
+  still kills at once, also during that second. A host that calls
+  `process::exit` or crashes within it leaves the child running.
 - Ctrl+C during an `apply` or `run` on a deployment that was already running only
   stops waiting; it used to stop the deployment. The exit status stays 130 and the
   message says what became of the new plan and how to stop the deployment. Ctrl+C
