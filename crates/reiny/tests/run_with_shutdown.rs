@@ -103,6 +103,42 @@ fn helper() {
             Ok(())
         })
         .expect("run"),
+        // Sees the shutdown and then never returns.
+        "stubborn" => run_with(options("m"), |cloudy| async move {
+            say("ready");
+            cloudy.shutdown().await;
+            say("stopping");
+            std::future::pending().await
+        })
+        .expect("never returns"),
+        // Returns, and leaves a blocking worker that dropping the runtime waits for.
+        "stuck-worker" => run_with(options("m"), |cloudy| async move {
+            tokio::task::spawn_blocking(|| {
+                loop {
+                    std::thread::park();
+                }
+            });
+            say("ready");
+            cloudy.shutdown().await;
+            say("stopping");
+            Ok(())
+        })
+        .expect("never returns"),
+        "returned" => {
+            run_with(options("m"), |_| async { Ok(()) }).expect("run");
+            say("ready");
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        "run-twice" => {
+            for _ in 0..2 {
+                run_with(options("m"), |cloudy| async move {
+                    say("ready");
+                    cloudy.shutdown().await;
+                    Ok(())
+                })
+                .expect("clean exit");
+            }
+        }
         other => panic!("unknown mode {other}"),
     }
 }
@@ -141,8 +177,12 @@ impl Helper {
     }
 
     fn terminate(&self) {
+        self.signal("-TERM");
+    }
+
+    fn signal(&self, kind: &str) {
         let status = Command::new("kill")
-            .args(["-TERM", &self.child.id().to_string()])
+            .args([kind, &self.child.id().to_string()])
             .status()
             .expect("kill");
         assert!(status.success());
@@ -221,4 +261,54 @@ fn signals_are_caught_when_user_main_starts() {
         uncaught, 0,
         "main started without signal handlers {uncaught}/100 times"
     );
+}
+
+/// The exit code after `first`, which must leave the process running, and then `second`.
+fn forced_exit_code(mode: &str, first: &str, second: &str) -> Option<i32> {
+    let mut helper = Helper::spawn(mode);
+    helper.signal(first);
+    if mode == "returned" {
+        // Nothing is printed for it: give the signal time to be taken before the next one.
+        assert_eq!(helper.exit_within(Duration::from_millis(300)), None);
+    } else {
+        helper.expect_line("stopping");
+        assert_eq!(helper.exit_within(Duration::from_millis(300)), None);
+    }
+    helper.signal(second);
+    helper
+        .exit_within(PATIENCE)
+        .and_then(|status| status.code())
+}
+
+#[test]
+fn a_second_sigterm_forces_the_exit() {
+    assert_eq!(forced_exit_code("stubborn", "-TERM", "-TERM"), Some(143));
+}
+
+#[test]
+fn sigint_after_sigterm_forces_the_exit_with_the_code_of_the_second() {
+    assert_eq!(forced_exit_code("stubborn", "-TERM", "-INT"), Some(130));
+}
+
+#[test]
+fn a_second_signal_ends_a_runtime_waiting_for_a_blocking_worker() {
+    assert_eq!(
+        forced_exit_code("stuck-worker", "-TERM", "-TERM"),
+        Some(143)
+    );
+}
+
+#[test]
+fn two_signals_end_a_process_whose_run_has_returned() {
+    assert_eq!(forced_exit_code("returned", "-TERM", "-TERM"), Some(143));
+}
+
+#[test]
+fn each_later_run_starts_again_with_a_cooperative_first_signal() {
+    let mut helper = Helper::spawn("run-twice");
+    helper.terminate();
+    helper.expect_line("ready");
+    helper.terminate();
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert!(status.success(), "{status:?}");
 }
