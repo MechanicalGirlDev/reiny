@@ -271,12 +271,38 @@ The human-readable CLI renderer lists hosts, factory revisions and placements.
 Mixing hosted components with legacy `run` processes,
 automatic hosted restart, rolling replacement, and in-process hosts is unsupported.
 
+#### Repeating `apply` on a component deployment
+
+The unit is a host: its components share one process. A repeated `apply` replaces
+the affected hosts and leaves the others running, with their process, their
+session and their reports.
+
+- A host is affected if its fingerprint or one of its components' differs, or if
+  it is not running without error. Repeating the same plan therefore restarts only
+  failed hosts. A change to `resources` alone restarts nothing; the owner still
+  adopts the new plan.
+- A namespace that is added or moves, and so an added host, restarts every host:
+  a host is told the placement of all components only when it starts. `apply`
+  says so before it stops anything.
+- A removed host is stopped. A host that read from it is affected through its
+  bindings; the others keep its entry in their placement.
+- The new hosts are admitted against the reports of the running ones. If one
+  fails to start or the graph does not match, the new hosts are stopped, the
+  others keep running and `apply` fails with the reason. A kept host that fails
+  meanwhile is handled by its own `on_failure`.
+- With `on_failure: suspend_deployment`, a failing host stops everything. So does
+  a graph that does not match while any host has that policy.
+- A kept host is not told that a peer was replaced or lost. Its own streams and
+  calls go on; data from the lost host stops and calls to it fail until it is
+  back.
+- A changed plan for SSH hosts is still refused.
+
 Hosted preparation freezes host executables, component settings, declared config
 assets and exact placements in prepared-file version 2. Execution starts actual
 SDK ProcessHosts through private inherited bootstrap channels. The owner validates
 every compiled report and completes the Prepare/Commit barrier before sending
-Run. Identical re-apply retains live host PIDs and generations; changes require
-manual whole-graph recovery. Status retains host exits and component failures.
+Run. Identical re-apply retains live host PIDs and generations; see below for changed
+and failed hosts. Status retains host exits and component failures.
 Cooperative stop waits for owned hosts to exit and be reaped; a dead owner's
 retained status is not a postmortem cleanup receipt.
 
@@ -757,9 +783,8 @@ carry data:
 - With `on_failure: suspend_deployment` on any module, every module is stopped
   instead of one end, at the same moment as above.
 
-Component deployments (`component_hosts`) are an exception: a changed `apply`
-stops every host before the owner admits the new plan. If that plan then fails,
-nothing that ran before it is still running.
+Component deployments (`component_hosts`) replace whole hosts; see
+[Repeating `apply` on a component deployment](#repeating-apply-on-a-component-deployment).
 
 ### Cancelling `apply`
 

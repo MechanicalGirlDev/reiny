@@ -58,9 +58,19 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   stop the deployment. Modules changed or added by that `apply` keep running;
   there is no rollback. While the owner stays, an unchanged completed task is not
   run again. An `apply` that started the deployment and
-  `on_failure: suspend_deployment` stop modules as before. Component deployments
-  are an exception: a changed `apply` still stops every host first, so a failed one
-  leaves nothing of the old plan running.
+  `on_failure: suspend_deployment` stop modules as before.
+- A repeated `apply` of a component deployment replaces only the affected
+  component hosts: those whose fingerprint or whose components' fingerprints
+  differ, and those not running without error. It used to stop and start every
+  host, so a failed one left nothing running; now the other hosts keep their
+  processes. Changed `resources` alone restart nothing. A namespace that is added
+  or moves still restarts every host, and `apply` says so first. A removed host is
+  stopped. A host failing with `on_failure: suspend_deployment` stops everything,
+  and so does a graph that does not match while any host has that policy.
+  `reiny_launch::restarts_every_component_host` tells which case a plan is.
+- Waiting for readiness fails at once, with the reason, when a component
+  deployment is degraded after admission: no host is restarted, so it cannot
+  become ready.
 - After a repeated `apply`, a mismatched connection stops only its ends that are
   not kept; they stay `Failed`. A kept module has completed, or is unchanged,
   running or about to be restarted, and has once reported with all its inputs
