@@ -1139,4 +1139,25 @@ mod tests {
         buf[1] = 1;
         assert!(hello_parse(&buf[..n]).is_err());
     }
+
+    #[test]
+    fn what_keeps_the_link_working_is_told_apart_from_the_rest() {
+        let kinds = [
+            (Kind::Hello, true),
+            (Kind::Ping, true),
+            (Kind::Reply, true),
+            (Kind::Error, true),
+            (Kind::Data, false),
+            (Kind::Request, false),
+        ];
+        for (kind, urgent) in kinds {
+            for (hash, seq) in [(0, 0), (u32::MAX, 7)] {
+                let (mut raw, mut out) = ([0; 32], [0; 40]);
+                raw[HEADER..HEADER + 3].copy_from_slice(&[1, 0, 2]);
+                let n = seal(&mut raw, Header { kind, hash, seq }, 3).unwrap();
+                let n = encode(&raw[..n], &mut out).unwrap();
+                assert_eq!(is_urgent(&out[..n]), urgent, "{kind:?} {hash} {seq}");
+            }
+        }
+    }
 }

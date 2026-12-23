@@ -523,4 +523,12 @@ async fn an_exchange_over_udp_ignores_strangers() {
     let moved = udp.exchange(&[], &mut buf, true).await.unwrap();
     assert_eq!(moved, Moved::Received(4));
     assert_eq!(&buf[..4], b"peer");
+
+    // With both possible, the caller says which goes first.
+    peer.send_to(b"again", addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let moved = udp.exchange(b"out", &mut buf, false).await.unwrap();
+    assert_eq!(moved, Moved::Sent(3));
+    let moved = udp.exchange(b"out", &mut buf, true).await.unwrap();
+    assert_eq!(moved, Moved::Received(5));
 }

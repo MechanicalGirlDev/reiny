@@ -8,8 +8,10 @@
 
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use reiny_link::transport::{Stream, Transport};
@@ -17,7 +19,7 @@ use reiny_link::{
     Error, Event, Host, HostEvent, HostLink, MessageType, PortDirection, PortType, Service,
     StaticEndpointAddress, StaticPort,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -211,16 +213,16 @@ async fn states(pc: &Host, time: Duration) -> usize {
     count
 }
 
-/// Send as fast as the send buffer takes it, until `pc` is dropped by everyone else.
+/// Keep the send buffer full, until `pc` is dropped by everyone else.
 fn flood(pc: &Arc<Host>) {
     let pc = Arc::downgrade(pc);
     tokio::spawn(async move {
         while let Some(pc) = pc.upgrade() {
             match pc.send("command", &Blob { seq: 7 }) {
-                Ok(_) | Err(Error::Full) => {}
+                Ok(_) => {}
+                Err(Error::Full) => tokio::task::yield_now().await,
                 Err(e) => panic!("{e}"),
             }
-            tokio::task::yield_now().await;
         }
     });
 }
@@ -313,6 +315,8 @@ async fn a_carrier_with_only_send_and_recv_loses_nothing_while_it_is_slow() {
     let mut board = board(b, told.clone());
     let pc = Host::spawn(pc_link(), Plain(Stream(a)));
     connected(&pc, &mut board).await;
+    // Let the handshake out of the way: a command is to be under way when the next one comes.
+    sleep(Duration::from_millis(500)).await;
     for seq in 0..40 {
         assert_eq!(pc.send("command", &Blob { seq }), Ok(true));
         sleep(Duration::from_millis(2)).await;
@@ -325,4 +329,51 @@ async fn a_carrier_with_only_send_and_recv_loses_nothing_while_it_is_slow() {
     .await
     .expect("commands are missing");
     assert_eq!(*told.commands.lock().unwrap(), (0..40).collect::<Vec<_>>());
+}
+
+/// A line that is always ready for more, as a socket can be, and takes one byte at a time, 100 µs
+/// each, so that what fills the send buffer takes seconds to leave it. The pipe behind it is large
+/// enough never to be full, and takes part in tokio's cooperative scheduling as a socket does.
+struct Endless(DuplexStream);
+
+impl AsyncRead for Endless {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Endless {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        std::thread::sleep(Duration::from_micros(100));
+        Pin::new(&mut self.0).poll_write(cx, &bytes[..1])
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+/// While there is something to write and the line is ready for it, reading still gets its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_board_is_heard_over_a_line_that_is_always_ready() {
+    let (a, b) = tokio::io::duplex(1 << 20);
+    let told = Arc::<Board>::default();
+    let mut board = board(b, told.clone());
+    let pc = Host::spawn(pc_link(), Stream(Endless(a)));
+    connected(&pc, &mut board).await;
+    while pc.send("command", &Blob { seq: 7 }) == Ok(true) {}
+    let heard = states(&pc, Duration::from_millis(500)).await;
+    assert!(heard > 5, "{heard} of about 10 states");
 }

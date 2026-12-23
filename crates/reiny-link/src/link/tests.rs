@@ -1397,3 +1397,27 @@ fn urgent_frames_stay_behind_the_hello_queued_before_them() {
         wire::Kind::Hello
     );
 }
+
+/// The HelloAck goes ahead of the queued data, so that data must not follow it: a peer that has
+/// restarted would take what was sent to its previous run.
+#[test]
+fn a_restarted_peer_gets_nothing_that_was_queued_for_its_previous_run() {
+    let (mut a, mut b) = (link("sender"), link("receiver"));
+    a.publishes::<Pos>("position").unwrap();
+    b.subscribes::<Pos>("position").unwrap();
+    a.prioritize();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    assert_eq!(a.send("position", &Pos { x: 1 }), Ok(true));
+    let mut b = link("receiver");
+    b.subscribes::<Pos>("position").unwrap();
+    b.tick(1000);
+    // One direction only: what `a` holds is still queued when the new Hello reaches it.
+    let mut hello = [0; L::MAX_ENCODED];
+    let n = b.drain(&mut hello);
+    assert_eq!(a.feed(&hello[..n]), n);
+    assert!(matches!(a.next(), Some(Event::Connected(_))));
+    while pump(&mut a, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Connected(_))));
+    assert!(b.next().is_none(), "the old data arrived");
+}
