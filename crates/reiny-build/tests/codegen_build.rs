@@ -255,6 +255,63 @@ fn describe_rejects_types_that_share_a_rust_name() {
     );
 }
 
+/// `[config]` integers are signed: defaults and overrides keep their value, and a
+/// wrong type still keeps the default.
+#[test]
+fn config_integers_are_i64() {
+    let project = Project::single(
+        "config",
+        &[("State", "proto/app.proto", "app.State")],
+        "  config:\n    offset: -5\n    most: 9223372036854775807\n    least: -9223372036854775808\n    ratio: 1.5\n",
+    );
+    project.file(
+        "proto/app.proto",
+        &format!("{PROTO}package app;\nmessage State {{}}\n"),
+    );
+    project.main(
+        "fn main() {\n\
+         let d = generated::config::Config::default();\n\
+         let values: [i64; 3] = [d.offset, d.most, d.least];\n\
+         let mut table = reiny::__toml::Table::new();\n\
+         table.insert(\"offset\".into(), reiny::__toml::Value::Integer(-3));\n\
+         table.insert(\"ratio\".into(), reiny::__toml::Value::Integer(2));\n\
+         let c = generated::config::Config::__from_table(&table);\n\
+         println!(\"{values:?} {} {}\", c.offset, c.ratio);\n}\n",
+    );
+    assert_eq!(
+        project.succeed("run"),
+        "[-5, 9223372036854775807, -9223372036854775808] -3 1.5"
+    );
+}
+
+/// A default that does not fit is refused by `describe` (`reiny check`) with file and key.
+#[test]
+fn a_config_default_outside_i64_is_refused() {
+    for value in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "18446744073709551616",
+    ] {
+        let project = Project::single(
+            &format!("range{}", value.len()),
+            &[("State", "proto/app.proto", "app.State")],
+            &format!("  config:\n    limit: {value}\n"),
+        );
+        project.file(
+            "proto/app.proto",
+            &format!("{PROTO}package app;\nmessage State {{}}\n"),
+        );
+        let error = reiny_build::describe(&project.root)
+            .map(|_| ())
+            .expect_err(value);
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("schema.yaml") && error.contains("limit"),
+            "{error}"
+        );
+    }
+}
+
 /// A catalog that only consumes, or has not declared anything yet, still builds.
 #[test]
 fn a_catalog_without_types_builds() {
