@@ -212,6 +212,9 @@ const DUPLICATE_CHECK: Duration = Duration::from_millis(300);
 /// It ties together the engine ([`engine::Engine`]), our instance id, the namespace, and cooperative shutdown.
 /// Every data operation uses a declared port name and verifies its compiled type.
 pub struct ModuleContext {
+    // First, so that it is dropped first, while the engine is still there: it ends by waiting for
+    // the answer to `@stop`.
+    module: managed::ModuleRuntime,
     engine: Arc<dyn Engine>,
     id: String,
     domain: String,
@@ -223,7 +226,6 @@ pub struct ModuleContext {
     config: Option<toml::Table>,
     /// The startup arguments reiny did not interpret (a launch's own `--port`, say).
     extra_args: Vec<String>,
-    module: managed::ModuleRuntime,
 }
 
 impl ModuleContext {
