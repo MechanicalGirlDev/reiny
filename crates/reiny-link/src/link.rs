@@ -35,18 +35,22 @@ pub struct LinkConfig {
     pub ping_interval_ms: u32,
     /// Go `Disconnected` after this long without receiving anything. Two to three times
     /// `ping_interval_ms` is a reasonable choice.
+    /// About the link as a whole; how long one call waits is `reply_timeout_ms`.
     pub timeout_ms: u32,
-    /// Give up a [`Link::request`] that has had no Reply or Error for this long: its slot is freed
-    /// and [`Event::Unanswered`] is reported. The server may still execute it. `0` means never.
-    /// Unrelated to `timeout_ms`, which is about the whole link.
+    /// How long one [`Link::request`] waits for its Reply or Error. When it passes, only that
+    /// call is given up: its slot is freed and [`Event::Unanswered`] is reported; the link stays
+    /// up, and the server may still execute the request. `0` means never.
+    ///
+    /// Not to be confused with `timeout_ms`, which watches the link: any frame from the peer
+    /// restarts that one, and nothing but this call's answer stops this one.
     ///
     /// The time is measured from the first [`Link::tick`] after the request, so a call is never
     /// given up early.
-    pub reply_deadline_ms: u32,
+    pub reply_timeout_ms: u32,
 }
 
-/// The default [`LinkConfig::reply_deadline_ms`]; the same 10 s that a reiny RPC caller waits.
-const REPLY_DEADLINE_MS: u32 = 10_000;
+/// The default [`LinkConfig::reply_timeout_ms`]; the same 10 s that a reiny RPC caller waits.
+const REPLY_TIMEOUT_MS: u32 = 10_000;
 
 /// A request of ours that holds a slot.
 #[derive(Clone, Copy)]
@@ -72,7 +76,7 @@ impl Default for LinkConfig {
         Self {
             ping_interval_ms: 1000,
             timeout_ms: 3000,
-            reply_deadline_ms: REPLY_DEADLINE_MS,
+            reply_timeout_ms: REPLY_TIMEOUT_MS,
         }
     }
 }
@@ -167,7 +171,7 @@ pub enum Event {
     Reply(Frame),
     /// An error response to our own [`Link::request`] (see [`Link::error_message`]).
     Error(Frame),
-    /// Our request `seq` will get no answer: its [`LinkConfig::reply_deadline_ms`] passed, or the
+    /// Our request `seq` will get no answer: its [`LinkConfig::reply_timeout_ms`] passed, or the
     /// peer started a new session. The slot is free again. A later Reply is dropped. The server
     /// may or may not have executed the request.
     ///
@@ -690,10 +694,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         }
     }
 
-    /// The host has a deadline per call and cancels by itself.
+    /// The host has a timeout per call and cancels by itself.
     #[cfg(feature = "std")]
-    pub(crate) fn clear_reply_deadline(&mut self) {
-        self.config.reply_deadline_ms = 0;
+    pub(crate) fn clear_reply_timeout(&mut self) {
+        self.config.reply_timeout_ms = 0;
     }
 
     fn is_pending(&self, hash: u32, seq: u8) -> bool {
@@ -717,9 +721,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         (self.retired[0][word] | self.retired[1][word]) & (1 << (seq % 32)) != 0
     }
 
-    /// Not shortened by a short deadline: late replies are no earlier for it.
+    /// Not shortened by a short reply timeout: late replies are no earlier for it.
     fn retirement_ms(&self) -> u32 {
-        self.config.reply_deadline_ms.max(REPLY_DEADLINE_MS)
+        self.config.reply_timeout_ms.max(REPLY_TIMEOUT_MS)
     }
 
     /// End every open call without events (the link itself went down).
@@ -845,14 +849,14 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             if since_tx >= self.config.ping_interval_ms {
                 let _ = self.emit(Kind::Ping, 0, 0, 0);
             }
-            let deadline = self.config.reply_deadline_ms;
+            let reply_timeout = self.config.reply_timeout_ms;
             for call in self.pending.iter_mut().flatten() {
                 if call.age == Age::New {
                     call.since_ms = now_ms;
                     call.age = Age::Waiting;
                 } else if call.age == Age::Waiting
-                    && deadline != 0
-                    && now_ms.wrapping_sub(call.since_ms) >= deadline
+                    && reply_timeout != 0
+                    && now_ms.wrapping_sub(call.since_ms) >= reply_timeout
                 {
                     call.age = Age::Unanswered;
                 }

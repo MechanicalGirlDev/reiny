@@ -119,7 +119,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Breaking Rust API
 
-- `reiny_link::LinkConfig` adds `reply_deadline_ms` (default 10 000) and
+- `reiny_link::LinkConfig` adds `reply_timeout_ms` (default 10 000) and
   `reiny_link::Event` adds `Unanswered { hash, seq }`. A `Link` now gives up a
   request without an answer after that time, or when the peer starts a new
   session, instead of holding its slot until the link drops. Update struct

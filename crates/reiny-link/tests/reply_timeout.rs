@@ -13,7 +13,7 @@ struct Ask {
     v: i32,
 }
 impl MessageType for Ask {
-    const TYPE_NAME: &'static str = "DeadlineAsk";
+    const TYPE_NAME: &'static str = "TimeoutAsk";
     const SCHEMA_FINGERPRINT: u64 = 0x1;
     const DESCRIPTOR: Option<reiny_core::Descriptor> = None;
 }
@@ -80,9 +80,9 @@ fn carry(from: &mut L, to: &mut L, events: &mut Vec<Event>) {
 }
 
 impl Pair {
-    fn new(deadline_ms: u32) -> Self {
+    fn new(reply_timeout_ms: u32) -> Self {
         let config = LinkConfig {
-            reply_deadline_ms: deadline_ms,
+            reply_timeout_ms,
             ..LinkConfig::default()
         };
         let mut client = L::new("client", CLIENT, [0; 1024], [0; 1024])
@@ -150,7 +150,7 @@ impl Pair {
 }
 
 #[test]
-fn lost_replies_give_their_slots_back_at_the_deadline() {
+fn lost_replies_give_their_slots_back_after_the_reply_timeout() {
     let mut p = Pair::new(2000);
     let seqs: Vec<u8> = (0..4).map(|i| p.ask(i).unwrap()).collect();
     for &seq in &seqs {
@@ -167,8 +167,8 @@ fn lost_replies_give_their_slots_back_at_the_deadline() {
 }
 
 #[test]
-fn the_default_deadline_is_ten_seconds() {
-    assert_eq!(LinkConfig::default().reply_deadline_ms, 10_000);
+fn the_default_reply_timeout_is_ten_seconds() {
+    assert_eq!(LinkConfig::default().reply_timeout_ms, 10_000);
 }
 
 /// However long the gap between two ticks was before the request.
@@ -183,7 +183,7 @@ fn a_call_is_not_given_up_early_after_a_tick_gap() {
 }
 
 #[test]
-fn zero_means_no_deadline() {
+fn zero_means_no_reply_timeout() {
     let mut p = Pair::new(0);
     for i in 0..4 {
         p.ask(i).unwrap();
@@ -283,16 +283,16 @@ fn numbers_run_out_and_return() {
     assert!(p.ask(0).is_ok());
 }
 
-/// The host gives each call its own deadline; the link's must not cut it short.
+/// The host gives each call its own timeout; the link's must not cut it short.
 #[cfg(feature = "std")]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_host_call_outlives_the_link_deadline() {
+async fn a_host_call_outlives_the_reply_timeout_of_its_link() {
     use reiny_link::transport::Stream;
     use reiny_link::{Host, HostEvent};
     use std::time::Duration;
 
     let config = LinkConfig {
-        reply_deadline_ms: 200,
+        reply_timeout_ms: 200,
         ..LinkConfig::default()
     };
     let mut client = reiny_link::HostLink::host("client", CLIENT)
