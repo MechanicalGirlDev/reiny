@@ -17,6 +17,15 @@
   symlink called `target` instead of failing on it.
 - `bundle --include-system` also works on a bundle that is bundled again.
 
+### Breaking: duplicate YAML keys and unknown port sections are errors
+
+These files were accepted before and now fail to load:
+
+- A key written twice in any mapping of `main.yaml`, `schema.yaml`, `lock.yaml` or
+  a `compile_ports` table. The last one used to win without a word.
+- A top-level key of a `compile_ports` table that is neither a port section nor a
+  key of `main.yaml` or `schema.yaml`, such as `rpc_server:`.
+
 ### Git module sources stay inside their cache
 
 - Git run by the launcher no longer inherits repository variables such as `GIT_DIR`
@@ -110,6 +119,19 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   report are restarted as before.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
+- `--log-level` without a value or with one that is not a level, and
+  `--zenoh-config`, `--connect` or `--zenoh-mode` without a value, now fail the
+  launch like the other flags. Before, the flag was dropped, and `--log-level`
+  also took the next argument with it. `EngineSource::take_arguments` returns a
+  `Result` for this.
+- A flag without its value no longer takes what stood behind one of reiny's own
+  flags: `--connect --domain lab input.txt` is an error, not an endpoint named
+  `input.txt`.
+- reiny's flags and the transport flags are read behind a `--` as before, since
+  the launcher appends its flags there for a module started by a wrapper. The new
+  errors apply there too: an application argument `--log-level x` behind `--` now
+  fails the launch.
+- `--log-level off` turns reiny's logging off. Before, it was ignored.
 
 ### Fixed
 
