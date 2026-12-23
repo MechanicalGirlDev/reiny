@@ -14,6 +14,7 @@ use reiny_launch::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 mod spare;
+use spare::Plan;
 
 use crate::control::Control;
 use crate::modulecmd::{OwnerReady, Rendezvous};
@@ -55,6 +56,11 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         Ok(timeout) => timeout,
         Err(error) => return failed(&protocol, error),
     };
+    // A prepared plan file names no deployment to look for when it cannot be loaded.
+    let described = args
+        .prepared
+        .is_none()
+        .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
     let prepared = (|| {
         if let Some(path) = args.prepared {
             PreparedDeployment::load_file(&path)
@@ -66,7 +72,14 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
     })();
     let prepared = match prepared {
         Ok(prepared) => prepared,
-        Err(error) => return failed(&protocol, control.failure(error)),
+        Err(error) => {
+            let error = control.failure(error);
+            let error = match spare::unsent(described.as_deref(), &control) {
+                Some(spared) => spared.annotate(error),
+                None => error,
+            };
+            return failed(&protocol, error);
+        }
     };
     apply(
         &prepared,
@@ -99,18 +112,14 @@ fn apply(
     let mut owner = None;
     let mut client = None;
     let mut stopped = false;
+    let mut plan = Plan::NotSent;
     let result = (|| {
         control.check()?;
         prepared.verify()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let existing = interruptible(
-            &runtime,
-            control,
-            || DeploymentClient::find(&prepared.root),
-            || Ok(()),
-        )?;
+        let existing = DeploymentClient::find(&prepared.root)?;
         if controlled {
             anyhow::ensure!(
                 existing.is_none(),
@@ -118,37 +127,28 @@ fn apply(
             );
         }
         client = existing;
+        control.check()?;
         if let Some(existing) = &client {
-            control.check()?;
-            interruptible(
-                &runtime,
-                control,
-                || existing.apply(prepared),
-                || existing.stop().map(|_| ()),
-            )?;
-            protocol.emit(&ApplyEvent::OwnerListening {
-                pid: existing.status()?.owner_pid,
-            })?;
+            send_plan(existing, prepared, &mut plan, &runtime, control, protocol)?;
         } else {
             owner = Some(Owner::start(prepared, !detach, timeout, control, protocol)?);
+            // Not abandoned on cancellation: without this endpoint the owner could only
+            // be killed, which leaves its modules running.
+            client = DeploymentClient::find(&prepared.root)?;
             control.check()?;
-            client = interruptible(
-                &runtime,
-                control,
-                || DeploymentClient::find(&prepared.root),
-                || {
-                    if let Some(owner) = &owner {
-                        owner.revoke()?;
-                    }
-                    Ok(())
-                },
-            )?;
         }
         let client = client
             .as_ref()
             .context("owner rendezvous completed without a control endpoint")?;
-        let (ready, terminal) =
-            observe_ready(client, detach, timeout, &runtime, control, protocol)?;
+        let (ready, terminal) = observe_ready(
+            client,
+            owner.as_ref(),
+            detach,
+            timeout,
+            &runtime,
+            control,
+            protocol,
+        )?;
         if detach {
             control.publish(|| {
                 if let Some(owner) = &mut owner {
@@ -172,17 +172,14 @@ fn apply(
     })();
     // A controlled owner never survives any return path, even natural task completion.
     let mut result = result.map_err(|error| control.failure(error));
-    // A deployment this apply did not start can outlive its failure. `owner` is set
-    // only when this process started it, under the owner's exclusive lock.
+    // A deployment this apply did not start can outlive its failure or cancellation.
+    // `owner` is set only when this process started it, under the owner's exclusive lock.
     let spared = match &client {
         Some(client) if owner.is_none() && result.is_err() => {
-            spare::spare(|| client.status(), control, &prepared.root)
+            spare::spare(|| client.status(), control, &prepared.root, &plan)
         }
         _ => None,
     };
-    if let Some(spared) = &spared {
-        result = result.map_err(|error| spared.annotate(error));
-    }
     if spared.is_none() && (!detach || result.is_err()) {
         let running = client.as_ref().filter(|_| !stopped);
         result = stop_and_reap(result, running, owner.as_mut(), control);
@@ -191,7 +188,55 @@ fn apply(
         Ok(()) => control.check(),
         Err(error) => Err(control.failure(error)),
     };
+    // Last, as `failure` replaces the error of a cancelled apply.
+    if let Some(spared) = &spared {
+        result = result.map_err(|error| spared.annotate(error));
+    }
     finish(protocol, result)
+}
+
+/// Have a running owner take over `prepared`, noting what became of it in `plan`.
+fn send_plan(
+    existing: &DeploymentClient,
+    prepared: &PreparedDeployment,
+    plan: &mut Plan,
+    runtime: &tokio::runtime::Runtime,
+    control: &Control,
+    protocol: &Protocol,
+) -> Result<()> {
+    // Not abandoned on cancellation: the reply says what became of the plan, and the
+    // request is bounded.
+    let reply = std::thread::scope(|scope| {
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("reiny-apply".into())
+            .spawn_scoped(scope, move || {
+                if sender.send(existing.apply(prepared)).is_err() {
+                    tracing::debug!("apply reply was not awaited");
+                }
+            })?;
+        runtime
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    reply = &mut receiver => reply,
+                    () = control.cancelled() => {
+                        eprintln!("apply was cancelled; waiting for the owner to answer");
+                        receiver.await
+                    }
+                }
+            })
+            .context("owner request thread exited")
+    })?;
+    *plan = match &reply {
+        Ok(_) => Plan::Applied,
+        Err(error) => Plan::Unconfirmed(format!("{error:#}")),
+    };
+    reply?;
+    control.check()?;
+    protocol.emit(&ApplyEvent::OwnerListening {
+        pid: existing.status()?.owner_pid,
+    })
 }
 
 /// Stop the `running` deployment and wait for the owner this process started.
@@ -217,8 +262,11 @@ fn stop_and_reap(
     result
 }
 
+/// Wait for readiness. Cancellation stops the deployment only when this process
+/// started its `owner`.
 fn observe_ready(
     client: &DeploymentClient,
+    owner: Option<&Owner>,
     detach: bool,
     timeout: Duration,
     runtime: &tokio::runtime::Runtime,
@@ -227,22 +275,28 @@ fn observe_ready(
 ) -> Result<(DeploymentStatus, Option<TerminalSubscription>)> {
     // Register before Ready is exposed: another authenticated client may
     // immediately stop the owner and remove its listening endpoint.
+    let stop_started = || match owner {
+        Some(_) => client.stop().map(|_| ()),
+        None => Ok(()),
+    };
     let terminal = if detach {
         None
     } else {
+        let watched = client.clone();
         Some(interruptible(
             runtime,
             control,
-            || client.watch_terminal(),
-            || client.stop().map(|_| ()),
+            move || watched.watch_terminal(),
+            stop_started,
         )?)
     };
     // Stop requests run beside blocking control requests, never behind readiness.
+    let waited = client.clone();
     let ready = interruptible(
         runtime,
         control,
-        || client.wait_ready(timeout),
-        || client.stop().map(|_| ()),
+        move || waited.wait_ready(timeout),
+        stop_started,
     )?;
     control.active(|| {
         protocol.emit(&ApplyEvent::Ready {
@@ -269,32 +323,19 @@ fn follow(
         DeploymentPhase::Stopped | DeploymentPhase::Completed
     ) {
         control.check()?;
-        state = interruptible(
+        let polled = client.clone();
+        let revision = state.revision;
+        let subscribed = terminal.take();
+        (state, terminal) = interruptible(
             runtime,
             control,
-            || {
-                // A long-poll deadline is not deployment failure; authenticate
-                // current state before registering the next revision wait.
-                client
-                    .wait_for_revision(state.revision, STOP_DEADLINE)
-                    .or_else(|_| client.status())
-                    .or_else(|error| {
-                        terminal
-                            .take()
-                            .context("foreground terminal subscription missing")?
-                            .wait()
-                            .with_context(|| {
-                                format!(
-                                    "observing shutdown after control request failed: {error:#}"
-                                )
-                            })
-                    })
-            },
-            || {
-                if let Some(owner) = owner {
+            move || next_state(&polled, revision, subscribed),
+            || match owner {
+                Some(owner) => {
                     owner.revoke()?;
+                    client.stop().map(|_| ())
                 }
-                client.stop().map(|_| ())
+                None => Ok(()),
             },
         )?;
         protocol.emit(&ApplyEvent::Status {
@@ -318,6 +359,31 @@ fn follow(
     Ok(state)
 }
 
+/// The state after `revision`, and the terminal subscription while it is unused.
+fn next_state(
+    client: &DeploymentClient,
+    revision: u64,
+    terminal: Option<TerminalSubscription>,
+) -> Result<(DeploymentStatus, Option<TerminalSubscription>)> {
+    // A long-poll deadline is not deployment failure; authenticate
+    // current state before registering the next revision wait.
+    match client
+        .wait_for_revision(revision, STOP_DEADLINE)
+        .or_else(|_| client.status())
+    {
+        Ok(state) => Ok((state, terminal)),
+        Err(error) => {
+            let state = terminal
+                .context("foreground terminal subscription missing")?
+                .wait()
+                .with_context(|| {
+                    format!("observing shutdown after control request failed: {error:#}")
+                })?;
+            Ok((state, None))
+        }
+    }
+}
+
 fn finish(protocol: &Protocol, result: Result<()>) -> Result<()> {
     let (status, error) = match &result {
         Ok(()) => (ApplyStatus::Stopped, None),
@@ -337,36 +403,33 @@ fn finish(protocol: &Protocol, result: Result<()>) -> Result<()> {
     result
 }
 
-/// Keep the synchronous client on a scoped thread; cancellation closes the lease
-/// and sends authenticated stop from the caller, waking pending owner requests.
-fn interruptible<T: Send>(
+/// Run a synchronous client request on its own thread, so that cancellation can return
+/// without it. `on_cancel` runs first; the request is bounded by its own deadline.
+fn interruptible<T: Send + 'static>(
     runtime: &tokio::runtime::Runtime,
     control: &Control,
-    operation: impl FnOnce() -> Result<T> + Send,
+    operation: impl FnOnce() -> Result<T> + Send + 'static,
     on_cancel: impl FnOnce() -> Result<()>,
 ) -> Result<T> {
-    // The client request has its own bounded deadline. A cancellation wake is
-    // observed immediately by the operation's caller through the returned result.
-    std::thread::scope(|scope| {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        scope.spawn(|| {
-            let result = operation();
-            if sender.send(result).is_err() {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("reiny-request".into())
+        .spawn(move || {
+            if sender.send(operation()).is_err() {
                 tracing::debug!("cancelled owner request completed");
             }
-        });
-        runtime.block_on(async {
-            tokio::select! {
-                biased;
-                () = control.cancelled() => {
-                    if let Err(error) = on_cancel() {
-                        eprintln!("cancelling owner request: {error:#}");
-                    }
-                    control.check().and_then(|()| anyhow::bail!("cancelled owner request"))
-                },
-                result = receiver => result.context("owner request thread exited")?,
-            }
-        })
+        })?;
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = control.cancelled() => {
+                if let Err(error) = on_cancel() {
+                    eprintln!("cancelling owner request: {error:#}");
+                }
+                control.check().and_then(|()| anyhow::bail!("cancelled owner request"))
+            },
+            result = receiver => result.context("owner request thread exited")?,
+        }
     })
 }
 

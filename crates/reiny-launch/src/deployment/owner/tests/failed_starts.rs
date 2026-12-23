@@ -125,7 +125,7 @@ impl Deployment {
     }
 }
 
-fn one_module(
+pub(super) fn one_module(
     root: &Path,
     script: &str,
     configure: impl FnOnce(&mut RunSpec),

@@ -106,6 +106,19 @@ pub(super) fn authenticated(control: &Control, request: &Request) -> bool {
         && control.owner_generation == request.owner_generation
 }
 
+/// Whether the client of a registered waiter has gone. It sends nothing after its
+/// request, so only an open connection has no data and no end yet.
+pub(super) fn disconnected(stream: &TcpStream) -> bool {
+    // The acknowledgement of a subscription left the shared socket blocking.
+    if stream.set_nonblocking(true).is_err() {
+        return true;
+    }
+    match stream.peek(&mut [0]) {
+        Ok(count) => count == 0,
+        Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+    }
+}
+
 pub(super) fn reply(mut stream: TcpStream, result: Result<DeploymentStatus>) {
     let response = match result {
         Ok(status) => Response {
