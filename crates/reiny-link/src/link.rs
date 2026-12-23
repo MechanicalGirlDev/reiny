@@ -1242,6 +1242,22 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
     /// the next one. Only for a driver that drains whole frames.
     #[cfg(any(feature = "std", test))]
     pub(crate) fn discard_queued(&mut self) {
+        // What the caller was told was accepted. Hello, Ping and answers belong to the session.
+        #[cfg(feature = "std")]
+        {
+            let queued = &self.tx.as_ref()[..self.tx_len];
+            let frames = queued
+                .split_inclusive(|&b| b == DELIMITER)
+                .filter(|frame| !wire::is_urgent(frame))
+                .count();
+            if frames > 0 {
+                tracing::warn!(
+                    frames,
+                    bytes = queued.len(),
+                    "link: data and requests not sent yet are discarded, the peer's session ended"
+                );
+            }
+        }
         self.tx_len = 0;
     }
 
