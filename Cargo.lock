@@ -3287,6 +3287,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "getrandom 0.4.3",
+ "libc",
  "mcap",
  "process-wrap",
  "prost",
