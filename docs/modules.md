@@ -633,6 +633,33 @@ composition wiring.
 configured server. `cloudy.rpc_server::<Request>("calculate")?` implements an RPC
 output. Both request and response types need compiled schema fingerprints.
 
+#### A server that does not keep up
+
+A server holds 256 requests that its code has not received. A further request is
+answered at once with the error `busy`, and never reaches the handler; the
+engine's delivery thread does not wait, so subscriptions, `@ready` and `@stop`
+of the module keep arriving. A caller tells the cases apart as follows:
+
+| Outcome | Rust | C ABI bindings |
+| --- | --- | --- |
+| queue full | `CallError::Remote(m)` with `m == reiny::BUSY` | `REMOTE_ERROR`, message `server replied with error: busy` |
+| error from the handler | `CallError::Remote` with any other string | `REMOTE_ERROR` |
+| no server, or the request was dropped | `CallError::NoReply` | `NO_REPLY` |
+| no answer in time | `CallError::Timeout` | `TIMEOUT` |
+
+A handler cannot send `busy` itself: it arrives as `busy (from the handler)`.
+An MCU server or a non-reiny server is not held to that.
+
+- **A request whose caller has already timed out stays in the queue and can
+  still be executed.** Do not assume that a timed-out command was not run.
+- Retry `busy` after a delay. A tight loop is answered at round-trip speed and
+  spends the server's delivery thread on refusals.
+- With two servers for one call, the `busy` of the full one can arrive before
+  the answer of the other.
+- iceoryx2 allows 4 requests in flight per client and at most 16 clients per
+  request type, so its callers meet `Timeout` or a port limit before a queue of
+  256 fills.
+
 For an `owned_children` entry, resolve the helper with
 `cloudy.artifact("worker")?`, build a `tokio::process::Command`, and pass it to
 `cloudy.spawn_owned_child("worker", &mut command, runtime_directory)?`.

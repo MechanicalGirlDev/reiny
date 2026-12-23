@@ -1,11 +1,12 @@
 //! Shared encoded query machinery for declared raw and typed services.
 
-use super::{CallError, DEFAULT_TIMEOUT, ENGINE_TIMEOUT_MARGIN, QUERY_CAPACITY, reply_err};
+use super::{BUSY, CallError, DEFAULT_TIMEOUT, ENGINE_TIMEOUT_MARGIN, QUERY_CAPACITY, reply_err};
 use crate::Result;
 use crate::bus_metadata::{attachment_fingerprint, fingerprint};
 use crate::engine::{Engine, Guard, Key, QueryParams, RawQuery, SERVICE_CHUNK, Sample};
 use crate::shutdown::Shutdown;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub(super) struct ClientCore {
@@ -88,10 +89,23 @@ impl ServerCore {
             key.ty.as_deref().unwrap_or_default()
         );
         let (tx, rx) = flume::bounded(QUERY_CAPACITY);
+        let rejected = AtomicU64::new(0);
         let guard = engine.respond(
             key,
             Box::new(move |query| {
-                let _ = tx.send(query);
+                // A payload-less query is a retained-value `get` on a shared key, not a call.
+                if query.payload().is_none() {
+                    return;
+                }
+                // Never wait here: this thread also delivers subscriptions, presence and `@stop`.
+                if let Err(flume::TrySendError::Full(query)) = tx.try_send(query) {
+                    let n = rejected.fetch_add(1, Ordering::Relaxed) + 1;
+                    // At 1, 2, 4, 8, …: a caller retrying in a loop must not flood the log.
+                    if n.is_power_of_two() {
+                        tracing::warn!(key = %query.key(), rejected = n, "request queue full: answering busy");
+                    }
+                    reply_err(query, BUSY.into());
+                }
             }),
         )?;
         let token = engine.declare_alive(&key.with_chunk(SERVICE_CHUNK))?;
@@ -113,9 +127,6 @@ impl ServerCore {
                 () = self.shutdown.wait() => return None,
                 query = self.rx.recv_async() => query.ok()?,
             };
-            if query.payload().is_none() {
-                continue;
-            }
             if attachment_fingerprint(query.attachment()) != Some(self.request_schema) {
                 reply_err(
                     query,
@@ -237,7 +248,14 @@ impl DeclaredRequest {
     }
 
     /// Consume this request with an application error, distinct from no reply.
+    ///
+    /// [`crate::BUSY`] is reserved for a full request queue: a handler that passes exactly that
+    /// string has it sent as `busy (from the handler)`.
     pub async fn reply_err(self, message: impl Into<String>) -> Result<()> {
-        std::future::ready(self.query.reply_err(message.into().into_bytes())).await
+        let mut message = message.into();
+        if message == BUSY {
+            message.push_str(" (from the handler)");
+        }
+        std::future::ready(self.query.reply_err(message.into_bytes())).await
     }
 }

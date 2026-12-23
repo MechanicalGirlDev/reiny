@@ -57,6 +57,9 @@ pub mod job;
 mod managed;
 mod pubsub;
 mod runtime;
+#[cfg(test)]
+#[path = "sdk_tests/busy.rs"]
+mod sdk_busy;
 #[cfg(any(test, feature = "conformance"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 #[path = "sdk_tests/conformance.rs"]
@@ -81,7 +84,8 @@ pub use pubsub::{Envelope, Publisher, RawEnvelope, RawSubscriber, Subscriber, Su
 pub use reiny_core::bindings;
 pub use runtime::{DOMAIN_ENV, RuntimeOptions, run_with};
 pub use service::{
-    CallError, DeclaredRequest, DeclaredRpcClient, DeclaredRpcServer, Request, RpcClient, RpcServer,
+    BUSY, CallError, DeclaredRequest, DeclaredRpcClient, DeclaredRpcServer, Request, RpcClient,
+    RpcServer,
 };
 #[cfg(any(test, feature = "conformance"))]
 use standalone::{

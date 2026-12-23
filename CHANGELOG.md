@@ -64,6 +64,13 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   report are restarted as before.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
+- A server holding 256 unreceived requests answers a further one at once with
+  `CallError::Remote("busy")` (`reiny::BUSY`) instead of blocking the delivery
+  thread of the engine, which also stalled the module's subscriptions and `@stop`.
+  A handler that passes `busy` to `reply_err` has it sent as
+  `busy (from the handler)`. A queued request whose caller timed out is still
+  executed, as before. With iceoryx2 the queue cannot fill (4 requests in flight
+  per client).
 
 ### Fixed
 
