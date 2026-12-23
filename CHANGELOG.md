@@ -11,6 +11,9 @@ change nothing. Modules without the SDK, with an older SDK, or behind a wrapper
 that closes inherited descriptors keep running as before. See
 `docs/modules.md`, "When the owner is gone".
 
+**Before updating to 0.12.0, run `reiny stop` on every deployment.** Modules that
+an owner of an older reiny left behind cannot be found.
+
 ### Breaking: duplicate YAML keys and unknown port sections are errors
 
 These files were accepted before and now fail to load:

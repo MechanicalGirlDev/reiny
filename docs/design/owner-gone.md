@@ -1,9 +1,7 @@
 # Design: modules of an owner that died without cleaning up
 
-Status: nop approved the behaviour (2026-12-23). (c), below, is implemented; (b)
-follows. The three answers under "Open points" are the recommendations and wait
-for his decision. Unix only; it covers SIGKILL, SIGQUIT, a crash and an OOM kill
-of the owner process alone.
+Status: decided (2026-12-24). (c), below, is implemented; (b) follows. Unix only;
+it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 
 ```
  owner ── holds W, the only write end of one pipe; never writes to it
@@ -39,7 +37,7 @@ of the owner process alone.
 | started by hand | no variable: unchanged |
 | module without the SDK, or with an older SDK | not notified; found by (b) |
 | wrapper that closes descriptors (Python `subprocess`, `multiprocessing` `spawn`, Node `child_process`) | not notified; found by (b) |
-| hosted component host | ends when its control connection does |
+| hosted component host | ends when its control connection does (run: gone within 12 ms of `SIGKILL`) |
 | Windows | the job object kills modules with the owner, not cooperatively (read in the code, not run) |
 | Ctrl+C of a first apply whose owner hangs | the CLI kills the owner, so SDK modules stop; others wait for (b) |
 
@@ -73,8 +71,10 @@ of the owner process alone.
 Unchanged: `SIGSTOP`, a slow owner, network faults, manual starts, `reiny stop`
 of a live owner.
 
-## Open points (recommendation implemented, decision waiting)
+## Decisions
 
-1. End the module 2 s after the owner's death, not only request shutdown.
-2. Do not refuse an `apply` because a namespace already answers ready.
-3. Send `SIGTERM` to leftovers without the SDK before `SIGKILL`.
+- A module is ended by force 2 s after it noticed that the owner is gone.
+- Leftovers without the SDK get `SIGTERM` before `SIGKILL`.
+- An `apply` is not refused because a namespace already answers ready: a network
+  answer must not block a start.
+- The host of an owned child behaves as before when its child's readiness is lost.
