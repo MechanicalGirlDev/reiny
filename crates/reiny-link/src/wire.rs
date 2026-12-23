@@ -167,6 +167,14 @@ pub fn seal(buf: &mut [u8], header: Header, payload_len: usize) -> Result<usize,
     Ok(raw_len)
 }
 
+/// Whether a frame as [`encode`] wrote it is a Reply or an Error. No decoding: no header byte
+/// before the kind is zero, so the kind sits one byte further on than in the raw frame.
+#[cfg(any(feature = "std", test))]
+pub(crate) fn is_answer(encoded: &[u8]) -> bool {
+    matches!(encoded, [code, _, _, _, kind, ..]
+        if *code > 4 && (*kind == Kind::Reply as u8 || *kind == Kind::Error as u8))
+}
+
 /// Split a raw frame (already COBS-decoded) into its header and payload. A CRC mismatch, a frame
 /// that is too short, or an unknown kind are all `Err`.
 pub fn parse(frame: &[u8]) -> Result<(Header, &[u8]), WireError> {
