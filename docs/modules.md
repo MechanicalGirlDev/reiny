@@ -675,10 +675,14 @@ did not carry out.
 
 - **A request whose caller has already timed out stays in the queue and can
   still be executed.** Do not assume that a timed-out command was not run.
-- Retry after a delay. A tight loop is answered at round-trip speed and spends
-  the server's delivery thread on refusals.
-- With two servers for one call, the refusal of the full one can arrive before
-  the answer of the other.
+- **Sending a refused request again is not safe in general.** With two servers
+  for one call, the refusal of the full one can arrive although the other has
+  executed the request. Retry, after a delay, only what may run twice or what
+  has a single server.
+- A tight retry loop is answered at round-trip speed and spends the server's
+  delivery thread on refusals.
+- A server that moves something should check the age of a command: put its time
+  or a deadline into the request, and look at it before acting.
 - iceoryx2 allows 4 requests in flight per client and at most 16 clients per
   request type, so its callers meet `Timeout` or a port limit before a queue of
   256 fills.

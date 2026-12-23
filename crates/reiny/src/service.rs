@@ -46,6 +46,10 @@ const QUERY_CAPACITY: usize = 256;
 /// It holds 256 requests that [`RpcServer::recv`] has not taken. A further one is answered at
 /// once with `busy` (the caller gets [`CallError::Busy`]) and is never handed to the handler.
 ///
+/// A queued request stays queued when its caller gives up, and can be executed long after that.
+/// A server that moves something should check the age of a command: put its time or a deadline
+/// into the request, and look at it before acting.
+///
 /// Dropping it drops the liveliness token too, and [`crate::ModuleContext::watch_servers`] reports a `Left`.
 pub struct RpcServer<S> {
     core: ServerCore,
@@ -89,6 +93,9 @@ impl<S: Service> RpcServer<S> {
     }
 
     /// Wait for the next request. `None` on shutdown or once the channel ends.
+    ///
+    /// The request may have waited in the queue, and its caller may have given up long ago; see
+    /// [`RpcServer`].
     ///
     /// A request that does not decode is warned about and skipped (the caller gets a `reply_err`).
     /// **A fingerprint mismatch is a `reply_err` too** — dropping it silently, as a subscription would,
@@ -221,7 +228,11 @@ pub enum CallError {
     Timeout,
     /// The receiving side was not keeping up and refused the request: a server holding 256
     /// requests it has not received, or a link host whose application does not take its events.
-    /// Retry after a delay. A handler that itself answers `busy` reads the same.
+    /// A handler that itself answers `busy` reads the same.
+    ///
+    /// **Sending it again is not safe in general.** With several servers on one key, the refusal
+    /// of a full one can arrive although another has executed the request. Retry, after a delay,
+    /// only what may run twice or what has a single server.
     Busy,
     /// The server called [`Request::reply_err`]. The payload is the string it passed.
     Remote(String),

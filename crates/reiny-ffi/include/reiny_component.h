@@ -53,7 +53,8 @@ enum {
     REINY_EXEC_UNSUPPORTED = -14,
     REINY_EXEC_ALREADY_COMPLETED = -15,
     REINY_EXEC_FAILURE = -16,
-    /* The server did not keep up and refused the RPC; retry after a delay. A handler
+    /* A server did not keep up and refused the RPC. With several servers on one key another
+     * may have executed it, so retry, after a delay, only what may run twice. A handler
      * that answers the error text "busy" reads the same. */
     REINY_EXEC_BUSY = -17
 };

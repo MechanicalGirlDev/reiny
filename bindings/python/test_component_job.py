@@ -29,7 +29,7 @@ class OwnedJobTests(CompletionCases, OwnershipCases, ErrorCases, unittest.TestCa
         include = Path(__file__).resolve().parents[2] / "crates/reiny-ffi/include"
         hashes = {
             "reiny_job.h": HEADER_SHA,
-            "reiny_component.h": "d62aebf88d895e73fb2deb8c48d3592fd7b4e3cba6938a44b635ca9b206e37ed",
+            "reiny_component.h": "0da53f184e959be3e343a66f365875527d5db2611c256d6346829765e15519e6",
             "reiny_component_step.h": "58c973c95ad53a08d9de21a6ceaae4bc05c22c60a6fb9ad6e0d0c5a4431f0d1b",
         }
         for name, expected in hashes.items():

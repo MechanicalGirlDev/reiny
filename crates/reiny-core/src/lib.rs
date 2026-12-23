@@ -32,8 +32,9 @@ use prost::Message;
 
 /// The text of the error reply that refuses a request because the receiving side's queue was
 /// full: an RPC server that does not keep up with its requests, or a `reiny-link` host whose
-/// application does not take its events. The request never reached the application there; retry
-/// after a delay.
+/// application does not take its events. The request never reached the application there. That
+/// does not make a retry safe in general: with several RPC servers on one key, another may have
+/// executed it.
 ///
 /// `reiny` callers get `CallError::Busy` and never compare it. It is public for those who receive
 /// the text itself: firmware reading an `Event::Error` with `Link::error_message`, and users of
