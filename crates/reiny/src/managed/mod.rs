@@ -66,7 +66,7 @@ struct Ports {
     inputs: BTreeMap<String, Registration>,
     outputs: BTreeMap<String, Registration>,
     children: BTreeMap<String, owned::ChildState>,
-    ready: Option<Guard>,
+    ready: Option<report::Announced>,
     admission: Option<Arc<()>>,
 }
 

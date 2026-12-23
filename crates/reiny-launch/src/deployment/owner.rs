@@ -596,6 +596,7 @@ impl Owner<'_> {
             .collect();
         if !stopping.is_empty() {
             self.status.phase = DeploymentPhase::Stopping;
+            self.forget_losses(&stopping);
             for name in stopping {
                 let status = self
                     .status
@@ -855,11 +856,7 @@ impl Owner<'_> {
             self.status.phase = DeploymentPhase::Starting;
         }
         if self.status.phase != DeploymentPhase::Failed {
-            let lost: Vec<_> = self
-                .degraded_modules()
-                .map(|(name, error)| format!("{name}: {error}"))
-                .collect();
-            self.status.error = (!lost.is_empty()).then(|| lost.join("; "));
+            self.status.error = self.losses();
         }
         Ok(())
     }
@@ -916,6 +913,7 @@ impl Owner<'_> {
         }
         let (path, started) = process.module_readiness()?;
         let ready = self.observer.ready(name)?;
+        let withdrawn = !ready && readiness::withdrawn(path);
         let node = self
             .desired
             .nodes
@@ -957,17 +955,11 @@ impl Owner<'_> {
             }
             None => {}
         }
-        if overdue
-            && self
-                .status
-                .modules
-                .get(name)
-                .is_some_and(|status| status.phase == DeploymentPhase::Starting)
-        {
-            self.stop_names(&[name.to_owned()])?;
-            self.failed(name, "application readiness timed out", false)?;
-        }
-        Ok(())
+        let Some(error) = self.readiness_failure(name, overdue, withdrawn)? else {
+            return Ok(());
+        };
+        self.stop_names(&[name.to_owned()])?;
+        self.failed(name, error, false)
     }
     fn failed(&mut self, name: &str, error: &str, restart: bool) -> Result<()> {
         let status = self
