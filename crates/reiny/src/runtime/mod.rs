@@ -11,6 +11,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use tracing::Level;
+use tracing::level_filters::LevelFilter;
 
 use crate::bindings::ModuleBindings;
 use crate::engine::{ChildEngineConfig, EngineChoice};
@@ -23,6 +24,10 @@ pub(crate) use startup::parse_config;
 /// The environment variable key for giving the domain. The way to split systems apart without editing
 /// a config — parallel CI jobs, for instance.
 pub const DOMAIN_ENV: &str = "REINY_DOMAIN";
+
+/// Stands in `extra_args`, while a source reads them, where a flag of reiny's was. No process
+/// argument can hold a NUL.
+const TAKEN: &str = "--\0";
 
 /// The launch runtime's startup options.
 pub struct RuntimeOptions {
@@ -39,6 +44,8 @@ pub struct RuntimeOptions {
     pub install_tracing: bool,
     /// The log level, when `install_tracing` is true.
     pub log_level: Level,
+    /// `--log-level off`, which [`Level`] cannot say.
+    log_off: bool,
     /// tokio's worker thread count (unset = tokio's default, the CPU count).
     pub worker_threads: Option<usize>,
     /// `--config <path>`. The raw material for [`ModuleContext::config_table`](crate::ModuleContext::config_table).
@@ -143,6 +150,7 @@ impl RuntimeOptions {
             engine: engine.into(),
             install_tracing: true,
             log_level: Level::INFO,
+            log_off: false,
             worker_threads: None,
             config_path: None,
             module_bindings: None,
@@ -160,6 +168,11 @@ impl RuntimeOptions {
     /// `--module-bindings`. A source then takes its transport flags from the rest. A value the
     /// program set on the source wins over the flag for it.
     /// A built engine takes none.
+    /// One of these flags, or of the source's, without its value is an error, as is an
+    /// unreadable `--log-level`: the launch then fails to open.
+    /// reiny's flags and the source's are read everywhere, also behind a `--`: the launcher
+    /// appends its flags behind a module's own arguments, which may hold a wrapper's `--`.
+    /// `--log-level off` turns reiny's logging off.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
     /// strict would break every existing launch. Catching typos is the launch's argument parser's job.
@@ -177,6 +190,14 @@ impl RuntimeOptions {
         let mut args = args.into_iter().peekable();
 
         while let Some(arg) = args.next() {
+            // A flag of reiny's leaves a gap, so that a flag of the source in front of it does
+            // not take what stood behind it as its value.
+            if matches!(
+                arg.as_str(),
+                "--id" | "--name" | "--domain" | "--config" | "--module-bindings" | "--log-level"
+            ) {
+                opts.extra_args.push(TAKEN.to_owned());
+            }
             match arg.as_str() {
                 // The launcher passes an instance id (numbered, e.g. pong-2). `--name` means the same.
                 "--id" | "--name" | "--domain" | "--config" | "--module-bindings" => {
@@ -198,21 +219,38 @@ impl RuntimeOptions {
                         None => opts.argument_errors.push(format!("{arg} requires a value")),
                     }
                 }
-                "--log-level" => {
-                    if let Some(v) = args.next()
-                        && let Ok(level) = Level::from_str(&v)
-                    {
-                        opts.log_level = level;
-                    }
-                }
+                "--log-level" => match args.next_if(|value| !value.starts_with("--")) {
+                    Some(value) if value.eq_ignore_ascii_case("off") => opts.log_off = true,
+                    Some(value) => match Level::from_str(&value) {
+                        Ok(level) => {
+                            opts.log_level = level;
+                            opts.log_off = false;
+                        }
+                        Err(_) => opts
+                            .argument_errors
+                            .push(format!("invalid --log-level value '{value}'")),
+                    },
+                    None => opts.argument_errors.push(format!("{arg} requires a value")),
+                },
                 _ => opts.extra_args.push(arg),
             }
         }
 
-        if let EngineChoice::Source(source) = &mut opts.engine {
-            source.take_arguments(&mut opts.extra_args);
+        if let EngineChoice::Source(source) = &mut opts.engine
+            && let Err(error) = source.take_arguments(&mut opts.extra_args)
+        {
+            opts.argument_errors.push(error.to_string());
         }
+        opts.extra_args.retain(|arg| arg != TAKEN);
         opts
+    }
+
+    fn max_level(&self) -> LevelFilter {
+        if self.log_off {
+            LevelFilter::OFF
+        } else {
+            self.log_level.into()
+        }
     }
 
     fn child_engine_config(&self) -> Result<Option<ChildEngineConfig>> {
@@ -247,7 +285,7 @@ where
 {
     if opts.install_tracing {
         let _ = tracing_subscriber::fmt()
-            .with_max_level(opts.log_level)
+            .with_max_level(opts.max_level())
             .try_init();
     }
 

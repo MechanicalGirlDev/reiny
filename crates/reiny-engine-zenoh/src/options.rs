@@ -79,22 +79,30 @@ impl ZenohOptions {
 }
 
 impl EngineSource for ZenohOptions {
-    fn take_arguments(&mut self, args: &mut Vec<String>) {
+    fn take_arguments(&mut self, args: &mut Vec<String>) -> Result<()> {
         let mut rest = Vec::new();
         let mut file = None;
         let mut flags = Vec::new();
         let mut connect: Vec<String> = Vec::new();
-        let mut incoming = std::mem::take(args).into_iter();
+        let mut missing = Vec::new();
+        let mut incoming = std::mem::take(args).into_iter().peekable();
         while let Some(arg) = incoming.next() {
+            if !matches!(
+                arg.as_str(),
+                "--zenoh-config" | "--connect" | "--zenoh-mode"
+            ) {
+                rest.push(arg);
+                continue;
+            }
+            let Some(value) = incoming.next_if(|value| !value.starts_with("--")) else {
+                missing.push(format!("{arg} requires a value"));
+                continue;
+            };
             match arg.as_str() {
-                "--zenoh-config" => file = incoming.next().map(PathBuf::from).or(file),
-                "--connect" => connect.extend(incoming.next()),
-                "--zenoh-mode" => {
-                    if let Some(mode) = incoming.next() {
-                        flags.push(("mode".to_string(), format!("\"{mode}\"")));
-                    }
-                }
-                _ => rest.push(arg),
+                "--zenoh-config" => file = Some(PathBuf::from(value)),
+                "--connect" => connect.push(value),
+                // The enclosing check limits this arm to --zenoh-mode.
+                _ => flags.push(("mode".to_string(), format!("\"{value}\""))),
             }
         }
         *args = rest;
@@ -112,6 +120,8 @@ impl EngineSource for ZenohOptions {
         // A later override wins, so flags go first and what the program set stays in force.
         flags.append(&mut self.overrides);
         self.overrides = flags;
+        anyhow::ensure!(missing.is_empty(), "{}", missing.join("; "));
+        Ok(())
     }
 
     fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>> {
@@ -196,7 +206,7 @@ mod tests {
     fn parse(args: &[&str]) -> (ZenohOptions, Vec<String>) {
         let mut options = ZenohOptions::default();
         let mut args = args.iter().map(|s| (*s).to_string()).collect();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         (options, args)
     }
 
@@ -270,7 +280,7 @@ mod tests {
         ]
         .map(String::from)
         .to_vec();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         let config = resolved(&options);
         std::fs::remove_file(&file).expect("remove config file");
         for (key, value) in isolation {
@@ -287,7 +297,7 @@ mod tests {
         let mut options = ZenohOptions::default();
         options.use_zenoh_file(Some(PathBuf::from("program.json5")));
         let mut args = ["--zenoh-config", "flag.json5"].map(String::from).to_vec();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         assert_eq!(args, Vec::<String>::new());
         assert!(
             matches!(options.source, Some(ZenohSource::File(p)) if p == *Path::new("program.json5"))
@@ -305,7 +315,7 @@ mod tests {
         let mut args = ["--zenoh-config", file.to_str().expect("UTF-8 path")]
             .map(String::from)
             .to_vec();
-        options.take_arguments(&mut args);
+        options.take_arguments(&mut args).expect("flags");
         let config = resolved(&options);
         std::fs::remove_file(&file).expect("remove config file");
         assert_eq!(
@@ -351,5 +361,48 @@ mod tests {
             "--x",
         ]);
         assert_eq!(rest, ["--port", "1", "--x"]);
+    }
+
+    /// reiny's own flags fail closed without a value. These must too: a launch meant to be
+    /// isolated would otherwise join the default (multicast scouting) fabric.
+    #[test]
+    fn a_transport_flag_without_a_value_is_an_error() {
+        for flag in ["--zenoh-config", "--connect", "--zenoh-mode"] {
+            for args in [vec![flag], vec![flag, "--other"]] {
+                let mut args: Vec<String> = args.into_iter().map(String::from).collect();
+                let kept: Vec<String> = args[1..].to_vec();
+                let error = ZenohOptions::default()
+                    .take_arguments(&mut args)
+                    .err()
+                    .map(|error| error.to_string());
+                assert_eq!(error, Some(format!("{flag} requires a value")));
+                assert_eq!(args, kept, "the next flag is left alone");
+            }
+        }
+    }
+
+    /// Only `--` starts a flag, as with reiny's own flags: a single `-` belongs to the value, and
+    /// a value that cannot be used fails the open.
+    #[test]
+    fn a_value_that_starts_with_a_single_dash_is_a_value() {
+        for value in ["-", "-dir/zenoh.json5"] {
+            let (options, rest) = parse(&["--zenoh-config", value, "--connect", value]);
+            assert_eq!(rest, Vec::<String>::new());
+            assert!(matches!(&options.source, Some(ZenohSource::File(p)) if p == Path::new(value)));
+            assert_eq!(options.overrides.len(), 1);
+        }
+    }
+
+    #[test]
+    fn every_missing_value_is_named() {
+        let mut args = ["--connect", "--zenoh-mode"].map(String::from).to_vec();
+        let error = ZenohOptions::default()
+            .take_arguments(&mut args)
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            error.as_deref(),
+            Some("--connect requires a value; --zenoh-mode requires a value")
+        );
     }
 }

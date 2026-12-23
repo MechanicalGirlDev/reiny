@@ -375,3 +375,35 @@ fn apply_retries_a_given_up_module_with_a_fresh_count() -> Result<()> {
     assert_eq!(deployment.module().generation, 4);
     assert_gives_up_after_three_starts(&mut deployment, applied)
 }
+
+/// A module may be started by a wrapper that runs what follows its `--` (`uv run -- python
+/// main.py`). The launcher's flags reach the module only because they are appended at the end.
+#[test]
+fn a_module_behind_a_wrapper_gets_the_launcher_flags() -> Result<()> {
+    const WRAPPER: &str = r#"while [ "$1" != -- ]; do shift; done; shift; exec "$@""#;
+    const MODULE: &str = r#"printf '%s\n' "$@" > seen.tmp; mv seen.tmp seen; exec sleep 60"#;
+    let deployment = Deployment::start_with(STAY_UP, |run| {
+        run.args = [
+            "-c", WRAPPER, "wrapper", "run", "--", "/bin/sh", "-c", MODULE, "module",
+        ]
+        .map(String::from)
+        .to_vec();
+    })?;
+    let seen = deployment.root.path().join("seen");
+    let deadline = Instant::now() + EXIT_PATIENCE;
+    while !seen.exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "the wrapped module did not start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let seen = std::fs::read_to_string(seen)?;
+    for flag in ["--name", "--domain", "--module-bindings"] {
+        ensure!(
+            seen.lines().any(|line| line == flag),
+            "the wrapped module did not get {flag}, only: {seen:?}"
+        );
+    }
+    Ok(())
+}

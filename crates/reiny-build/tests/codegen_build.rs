@@ -311,3 +311,15 @@ fn a_config_default_outside_i64_is_refused() {
         );
     }
 }
+
+/// A catalog that only consumes, or has not declared anything yet, still builds.
+#[test]
+fn a_catalog_without_types_builds() {
+    let project = Project::single(
+        "empty",
+        &[],
+        "  dependencies: {}\n  config:\n    rate: 10\n",
+    );
+    project.main("fn main() { println!(\"{}\", generated::config::Config::default().rate); }\n");
+    assert_eq!(project.succeed("run"), "10");
+}

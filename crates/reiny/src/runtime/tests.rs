@@ -14,10 +14,20 @@ pub(crate) const CHILD_CONFIG: &str = "fake fabric";
 pub(crate) struct FakeSource;
 
 impl EngineSource for FakeSource {
-    fn take_arguments(&mut self, args: &mut Vec<String>) {
+    fn take_arguments(&mut self, args: &mut Vec<String>) -> crate::Result<()> {
         while let Some(at) = args.iter().position(|arg| arg == "--connect") {
-            args.drain(at..args.len().min(at + 2));
+            anyhow::ensure!(
+                args.get(at + 1)
+                    .is_some_and(|value| !value.starts_with("--")),
+                "--connect requires a value"
+            );
+            args.drain(at..at + 2);
         }
+        anyhow::ensure!(
+            !args.iter().any(|arg| arg == "--fake-broken"),
+            "--fake-broken is unusable"
+        );
+        Ok(())
     }
 
     fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>> {
@@ -182,4 +192,105 @@ fn config_integers_outside_i64_are_refused() {
     assert_eq!(table["least"].as_integer(), Some(i64::MIN));
     assert!(table["float"].is_float() && table["exponent"].is_float());
     assert!(table["text"].is_str());
+}
+
+fn argument_error(args: &[&str]) -> String {
+    parse(args)
+        .validate_arguments()
+        .err()
+        .map(|error| error.to_string())
+        .unwrap_or_default()
+}
+
+/// `--log-level` without a value must not swallow the next flag: a launch would silently join
+/// the default domain.
+#[test]
+fn log_level_without_a_value_is_an_error_and_leaves_the_next_flag_alone() {
+    let args = ["--log-level", "--domain", "lab"];
+    assert_eq!(parse(&args).domain, "lab");
+    assert_eq!(argument_error(&args), "--log-level requires a value");
+    assert_eq!(
+        argument_error(&["--log-level"]),
+        "--log-level requires a value"
+    );
+}
+
+#[test]
+fn an_unreadable_log_level_is_an_error() {
+    assert_eq!(
+        argument_error(&["--log-level", "loud"]),
+        "invalid --log-level value 'loud'"
+    );
+    assert_eq!(argument_error(&["--log-level", "debug"]), "");
+}
+
+/// `off` was silently ignored before; it must neither fail the launch nor log at the default.
+#[test]
+fn log_level_off_turns_logging_off() {
+    let off = parse(&["--log-level", "OFF"]);
+    assert!(off.validate_arguments().is_ok());
+    assert_eq!(off.max_level(), tracing::level_filters::LevelFilter::OFF);
+    let later = parse(&["--log-level", "off", "--log-level", "debug"]);
+    assert_eq!(
+        later.max_level(),
+        tracing::level_filters::LevelFilter::DEBUG
+    );
+}
+
+#[test]
+fn an_error_of_the_engine_source_fails_the_launch() {
+    let options = parse_with(FakeSource, &["--fake-broken"]);
+    assert_eq!(
+        options
+            .validate_arguments()
+            .err()
+            .map(|error| error.to_string()),
+        Some("--fake-broken is unusable".to_owned())
+    );
+}
+
+/// reiny takes its own flags out first; what stood behind one of them must not become the value
+/// of the source's flag in front of it.
+#[test]
+fn a_flag_of_the_source_does_not_take_a_value_from_behind_a_flag_of_reiny() {
+    let options = parse_with(FakeSource, &["--connect", "--domain", "lab", "input.txt"]);
+    assert_eq!(options.domain, "lab");
+    assert_eq!(
+        options
+            .validate_arguments()
+            .err()
+            .map(|error| error.to_string()),
+        Some("--connect requires a value".to_owned())
+    );
+    let between = ["first", "--domain", "lab", "second"];
+    assert_eq!(parse(&between).extra_args, ["first", "second"]);
+    assert_eq!(
+        parse_with(FakeSource, &between).extra_args,
+        ["first", "second"]
+    );
+}
+
+#[test]
+fn flags_behind_a_double_dash_are_read() {
+    let options = parse_with(
+        FakeSource,
+        &[
+            "run",
+            "--",
+            "--domain",
+            "lab",
+            "--connect",
+            "x",
+            "--log-level",
+            "debug",
+        ],
+    );
+    assert!(options.validate_arguments().is_ok());
+    assert_eq!(options.domain, "lab");
+    assert_eq!(options.log_level, Level::DEBUG);
+    assert_eq!(options.extra_args, ["run", "--"]);
+    assert_eq!(
+        argument_error(&["--", "--log-level", "x"]),
+        "invalid --log-level value 'x'"
+    );
 }
