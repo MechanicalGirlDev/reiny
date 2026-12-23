@@ -202,6 +202,26 @@ fn add_refuses_a_dependency_it_cannot_name() {
     assert_eq!(std::fs::read(planner.join("schema.yaml")).unwrap(), before);
 }
 
+#[test]
+fn add_refuses_a_second_project_with_the_same_key() {
+    let dir = scratch();
+    succeed(REINY, dir.path(), &["new", "motor-driver"]);
+    succeed(REINY, dir.path(), &["new", "planner"]);
+    write(
+        dir.path(),
+        "other/schema.yaml",
+        "version: 3\nschema:\n  project: {name: motor_driver}\n",
+    );
+    let planner = dir.path().join("planner");
+    succeed(REINY, &planner, &["add", "../motor-driver"]);
+    // Another spelling of the same directory is not a second project.
+    succeed(REINY, &planner, &["add", "../motor-driver/"]);
+    let before = std::fs::read(planner.join("schema.yaml")).unwrap();
+    let output = run(REINY, &planner, &["add", "../other"]);
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert_eq!(std::fs::read(planner.join("schema.yaml")).unwrap(), before);
+}
+
 /// Initialising an existing package adds dependencies, so its lockfile must be updated.
 #[test]
 fn init_of_a_locked_package_stays_buildable() {
