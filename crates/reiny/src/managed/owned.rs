@@ -287,14 +287,7 @@ impl ModuleContext {
             .arg(&bindings_path)
             .env(MODULE_REPORT_ENV, &report_path)
             .kill_on_drop(true);
-        if let Some(path) = &self.module.bundle_dir {
-            command.env(BUNDLE_DIR_ENV, path);
-        }
-        if let Some(path) = &self.module.config_dir {
-            command.env(CONFIG_DIR_ENV, path);
-        } else {
-            command.env_remove(CONFIG_DIR_ENV);
-        }
+        self.hand_down(command);
         let (guard, ready) = self.watch_owned_child(name, &child_bindings.namespace)?;
         let process = command.spawn().context("spawning owned child")?;
         let pid = process
@@ -325,6 +318,21 @@ impl ModuleContext {
             process: process_rx,
             kill,
         })
+    }
+
+    /// Give a child what it takes over from this module: the prepared directories and the
+    /// deployment owner's lease.
+    fn hand_down(&self, command: &mut Command) {
+        if let Some(path) = &self.module.bundle_dir {
+            command.env(BUNDLE_DIR_ENV, path);
+        }
+        if let Some(path) = &self.module.config_dir {
+            command.env(CONFIG_DIR_ENV, path);
+        } else {
+            command.env_remove(CONFIG_DIR_ENV);
+        }
+        #[cfg(unix)]
+        super::lease::pass_on(command);
     }
 
     /// Resolves [`watch::Sender::closed`] once every owned child has been reaped.

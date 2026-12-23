@@ -682,6 +682,11 @@ child is killed with the runtime. Before starting the same child again, await
 `process::exit` or a crash of the host within that grace period after a drop
 leaves the child running.
 
+A module of a deployment has **two seconds to make its hardware safe** when the
+deployment stops it, and the same two seconds when the owner process is gone (see
+[when the owner is gone](#when-the-owner-is-gone)). The cooperative shutdown runs
+first, so the cleanup belongs on the path that runs after it.
+
 Only owned children and `spawn_blocking` work are waited for. A task started with
 `tokio::spawn` is cut off when the main function ends, even if it has only just
 seen the shutdown. If such a task cleans up after shutdown (makes hardware safe,
@@ -887,6 +892,40 @@ directory.
 
 On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
 deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
-started, as under `nohup`, stays ignored by it and by its modules. SIGKILL cannot
-be handled and SIGQUIT is not: both leave the modules running with no owner, so
-use `reiny stop` instead.
+started, as under `nohup`, stays ignored by it and by its modules.
+
+### When the owner is gone
+
+SIGKILL cannot be handled, SIGQUIT is not, and an owner can crash. On Unix the
+modules then notice by themselves: each inherits the read end of a pipe whose
+only write end the owner holds, and its end of file can only mean that the owner
+process has ended. A stopped or slow owner and a network fault end nothing.
+
+- A module built on the SDK, in any language, requests shutdown, and its process
+  exits two seconds later if it is still there, without running destructors or
+  `atexit` handlers. Owned children get the pipe from their host and do the same.
+  `ModuleContext::open` fails if the owner is gone already.
+- **Only that process ends.** `reiny stop` kills a module's whole process group;
+  here owned children that are not built on the SDK and ordinary subprocesses of
+  a module that had to be ended by force remain.
+- A wrapper has to hand the descriptor on to the module. `sh`, `bash`, `env`,
+  `nohup`, `setsid`, `timeout`, `stdbuf`, `uv run`, `cargo run`, Python's
+  `os.exec*` and `os.system` do. Python's `subprocess` (unless
+  `close_fds=False`) and `multiprocessing` with `spawn` or `forkserver` do not.
+  Node's `child_process` may or may not: Node keeps a descriptor from its
+  children only if no free number above 15 lies below it. `sudo`, `docker run`,
+  `ssh` and `ros2 run` are not tested.
+- A module that did not get the descriptor, one without the SDK, and one built
+  with an older SDK **keep running**, as before. Stop them by hand. One that has
+  the variable but cannot take the descriptor says so once.
+- A module built with an older SDK hands the descriptor on to everything it
+  starts. A program built on this SDK that it starts, such as an owned child, then
+  ends when the owner is gone while its host goes on.
+- If a module `exec`s another program after it opened its context, the watching
+  ends with it and the new program keeps running.
+- Programs that a module starts after it has opened its context do not get it,
+  and so keep running.
+
+The process the owner started is the one that is watched; `reiny stop` of a live
+owner is unchanged. On Windows the job object ends the modules with the owner,
+without a cooperative shutdown.

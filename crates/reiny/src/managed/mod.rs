@@ -19,6 +19,8 @@ pub(crate) use admission_error::AdmissionError;
 mod bridging;
 mod dynamic;
 pub use dynamic::DeclaredPublisher;
+#[cfg(unix)]
+pub(crate) mod lease;
 mod owned;
 mod ports;
 mod report;
