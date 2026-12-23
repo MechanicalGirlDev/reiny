@@ -212,6 +212,7 @@ fn spawn(watch: Watch) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)] // tests may fail by panicking
 mod tests {
     use std::time::Duration;
 
@@ -289,6 +290,35 @@ mod tests {
         watched.signal(after(first, 10), || announced += 1);
         watched.signal(after(first, 600), || announced += 1);
         assert_eq!(announced, 1);
+    }
+
+    // A handler that nothing reads would leave the process deaf to the signal. In a child
+    // process, as dispositions are process-wide.
+    #[cfg(unix)]
+    #[test]
+    fn without_the_watching_thread_the_signals_keep_their_default_action() {
+        use std::os::unix::process::ExitStatusExt;
+
+        const CASE: &str = "REINY_TEST_NO_SIGNAL_THREAD";
+        const NAME: &str = "runtime::signals::tests::without_the_watching_thread_the_signals_keep_their_default_action";
+        if let Some(signal) = std::env::var(CASE).ok().and_then(|case| case.parse().ok()) {
+            // Whatever the runner's parent ignores, start from the default.
+            // SAFETY: changes only the disposition of one signal of this process.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+            let refused = subscribe(|_| Err(std::io::Error::other("no thread")));
+            assert!(refused.is_err());
+            // SAFETY: raising a signal touches no memory.
+            unsafe { libc::raise(signal) };
+            return;
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", NAME])
+                .env(CASE, signal.to_string())
+                .output()
+                .expect("child process");
+            assert_eq!(output.status.signal(), Some(signal), "{:?}", output.status);
+        }
     }
 
     #[test]
