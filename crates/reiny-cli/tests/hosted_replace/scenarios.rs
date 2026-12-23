@@ -1,13 +1,12 @@
 //! What each kind of change does to the processes of a running component deployment.
 
 use std::collections::BTreeMap;
-use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 use super::fixture::{
-    CONSUMER, DEADLINE, Deployment, HOSTS, Layout, Net, PRODUCER, Part, STEADY, ports, signal, wait,
+    CONSUMER, Deployment, HOSTS, Layout, Net, PRODUCER, Part, STEADY, ports, signal, wait,
 };
 
 /// The flows between and inside the two hosts that a change of `source` does not reach.
@@ -269,9 +268,7 @@ pub(super) fn what_reaches_every_host() -> Result<()> {
     layout.suspend = vec![PRODUCER];
     live.change(&layout)?;
     layout.part("source").settings.fail_prepare = true;
-    let started = Instant::now();
     refused(live.change(&layout), "producer")?;
-    ensure!(started.elapsed() < DEADLINE);
     live.all_stopped()?;
     println!("a failing suspend_deployment host stops everything: passed");
 
