@@ -374,6 +374,18 @@ async fn walk(seed: u64, latest: Option<usize>) {
     }
 }
 
+/// The walk checks what holds in every order: a pending receive is woken, no older value of a source
+/// follows a newer one, and nothing is held for ever.
+///
+/// It does **not** check that the newest value arrives. Two known cases lose it. They are accepted
+/// limits of `replay: last` (docs/modules.md), not defects: covering them was tried and taken out by
+/// decision (pull request 71), for the public API and the reply delay it cost. Change this only
+/// with a new decision.
+///
+/// - C: with `latest(2)`, live 1 and 2 wait and the retained 2 arrives. Reading 1 discards the
+///   retained 2; if the waiting 2 is then evicted, the subscriber ends on 1.
+/// - D: a value is read, a newer one waits, and the publisher leaves with its reply unread. The
+///   reply is dropped, so if the waiting value is evicted it is lost.
 #[tokio::test]
 async fn random_walks_keep_the_latched_promises() {
     for latest in [None, Some(1), Some(2), Some(3)] {

@@ -88,26 +88,6 @@ impl Payload {
         }
     }
 
-    /// The wire bytes this was made of: `None` for a shared value, which is not encoded for this.
-    #[must_use]
-    pub fn wire(&self) -> Option<&[u8]> {
-        match &self.0 {
-            PayloadKind::Bytes(bytes) => Some(bytes),
-            PayloadKind::Shared(_) => None,
-        }
-    }
-
-    /// Whether both are known to carry the same value without encoding either: equal wire bytes,
-    /// or one shared allocation. `false` for a shared value against bytes.
-    #[must_use]
-    pub fn same_value(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (PayloadKind::Bytes(a), PayloadKind::Bytes(b)) => a == b,
-            (PayloadKind::Shared(a), PayloadKind::Shared(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        }
-    }
-
     /// Take owned wire bytes. Shared payloads encode once and copy the cached bytes.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {

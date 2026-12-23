@@ -157,7 +157,7 @@ fn declare_latch(
 /// A typed publisher obtained from [`crate::ModuleContext::output`].
 ///
 /// Dropping it drops the liveliness token too, so subscribers watching through
-/// [`crate::ModuleContext::watch_publishers`] get a [`PresenceEvent::Left`].
+/// [`crate::ModuleContext::watch_publishers`] get a [`crate::PresenceEvent::Left`].
 pub struct Publisher<T> {
     core: PublisherCore,
     /// The queryable announcing the descriptor at `@schema`, only when `T::DESCRIPTOR` is set (merely held).
@@ -227,6 +227,8 @@ impl<T: Message + MessageType> Publisher<T> {
     ///
     /// Under `Block`, polling the future blocks while the send path is congested.
     /// This is congestion control, not guaranteed delivery.
+    /// `Ok` is never a delivery receipt, also for a latched publisher: send a command that must
+    /// arrive (stop, start, mode change) as an RPC and check its reply.
     /// The future is lazy, even though no engine today has an await point in here.
     pub async fn send(&self, message: T) -> Result<()> {
         std::future::ready(self.core.send(message.encode_to_vec())).await
@@ -247,7 +249,7 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
         latest: Option<usize>,
     ) -> Result<Self> {
         let schema = Some(T::SCHEMA_FINGERPRINT);
-        let mut core = Core::declare(
+        let core = Core::declare(
             engine,
             shutdown,
             T::TYPE_NAME,
@@ -256,7 +258,6 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
             latest,
             schema,
         )?;
-        core.decodes = decodes_as::<T>;
         let caps = engine.caps();
 
         // Input presence identifies our declared input name rather than any output it consumes.
@@ -368,73 +369,35 @@ enum Chan {
 }
 
 impl Chan {
-    /// The next sample. Both are cancel-safe (no value already taken out is held across an await point).
-    async fn recv(&self, records: Records<'_>) -> Option<Received> {
+    /// The next sample, with its latched record. Both are cancel-safe (no value already taken out is
+    /// held across an await point).
+    async fn recv(
+        &self,
+        queued: Option<&Queued>,
+        expected: Option<u64>,
+    ) -> Option<(Delivery, Option<Taken>)> {
         match self {
             // A Fifo never drops a sample, so its record is the oldest one of the route.
             Self::Fifo(rx) => {
                 let sample = rx.recv_async().await.ok()?;
-                let mut queued = records.queued.map(|queued| lock(queued));
-                Some(records.take(queued.as_deref_mut(), sample, &VecDeque::new()))
+                let mut queued = queued.map(|queued| lock(queued));
+                let taken = record_taken(queued.as_deref_mut(), expected, &sample);
+                Some((sample, taken))
             }
-            Self::Ring(ring) => Some(ring.pop(records).await),
-        }
-    }
-
-    /// Whether a sample that waits, and can still be thrown away, has the value of `reply`.
-    fn repeats(&self, reply: &Delivery, expected: Option<u64>) -> bool {
-        match self {
-            Self::Fifo(_) => false,
-            Self::Ring(ring) => repeats(reply, &lock(&ring.queue), expected),
+            Self::Ring(ring) => Some(ring.pop(queued, expected).await),
         }
     }
 }
 
-/// A sample out of the receive buffer, with what was true of the buffer at that moment.
-struct Received {
-    sample: Delivery,
-    taken: Option<Taken>,
-    /// A sample that still waits has the value of the reply held for this route.
-    repeated: bool,
-}
-
-/// The latched bookkeeping that taking a sample out of the buffer goes with.
-struct Records<'a> {
-    queued: Option<&'a Queued>,
+/// `sample` has left the receive buffer: take its record, if it has one.
+fn record_taken(
+    queued: Option<&mut Buffered>,
     expected: Option<u64>,
-    held: &'a HashMap<Key, Held>,
-}
-
-impl Records<'_> {
-    /// `sample` has just left the buffer, which still holds `waiting`.
-    fn take(
-        &self,
-        queued: Option<&mut Buffered>,
-        sample: Delivery,
-        waiting: &VecDeque<Delivery>,
-    ) -> Received {
-        let taken = queued
-            .filter(|_| accepts(self.expected, &sample))
-            .and_then(|queued| queued.take(&sample.key));
-        let repeated = self
-            .held
-            .get(&sample.key)
-            .is_some_and(|held| repeats(&held.sample, waiting, self.expected));
-        Received {
-            sample,
-            taken,
-            repeated,
-        }
-    }
-}
-
-/// Whether one of `waiting` is the same value as `reply`.
-fn repeats(reply: &Delivery, waiting: &VecDeque<Delivery>, expected: Option<u64>) -> bool {
-    waiting.iter().any(|sample| {
-        sample.key == reply.key
-            && accepts(expected, sample)
-            && sample.payload.same_value(&reply.payload)
-    })
+    sample: &Delivery,
+) -> Option<Taken> {
+    queued
+        .filter(|_| accepts(expected, sample))
+        .and_then(|queued| queued.take(&sample.key))
 }
 
 /// A ring of the most recent n samples. Drops the oldest when full.
@@ -469,17 +432,22 @@ impl Ring {
 
     /// Take the oldest sample together with its record: an eviction in between would take the
     /// record of another sample. The records are locked first, as the engine's callback does.
-    async fn pop(&self, records: Records<'_>) -> Received {
+    async fn pop(
+        &self,
+        queued: Option<&Queued>,
+        expected: Option<u64>,
+    ) -> (Delivery, Option<Taken>) {
         loop {
             // Register the waiter before looking at the queue — a push arriving in between is not missed.
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut queued = records.queued.map(|queued| lock(queued));
-                let mut queue = lock(&self.queue);
-                if let Some(sample) = queue.pop_front() {
-                    return records.take(queued.as_deref_mut(), sample, &queue);
+                let mut queued = queued.map(|queued| lock(queued));
+                let sample = lock(&self.queue).pop_front();
+                if let Some(sample) = sample {
+                    let taken = record_taken(queued.as_deref_mut(), expected, &sample);
+                    return (sample, taken);
                 }
             }
             notified.await;
@@ -495,8 +463,15 @@ impl Ring {
 /// # latched
 ///
 /// A latched input receives, per publisher, the live values in order and the publisher's retained
-/// value unless a live one supersedes it. Values are not numbered on the wire, so two things can
-/// happen:
+/// value unless a live one supersedes it. A late subscriber gets that last value while the
+/// publisher is still running.
+///
+/// This is for state, not for commands: with `latest(n)` buffering,
+/// several sources, a restart of the publisher, or just after joining, the subscriber can in rare
+/// cases miss a newer value or end on an older one. A command that is sent once (stop, start, mode
+/// change) belongs in an RPC whose reply is checked; `Ok` from a send is never a delivery receipt.
+///
+/// Values are not numbered on the wire, so in particular:
 ///
 /// - A retained value can repeat a live one, or be followed by an older one that was still on its
 ///   way when the retained value arrived.
@@ -556,7 +531,7 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
     pub async fn recv_envelope(&mut self) -> Option<Envelope<T>> {
         loop {
             // Still cancel-safe: `Core::recv` is, and nothing after it awaits.
-            let sample = self.core.recv().await?;
+            let sample = self.core.recv(decodes_owned::<T>).await?;
             let source = sample.key.source.clone().unwrap_or_default();
             if let Some(envelope) = unwrap_sample::<T>(&sample, source, &mut self.warned) {
                 return Some(envelope);
@@ -615,7 +590,7 @@ impl RawSubscriber {
     /// Receive the next sample. `None` once the channel is closed or shutdown was requested.
     pub async fn recv(&mut self) -> Option<RawEnvelope> {
         loop {
-            let sample = self.core.recv().await?;
+            let sample = self.core.recv(|_| true).await?;
             let schema = attachment_fingerprint(sample.attachment.as_deref());
             if self.expected_schema.is_some() && schema != self.expected_schema {
                 continue;
@@ -705,9 +680,6 @@ struct LatchedQuery {
     departed: u64,
     /// The publisher has left since. Its reply is dropped once anything of the route is handed out.
     outdated: bool,
-    /// The publisher left after a value of it was handed out: the reply may be older than that
-    /// one, and is taken only if it has the value of a sample that still waits.
-    repeat_only: bool,
     replies: Box<dyn RawReplies>,
 }
 
@@ -723,6 +695,15 @@ struct Held {
 fn accepts(expected: Option<u64>, sample: &Delivery) -> bool {
     expected
         .is_none_or(|schema| attachment_fingerprint(sample.attachment.as_deref()) == Some(schema))
+}
+
+/// Whether the receive that is waiting can decode a sample. One it cannot is not a value, so it must
+/// not take the place of a retained one.
+type Decodes = fn(&Delivery) -> bool;
+
+/// [`Decodes`] for a receive that decodes its own `T` from the bytes.
+fn decodes_owned<T: Message + Default>(sample: &Delivery) -> bool {
+    T::decode(sample.payload.bytes()).is_ok()
 }
 
 /// What a typed and a raw subscriber share: the subscription, its receive buffer, and latched's
@@ -754,8 +735,6 @@ struct Core {
     held: HashMap<Key, Held>,
     /// The fingerprint the layer above requires, if it checks one.
     expected: Option<u64>,
-    /// Whether the layer above can decode this sample. Asked only where it decides something.
-    decodes: fn(&Delivery) -> bool,
     /// Exact admitted routes, also checked on retained query replies.
     keys: Vec<Key>,
     shutdown: Shutdown,
@@ -866,7 +845,6 @@ impl Core {
             queued,
             held: HashMap::new(),
             expected,
-            decodes: |_| true,
             keys,
             shutdown,
         })
@@ -876,16 +854,15 @@ impl Core {
     ///
     /// A reply is dropped if a live sample of its route was handed out already, and held while one
     /// waits here: it is discarded when that sample is handed out, and handed out itself if every
-    /// one is evicted. A newer reply takes its place. It is kept past a handed-out sample while a
-    /// sample behind that one repeats it. A publisher that leaves takes nothing with
+    /// one is evicted. A newer reply takes its place. A publisher that leaves takes nothing with
     /// it, but what it left in the buffer no longer discards a reply to a later query, so that a
     /// restarted publisher's value comes after the old one, and its own late reply is dropped as
-    /// soon as anything of the route is handed out (but see [`depart`]).
+    /// soon as anything of the route is handed out.
     /// A live sample that has not reached this buffer yet cannot be taken into account.
     ///
     /// Cancel-safe: a sample is taken off a channel or out of `held` only by the branch that
     /// returns or stores it, with no await in between.
-    async fn recv(&mut self) -> Option<Delivery> {
+    async fn recv(&mut self, decodes: Decodes) -> Option<Delivery> {
         let Self {
             chan,
             engine,
@@ -898,7 +875,6 @@ impl Core {
             queued,
             held,
             expected,
-            decodes,
             shutdown,
             keys,
             ..
@@ -912,19 +888,21 @@ impl Core {
                 event = recv_presence(presence.as_mut()), if !*presence_done => {
                     match event {
                         Some(engine::Presence::Joined(k)) => {
-                            if k.chunk.is_none()
-                                && queried.insert(k.clone())
-                                && let Some(query) = ask(engine.as_ref(), queued.as_ref(), k)
-                            {
-                                latched.push_back(query);
-                                *latched_done = false;
+                            if k.chunk.is_none() && queried.insert(k.clone()) {
+                                let params = QueryParams { payload: None, attachment: None, timeout: LATCHED_TIMEOUT };
+                                match engine.query(&k, params) {
+                                    Ok(replies) => {
+                                        let departed = queued.as_ref().map_or(0, |q| lock(q).departed(&k));
+                                        latched.push_back(LatchedQuery { key: k, departed, outdated: false, replies });
+                                        *latched_done = false;
+                                    }
+                                    Err(e) => tracing::warn!(key = %k, error = %e, "latched get failed"),
+                                }
                             }
                         }
                         Some(engine::Presence::Left(k)) => {
                             queried.remove(&k);
-                            let waiting = matches!(chan, Chan::Ring(_))
-                                && queued.as_ref().is_some_and(|q| lock(q).routes.contains_key(&k));
-                            depart(latched, &k, seen.remove(&k), waiting);
+                            depart(latched, &k, seen.remove(&k));
                             *latched_done = latched.is_empty();
                             if let Some(queued) = queued {
                                 lock(queued).mark_departed(&k);
@@ -952,18 +930,14 @@ impl Core {
                         || seen.contains(&sample.key) {
                         continue;
                     }
-                    let Some(query) = latched.front() else { continue };
-                    if query.repeat_only && !chan.repeats(&sample, *expected) {
-                        continue;
-                    }
                     let usable = accepts(*expected, &sample) && decodes(&sample);
-                    let departed = query.departed;
+                    let departed = latched.front().map_or(0, |query| query.departed);
                     if let Some(sample) = admit(sample, departed, usable, queued.as_ref(), held) {
                         return Some(sample);
                     }
                 }
-                received = chan.recv(Records { queued: queued.as_ref(), expected: *expected, held }) => {
-                    let Received { sample, taken, repeated } = received?; // channel closed
+                received = chan.recv(queued.as_ref(), *expected) => {
+                    let (sample, taken) = received?; // channel closed
                     if sample.key.chunk.is_some()
                         || !keys.iter().any(|key| key.matches(&sample.key)) {
                         continue;
@@ -975,7 +949,7 @@ impl Core {
                             || held.contains_key(&sample.key)
                             || latched.iter().any(|q| q.outdated && q.key == sample.key));
                     if unsettled && accepts(*expected, &sample) && decodes(&sample) {
-                        supersede(&sample.key, taken, repeated, latched, held);
+                        supersede(&sample.key, taken, latched, held);
                         *latched_done = latched.is_empty();
                         // Only remembered while watching for latched (so a late "most recent" can be dropped).
                         let current = taken.is_none_or(|taken| taken.arrival >= taken.departed);
@@ -990,39 +964,15 @@ impl Core {
     }
 }
 
-/// Ask the publisher of `key` for its retained value.
-fn ask(engine: &dyn Engine, queued: Option<&Queued>, key: Key) -> Option<LatchedQuery> {
-    let params = QueryParams {
-        payload: None,
-        attachment: None,
-        timeout: LATCHED_TIMEOUT,
-    };
-    match engine.query(&key, params) {
-        Ok(replies) => Some(LatchedQuery {
-            departed: queued.map_or(0, |queued| lock(queued).departed(&key)),
-            outdated: false,
-            repeat_only: false,
-            key,
-            replies,
-        }),
-        Err(e) => {
-            tracing::warn!(key = %key, error = %e, "latched get failed");
-            None
-        }
-    }
-}
-
-/// The publisher of `key` has left: its unfinished queries are outdated. If a live value of it was
-/// handed out already, a reply can only stand in for a sample that waits and may be thrown away;
-/// with none `waiting`, the queries are dropped at once.
-fn depart(latched: &mut VecDeque<LatchedQuery>, key: &Key, delivered: bool, waiting: bool) {
-    if delivered && !waiting {
+/// The publisher of `key` has left: its unfinished queries are outdated, and are dropped at once
+/// if a live value of it was handed out already.
+fn depart(latched: &mut VecDeque<LatchedQuery>, key: &Key, delivered: bool) {
+    if delivered {
         latched.retain(|query| query.key != *key);
         return;
     }
     for query in latched.iter_mut().filter(|query| query.key == *key) {
         query.outdated = true;
-        query.repeat_only |= delivered;
     }
 }
 
@@ -1057,32 +1007,20 @@ fn admit(
     Some(sample)
 }
 
-/// A live value of `key` is being handed out: drop the retained values it is newer than. A held
-/// one that a sample still waiting repeats stays, to stand in if that sample is thrown away: it is
-/// that sample's value, so it cannot go back behind anything handed out before it.
+/// A live sample of `key` is being handed out: drop the retained values it is newer than.
 fn supersede(
     key: &Key,
     taken: Option<Taken>,
-    repeated: bool,
     latched: &mut VecDeque<LatchedQuery>,
     held: &mut HashMap<Key, Held>,
 ) {
     latched.retain(|query| !(query.outdated && query.key == *key));
-    if !repeated
-        && held
-            .get(key)
-            .is_some_and(|reply| taken.is_none_or(|taken| taken.arrival >= reply.departed))
+    if held
+        .get(key)
+        .is_some_and(|reply| taken.is_none_or(|taken| taken.arrival >= reply.departed))
     {
         held.remove(key);
     }
-}
-
-/// Whether `T` can be decoded from this sample. A shared value was a protobuf value to begin with.
-fn decodes_as<T: Message + Default>(sample: &Delivery) -> bool {
-    sample
-        .payload
-        .wire()
-        .is_none_or(|bytes| T::decode(bytes).is_ok())
 }
 
 /// Check the fingerprint and decode. `None` for a sample that should be dropped.
@@ -1215,13 +1153,13 @@ mod tests {
             // Hold the retained response until a live sample has actually been delivered.
             let retained = tokio::select! {
                 biased;
-                sample = subscriber.recv() => panic!("unexpected sample: {sample:?}"),
+                sample = subscriber.recv(|_| true) => panic!("unexpected sample: {sample:?}"),
                 query = pending.recv() => query.expect("initial retained query"),
             };
             publisher.put(vec![2], None).expect("live sample");
             assert_eq!(
                 subscriber
-                    .recv()
+                    .recv(|_| true)
                     .await
                     .expect("live delivery")
                     .payload
@@ -1232,7 +1170,7 @@ mod tests {
             publisher.put(vec![3], None).expect("live sentinel");
             assert_eq!(
                 subscriber
-                    .recv()
+                    .recv(|_| true)
                     .await
                     .expect("next live delivery")
                     .payload
@@ -1247,13 +1185,13 @@ mod tests {
             let _rejoined = bus.declare_alive(&key).expect("publisher rejoins");
             let retained = tokio::select! {
                 biased;
-                sample = subscriber.recv() => panic!("unexpected sample: {sample:?}"),
+                sample = subscriber.recv(|_| true) => panic!("unexpected sample: {sample:?}"),
                 query = pending.recv() => query.expect("retained query after rejoin"),
             };
             retained.reply(&key, vec![4], None).expect("rejoined reply");
             assert_eq!(
                 subscriber
-                    .recv()
+                    .recv(|_| true)
                     .await
                     .expect("rejoined delivery")
                     .payload
@@ -1366,16 +1304,6 @@ mod tests {
         );
     }
 
-    /// The oldest sample of a ring that no latched bookkeeping goes with.
-    async fn pop(ring: &Ring) -> Delivery {
-        let records = Records {
-            queued: None,
-            expected: None,
-            held: &HashMap::new(),
-        };
-        ring.pop(records).await.sample
-    }
-
     /// `latest(n)` keeps the newest n and drops the oldest — the opposite of the default Fifo, and the
     /// reason a GUI reading a high-rate state at frame rate does not stall the whole launch.
     #[tokio::test]
@@ -1386,7 +1314,7 @@ mod tests {
         }
         let mut got = Vec::new();
         for _ in 0..2 {
-            let s = pop(&ring).await;
+            let s = ring.pop(None, None).await.0;
             got.push(State::decode(s.payload.bytes()).unwrap().x);
         }
         assert_eq!(got, [3, 4], "the two newest, in order");
@@ -1404,7 +1332,7 @@ mod tests {
                 ring.push(sample(State { x: 9 }.encode_to_vec(), None));
             })
         };
-        let s = pop(&ring).await;
+        let s = ring.pop(None, None).await.0;
         assert_eq!(State::decode(s.payload.bytes()).unwrap().x, 9);
         pusher.await.unwrap();
     }
