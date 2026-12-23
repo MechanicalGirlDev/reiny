@@ -246,8 +246,9 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
             warn("the deployment owner is gone; stopping");
         });
     if spawned.is_err() {
-        lease.shut_down();
+        // Written first: the process may end as soon as shutdown is requested.
         warn_without_waiting("the deployment owner is gone; stopping");
+        lease.shut_down();
     }
     std::thread::sleep(EXIT_GRACE);
     // Only this process ends. Owned children built on the SDK watch the pipe themselves; other
