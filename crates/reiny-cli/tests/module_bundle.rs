@@ -112,6 +112,10 @@ out: {echo: {type: demo.Echo}}
     write(&root.join("configs/main.yaml"), "value: included-config")?;
     write(&root.join(".git/ignored"), "not shipped")?;
     write(&root.join("target/ignored"), "not shipped")?;
+    write(
+        &root.join("target/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
+    )?;
     // A real executable can prove relocation without needing a Cargo build.
     std::fs::create_dir_all(root.join("installed"))?;
     std::fs::copy(
