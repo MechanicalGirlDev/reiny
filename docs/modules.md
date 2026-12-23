@@ -161,6 +161,7 @@ modules:
   comes from the app or caller. Nonempty assets require a selected config.
   These overrides apply only to a called executable, not descendants of a composite.
 - A Git source is `{ git: <url>, ref: <branch|tag|commit>, path: <subdir> }`.
+  A commit is written as its full id; Git cannot fetch an abbreviated one.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
   `reiny update` moves it. All instances of a deployment that name the same

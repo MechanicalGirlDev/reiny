@@ -323,10 +323,9 @@ impl SourceResolver {
             }
             commit.to_owned()
         } else {
-            self.git(
-                &self.cache,
-                &[&git_dir, "fetch", "--no-tags", "--", url, reference],
-            )?;
+            let fetch = [&git_dir, "fetch", "--no-tags", "--", url, reference];
+            self.git(&self.cache, &fetch)
+                .map_err(|error| explain_ref(reference, error))?;
             let commit = self.git(
                 &self.cache,
                 &[&git_dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
@@ -629,6 +628,18 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
         );
     }
     Ok(stdout)
+}
+
+/// Git fetches a commit only by its full id, and says no more than that the ref is missing.
+fn explain_ref(reference: &str, error: anyhow::Error) -> anyhow::Error {
+    let abbreviated = (4..40).contains(&reference.len())
+        && reference.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !abbreviated {
+        return error;
+    }
+    anyhow::anyhow!(
+        "{error:#}\nif '{reference}' is an abbreviated commit id, write the full 40-character id"
+    )
 }
 
 #[cfg(test)]

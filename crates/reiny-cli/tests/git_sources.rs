@@ -572,3 +572,53 @@ fn a_name_reused_for_another_repository_keeps_the_old_pin_for_the_others() {
     fixture.plan();
     assert_eq!(fixture.lock_commits()["robot/lidar"], first);
 }
+
+#[test]
+fn an_abbreviated_commit_is_refused_with_the_reason() {
+    let fixture = Fixture::new();
+    let commit = git(&fixture.remote(), &["rev-parse", "HEAD"]);
+    let source = |reference: &str| {
+        write(
+            &fixture.app(),
+            "main.yaml",
+            &format!(
+                "{ROOT}modules:\n  cam: {{source: {{git: \"../remote\", ref: \"{reference}\"}}}}\n"
+            ),
+        );
+    };
+    source(&commit[..12]);
+    let output = fixture.reiny(&["plan", "."]).output().unwrap();
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("abbreviated commit") && text.contains("40"),
+        "{text}"
+    );
+    assert!(!fixture.app().join("lock.yaml").exists(), "{text}");
+    source(&commit);
+    fixture.plan();
+}
+
+/// The hint is for what Git cannot find, not for every name made of hex digits.
+#[test]
+fn a_branch_named_like_a_commit_still_resolves() {
+    let fixture = Fixture::new();
+    git(&fixture.remote(), &["branch", "cafe"]);
+    write(
+        &fixture.app(),
+        "main.yaml",
+        &format!("{ROOT}modules:\n  cam: {{source: {{git: \"../remote\", ref: cafe}}}}\n"),
+    );
+    fixture.plan();
+    write(
+        &fixture.app(),
+        "main.yaml",
+        &format!("{ROOT}modules:\n  cam: {{source: {{git: \"../remote\", ref: nosuch}}}}\n"),
+    );
+    let output = fixture.reiny(&["plan", "."]).output().unwrap();
+    let text = output_text(&output);
+    assert!(
+        !output.status.success() && !text.contains("abbreviated"),
+        "{text}"
+    );
+}

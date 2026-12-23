@@ -6,6 +6,8 @@
 
 - A caller's `type` on a composite output that declares none was rejected
   (`expected , found ...`). It is now compared with the type of the source.
+- A `ref` that looks like an abbreviated commit id now fails with that reason. Git
+  cannot fetch one; write the full id.
 
 ### One commit per Git URL and ref
 
