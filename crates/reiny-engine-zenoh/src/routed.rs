@@ -136,10 +136,12 @@ impl Engine for Routed {
     }
 
     fn subscribe_delivery(&self, key: &Key, callback: Callback<Delivery>) -> Result<Guard> {
-        let callback = Arc::from(callback);
+        let end = self.remote.end();
+        let callback: Arc<dyn Fn(Delivery) + Send + Sync> =
+            Arc::new(move |sample| end.run_and_unwind(|| callback(sample)));
         let mut guards = Vec::new();
         for (engine, key) in self.routes(key, false)? {
-            let callback = Arc::<dyn Fn(Delivery) + Send + Sync>::clone(&callback);
+            let callback = Arc::clone(&callback);
             guards.push(engine.subscribe_delivery(&key, Box::new(move |sample| callback(sample)))?);
         }
         Ok(Box::new(guards))
@@ -186,10 +188,12 @@ impl Engine for Routed {
     }
 
     fn watch_alive(&self, key: &Key, callback: Callback<Presence>) -> Result<Guard> {
-        let callback = Arc::from(callback);
+        let end = self.remote.end();
+        let callback: Arc<dyn Fn(Presence) + Send + Sync> =
+            Arc::new(move |event| end.run_and_unwind(|| callback(event)));
         let mut guards = Vec::new();
         for (engine, key) in self.routes(key, false)? {
-            let callback = Arc::<dyn Fn(Presence) + Send + Sync>::clone(&callback);
+            let callback = Arc::clone(&callback);
             guards.push(engine.watch_alive(&key, Box::new(move |event| callback(event)))?);
         }
         Ok(Box::new(guards))
@@ -197,8 +201,9 @@ impl Engine for Routed {
 
     fn respond(&self, key: &Key, callback: QueryCallback) -> Result<Guard> {
         self.owned(key)?;
+        let end = self.remote.end();
         let callback: Arc<dyn Fn(Box<dyn reiny_engine::RawQuery>) + Send + Sync> =
-            Arc::from(callback);
+            Arc::new(move |query| end.run_and_unwind(|| callback(query)));
         let local = Arc::clone(&callback);
         Ok(Box::new((
             self.local
