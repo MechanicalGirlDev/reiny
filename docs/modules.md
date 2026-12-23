@@ -902,15 +902,27 @@ only write end the owner holds, and its end of file can only mean that the owner
 process has ended. A stopped or slow owner and a network fault end nothing.
 
 - A module built on the SDK, in any language, requests shutdown, and its process
-  exits two seconds later if it is still there. Owned children get the pipe from
-  their host and do the same.
+  exits two seconds later if it is still there, without running destructors or
+  `atexit` handlers. Owned children get the pipe from their host and do the same.
+  `ModuleContext::open` fails if the owner is gone already.
+- **Only that process ends.** `reiny stop` kills a module's whole process group;
+  here owned children that are not built on the SDK and ordinary subprocesses of
+  a module that had to be ended by force remain.
 - A wrapper has to hand the descriptor on to the module. `sh`, `bash`, `env`,
   `nohup`, `setsid`, `timeout`, `stdbuf`, `uv run`, `cargo run`, Python's
   `os.exec*` and `os.system` do. Python's `subprocess` (unless
-  `close_fds=False`) and `multiprocessing` with `spawn` or `forkserver`, and
-  Node's `child_process`, do not.
+  `close_fds=False`) and `multiprocessing` with `spawn` or `forkserver` do not.
+  Node's `child_process` may or may not: Node keeps a descriptor from its
+  children only if no free number above 15 lies below it. `sudo`, `docker run`,
+  `ssh` and `ros2 run` are not tested.
 - A module that did not get the descriptor, one without the SDK, and one built
-  with an older SDK **keep running**, as before. Stop them by hand.
+  with an older SDK **keep running**, as before. Stop them by hand. One that has
+  the variable but cannot take the descriptor says so once.
+- A module built with an older SDK hands the descriptor on to everything it
+  starts. A program built on this SDK that it starts, such as an owned child, then
+  ends when the owner is gone while its host goes on.
+- If a module `exec`s another program after it opened its context, the watching
+  ends with it and the new program keeps running.
 - Programs that a module starts after it has opened its context do not get it,
   and so keep running.
 

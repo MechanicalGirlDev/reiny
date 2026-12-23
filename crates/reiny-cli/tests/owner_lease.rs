@@ -61,16 +61,19 @@ mod unix {
         true
     }
 
-    /// Kills what the test recorded itself, should it fail.
-    struct Recorded(Vec<u32>);
+    /// Should the test fail: kills what it recorded, then asks for whatever else there is.
+    struct Recorded<'a>(&'a Path, Vec<u32>);
 
-    impl Drop for Recorded {
+    impl Drop for Recorded<'_> {
         fn drop(&mut self) {
-            for pid in &self.0 {
+            for pid in &self.1 {
                 if signal("-0", *pid) {
                     signal("-KILL", *pid);
                 }
             }
+            // An owner that the test did not get as far as recording; after the test
+            // passed there is none, and this only says so.
+            drop(reiny(self.0, &["stop", "."]));
         }
     }
 
@@ -91,7 +94,7 @@ mod unix {
     }
 
     /// A deployment of one module on a loopback port of its own.
-    fn deployment(root: &Path) -> Result<()> {
+    fn deployment(root: &Path) -> Result<Option<tokio::net::TcpSocket>> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("owner-lease-{}-{nanos}", std::process::id());
         std::fs::write(
@@ -100,9 +103,7 @@ mod unix {
                 "version: 3\ndeployment: {name}\ndomain: {name}\nproviders:\n  process: {{type: process, bin_dir: bin, zenoh_config: zenoh.json5}}\nrun: {{provider: process, bin: module}}\n"
             ),
         )?;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
+        let (reserved, port) = reserve()?;
         let endpoint =
             format!("{{ exit_on_failure: false, endpoints: [\"tcp/127.0.0.1:{port}\"] }}");
         std::fs::write(
@@ -128,20 +129,32 @@ mod unix {
                 .status()?
                 .success()
         );
-        Ok(())
+        Ok(reserved)
+    }
+
+    /// A loopback port held by a socket that is bound and does not listen: the router, which
+    /// sets `SO_REUSEADDR`, can still listen there, and nobody else is given it. Elsewhere
+    /// than on Linux the socket is released at once.
+    fn reserve() -> Result<(Option<tokio::net::TcpSocket>, u16)> {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let port = socket.local_addr()?.port();
+        Ok((cfg!(target_os = "linux").then_some(socket), port))
     }
 
     pub(super) fn the_module_ends_with_its_owner_and_not_before() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
-        deployment(root)?;
+        let _reserved = deployment(root)?;
+        let mut recorded = Recorded(root, Vec::new());
         reiny(root, &["apply", ".", "--detach", "--ready-timeout", "60"])?;
         let status: serde_json::Value =
             serde_json::from_slice(&reiny(root, &["status", ".", "--json"])?)?;
         let owner = u32::try_from(status["owner_pid"].as_u64().context("no owner")?)?;
-        let mut recorded = Recorded(vec![owner]);
+        recorded.1.push(owner);
         let module: u32 = std::fs::read_to_string(root.join("module.pid"))?.parse()?;
-        recorded.0.push(module);
+        recorded.1.push(module);
         let stopped = root.join("stopped");
 
         // A stopped owner, for longer than the grace a module gets once the owner is gone.

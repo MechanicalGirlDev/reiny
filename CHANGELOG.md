@@ -5,14 +5,16 @@
 ### Modules stop when their deployment owner is gone
 
 On Unix, a module built on the SDK now requests shutdown when the owner process
-is killed or crashes, and exits two seconds later if it has not. Such modules
-used to keep running with no owner. A stopped or slow owner and network faults
+is killed or crashes, and exits two seconds later if it has not; only the module's
+own process is ended. `ModuleContext::open` fails if the owner is gone already.
+Such modules used to keep running with no owner. A stopped or slow owner and network faults
 change nothing. Modules without the SDK, with an older SDK, or behind a wrapper
 that closes inherited descriptors keep running as before. See
 `docs/modules.md`, "When the owner is gone".
 
-**Before updating to 0.12.0, run `reiny stop` on every deployment.** Modules that
-an owner of an older reiny left behind cannot be found.
+**Before updating to 0.12.0, run `reiny stop` on every deployment.** This release
+does not look for processes left without an owner: neither those an older reiny
+left nor those it leaves itself are found.
 
 ### One commit per Git URL and ref
 
