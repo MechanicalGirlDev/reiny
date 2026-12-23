@@ -1,4 +1,4 @@
-//! What an owned child gets when its host's main ends. `harness = false`: this binary is the
+//! What an owned child gets when its host's main ends, drops the context or kills it. `harness = false`: this binary is the
 //! controller, and (re-executed with `OWNED_ROLE`) the host and its owned child.
 //! `OWNED_RUNS` repeats every case.
 
@@ -11,11 +11,15 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use reiny::{ModuleContext, RuntimeOptions, run_with};
+use reiny::{ModuleContext, OwnedChild, RuntimeOptions, run_with};
 use reiny_engine_zenoh::ZenohOptions;
 
 const ROLE: &str = "OWNED_ROLE";
 const MARKER: &str = "OWNED_MARKER";
+/// Long enough for a supervisor to have sent its cooperative stop, far less than the grace.
+const STOP_UNDER_WAY: Duration = Duration::from_millis(50);
+/// Half the one second of grace: a kill that waited it out takes longer.
+const KILL_AT_ONCE_MS: u128 = 500;
 
 fn main() {
     match std::env::var(ROLE).ok().as_deref() {
@@ -54,7 +58,7 @@ async fn host_main(cloudy: ModuleContext, variant: String) -> reiny::Result<()> 
     let runtime = PathBuf::from(std::env::var_os("OWNED_RUNTIME").expect("runtime"));
     let mut command = tokio::process::Command::new(cloudy.artifact("driver")?);
     command.env(ROLE, "child");
-    if variant == "stubborn" {
+    if variant == "stubborn" || variant.starts_with("kill") {
         command.env("OWNED_STUBBORN", "1");
     }
     let mut child = cloudy.spawn_owned_child("driver", &mut command, &runtime)?;
@@ -65,12 +69,46 @@ async fn host_main(cloudy: ModuleContext, variant: String) -> reiny::Result<()> 
     match variant.as_str() {
         "errors" => anyhow::bail!("the host's main failed"),
         "panics" => panic!("the host's main panicked"),
+        // The context goes first; the handle outlives it and sees the child end.
+        "dropped" => {
+            drop(cloudy);
+            child.wait().await?;
+            return Ok(());
+        }
+        // Neither a second shutdown request nor the drop after it may cut the stop short.
+        "dropped-twice" => {
+            cloudy.shutdown_now();
+            tokio::time::sleep(STOP_UNDER_WAY).await;
+            cloudy.shutdown_now();
+            drop(cloudy);
+            child.wait().await?;
+            return Ok(());
+        }
+        "kill" => return timed_kill(&mut child).await,
+        "kill-after-drop" => {
+            drop(cloudy);
+            tokio::time::sleep(STOP_UNDER_WAY).await;
+            return timed_kill(&mut child).await;
+        }
+        "kill-after-shutdown" => {
+            cloudy.shutdown_now();
+            tokio::time::sleep(STOP_UNDER_WAY).await;
+            return timed_kill(&mut child).await;
+        }
         _ => {}
     }
     cloudy.shutdown().await;
     if variant == "waits" {
         child.wait().await?;
     }
+    Ok(())
+}
+
+/// Kill a child that ignores the cooperative stop, and report how long that took.
+async fn timed_kill(child: &mut OwnedChild) -> reiny::Result<()> {
+    let start = Instant::now();
+    child.kill().await?;
+    eprintln!("KILL_MS {}", start.elapsed().as_millis());
     Ok(())
 }
 
@@ -130,8 +168,8 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     let (send, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line.contains("HOST_READY") {
-                let _ = send.send(());
+            if line == "HOST_READY" || line.starts_with("KILL_MS ") {
+                let _ = send.send(line);
             } else {
                 eprintln!("{line}");
             }
@@ -142,7 +180,7 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         let _ = host.wait();
         panic!("host never became ready");
     }
-    if !matches!(variant, "errors" | "panics") {
+    if matches!(variant, "waits" | "returns" | "stubborn") {
         assert!(signal("-TERM", &host.id().to_string()), "SIGTERM");
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -155,6 +193,17 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(1200));
+    if variant.starts_with("kill") {
+        let line = lines
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the host reports its kill");
+        let millis: u128 = line
+            .trim_start_matches("KILL_MS ")
+            .parse()
+            .expect("milliseconds");
+        println!("owned child {variant} run {run}: {millis} ms");
+        return millis < KILL_AT_ONCE_MS;
+    }
     if variant == "stubborn" {
         let pid = std::fs::read_to_string(marker.with_extension("pid")).expect("child pid");
         return !signal("-0", &pid);
@@ -179,7 +228,19 @@ fn controller() {
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("owned-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("root");
     let mut lost = Vec::new();
-    for variant in ["waits", "returns", "errors", "panics", "stubborn"] {
+    let variants = [
+        "waits",
+        "returns",
+        "errors",
+        "panics",
+        "stubborn",
+        "dropped",
+        "dropped-twice",
+        "kill",
+        "kill-after-drop",
+        "kill-after-shutdown",
+    ];
+    for variant in variants {
         let failed = (0..runs)
             .filter(|run| !attempt(&root, variant, *run))
             .count();
@@ -190,6 +251,6 @@ fn controller() {
     }
     assert!(
         lost.is_empty(),
-        "owned child lost its cooperative stop in: {lost:?}"
+        "an owned child was not stopped or killed as promised in: {lost:?}"
     );
 }
