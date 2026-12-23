@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### CLI: what was accepted and then did not work
+
+- `reiny <dir>` and `reiny --config <file>` reject further arguments. They used to
+  be ignored, `--detach` included.
+- `bundle` leaves out directories that Cargo created, not every directory named
+  `target`.
+- `new` and `init` refuse, before writing, a module or `--publish` name that could
+  not be planned or built. `add` declares `motor-driver` as `motor_driver`.
+- `init` of an existing package writes `locked: false` when it added dependencies.
+- Bundled launchers and executables run through a symlink, and a bundle can be
+  bundled again.
+- `bundle` prints each build output directory it leaves out, and leaves out a
+  symlink called `target` instead of failing on it.
+- `bundle --include-system` also works on a bundle that is bundled again.
+
 ### Breaking: duplicate YAML keys and unknown port sections are errors
 
 These files were accepted before and now fail to load:
@@ -162,8 +177,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   retained value, or repeats one of them. While a live sample of a source waits to
   be received, its retained reply is held, and delivered only if that sample is
   evicted, even if the publisher has left by then. After a publisher restarts, its
-  retained value comes after what the old one left unread. A sample of the right
-  schema that cannot be decoded counts as delivered.
+  retained value comes after what the old one left unread. A sample or reply that
+  cannot be decoded supersedes nothing.
 - Concurrent sends of one latched publisher retain the value that was published
   last. They are now serialized.
 - A named input warns once per source about a sample of another schema.
