@@ -61,17 +61,37 @@ async fn mixed_sources_preserve_native_identity_and_wire_provenance() -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn ownership_and_qos_rejection_leave_no_remote_declaration() -> Result<()> {
+async fn explicit_congestion_control_publishes_on_both_paths() -> Result<()> {
+    let pair = Pair::open().await?;
+    assert!(pair.a.caps().congestion_control);
+    let a = key(A);
+    for qos in [Qos::SENSOR, Qos::COMMAND] {
+        let (signal, ready) = subscription_signal(&pair.left, &a)?;
+        let (callback, local) = collector();
+        let local_reader = pair.a.subscribe_delivery(&a, callback)?;
+        let (callback, remote) = collector();
+        let remote_reader = pair.b.subscribe_delivery(&a, callback)?;
+        matched(&ready, true).await?;
+        let publisher = pair.a.publisher(&a, &qos)?;
+        publisher.put(vec![7], None)?;
+        for received in [&local, &remote] {
+            assert_eq!(*recv(received).await?.payload.bytes(), [7_u8]);
+        }
+        drop((local_reader, remote_reader));
+        matched(&ready, false).await?;
+        drop((publisher, signal));
+    }
+    pair.close().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ownership_rejection_leaves_no_remote_declaration() -> Result<()> {
     let pair = Pair::open().await?;
     for target in [key(B), key("robot/unknown"), Key::all(DOMAIN)] {
         assert!(pair.a.publisher(&target, &Qos::DEFAULT).is_err());
         assert!(pair.a.declare_alive(&target).is_err());
         assert!(pair.a.respond(&target, Box::new(drop)).is_err());
     }
-    for qos in [Qos::SENSOR, Qos::COMMAND] {
-        assert!(pair.a.publisher(&key(A), &qos).is_err());
-    }
-    assert!(!pair.a.caps().congestion_control);
     assert!(
         pair.a
             .subscribe(&key("robot/unknown"), Box::new(drop))
