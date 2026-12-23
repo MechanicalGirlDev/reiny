@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed: accepted configurations and builds that failed
+
+- A caller's `type` on a composite output that declares none was rejected
+  (`expected , found ...`). It is now compared with the type of the source.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same

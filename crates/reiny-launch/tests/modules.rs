@@ -1028,3 +1028,30 @@ fn explicit_caller_defaults_preserve_app_owned_endpoint_policies() {
         [endpoint("test/a", "state")]
     );
 }
+
+/// A composite output alias may omit `type`; a caller's assertion then holds at the source.
+#[test]
+fn a_type_assertion_on_an_untyped_composite_output_is_checked_at_the_source() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let dir = fixture.path();
+    write(dir, "source/main.yaml", PRODUCER);
+    write(
+        dir,
+        "relay/main.yaml",
+        "version: 3\nout:\n  state: {from: inner.state}\nmodules:\n  inner: {source: ../source}\n",
+    );
+    let root = |asserted: &str| {
+        format!(
+            "{PROVIDER}modules:\n  relay:\n    source: relay\n    out: {{state: {{type: {asserted}}}}}\n"
+        )
+    };
+    write(dir, "main.yaml", &root("test.State"));
+    DeploymentPlan::load(dir, false).expect("the assertion holds at the source");
+    write(dir, "main.yaml", &root("test.Other"));
+    let error = DeploymentPlan::load(dir, false).expect_err("a wrong assertion");
+    assert!(
+        matches!(&error, ModuleError::TypeMismatch { port, expected, actual }
+            if port.ends_with("relay.out.state") && expected == "test.Other" && actual == "test.State"),
+        "{error}"
+    );
+}
