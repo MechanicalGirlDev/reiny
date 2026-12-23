@@ -452,8 +452,8 @@ fn end(dead: &AtomicBool, state: &Mutex<State>, tokens: &Tokens) {
     // Dropped with the lock released: a callback may own a guard of this engine.
     let declared = std::mem::take(&mut *lock(state));
     drop(declared);
-    // Last, and caught: a log that cannot be written is one of the things that panics here.
-    let _ = catch_unwind(|| tracing::error!("iceoryx2: a callback panicked; closing the engine"));
+    // Last: a log that cannot be written is one of the things that panics here.
+    tracing::error!("iceoryx2: a callback panicked; closing the engine");
 }
 
 impl Drop for Iceoryx2 {
