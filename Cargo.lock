@@ -3432,6 +3432,7 @@ dependencies = [
  "tokio",
  "tokio-serial",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

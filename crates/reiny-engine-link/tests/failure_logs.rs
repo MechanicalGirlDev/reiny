@@ -5,8 +5,10 @@
 
 mod common;
 
+use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::sync::{Mutex, Once, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use common::{Blob, PORTS, WAIT, blob, bridged, connect, next_command};
@@ -114,10 +116,12 @@ async fn losses_behind_a_stuck_subscriber_are_reported() {
     let ask = reiny_link::wire::endpoint_hash("bridge", "ask");
     let mut waiting = Vec::new();
     while waiting.len() < 64 {
-        match mcu.start_call_raw(ask, &blob(1, 8).encode_to_vec()) {
-            Ok(pending) => waiting.push(pending),
-            Err(CallError::Link(Error::Full)) => tokio::task::yield_now().await,
-            Err(error) => panic!("{error}"),
+        let mut call = Box::pin(mcu.call_raw(ask, blob(1, 8).encode_to_vec(), WAIT));
+        // The first poll queues the request.
+        match poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await {
+            Poll::Pending => waiting.push(call),
+            Poll::Ready(Err(CallError::Link(Error::Full))) => tokio::task::yield_now().await,
+            Poll::Ready(answer) => panic!("{answer:?}"),
         }
     }
     // The MCU gets a slot back; the host still holds that request, so the next one is one more.
@@ -174,11 +178,18 @@ async fn an_unsendable_no_reply_is_logged() {
             &reiny_core::Qos::DEFAULT,
         )
         .unwrap();
-    let call = tokio::spawn(async move { mcu.call::<Blob>("ask", &blob(1, 8), WAIT).await });
-    let query = tokio::time::timeout(WAIT, queries.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    // Data leaves a sixteenth of the buffer to the replies: enough requests to fill that too.
+    let calls: Vec<_> = (0..60)
+        .map(|_| {
+            let mcu = mcu.clone();
+            tokio::spawn(async move { mcu.call::<Blob>("ask", &blob(1, 8), WAIT).await })
+        })
+        .collect();
+    let mut waiting = Vec::new();
+    while waiting.len() < calls.len() {
+        let query = tokio::time::timeout(WAIT, queries.recv()).await;
+        waiting.push(query.unwrap().unwrap());
+    }
     // On a current-thread runtime the driver cannot flush between these synchronous calls.
     let fp = Blob::SCHEMA_FINGERPRINT.to_le_bytes().to_vec();
     for len in [1024, 0] {
@@ -189,8 +200,9 @@ async fn an_unsendable_no_reply_is_logged() {
         };
         while publisher.put(payload.clone(), Some(fp.clone())).is_ok() {}
     }
-    drop(query);
-    assert_eq!(lines("no reply could not be sent").len(), 1);
+    drop(waiting);
+    let unsent = lines("no reply could not be sent").len();
+    assert!((1..60).contains(&unsent), "{unsent} of 60 not sent");
     tokio::time::sleep(Duration::from_millis(100)).await;
-    call.abort();
+    calls.iter().for_each(tokio::task::JoinHandle::abort);
 }

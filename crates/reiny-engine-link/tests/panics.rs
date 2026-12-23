@@ -125,3 +125,31 @@ async fn a_panicking_watcher_closes_the_link() {
     assert!(lost_within(&mcu, NOTICE).await, "the MCU still sees a host");
     assert_dead(&engine).await;
 }
+
+/// The watchers after one that panics hear every `Left` too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watcher_that_panics_at_left_does_not_silence_the_others() {
+    let (mcu, engine) = Box::pin(connect(link())).await;
+    let _fragile = engine
+        .watch_alive(
+            &launch(),
+            Box::new(|event| assert!(matches!(event, Presence::Joined(_)), "watcher panic")),
+        )
+        .unwrap();
+    let (left_tx, left) = std_mpsc::channel();
+    // Retracted after `@launch`, where the first watcher panics.
+    let position = Key::output("lab", "mcu", "position", Blob::TYPE_NAME);
+    let _sound = engine
+        .watch_alive(
+            &position,
+            Box::new(move |event| {
+                if matches!(event, Presence::Left(_)) {
+                    let _ = left_tx.send(());
+                }
+            }),
+        )
+        .unwrap();
+    drop(mcu);
+    left.recv_timeout(NOTICE)
+        .expect("no Left for the publisher");
+}
