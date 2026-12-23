@@ -145,6 +145,9 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   is logged, a second one more than 0.5 s later ends the process (before, both
   were ignored). A program that goes on for long after `run_with` takes two key
   presses to stop.
+- A signal that no `run_with` could answer, between two calls or while one was
+  being torn down, makes the next `run_with` request shutdown at once. Before,
+  it was lost and the new run went on.
 - A forced exit cleans up nothing. The owned children are killed, but not what
   they started themselves (a shell script without `exec`), and on Windows an
   owned child can remain. No destructor and no exit handler runs, and output

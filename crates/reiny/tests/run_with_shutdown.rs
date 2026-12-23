@@ -301,8 +301,48 @@ fn around_the_exit(mode: &str) {
             })
             .expect("never returns");
         }
+        _ => one_run_after_another(mode),
+    }
+}
+
+fn wait_for_the_gate() {
+    std::io::stdin()
+        .read_line(&mut String::new())
+        .expect("gate");
+}
+
+/// The modes in which a second `run_with` follows one that returned by itself.
+fn one_run_after_another(mode: &str) {
+    match mode {
+        "again" => {
+            run_with(options("m"), |_| async { Ok(()) }).expect("run");
+            say("ready");
+            wait_for_the_gate();
+        }
+        // The first one is still dropping its runtime, its main function ended.
+        "again-while-dropping" => run_with(options("m"), |cloudy| async move {
+            let handle = tokio::runtime::Handle::current();
+            let (started, begun) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                handle.block_on(cloudy.shutdown());
+                say("ready");
+                wait_for_the_gate();
+            });
+            begun.await.expect("the worker starts");
+            Ok(())
+        })
+        .expect("run"),
         other => panic!("unknown mode {other}"),
     }
+    run_with(options("m"), |cloudy| async move {
+        cloudy.shutdown().await;
+        say("stopping");
+        wait_for_the_gate();
+        say("released");
+        Ok(())
+    })
+    .expect("the next run");
 }
 
 /// What the helper says, line by line, until it closes stderr.
@@ -527,6 +567,41 @@ fn the_first_signal_does_not_cut_off_what_follows_a_run_that_returned_by_itself(
     stdout.read_to_string(&mut log).expect("log");
     assert!(!log.contains("shutting down"), "{log}");
     assert!(log.contains("another signal"), "{log}");
+    assert!(log.contains("asked to shut down"), "{log}");
+}
+
+#[test]
+fn a_signal_between_two_runs_asks_the_next_one_to_shut_down() {
+    for mode in ["again", "again-while-dropping"] {
+        for kind in ["-TERM", "-INT"] {
+            let mut helper = Helper::spawn(mode);
+            helper.signal(kind);
+            assert_eq!(helper.exit_within(NOTICE), None, "{mode} {kind}");
+            helper.open_gate();
+            helper.expect_line("stopping");
+            helper.open_gate();
+            helper.expect_line("released");
+            let status = helper.exit_within(PATIENCE).expect("exit");
+            assert!(status.success(), "{mode} {kind}: {status:?}");
+        }
+    }
+}
+
+#[test]
+fn one_more_signal_forces_the_exit_of_a_run_asked_by_one_in_between() {
+    for mode in ["again", "again-while-dropping"] {
+        for (kind, code) in [("-TERM", 143), ("-INT", 130)] {
+            let mut helper = Helper::spawn(mode);
+            helper.signal(kind);
+            assert_eq!(helper.exit_within(NOTICE), None, "{mode} {kind}");
+            helper.open_gate();
+            helper.expect_line("stopping");
+            assert_eq!(helper.exit_within(AFTER_WINDOW), None, "{mode} {kind}");
+            helper.signal(kind);
+            let status = helper.exit_within(PATIENCE);
+            assert_eq!(status.and_then(|s| s.code()), Some(code), "{mode} {kind}");
+        }
+    }
 }
 
 #[test]
@@ -620,6 +695,8 @@ fn each_later_run_starts_again_with_a_cooperative_first_signal() {
     let mut helper = Helper::spawn("run-twice");
     helper.terminate();
     helper.expect_line("ready");
+    // The first run answered that signal: the second one is not asked because of it.
+    assert_eq!(helper.exit_within(NOTICE), None);
     helper.terminate();
     let status = helper.exit_within(PATIENCE).expect("exit");
     assert!(status.success(), "{status:?}");

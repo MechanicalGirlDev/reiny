@@ -701,9 +701,16 @@ The same holds once every `run_with` in the process has returned: the first
 signal ends nothing, so that it does not cut off what the program still does, and
 is only logged; one more than 0.5 s later ends the program. A program that goes on
 for long after `run_with` therefore takes two key presses to stop, and a
-supervisor that sends SIGTERM once has to follow it with SIGKILL. A new
-`run_with` starts the count again. Windows watches Ctrl+C only; Ctrl+Break keeps
-the system's default and ends the process.
+supervisor that sends SIGTERM once has to follow it with SIGKILL.
+
+Such a signal is not lost on a program that calls `run_with` again. One that no
+run could answer (it came between two calls, or while a run whose main function
+had ended was still being torn down) makes the next `run_with` request shutdown
+at once, so its main function has to look at the shutdown before it moves
+hardware; one more signal after 0.5 s forces the exit. A signal that a run has
+answered by ending is not carried over, and the next `run_with` counts from the
+start again. Windows watches Ctrl+C only; Ctrl+Break keeps the system's default
+and ends the process.
 
 `run_with` (and so `#[reiny::main]`) requests shutdown however the main function
 ends, and waits at most 1.5 seconds for owned children before it drops the tokio

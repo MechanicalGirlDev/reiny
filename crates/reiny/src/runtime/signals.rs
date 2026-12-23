@@ -24,7 +24,8 @@ const LOG_PATIENCE: Duration = Duration::from_millis(100);
 /// What a signal does.
 #[derive(Debug, PartialEq, Eq)]
 enum Response {
-    /// The first one: the running `run_with`s, if there are any, have been asked to shut down.
+    /// The first one: the running `run_with`s have been asked to shut down, or, with none to
+    /// ask, the next one will be.
     Shutdown,
     /// A copy of the first one.
     Ignore,
@@ -35,8 +36,11 @@ enum Response {
 struct Watched {
     /// The shutdown of every `run_with` that has not returned.
     running: Vec<(u64, Shutdown)>,
-    /// When the first signal arrived. Forgotten when a `run_with` starts and no other is running.
+    /// When the first signal arrived. Forgotten when a `run_with` starts and no other is running,
+    /// unless no run has answered it yet.
     first: Option<Instant>,
+    /// The first signal found no run to ask: the next `run_with` is still to be asked.
+    unanswered: bool,
     next: u64,
 }
 
@@ -45,16 +49,26 @@ impl Watched {
         Self {
             running: Vec::new(),
             first: None,
+            unanswered: false,
             next: 0,
         }
     }
 
+    /// Whether a signal has someone to ask: a run that is already ending cannot answer it.
+    fn has_a_run_to_ask(&self) -> bool {
+        self.running
+            .iter()
+            .any(|(_, shutdown)| !shutdown.is_triggered())
+    }
+
     fn register(&mut self, shutdown: Shutdown) -> u64 {
-        if self.running.is_empty() {
+        if self.running.is_empty() && !self.unanswered {
             self.first = None;
         } else if self.first.is_some() {
-            // The process is being stopped: this one is not to run on until a forced exit.
+            // The process is being stopped, or was asked to while no run could answer: this one
+            // is not to run on until a forced exit.
             shutdown.trigger();
+            self.unanswered = false;
         }
         self.next += 1;
         self.running.push((self.next, shutdown));
@@ -76,6 +90,7 @@ impl Watched {
             None => {
                 announce();
                 self.first = Some(now);
+                self.unanswered = !self.has_a_run_to_ask();
                 for (_, shutdown) in &self.running {
                     shutdown.trigger();
                 }
@@ -123,8 +138,8 @@ pub(super) fn watch(shutdown: Shutdown) -> Registration {
 fn received(name: &'static str, code: i32) {
     let now = Instant::now();
     let mut watched = watched();
-    // Only for the wording: once every `run_with` has returned there is nothing to shut down.
-    let asking = !watched.running.is_empty();
+    // Only for the wording.
+    let asking = watched.has_a_run_to_ask();
     let response = watched.signal(now, || {
         log_aside(move || {
             if asking {
@@ -133,8 +148,9 @@ fn received(name: &'static str, code: i32) {
                 );
             } else {
                 tracing::info!(
-                    "{name} received after run_with returned; the program goes on, and another \
-                     signal after {REPEAT_WINDOW:?} ends it at once"
+                    "{name} received with no run_with left to ask; the program goes on, a \
+                     run_with that starts now is asked to shut down at once, and another signal \
+                     after {REPEAT_WINDOW:?} ends the program"
                 );
             }
         });
@@ -363,10 +379,49 @@ mod tests {
         assert!(!shutdown.is_triggered());
         assert_eq!(watched.signal(after(first, 500), || {}), Response::Ignore);
         assert_eq!(watched.signal(after(first, 501), || {}), Response::Exit);
-        // A run that starts now knows nothing of it.
+    }
+
+    #[test]
+    fn a_signal_between_two_runs_asks_the_next_one_and_only_that() {
+        let mut watched = Watched::new();
+        let first = Instant::now();
+        assert_eq!(watched.signal(first, || {}), Response::Shutdown);
+        let next = Shutdown::new();
+        let id = watched.register(next.clone());
+        assert!(next.is_triggered());
+        assert_eq!(watched.signal(after(first, 501), || {}), Response::Exit);
+        // That run answers it by ending: it is not carried over again.
+        watched.unregister(id);
+        let later = Shutdown::new();
+        watched.register(later.clone());
+        assert!(!later.is_triggered());
+        assert_eq!(watched.signal(after(first, 502), || {}), Response::Shutdown);
+    }
+
+    #[test]
+    fn a_run_that_is_already_ending_does_not_answer_a_signal() {
+        let (mut watched, id, ending) = one_run();
+        ending.trigger();
+        assert_eq!(watched.signal(Instant::now(), || {}), Response::Shutdown);
+        watched.unregister(id);
         let next = Shutdown::new();
         watched.register(next.clone());
-        assert!(!next.is_triggered());
+        assert!(next.is_triggered());
+    }
+
+    #[test]
+    fn a_run_that_starts_beside_an_ending_one_is_the_next_and_answers() {
+        let (mut watched, ending_id, ending) = one_run();
+        ending.trigger();
+        assert_eq!(watched.signal(Instant::now(), || {}), Response::Shutdown);
+        let next = Shutdown::new();
+        let next_id = watched.register(next.clone());
+        assert!(next.is_triggered());
+        watched.unregister(ending_id);
+        watched.unregister(next_id);
+        let later = Shutdown::new();
+        watched.register(later.clone());
+        assert!(!later.is_triggered());
     }
 
     #[test]
