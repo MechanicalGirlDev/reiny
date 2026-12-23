@@ -666,7 +666,7 @@ of the module keep arriving. A caller tells the cases apart as follows:
 | no server, or the request was dropped | `NoReply` | `REINY_EXEC_NO_REPLY` | `NoReplyError` |
 | no answer in time | `Timeout` | `REINY_EXEC_TIMEOUT` | `DeadlineError` |
 
-`reiny service call` prints `server busy: the request was refused; retry later`
+`reiny service call` prints `the request queue of the server is full`
 and exits with status 1, like every other failed call.
 
 The wire carries one error text for it, so a handler that answers exactly `busy`

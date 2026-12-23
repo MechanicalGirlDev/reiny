@@ -215,7 +215,7 @@ fn call(args: &CallArgs) -> Result<()> {
 fn error_reply(payload: &[u8]) -> String {
     // The text every reiny transport uses for it; `CallError::Busy` in the SDK.
     if payload == reiny_link::BUSY.as_bytes() {
-        "server busy: the request was refused; retry later".to_string()
+        "the request queue of the server is full".to_string()
     } else {
         format!(
             "server replied with error: {}",
@@ -238,7 +238,7 @@ mod tests {
     fn a_busy_reply_does_not_read_as_an_error_of_the_handler() {
         assert_eq!(
             error_reply(b"busy"),
-            "server busy: the request was refused; retry later"
+            "the request queue of the server is full"
         );
         assert_eq!(
             error_reply(b"busy now"),

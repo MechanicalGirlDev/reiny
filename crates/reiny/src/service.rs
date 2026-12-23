@@ -256,7 +256,7 @@ impl fmt::Display for CallError {
         match self {
             Self::NoReply => write!(f, "no reply (no server, or the server dropped the request)"),
             Self::Timeout => write!(f, "timed out waiting for a reply"),
-            Self::Busy => write!(f, "server busy: the request was refused; retry later"),
+            Self::Busy => write!(f, "the request queue of the server is full"),
             Self::Remote(msg) => write!(f, "server replied with error: {msg}"),
             Self::Schema { expected, received } => write!(
                 f,
@@ -304,7 +304,7 @@ mod tests {
     fn call_errors_describe_themselves() {
         assert!(CallError::NoReply.to_string().contains("no reply"));
         assert!(CallError::Timeout.to_string().contains("timed out"));
-        assert!(CallError::Busy.to_string().contains("busy"));
+        assert!(CallError::Busy.to_string().contains("queue"));
         assert_eq!(
             CallError::Remote("refused".into()).to_string(),
             "server replied with error: refused"

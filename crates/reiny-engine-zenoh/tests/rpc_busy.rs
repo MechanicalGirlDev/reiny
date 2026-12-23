@@ -12,6 +12,7 @@ use reiny::engine::conformance::{Standalone, cloudy_in};
 use reiny::engine::{Engine, Key, Presence, QueryParams, READY_CHUNK, STOP_CHUNK};
 use reiny::{CallError, MessageType, Service};
 use reiny_engine_zenoh::{Zenoh, zenoh};
+use zenoh::Wait;
 
 mod peers;
 
@@ -39,23 +40,25 @@ impl MessageType for Tick {
     const SCHEMA_FINGERPRINT: u64 = 0x7C;
 }
 
-const PORT: u16 = 27461;
 const WAIT: Duration = Duration::from_secs(5);
 
-async fn session(listen: bool) -> zenoh::Session {
+fn open(key: &str, endpoint: &str) -> zenoh::Session {
     let mut config = zenoh::Config::default();
-    let key = if listen {
-        "listen/endpoints"
-    } else {
-        "connect/endpoints"
-    };
     for (k, v) in [
-        (key, format!("[\"tcp/127.0.0.1:{PORT}\"]")),
+        (key, format!("[\"{endpoint}\"]")),
         ("scouting/multicast/enabled", "false".to_string()),
     ] {
         config.insert_json5(k, &v).expect("zenoh config");
     }
-    zenoh::open(config).await.expect("zenoh session")
+    zenoh::open(config).wait().expect("zenoh session")
+}
+
+/// A listener on a port of the system's choosing, and where it listens.
+fn hub() -> (zenoh::Session, String) {
+    let session = open("listen/endpoints", "tcp/127.0.0.1:0");
+    let locators = session.info().locators().wait();
+    let endpoint = locators.first().expect("listener").to_string();
+    (session, endpoint)
 }
 
 fn is_busy<T>(result: &Result<T, CallError>) -> bool {
@@ -64,9 +67,9 @@ fn is_busy<T>(result: &Result<T, CallError>) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stuck_server_stalls_nothing_else() {
-    let hub = session(true).await;
+    let (hub, endpoint) = hub();
     let server_engine = Arc::new(Zenoh::from_session(hub.clone()));
-    let client_engine = Arc::new(Zenoh::from_session(session(false).await));
+    let client_engine = Arc::new(Zenoh::from_session(open("connect/endpoints", &endpoint)));
     let mut server = cloudy_in(server_engine, "srv", "busyz").await;
     server.conformance_stop_handler().expect("stop handler");
     let client = cloudy_in(client_engine.clone(), "cli", "busyz").await;

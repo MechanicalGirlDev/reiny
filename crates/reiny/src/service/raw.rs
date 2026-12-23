@@ -70,6 +70,27 @@ impl ClientCore {
     }
 }
 
+/// Thins out the warning about a full queue, so that a caller retrying in a loop does not flood
+/// the log: a line at the 1st, 2nd, 4th, 8th, … refusal since the server last caught up.
+#[derive(Default)]
+struct Refusals(AtomicU64);
+
+impl Refusals {
+    /// Count a refusal. The number to log, if this one is logged.
+    fn refused(&self) -> Option<u64> {
+        let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        n.is_power_of_two().then_some(n)
+    }
+
+    /// A request was queued and `queued` now wait. With half the queue free again the server has
+    /// caught up; a slot freed and filled again by a slow one does not count.
+    fn accepted(&self, queued: usize) {
+        if queued <= QUERY_CAPACITY / 2 {
+            self.0.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(super) struct ServerCore {
     rx: flume::Receiver<Box<dyn RawQuery>>,
     _guard: Guard,
@@ -95,7 +116,7 @@ impl ServerCore {
             key.ty.as_deref().unwrap_or_default()
         );
         let (tx, rx) = flume::bounded(QUERY_CAPACITY);
-        let rejected = AtomicU64::new(0);
+        let refusals = Refusals::default();
         let guard = engine.respond(
             key,
             Box::new(move |query| {
@@ -104,13 +125,16 @@ impl ServerCore {
                     return;
                 }
                 // Never wait here: this thread also delivers subscriptions, presence and `@stop`.
-                if let Err(flume::TrySendError::Full(query)) = tx.try_send(query) {
-                    let n = rejected.fetch_add(1, Ordering::Relaxed) + 1;
-                    // At 1, 2, 4, 8, …: a caller retrying in a loop must not flood the log.
-                    if n.is_power_of_two() {
-                        tracing::warn!(key = %query.key(), rejected = n, "request queue full: answering busy");
-                    }
-                    reply_err(query, BUSY.into());
+                match tx.try_send(query) {
+                    // Accepted: the count of refusals may start over.
+                    Ok(()) => refusals.accepted(tx.len()),
+                    Err(flume::TrySendError::Disconnected(_)) => {}
+                    Err(flume::TrySendError::Full(query)) => {
+                        if let Some(n) = refusals.refused() {
+                            tracing::warn!(key = %query.key(), rejected = n, "request queue full: answering busy");
+                        }
+                        reply_err(query, BUSY.into());
+                }
                 }
             }),
         )?;
@@ -259,5 +283,25 @@ impl DeclaredRequest {
     /// only for a request you did not carry out.
     pub async fn reply_err(self, message: impl Into<String>) -> Result<()> {
         std::future::ready(self.query.reply_err(message.into().into_bytes())).await
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::{QUERY_CAPACITY, Refusals};
+
+    #[test]
+    fn the_warning_starts_over_only_once_the_server_has_caught_up() {
+        let refusals = Refusals::default();
+        let logged = || {
+            (0..5)
+                .filter_map(|_| refusals.refused())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(logged(), [1, 2, 4]);
+        refusals.accepted(QUERY_CAPACITY);
+        assert_eq!(logged(), [8]);
+        refusals.accepted(QUERY_CAPACITY / 2);
+        assert_eq!(logged(), [1, 2, 4]);
     }
 }
