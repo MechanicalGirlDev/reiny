@@ -304,3 +304,19 @@ async fn a_dead_session_refuses_everything() {
     };
     assert!(engine.query(&own, params).is_err(), "query");
 }
+
+/// A responder of the querying session runs on the querying thread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_on_the_querying_thread_fails_the_query() {
+    let (engine, _peer) = pair().await;
+    let key = Key::output(DOMAIN, "a", "serve", "Probe");
+    let _responder = engine
+        .respond(&key, Box::new(|_| panic!("panicking callback")))
+        .expect("responder");
+    let params = QueryParams {
+        payload: Some(vec![0]),
+        attachment: None,
+        timeout: Duration::from_secs(1),
+    };
+    assert!(engine.query(&key, params).is_err());
+}

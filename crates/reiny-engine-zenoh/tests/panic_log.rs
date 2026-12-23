@@ -7,8 +7,9 @@ mod locator;
 
 use std::sync::Arc;
 
-use reiny_engine::Engine;
+use reiny_core::Qos;
 use reiny_engine::panic_conformance::{Panicking, exercise};
+use reiny_engine::{Engine, Key};
 use reiny_engine_zenoh::{Zenoh, zenoh};
 
 async fn open(connect: &[String]) -> zenoh::Session {
@@ -42,8 +43,16 @@ fn break_logging() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_with_a_broken_log_still_ends_the_session() {
     let (engine, peer) = pair().await;
+    let (own, _other) = pair().await;
+    let key = Key::output("panic", "a", "loop", "Probe");
+    let _subscriber = own
+        .subscribe(&key, Box::new(|_| panic!("panicking callback")))
+        .expect("subscriber");
+    let publisher = own.publisher(&key, &Qos::DEFAULT).expect("publisher");
     // After the sessions are open: zenoh logs while opening one.
     break_logging();
+    // Delivery on the publishing thread: it must get an error, not the panic of the log.
+    assert!(publisher.put(vec![0], None).is_err());
     let engine: Arc<dyn Engine> = Arc::new(engine);
     exercise(Panicking::Sample, (engine, "a"), (Arc::new(peer), "b")).await;
 }
