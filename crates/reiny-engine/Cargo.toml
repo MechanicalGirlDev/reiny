@@ -11,7 +11,7 @@ keywords = ["reiny", "pubsub", "transport"]
 categories = ["network-programming", "asynchronous"]
 
 [features]
-# Exposes `namespace_conformance` to the engine crates' own tests.
+# Exposes the `*_conformance` suites to the engine crates' own tests.
 conformance = []
 
 [dependencies]
