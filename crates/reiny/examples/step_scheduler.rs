@@ -1,5 +1,5 @@
 //! Pure local controller/physics stepping, with no component host or transport.
-//! Run: `cargo run -p reiny --no-default-features --example step_scheduler`
+//! Run: `cargo run -p reiny --example step_scheduler`
 
 use std::{collections::BTreeMap, time::Duration};
 

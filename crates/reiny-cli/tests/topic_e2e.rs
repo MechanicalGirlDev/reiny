@@ -18,7 +18,7 @@ use prost_types::{
     DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet,
     field_descriptor_proto,
 };
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 
 /// The loopback port for this test alone (the next one after e2e's 37447, `bag_e2e`'s 37448 and `rpc_e2e`'s 37449).
 const ENDPOINT: &str = "tcp/127.0.0.1:37450";

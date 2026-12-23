@@ -1244,6 +1244,7 @@ dependencies = [
  "anyhow",
  "prost",
  "reiny",
+ "reiny-engine-zenoh",
  "tokio",
 ]
 
@@ -1837,14 +1838,16 @@ dependencies = [
  "flume 0.12.0",
  "prost",
  "reiny-core",
+ "reiny-engine",
  "reiny-macros",
+ "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "tokio",
  "toml",
  "tracing",
  "tracing-subscriber",
- "zenoh",
 ]
 
 [[package]]
@@ -1853,6 +1856,27 @@ version = "0.11.0"
 dependencies = [
  "prost",
  "serde",
+]
+
+[[package]]
+name = "reiny-engine"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "reiny-core",
+ "tokio",
+]
+
+[[package]]
+name = "reiny-engine-zenoh"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "reiny-core",
+ "reiny-engine",
+ "serde_json",
+ "zenoh",
 ]
 
 [[package]]
@@ -2230,6 +2254,17 @@ dependencies = [
  "ryu",
  "serde",
  "unsafe-libyaml",
+]
+
+[[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
 ]
 
 [[package]]

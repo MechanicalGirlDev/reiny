@@ -3252,6 +3252,7 @@ dependencies = [
  "flume 0.12.0",
  "prost",
  "reiny-core",
+ "reiny-engine",
  "reiny-macros",
  "serde",
  "serde_json",
@@ -3261,7 +3262,6 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
- "zenoh",
 ]
 
 [[package]]
@@ -3294,7 +3294,9 @@ dependencies = [
  "prost-types",
  "reiny",
  "reiny-build",
- "reiny-iceoryx2",
+ "reiny-engine-iceoryx2",
+ "reiny-engine-link",
+ "reiny-engine-zenoh",
  "reiny-launch",
  "reiny-link",
  "serde",
@@ -3315,6 +3317,62 @@ version = "0.11.0"
 dependencies = [
  "prost",
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "reiny-engine"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "reiny-core",
+ "tokio",
+]
+
+[[package]]
+name = "reiny-engine-iceoryx2"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "iceoryx2",
+ "prost",
+ "reiny",
+ "reiny-core",
+ "reiny-engine",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "reiny-engine-link"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "reiny-core",
+ "reiny-engine",
+ "reiny-link",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "reiny-engine-zenoh"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "flume 0.12.0",
+ "prost",
+ "reiny",
+ "reiny-core",
+ "reiny-engine",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "zenoh",
 ]
 
 [[package]]
@@ -3324,6 +3382,7 @@ dependencies = [
  "anyhow",
  "prost",
  "reiny",
+ "reiny-engine-zenoh",
  "serde",
  "serde_json",
  "tempfile",
@@ -3333,19 +3392,6 @@ dependencies = [
  "tracing",
  "uniffi",
  "zenoh",
-]
-
-[[package]]
-name = "reiny-iceoryx2"
-version = "0.11.0"
-dependencies = [
- "anyhow",
- "iceoryx2",
- "prost",
- "reiny",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -3372,15 +3418,12 @@ dependencies = [
 name = "reiny-link"
 version = "0.11.0"
 dependencies = [
- "anyhow",
  "cobs 0.5.1",
  "crc",
  "prost",
- "reiny",
  "reiny-core",
  "tokio",
  "tokio-serial",
- "tracing",
 ]
 
 [[package]]

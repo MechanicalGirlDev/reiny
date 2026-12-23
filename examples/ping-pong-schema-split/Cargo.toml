@@ -11,6 +11,7 @@ authors = ["nop <noplab90@gmail.com>"]
 
 [workspace.dependencies]
 reiny = { path = "../../crates/reiny" }
+reiny-engine-zenoh = { path = "../../crates/reiny-engine-zenoh" }
 reiny-build = { path = "../../crates/reiny-build" }
 pingpong-geometry = { path = "geometry" }
 pingpong-msg = { path = "msg" }

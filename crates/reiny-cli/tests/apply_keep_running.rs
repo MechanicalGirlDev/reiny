@@ -8,7 +8,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
 use serde_json::{Value, json};
 

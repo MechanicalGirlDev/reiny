@@ -72,7 +72,7 @@ pub(super) fn transport(
         connect.len() <= 1024 && listen.len() <= 1024,
         "too many hosted transport endpoints"
     );
-    Ok(TransportSettings::RoutedZenoh {
+    Ok(TransportSettings::RoutedNetwork {
         domain: prepared.domain.clone(),
         connect,
         listen,

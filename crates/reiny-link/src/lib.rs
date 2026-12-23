@@ -56,8 +56,8 @@
 //! }
 //! ```
 //!
-//! Feature `engine` (on by default) adds [`LinkEngine`], which turns a `Host` into a reiny `Engine`
-//! and so puts a `ModuleContext` on top of a link (the innards of `reiny bridge serial …`).
+//! `LinkEngine`, which turns a `Host` into a reiny `Engine` so that a `ModuleContext` can sit on a
+//! link (the innards of `reiny bridge serial …`), lives in the `reiny-engine-link` crate.
 //!
 //! The design and the reasoning behind the wire format are in `docs/design/0.5.0.md` §3.
 
@@ -71,14 +71,10 @@ pub use reiny_core::{
     Descriptor, MessageType, PortDirection, PortType, Service, StaticEndpointAddress, StaticPort,
 };
 
-#[cfg(feature = "engine")]
-mod engine;
 #[cfg(feature = "std")]
 mod host;
 #[cfg(feature = "std")]
 pub mod transport;
 
-#[cfg(feature = "engine")]
-pub use engine::LinkEngine;
 #[cfg(feature = "std")]
 pub use host::{CallError, Host, HostEvent, HostLink, PeerType};

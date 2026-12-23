@@ -100,8 +100,7 @@ impl LocalBus {
         domain: String,
         module_bindings_path: String,
     ) -> Result<Arc<Session>, FfiError> {
-        let options = RuntimeOptions::new(id)
-            .with_engine(self.engine.clone())
+        let options = RuntimeOptions::new(id, self.engine.clone())
             .with_domain(domain)
             .with_bindings_file(bindings_path(module_bindings_path)?);
         Session::start(options)
@@ -147,10 +146,11 @@ impl Session {
         let path = bindings_path(module_bindings_path)?;
         #[cfg(feature = "zenoh")]
         {
-            let mut options = RuntimeOptions::new(id)
+            let mut zenoh = reiny_engine_zenoh::ZenohOptions::default();
+            zenoh.use_zenoh_file(zenoh_config.map(Into::into));
+            let options = RuntimeOptions::new(id, zenoh)
                 .with_domain(domain)
                 .with_bindings_file(path);
-            options.use_zenoh_file(zenoh_config.map(Into::into));
             Self::start(options)
         }
         #[cfg(not(feature = "zenoh"))]

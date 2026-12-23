@@ -12,11 +12,10 @@ pub(super) fn validate(request: &Prepare, limit: usize, host: &str) -> Result<()
             return Err(ProcessError::new(FailureCode::Assignment));
         }
     }
-    let (placement, local) = match &request.transport {
-        TransportSettings::Zenoh { .. } => return Ok(()),
-        TransportSettings::RoutedZenoh { placement, .. } => (placement, false),
-        TransportSettings::Local { placement, .. } => (placement, true),
+    let Some(placement) = request.transport.placement() else {
+        return Ok(());
     };
+    let local = matches!(request.transport, TransportSettings::Local { .. });
     if placement.len() > limit {
         return Err(ProcessError::new(FailureCode::Assignment));
     }

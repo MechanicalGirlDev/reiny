@@ -6,7 +6,7 @@ use super::fixture;
 
 use anyhow::{Context, Result, ensure};
 use fixture::{DEADLINE, Events, Fixture, Hosts};
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::{DeploymentClient, ModuleObserver, PreparedDeployment, SshTarget};
 use std::collections::BTreeMap;
 use std::path::Path;

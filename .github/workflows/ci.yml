@@ -58,12 +58,25 @@ jobs:
       - name: test
         run: cargo test --workspace
 
-      # `reiny` は zenoh 抜き(`Engine` trait + `Local` だけ)でも建つ約束 —— 他エンジンの
-      # クレートはその形に依存する。既定 feature 経由では検証されないので別に回す。
-      - name: reiny without zenoh
+      # reiny carries no transport. Building it alone must work and must not pull one in.
+      - name: reiny without a transport
         run: |
-          cargo clippy -p reiny --no-default-features --all-targets -- -D warnings
-          cargo test -p reiny --no-default-features
+          cargo clippy -p reiny --all-targets -- -D warnings
+          cargo test -p reiny
+
+      # Neither reiny nor reiny-engine may depend on a transport, whatever the feature or target.
+      - name: no transport under reiny or reiny-engine
+        run: |
+          failed=0
+          for crate in reiny reiny-engine; do
+            tree=$(cargo tree -p "$crate" --all-features --target all -e normal,build --prefix none)
+            if found=$(echo "$tree" | grep -E '^(zenoh|iceoryx2|reiny-link|reiny-engine-)'); then
+              echo "$crate depends on a transport:"
+              echo "$found" | sort -u
+              failed=1
+            fi
+          done
+          exit $failed
 
       # `reiny bridge iceoryx2` は CLI の opt-in feature(Windows / macOS で libclang が要る)。
       # Linux では建つことを固定する。

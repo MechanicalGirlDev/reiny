@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use reiny::bindings::{PortKind, Replay};
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 
 use crate::bus::{
     BusArgs, KEY_ROOT, KeyParts, contract_schema, input_keys, input_policy, key_source, output_key,
@@ -102,7 +102,7 @@ fn record(args: &RecordArgs) -> Result<()> {
         return record_registered(args);
     }
     let bindings = args.bus.bindings()?;
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (session, _) = args.bus.open()?;
     let mut schemas = BTreeMap::new();
@@ -227,7 +227,7 @@ struct RegisteredRecord {
     // Drop the receiver first, unblocking callbacks before dropping declarations.
     receiver: Option<zenoh::handlers::FifoChannelHandler<PendingRecord>>,
     _guards: Vec<reiny::engine::Guard>,
-    engine: reiny::engine::Zenoh,
+    engine: reiny_engine_zenoh::Zenoh,
     bindings: reiny::bindings::ModuleBindings,
     contracts: BTreeMap<String, reiny::bindings::EndpointContract>,
     domain: String,
@@ -239,7 +239,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         std::env::var_os("REINY_MODULE_REPORT").is_none(),
         "--ready-json registers a transport recorder, not a managed application; run it before apply"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
     let interrupt = stop.clone();
@@ -248,7 +248,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     })
     .context("installing Ctrl+C handler")?;
     let (session, _) = args.bus.open()?;
-    let engine = reiny::engine::Zenoh::from_session(session);
+    let engine = reiny_engine_zenoh::Zenoh::from_session(session);
     let runtime = tokio::runtime::Runtime::new()?;
     let out = args
         .out
@@ -287,7 +287,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
 }
 
 fn register_record(
-    engine: reiny::engine::Zenoh,
+    engine: reiny_engine_zenoh::Zenoh,
     bindings: reiny::bindings::ModuleBindings,
     contracts: BTreeMap<String, reiny::bindings::EndpointContract>,
     domain: String,
@@ -746,7 +746,7 @@ fn play(args: &PlayArgs) -> Result<()> {
         !args.mappings.is_empty(),
         "bag play requires --map recorded-key=output"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     if args.rate <= 0.0 {
         bail!("--rate must be positive");
     }

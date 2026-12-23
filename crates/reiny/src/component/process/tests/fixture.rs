@@ -86,6 +86,7 @@ impl Fixture {
                     frame: BUDGET,
                     instances: 8,
                 },
+                None,
             )
         });
         let (stream, _) = timeout(BUDGET, listener.accept()).await??;
@@ -172,14 +173,6 @@ impl Fixture {
                 }
             })
             .collect();
-        #[cfg(feature = "zenoh")]
-        let transport = TransportSettings::Zenoh {
-            domain: "process-tests".into(),
-            connect: Vec::new(),
-            listen: Vec::new(),
-            multicast_scouting: false,
-        };
-        #[cfg(not(feature = "zenoh"))]
         let transport = TransportSettings::Local {
             domain: "process-tests".into(),
             placement: assignments

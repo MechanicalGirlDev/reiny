@@ -23,6 +23,7 @@ fn publisher_declares_matching_schema_and_port_when_created() {
         toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap()).unwrap();
     assert!(cargo["workspace"].is_table());
     assert!(cargo["dependencies"]["reiny"]["path"].is_str());
+    assert!(cargo["dependencies"]["reiny-engine-zenoh"]["path"].is_str());
     sandbox.success(&["check", "demo"]);
 }
 

@@ -1523,6 +1523,7 @@ dependencies = [
  "prost",
  "reiny",
  "reiny-build",
+ "reiny-engine-zenoh",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1567,6 +1568,7 @@ dependencies = [
  "prost",
  "reiny",
  "reiny-build",
+ "reiny-engine-zenoh",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1971,6 +1973,7 @@ dependencies = [
  "flume 0.12.0",
  "prost",
  "reiny-core",
+ "reiny-engine",
  "reiny-macros",
  "serde",
  "serde_json",
@@ -1980,7 +1983,6 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
- "zenoh",
 ]
 
 [[package]]
@@ -2004,6 +2006,27 @@ version = "0.11.0"
 dependencies = [
  "prost",
  "serde",
+]
+
+[[package]]
+name = "reiny-engine"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "prost",
+ "reiny-core",
+ "tokio",
+]
+
+[[package]]
+name = "reiny-engine-zenoh"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "reiny-core",
+ "reiny-engine",
+ "serde_json",
+ "zenoh",
 ]
 
 [[package]]

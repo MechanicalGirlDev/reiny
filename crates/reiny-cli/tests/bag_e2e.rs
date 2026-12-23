@@ -14,7 +14,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use prost::Message;
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 
 /// The loopback port for this test alone (kept clear of the 37447 reiny's e2e uses).
 const ENDPOINT: &str = "tcp/127.0.0.1:37448";

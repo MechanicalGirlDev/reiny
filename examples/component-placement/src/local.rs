@@ -183,7 +183,12 @@ pub fn serve() -> reiny::Result<()> {
             }),
         )?;
     }
-    match ProcessHost::run(bootstrap, registry, ProcessLimits::default())? {
+    match ProcessHost::run(
+        bootstrap,
+        registry,
+        ProcessLimits::default(),
+        Some(Box::new(reiny_engine_zenoh::ZenohOptions::default())),
+    )? {
         HostOutcome::Stopped {} => Ok(()),
         HostOutcome::Failed { .. } | HostOutcome::Unresponsive { .. } => std::process::exit(1),
     }

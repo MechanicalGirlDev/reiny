@@ -129,7 +129,7 @@ fn hosted_context_uses_only_supplied_configuration_and_paths() -> crate::Result<
         assert!(context.module.report_path.is_none());
         assert!(context.module.bundle_dir.is_none());
         assert!(context.module.config_dir.is_none());
-        assert!(context.module.child_zenoh_config.is_none());
+        assert!(context.module.child_engine_config.is_none());
         let other = ModuleContext::open_hosted(hosted_options(bus, bindings(RECEIVER))).await?;
         assert!(other.config_table().is_none());
         assert!(!other.shutdown.is_triggered());

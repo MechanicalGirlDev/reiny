@@ -1,5 +1,5 @@
 //! Encoded component ports use the same closed graph as native Rust ports.
-//! Run with `cargo run -p reiny --no-default-features --example component_encoded`.
+//! Run with `cargo run -p reiny --example component_encoded`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

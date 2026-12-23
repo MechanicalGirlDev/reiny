@@ -1029,7 +1029,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
     /// The pre-encoded form of [`Link::send`]: send by type hash and prost bytes (the door through
     /// which a bridge passes on what it took off zenoh). Unless we are a bridge, the type still has
     /// to have been passed to `publishes`.
-    #[cfg(any(feature = "engine", test))]
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn send_raw(&mut self, hash: u32, payload: &[u8]) -> Result<bool, Error> {
         self.check_publishes(hash)?;
         if !self.peer_subscribes_hash(hash) {
@@ -1102,7 +1102,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
     }
 
     /// The pre-encoded form of [`Link::reply`]. `hash` is the *request* type's.
-    #[cfg(any(feature = "engine", test))]
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn reply_raw(
         &mut self,
         seq: u8,
@@ -1133,7 +1133,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
     }
 
     /// The type-hash form of [`Link::reply_err`].
-    #[cfg(feature = "engine")]
+    #[cfg(feature = "std")]
     pub(crate) fn reply_err_raw(&mut self, seq: u8, hash: u32, message: &str) -> Result<(), Error> {
         self.emit_error(hash, seq, message)
     }

@@ -1,0 +1,25 @@
+[package]
+name = "reiny-engine-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "reiny Engine on a reiny-link Host: puts a ModuleContext on top of a serial or UDP link"
+keywords = ["reiny", "serial", "udp", "transport"]
+categories = ["network-programming", "asynchronous"]
+
+[dependencies]
+reiny-engine = { path = "../reiny-engine", version = "0.11.0" }
+reiny-core = { path = "../reiny-core", version = "0.11.0" }
+reiny-link = { path = "../reiny-link", version = "0.11.0", default-features = false, features = ["std"] }
+tokio = { workspace = true }
+tracing = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+prost = { workspace = true }
+
+[lints]
+workspace = true

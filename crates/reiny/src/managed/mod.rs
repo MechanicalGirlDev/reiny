@@ -8,7 +8,7 @@ use reiny_core::bindings::{
     EndpointContract, ModuleBindings, PortEndpoint, PortReport, ResponseReport,
 };
 
-use crate::engine::{Guard, Key, STOP_CHUNK};
+use crate::engine::{ChildEngineConfig, Guard, Key, STOP_CHUNK};
 use crate::{MessageType, ModuleContext, Result, Service, validate_segment};
 
 mod admission;
@@ -23,8 +23,6 @@ mod owned;
 mod ports;
 mod report;
 pub use owned::OwnedChild;
-#[cfg(feature = "zenoh")]
-pub(crate) use owned::child_zenoh_config;
 #[cfg(test)]
 mod tests;
 
@@ -41,7 +39,7 @@ pub(crate) struct ModuleRuntime {
     pub(crate) report_path: Option<PathBuf>,
     pub(crate) bundle_dir: Option<PathBuf>,
     pub(crate) config_dir: Option<PathBuf>,
-    pub(crate) child_zenoh_config: Option<String>,
+    pub(crate) child_engine_config: Option<ChildEngineConfig>,
     ports: Arc<Mutex<Ports>>,
     stop: Option<Guard>,
 }
