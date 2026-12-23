@@ -116,6 +116,13 @@ fn helper() {
             Ok(())
         })
         .expect("run"),
+        _ => signalled(&mode),
+    }
+}
+
+/// The modes of the cases that signal the helper more than once, or after `run_with`.
+fn signalled(mode: &str) {
+    match mode {
         // Sees the shutdown and then never returns.
         "stubborn" => run_with(options("m"), |cloudy| async move {
             say("ready");

@@ -1,14 +1,21 @@
-//! The process's termination signals: the first asks every running `run_with` to shut down, a
-//! second one ends the process at once. On unix they are SIGINT and SIGTERM, on Windows Ctrl+C.
+//! The process's termination signals: the first asks every running `run_with` to shut down, and
+//! one that comes later than [`REPEAT_WINDOW`] after it ends the process at once. On unix they are
+//! SIGINT and SIGTERM, on Windows Ctrl+C.
 //!
 //! Only signals are counted: a stop from the deployment owner, or a shutdown the program asked
-//! for, is not one. They are watched on a thread of their own, so that a second one is taken even
+//! for, is not one. They are watched on a thread of their own, so that a later one is taken even
 //! while the runtime is blocked or being dropped. The watch lasts as long as the process.
 
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::shutdown::Shutdown;
+
+/// A signal this soon after the first one is taken for a copy of it, not for a second request. A
+/// parent that passes signals on (GNU `timeout`, a wrapper script) turns one key press into two,
+/// and the forced exit would then skip the cooperative cleanup, the release of motors say. A
+/// copy that arrives later than this still forces the exit.
+const REPEAT_WINDOW: Duration = Duration::from_millis(500);
 
 /// What a signal does.
 #[derive(Debug, PartialEq, Eq)]
@@ -16,7 +23,6 @@ enum Response {
     /// The first one: the running `run_with`s have been asked to shut down.
     Shutdown,
     /// A copy of the first one.
-    #[allow(dead_code)]
     Ignore,
     /// End the process.
     Exit,
@@ -25,7 +31,8 @@ enum Response {
 struct Watched {
     /// The shutdown of every `run_with` that has not returned.
     running: Vec<(u64, Shutdown)>,
-    received: u32,
+    /// When the first signal arrived. Forgotten when a `run_with` starts and no other is running.
+    first: Option<Instant>,
     next: u64,
 }
 
@@ -33,14 +40,17 @@ impl Watched {
     const fn new() -> Self {
         Self {
             running: Vec::new(),
-            received: 0,
+            first: None,
             next: 0,
         }
     }
 
     fn register(&mut self, shutdown: Shutdown) -> u64 {
         if self.running.is_empty() {
-            self.received = 0;
+            self.first = None;
+        } else if self.first.is_some() {
+            // The process is being stopped: this one is not to run on until a forced exit.
+            shutdown.trigger();
         }
         self.next += 1;
         self.running.push((self.next, shutdown));
@@ -51,15 +61,22 @@ impl Watched {
         self.running.retain(|(other, _)| *other != id);
     }
 
-    fn signal(&mut self, _now: Instant) -> Response {
-        self.received += 1;
-        if self.received > 1 {
-            return Response::Exit;
+    fn signal(&mut self, now: Instant) -> Response {
+        match self.first {
+            Some(first) if now.saturating_duration_since(first) <= REPEAT_WINDOW => {
+                Response::Ignore
+            }
+            Some(_) => Response::Exit,
+            // Nothing is left to ask, so this does what it would do without reiny.
+            None if self.running.is_empty() => Response::Exit,
+            None => {
+                self.first = Some(now);
+                for (_, shutdown) in &self.running {
+                    shutdown.trigger();
+                }
+                Response::Shutdown
+            }
         }
-        for (_, shutdown) in &self.running {
-            shutdown.trigger();
-        }
-        Response::Shutdown
     }
 }
 
@@ -92,16 +109,26 @@ pub(super) fn watch(shutdown: Shutdown) -> Registration {
 }
 
 /// `code` is what the process exits with when this signal forces the exit.
-fn received(name: &str, code: i32) {
-    let mut watched = watched();
-    if watched.received == 0 {
-        tracing::info!("{name} received; shutting down (a second signal exits at once)");
+fn received(name: &'static str, code: i32) {
+    let response = watched().signal(Instant::now());
+    match response {
+        Response::Shutdown => log_aside(move || {
+            tracing::info!(
+                "{name} received; shutting down (another signal after {REPEAT_WINDOW:?} exits at once)"
+            );
+        }),
+        Response::Ignore => log_aside(move || {
+            tracing::debug!("{name} received within {REPEAT_WINDOW:?} of the first; ignored");
+        }),
+        Response::Exit => crate::managed::exit_now(code),
     }
-    let response = watched.signal(Instant::now());
-    drop(watched);
-    if response == Response::Exit {
-        crate::managed::exit_now(code);
-    }
+}
+
+/// Log on a thread of its own: a log sink that is not drained must not keep the next signal from
+/// being taken.
+fn log_aside(log: impl FnOnce() + Send + 'static) {
+    // Without a thread the line is lost, which is better than a deaf watch.
+    drop(std::thread::Builder::new().spawn(log));
 }
 
 #[cfg(unix)]

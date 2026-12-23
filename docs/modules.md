@@ -665,16 +665,25 @@ context does the same. `child.wait().await` observes that reaped exit. An explic
 `child.kill().await` ends the child at once, also while that cooperative stop is
 under way.
 
-A first Ctrl+C or SIGTERM asks a `run_with` process to shut down. A second one,
-of either kind, exits it at once (130 or 143): its owned children are killed and
-nothing else is cleaned up, so hardware is left as it is. Only signals count; a
-stop from the deployment owner does not. The owner runs each module in its own
-process group, so a terminal's Ctrl+C does not reach the modules of an `apply` or
-`run` (what the CLI does with it is described under 'Cancelling apply'). Do not
-put a module behind a parent that passes on a signal the module also got from
-the terminal: the two cannot be told apart, and one key press then forces the
-exit. Windows watches Ctrl+C only; Ctrl+Break keeps the system's default and
-ends the process.
+A first Ctrl+C or SIGTERM asks a `run_with` process to shut down. Another signal
+within 0.5 s of that first one is not counted. A later one, of either kind, exits
+the process at once (130 or 143): its owned children are killed and nothing else
+is cleaned up, so hardware is left as it is. After several quick presses, press
+once more after 0.5 s to force the exit. Only signals count; a stop from the
+deployment owner does not.
+
+The 0.5 s are for parents that pass signals on: GNU `timeout` signals both the
+module and its process group, and a wrapper script may forward what the module
+also got from the terminal. A parent that takes longer than 0.5 s to pass a
+signal on still forces the exit, and the cleanup is skipped. The owner runs each
+module in its own process group, so a terminal's Ctrl+C does not reach the
+modules of an `apply` or `run` (what the CLI does with it is described under
+'Cancelling apply').
+
+Once every `run_with` in the process has returned, a single signal ends it the
+same way, unless it is within 0.5 s of one that stopped them; cleanup that must
+survive one Ctrl+C belongs inside the main function. Windows watches Ctrl+C only;
+Ctrl+Break keeps the system's default and ends the process.
 
 `run_with` (and so `#[reiny::main]`) requests shutdown however the main function
 ends, and waits at most 1.5 seconds for owned children before it drops the tokio

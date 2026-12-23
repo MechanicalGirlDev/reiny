@@ -268,11 +268,20 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// Build a tokio runtime, set up the engine and shutdown (Ctrl+C / SIGTERM), and run the caller's
 /// `async fn main(cloudy)`.
 ///
-/// Ctrl+C and SIGTERM are subscribed before `user` is called. The first asks for shutdown. **A
-/// second one, of either kind, exits the process at once** with 130 (Ctrl+C) or 143 (SIGTERM):
-/// owned children are killed, and nothing else is cleaned up, no destructor runs. That also holds
-/// after this has returned, until a later `run_with` starts. A parent that passes on a signal the
-/// process already got from the terminal makes one key press count as two.
+/// Ctrl+C and SIGTERM are subscribed before `user` is called, and stay so for the life of the
+/// process:
+///
+/// - The first one asks for shutdown.
+/// - One within 0.5 s of the first is not counted, so that a parent that passes signals on (GNU
+///   `timeout`, a wrapper script) does not turn one key press into two.
+/// - **A later one, of either kind, exits the process at once** with 130 (Ctrl+C) or 143
+///   (SIGTERM): owned children are killed, nothing else is cleaned up, no destructor runs.
+/// - Once every `run_with` has returned there is nothing to ask: a signal exits the process in
+///   the same way, unless it is within 0.5 s of one that stopped them. Code that must not be cut
+///   off by a single Ctrl+C belongs inside `user`.
+///
+/// Signals are counted from the start again when a `run_with` starts while no other is running.
+/// One that starts while another is being stopped by a signal is asked to shut down at once.
 ///
 /// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
 /// children are asked to stop.
