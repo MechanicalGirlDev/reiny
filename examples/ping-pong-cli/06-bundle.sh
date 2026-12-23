@@ -3,9 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 echo "==> reiny bundle main.yaml --out dist --launcher ping-pong"
-echo "    (launch + 依存ライブラリ + launch config + リネームしたランチャを dist/ に束ねる)"
+echo "    (pack launch + dependency libraries + launch config + the renamed launcher into dist/)"
 reiny bundle main.yaml --out dist --launcher ping-pong
 
 echo
-echo "    dist/ 単体で完結。コピー先でも次だけで起動する:"
-echo "      cd dist && ./ping-pong          # 横の main.yaml を自動で読む"
+echo "    dist/ is self-contained. Copy it anywhere; this is all it takes to start it:"
+echo "      cd dist && ./ping-pong          # reads the main.yaml next to it"

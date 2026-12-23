@@ -26,5 +26,9 @@ flume = "0.12"
 toml = { workspace = true }
 serde = { workspace = true }
 
+[[test]]
+name = "owned_shutdown"
+harness = false
+
 [lints]
 workspace = true

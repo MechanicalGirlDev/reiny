@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::names::rust_path;
 use super::{
-    Entry, Mode, Resolution, fingerprint, render_consumer, render_generated, resolve_for,
-    service_impls,
+    Entry, Mode, Resolution, fingerprint, render_consumer, render_generated, rerun_if_changed,
+    resolve_for, service_impls,
 };
 
 /// Called from `build.rs`. Reads schema.yaml, compiles the protos and puts the output in `$OUT_DIR`.
@@ -51,6 +52,7 @@ pub fn compile_with(customize: impl FnOnce(&mut prost_build::Config)) -> Result<
     } else {
         let plan = compile_plan(&resolution)?;
         let fds = compile_protos(&plan, &out_dir, customize)?;
+        rerun_on_imports(&plan, &fds);
         let fingerprint_names = plan
             .entries
             .iter()
@@ -138,13 +140,14 @@ pub(super) fn compile_plan(resolution: &Resolution) -> Result<CompilePlan<'_>> {
         .schema_parts
         .iter()
         .find(|p| p.name == part_name)
-        .with_context(|| format!("[schema_crates.{part_name}] が見つかりません"))?;
+        .with_context(|| format!("[schema_crates.{part_name}] not found"))?;
     let protos = part.protos.clone();
 
     // Make the common ancestor of our protos the single include. The file names in the descriptor
     // follow from it too, so it must be the very include handed downstream.
-    let root = common_ancestor(&protos)
-        .with_context(|| format!("[schema_crates.{part_name}] の protos に共通の親がありません"))?;
+    let root = common_ancestor(&protos).with_context(|| {
+        format!("the protos of [schema_crates.{part_name}] have no common parent")
+    })?;
     let own_names = protos
         .iter()
         .map(|p| {
@@ -162,14 +165,16 @@ pub(super) fn compile_plan(resolution: &Resolution) -> Result<CompilePlan<'_>> {
             .schema_parts
             .iter()
             .find(|p| p.name == *dep_name)
-            .with_context(|| format!("[schema_crates.{dep_name}] が見つかりません"))?;
+            .with_context(|| format!("[schema_crates.{dep_name}] not found"))?;
         let (include, types) = read_dep_metadata(&dep.crate_name)?;
         if !includes.contains(&include) {
             includes.push(include);
         }
         let ident = dep.crate_ident();
         for fqn in types {
-            let rust = format!("::{ident}::__pb::{}", fqn.replace('.', "::"));
+            let mut modules: Vec<&str> = fqn.split('.').collect();
+            let message = modules.pop().unwrap_or_default();
+            let rust = format!("::{ident}::__pb::{}", rust_path(modules, message));
             externs.push((format!(".{fqn}"), rust));
         }
     }
@@ -229,10 +234,10 @@ fn read_dep_metadata(dep_crate: &str) -> Result<(PathBuf, Vec<String>)> {
     let types = env::var(format!("DEP_{key}_PROTO_TYPES"));
     let (Ok(include), Ok(types)) = (include, types) else {
         bail!(
-            "スキーマクレート `{dep_crate}` のメタ(DEP_{key}_PROTO_INCLUDE / _PROTO_TYPES)が \
-             見つかりません。(1) `{dep_crate}` をこのクレートの [dependencies] に直接足す、\
-             (2) `{dep_crate}` の Cargo.toml に `links = \"{dep_crate}\"` を書く —— の 2 つを \
-             確認してください(cargo は直接依存にしかメタを渡しません)"
+            "metadata of schema crate `{dep_crate}` (DEP_{key}_PROTO_INCLUDE / _PROTO_TYPES) \
+             not found. Check both: (1) `{dep_crate}` is a direct entry in this crate's [dependencies], \
+             (2) the Cargo.toml of `{dep_crate}` has `links = \"{dep_crate}\"` \
+             (cargo passes metadata to direct dependents only)"
         );
     };
     let types = types
@@ -253,15 +258,15 @@ fn emit_schema_metadata(meta: &PartMeta, fqns: &[String]) -> Result<()> {
     match env::var("CARGO_MANIFEST_LINKS") {
         Ok(links) if envify(&links) == want => {}
         Ok(links) => bail!(
-            "`{}` の Cargo.toml の links が `{links}` になっています。reiny は依存側から \
-             DEP_{want}_* を引くので、`links = \"{}\"` にしてください",
+            "`links` in the Cargo.toml of `{}` is `{links}`. reiny reads DEP_{want}_* on the \
+             dependent side, so set `links = \"{}\"`",
             meta.crate_name,
             meta.crate_name
         ),
         Err(_) => bail!(
-            "スキーマクレート `{}` の Cargo.toml に `links = \"{}\"` が要ります。\
-             これが無いと cargo が proto の include パスと型一覧を依存側へ渡せません \
-             (reiny は Cargo.toml を書き換えられないので、この 1 行だけ手で足してください)",
+            "schema crate `{}` needs `links = \"{}\"` in its Cargo.toml. \
+             Without it cargo cannot pass the proto include path and type list to dependents \
+             (reiny cannot edit Cargo.toml, so add this one line by hand)",
             meta.crate_name,
             meta.crate_name
         ),
@@ -321,6 +326,20 @@ pub(super) fn compile_protos(
         .with_context(|| format!("reading {}", descriptor_path.display()))?;
     <prost_types::FileDescriptorSet as prost::Message>::decode(bytes.as_slice())
         .context("decoding the descriptor set prost just wrote")
+}
+
+/// The catalog names only some files; an edit to anything they import changes the
+/// generated types too. protoc's own well-known files are not under our includes.
+fn rerun_on_imports(plan: &CompilePlan<'_>, fds: &prost_types::FileDescriptorSet) {
+    for file in &fds.file {
+        let found = plan
+            .includes
+            .iter()
+            .map(|include| include.join(file.name()));
+        if let Some(path) = found.into_iter().find(|path| path.is_file()) {
+            rerun_if_changed(&path);
+        }
+    }
 }
 
 /// Native protoc does not resolve Windows verbatim paths, unlike Rust's filesystem API.

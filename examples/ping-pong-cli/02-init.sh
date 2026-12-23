@@ -2,10 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "==> mkdir pong && reiny init --publish Pong   (既存ディレクトリにその場で雛形)"
+echo "==> mkdir pong && reiny init --publish Pong   (scaffold inside an existing directory)"
 mkdir -p pong
 ( cd pong && reiny init --publish Pong )
 
 echo
-echo "    pong/ が launch プロジェクトになった(exported_types = Pong)。"
-echo "    次は 03-add.sh(ping ↔ pong の購読を配線)。"
+echo "    pong/ is now a launch project (exported_types = Pong)."
+echo "    next: 03-add.sh (wire the ping ↔ pong subscriptions)."

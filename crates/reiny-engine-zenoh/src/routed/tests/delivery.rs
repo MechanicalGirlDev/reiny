@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mixed_sources_preserve_native_identity_and_wire_provenance() -> Result<()> {
-    let pair = Pair::open(37467).await?;
+    let pair = Pair::open().await?;
     let a = key(A);
     let b = key(B);
     let (a_signal, a_ready) = subscription_signal(&pair.left, &a)?;
@@ -62,7 +62,7 @@ async fn mixed_sources_preserve_native_identity_and_wire_provenance() -> Result<
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ownership_and_qos_rejection_leave_no_remote_declaration() -> Result<()> {
-    let pair = Pair::open(37468).await?;
+    let pair = Pair::open().await?;
     for target in [key(B), key("robot/unknown"), Key::all(DOMAIN)] {
         assert!(pair.a.publisher(&target, &Qos::DEFAULT).is_err());
         assert!(pair.a.declare_alive(&target).is_err());
@@ -91,7 +91,7 @@ async fn ownership_and_qos_rejection_leave_no_remote_declaration() -> Result<()>
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_failure_reports_partial_publish_and_rolls_back_declarations() -> Result<()> {
-    let pair = Pair::open(37475).await?;
+    let pair = Pair::open().await?;
     let target = key(A);
     let (callback, received) = collector();
     let subscription = pair.a.subscribe_delivery(&target, callback)?;

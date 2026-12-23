@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -88,6 +89,18 @@ impl Hosts {
     }
 }
 
+/// A loopback address of this fixture's own. Linux and Windows route all of 127.0.0.0/8 to
+/// loopback; elsewhere only 127.0.0.1 exists, and the released port can still be taken.
+fn private_loopback() -> std::net::Ipv4Addr {
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    if !cfg!(any(target_os = "linux", windows)) {
+        return std::net::Ipv4Addr::LOCALHOST;
+    }
+    let [.., high, low] = std::process::id().to_be_bytes();
+    // The second octet stays clear of 127.0.0.0/16, where other programs listen.
+    std::net::Ipv4Addr::new(127, high | 0x80, low, NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 pub(super) struct Fixture {
     pub(super) root: tempfile::TempDir,
 }
@@ -114,9 +127,12 @@ impl Fixture {
         )
         .into();
         // Keep both selected ports reserved while allocating the pair, so they
-        // cannot alias. The SDK hosts bind them after the fixture is prepared.
-        let producer_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let consumer_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        // cannot alias. The SDK hosts bind them after the fixture is prepared,
+        // so they come from an address that nothing else binds: a port released
+        // on 127.0.0.1 can be handed to any `:0` bind before the host takes it.
+        let address = private_loopback();
+        let producer_listener = std::net::TcpListener::bind((address, 0))?;
+        let consumer_listener = std::net::TcpListener::bind((address, 0))?;
         let producer_endpoint = format!("tcp/{}", producer_listener.local_addr()?);
         let consumer_endpoint = format!("tcp/{}", consumer_listener.local_addr()?);
         // Zenoh's peer region requires a clique, not a router-mediated star.
@@ -274,12 +290,15 @@ impl Drop for Fixture {
 }
 
 pub(super) fn success(output: &Output, operation: &str) -> Result<()> {
-    ensure!(
-        output.status.success(),
-        "{operation}: {}: stdout {}; stderr {}",
+    ensure!(output.status.success(), "{operation}: {}", describe(output));
+    Ok(())
+}
+
+pub(super) fn describe(output: &Output) -> String {
+    format!(
+        "{}: stdout {}; stderr {}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
+    )
 }
