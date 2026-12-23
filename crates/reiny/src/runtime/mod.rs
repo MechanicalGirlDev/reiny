@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use tracing::Level;
+use tracing::level_filters::LevelFilter;
 
 use crate::bindings::ModuleBindings;
 use crate::engine::{ChildEngineConfig, EngineChoice};
@@ -218,6 +219,10 @@ impl RuntimeOptions {
         opts
     }
 
+    fn max_level(&self) -> LevelFilter {
+        self.log_level.into()
+    }
+
     fn child_engine_config(&self) -> Result<Option<ChildEngineConfig>> {
         match &self.engine {
             EngineChoice::Source(source) => source.child_config(),
@@ -235,7 +240,7 @@ where
 {
     if opts.install_tracing {
         let _ = tracing_subscriber::fmt()
-            .with_max_level(opts.log_level)
+            .with_max_level(opts.max_level())
             .try_init();
     }
 

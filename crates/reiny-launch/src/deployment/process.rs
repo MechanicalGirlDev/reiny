@@ -50,10 +50,12 @@ impl ProcessLauncher {
         atomic_json(&bindings_path, &node.bindings)?;
         let stdout = File::create(directory.join("stdout.log"))?;
         let stderr = File::create(directory.join("stderr.log"))?;
+        // A `--` of the module's own ends what reiny reads, so the flags go in front of it.
+        let (own, application) = split_at_double_dash(&node.run.args);
         let mut command = Command::new(&node.executable);
         command
             .current_dir(&node.module_dir)
-            .args(&node.run.args)
+            .args(own)
             .arg("--name")
             .arg(&node.namespace)
             .arg("--domain")
@@ -78,6 +80,7 @@ impl ProcessLauncher {
         for endpoint in &node.provider.connect {
             command.arg("--connect").arg(endpoint);
         }
+        command.args(application);
         let process = self
             .spawn(
                 command,
@@ -188,4 +191,8 @@ impl Drop for OwnedProcess {
             tracing::error!(%error, "could not reap owned process tree");
         }
     }
+}
+
+fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
+    args.split_at(args.len())
 }
