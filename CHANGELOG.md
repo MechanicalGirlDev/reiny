@@ -17,6 +17,16 @@
   symlink called `target` instead of failing on it.
 - `bundle --include-system` also works on a bundle that is bundled again.
 
+### Git module sources stay inside their cache
+
+- Git run by the launcher no longer inherits repository variables such as `GIT_DIR`
+  or `GIT_INDEX_FILE`. Started from a Git hook, `update` could detach the caller's
+  own HEAD. `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` still reach Git.
+- A cache repository damaged by an interrupted run or power cut is rebuilt, and so
+  is a checkout whose `.git` cannot be opened. Other damage inside a checkout is not
+  detected. Previously a broken cache failed every time, and Git could then fetch
+  into the repository around the deployment.
+
 ### Generated code follows prost's names, and imports are tracked
 
 - Messages such as `IMUData`, nested messages and camel-case or keyword packages
@@ -103,6 +113,20 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Fixed
 
+- A latched subscriber no longer follows queued live samples with an older
+  retained value, or repeats one of them. While a live sample of a source waits to
+  be received, its retained reply is held, and delivered only if that sample is
+  evicted, even if the publisher has left by then. After a publisher restarts, its
+  retained value comes after what the old one left unread. A sample of the right
+  schema that cannot be decoded counts as delivered.
+- Concurrent sends of one latched publisher retain the value that was published
+  last. They are now serialized.
+- A named input warns once per source about a sample of another schema.
+- `Local` honours the timeout of `alive` while a full subscriber holds its
+  delivery thread. `alive` therefore needs a tokio runtime with time enabled, as
+  awaiting a query reply already did.
+- A query timeout too large for the clock no longer panics in `Local` and the
+  iceoryx2 engine; it is cut to 30 years.
 - Ctrl+C early in a first `apply --detach` could leave module processes running
   without an owner.
 - An owner that rejected an `apply` after stopping modules stayed `Stopping` and
