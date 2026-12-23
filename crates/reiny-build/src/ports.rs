@@ -22,7 +22,26 @@ struct PortManifest {
     rpc_servers: BTreeMap<String, PortDef>,
     uses: Option<serde_yaml::Value>,
     provides: Option<serde_yaml::Value>,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde::de::IgnoredAny>,
 }
+
+/// The app's `main.yaml` or `schema.yaml` may serve as its port table, so their other
+/// keys pass. Anything else is a misspelled section, which would grant nothing.
+const UNRELATED_KEYS: [&str; 12] = [
+    "build",
+    "component",
+    "component_hosts",
+    "deployment",
+    "domain",
+    "modules",
+    "owned_children",
+    "placement",
+    "providers",
+    "resources",
+    "run",
+    "schema",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +94,14 @@ fn render_ports(path: &Path, resolution: &Resolution) -> Result<String> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let manifest: PortManifest =
-        serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        super::parse_yaml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if let Some(key) = manifest
+        .other
+        .keys()
+        .find(|key| !UNRELATED_KEYS.contains(&key.as_str()))
+    {
+        bail!("{}: unknown key '{key}'", path.display());
+    }
     if manifest.version != super::STATIC_PORTS_VERSION {
         bail!(
             "{}: unsupported port contract version {} (expected {})",

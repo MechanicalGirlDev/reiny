@@ -92,8 +92,11 @@ impl SourceResolver {
         };
         let lock_path = root.join("lock.yaml");
         let records = if lock_path.exists() {
-            let parsed: Lock = serde_yaml::from_slice(&fs::read(&lock_path)?)
-                .context("parse Git module lockfile")?;
+            let text = fs::read(&lock_path)?;
+            // As for manifests: a typed map would keep the last of two equal keys.
+            let parsed: Lock = serde_yaml::from_slice::<serde_yaml::Value>(&text)
+                .and_then(|_| serde_yaml::from_slice(&text))
+                .with_context(|| format!("parse Git module lockfile {}", lock_path.display()))?;
             ensure!(
                 parsed.version == 1,
                 "unsupported Git lock version {}",

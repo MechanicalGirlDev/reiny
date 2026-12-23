@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Breaking: duplicate YAML keys and unknown port sections are errors
+
+These files were accepted before and now fail to load:
+
+- A key written twice in any mapping of `main.yaml`, `schema.yaml`, `lock.yaml` or
+  a `compile_ports` table. The last one used to win without a word.
+- A top-level key of a `compile_ports` table that is neither a port section nor a
+  key of `main.yaml` or `schema.yaml`, such as `rpc_server:`.
+
 ### Breaking: transports are separate engine crates
 
 `reiny` no longer depends on any transport and has no `zenoh` feature. An
