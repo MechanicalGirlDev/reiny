@@ -1,4 +1,4 @@
-//! The SDK conformance suite over two real zenoh sessions (loopback 37453).
+//! The SDK conformance suite over two real zenoh sessions over loopback.
 
 #![allow(clippy::expect_used, clippy::panic)]
 
@@ -7,20 +7,15 @@ use std::sync::Arc;
 use reiny::engine::conformance::{cloudy, exercise};
 use reiny_engine_zenoh::{Zenoh, zenoh};
 
+mod locator;
 mod peers;
 
-const ENDPOINT: &str = "tcp/127.0.0.1:37453";
-
-async fn session(listen: bool) -> zenoh::Session {
+/// A peer session with multicast off that uses `endpoint` under `key`.
+async fn session(key: &str, endpoint: &str) -> zenoh::Session {
     let mut config = zenoh::Config::default();
-    let key = if listen {
-        "listen/endpoints"
-    } else {
-        "connect/endpoints"
-    };
     for (k, v) in [
+        (key, format!("[\"{endpoint}\"]")),
         ("scouting/multicast/enabled", "false".to_string()),
-        (key, format!("[\"{ENDPOINT}\"]")),
     ] {
         config
             .insert_json5(k, &v)
@@ -31,11 +26,21 @@ async fn session(listen: bool) -> zenoh::Session {
         .unwrap_or_else(|e| panic!("opening zenoh session: {e}"))
 }
 
+/// A session listening on a port the kernel picks.
+async fn listen() -> zenoh::Session {
+    session("listen/endpoints", locator::LISTEN).await
+}
+
+/// A session connected to `hub`.
+async fn connect(hub: &zenoh::Session) -> zenoh::Session {
+    session("connect/endpoints", &locator::locator(hub)).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn zenoh() {
-    let first = session(true).await;
+    let first = listen().await;
     let a = cloudy(Arc::new(Zenoh::from_session(first.clone())), "a").await;
-    let b = cloudy(Arc::new(Zenoh::from_session(session(false).await)), "b").await;
+    let b = cloudy(Arc::new(Zenoh::from_session(connect(&first).await)), "b").await;
     peers::wait_peers(&first, 1).await;
     exercise(a, b).await;
 }
