@@ -34,7 +34,7 @@ pub(crate) fn write_own(module: &str) {
     AT_END.call_once(|| {
         // SAFETY: `forget` is an ordinary function that lives as long as the program.
         if unsafe { libc::atexit(forget) } != 0 {
-            tracing::warn!("the record of this process stays after its end");
+            super::lease::warn("the record of this process stays after its end");
         }
     });
     let module = module.to_owned();
@@ -42,7 +42,7 @@ pub(crate) fn write_own(module: &str) {
         .name("reiny-owner-record".into())
         .spawn(move || write(pid, &module, &token, directories.as_bytes()));
     if let Err(error) = writer {
-        tracing::warn!(%error, "this process is not recorded for its deployment");
+        unrecorded(&error);
     }
 }
 
@@ -50,7 +50,7 @@ fn write(pid: u32, module: &str, token: &str, directories: &[u8]) {
     let record = match OwnerRecord::of(pid, module, token) {
         Ok(record) => record,
         Err(error) => {
-            tracing::warn!(%error, "this process is not recorded for its deployment");
+            unrecorded(&error);
             return;
         }
     };
@@ -63,11 +63,15 @@ fn write(pid: u32, module: &str, token: &str, directories: &[u8]) {
             }
             // The owner recorded it, and removes what it wrote.
             Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, "this process is not recorded for its deployment");
-            }
+            Err(error) => unrecorded(&error),
         }
     }
+}
+
+fn unrecorded(error: &std::io::Error) {
+    super::lease::warn(&format!(
+        "this process is not recorded for its deployment: {error}"
+    ));
 }
 
 /// The normal end of the process: the records it created go with it.

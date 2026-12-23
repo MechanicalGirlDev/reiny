@@ -917,7 +917,8 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   `ModuleContext::open` fails if the owner is gone already.
 - **Only that process ends.** `reiny stop` kills a module's whole process group;
   here owned children that are not built on the SDK and ordinary subprocesses of
-  a module that had to be ended by force remain until the next `apply` or `stop`.
+  a module that had to be ended by force remain; the next `apply` or `stop` names
+  them (see below).
 - A wrapper has to hand the descriptor on to the module. `sh`, `bash`, `env`,
   `nohup`, `setsid`, `timeout`, `stdbuf`, `uv run`, `cargo run`, Python's
   `os.exec*` and `os.system` do. Python's `subprocess` (unless
@@ -926,7 +927,8 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   children only if no free number above 15 lies below it. `sudo`, `docker run`,
   `ssh` and `ros2 run` are not tested.
 - A module that did not get the descriptor, one without the SDK, and one built
-  with an older SDK keep running until the next `apply` or `stop` (see below).
+  with an older SDK keep running until the next `apply` or `stop` stops or names
+  them (see below).
   One that has the variable but cannot take the descriptor says so once.
 - A module built with an older SDK hands the descriptor on to everything it
   starts. A program built on this SDK that it starts, such as an owned child, then
@@ -973,6 +975,9 @@ example as a systemd service; if a module has to start it, give it a new
 environment without the module's `REINY_*` variables (`env -i`, or `env=` in
 Python).
 
+A changed `apply` or a restart that replaces a module does not end what the old
+instance detached; a later `reiny stop`, or the next owner after this one, does.
+
 **What cannot be found** — check by hand if you use any of these:
 
 - a process with file capabilities, or a non-dumpable one, that has no record and
@@ -980,6 +985,8 @@ Python).
   deployment;
 - a program that is not built on the SDK and was started with a new environment;
 - processes on other hosts (SSH component hosts);
+- anything an owner left whose record directories could not be made: it warns and
+  starts its modules all the same;
 - what an owner of reiny 0.12.0 or older left. **Run `reiny stop` before you
   update from such a version.**
 

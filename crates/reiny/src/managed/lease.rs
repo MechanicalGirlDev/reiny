@@ -88,7 +88,7 @@ fn lease() -> Option<&'static Arc<Lease>> {
 }
 
 /// Never silent: the language bindings run without a log subscriber.
-fn warn(message: &str) {
+pub(super) fn warn(message: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!("{message}");
     } else {

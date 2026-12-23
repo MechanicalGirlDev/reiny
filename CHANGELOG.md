@@ -16,9 +16,9 @@ that closes inherited descriptors keep running as before. See
 does not look for processes left without an owner: neither those an older reiny
 left nor those it leaves itself are found.
 
-### `apply` and `stop` clear up after a dead owner
+### 0.12.x: `apply` and `stop` clear up after a dead owner
 
-On Linux, processes that a dead owner left are now found by the records that the
+This changes what 0.12.0 does, described above. On Linux, processes that a dead owner left are now found by the records that the
 owner and SDK processes write, and stopped before a new owner starts anything:
 `SIGTERM`, then `SIGKILL` two seconds later. What cannot be told apart is not
 touched: `apply` then starts nothing, and `reiny stop` fails after stopping the
