@@ -454,10 +454,8 @@ async fn drive<T: Transport>(
         &mut backlog,
     )
     .await;
-    // Nothing can be sent any more: from here on a send says so and a call does not wait.
+    // Nothing can be sent any more: from here on a send says so and a new call is refused.
     lock(&link).disconnect();
-    lock(&pending).clear();
-    *lock(&peer) = None;
     // What was received before the end is still delivered.
     while let Some(event) = backlog.pop() {
         if events.send(event).await.is_err() {

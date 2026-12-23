@@ -56,8 +56,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   warning with the totals appears at most every 5 s. A request beyond 64 more is
   answered with `host busy`.
 - A publication over a link fails when the peer is already gone instead of
-  returning `Ok`. When the transport ends, `Host::send` returns `Ok(false)` and
-  calls still waiting end with `Closed`.
+  returning `Ok`. When the transport ends, `Host::send` returns `Ok(false)`.
 - Over a link, a request that cannot be queued (too large, send buffer or pending
   table full) is an engine error instead of `NoReply`, and a reply that cannot be
   queued is reported to the caller as an error instead of nothing. If even that
