@@ -90,9 +90,18 @@ covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 
 In the sessions of `reiny-ffi` only: if the program has left `SIGTERM` at its
 default, watch it and request shutdown, as for the owner's pipe, and end the
-process two seconds later. `receive` then returns and the program's own cleanup
-runs, in every language and whatever the receive timeout. A program with a handler
-of its own keeps it.
+process two seconds later. `receive` then returns, whatever its timeout, and a
+program that asks whether it is being stopped (below) runs its own cleanup. A
+program with a handler of its own keeps it.
+
+### Proposal: tell a binding that it is being stopped (not implemented)
+
+`receive` returns nothing both on a timeout and on a requested shutdown, so a loop
+that receives again is killed with nothing released, on `reiny stop` too (run with
+Python, 2026-12-24). Add a query to the session, beside `ready` and `shutdown`:
+`is_shutting_down()`, in C `reiny_session_is_shutting_down`. Changing what
+`receive` returns instead would break every binding. Until then, `ready()` fails
+after a requested shutdown.
 
 ## Modules that now stop although they went on running
 

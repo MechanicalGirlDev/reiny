@@ -687,6 +687,13 @@ deployment stops it, and the same two seconds when the owner process is gone (se
 [when the owner is gone](#when-the-owner-is-gone)). The cooperative shutdown runs
 first, so the cleanup belongs on the path that runs after it.
 
+**In a binding, ask whether you are being stopped.** `receive` returns nothing
+both when its timeout passes and when shutdown was requested, and there is no
+other query yet. A loop that just receives again is never told: the module is
+killed two seconds later with nothing released, on `reiny stop` as well. Call
+`ready()` after an empty `receive`. Once shutdown was requested it fails with
+`module is shutting down`; leave the loop then, and release the hardware.
+
 **`SIGTERM` is a cooperative stop only under `run_with`.** A module with its own
 runtime around `ModuleContext::open`, and a module in C, C++, Python, Node or
 another binding, dies of it at once: no `finally`, `atexit`, `exit` hook or
