@@ -94,16 +94,10 @@ async fn instance(assignment: ComponentAssignment) -> Result<ComponentInstanceSp
             }
             let text = std::str::from_utf8(&bytes)
                 .map_err(|_| ProcessError::new(FailureCode::Assignment))?;
-            config = Some(
-                match path.extension().and_then(|extension| extension.to_str()) {
-                    Some("toml") => text
-                        .parse::<toml::Table>()
-                        .map_err(|_| ProcessError::new(FailureCode::Assignment))?,
-                    Some("json") => super::codec::decode(text.as_bytes())?,
-                    _ => serde_yaml::from_str(text)
-                        .map_err(|_| ProcessError::new(FailureCode::Assignment))?,
-                },
-            );
+            config = Some(crate::runtime::parse_config(&path, text).map_err(|error| {
+                tracing::error!("{error:#}");
+                ProcessError::new(FailureCode::Assignment)
+            })?);
         }
         config_origin = Some(directory);
     }
