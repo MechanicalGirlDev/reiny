@@ -18,6 +18,8 @@ anyhow = { workspace = true }
 serde_json = "1"
 
 [dev-dependencies]
+# The tests listen on port 0 and ask where (an unstable API).
+zenoh = { workspace = true, features = ["unstable"] }
 reiny = { path = "../reiny", version = "0.11.0", features = ["conformance"] }
 reiny-engine = { path = "../reiny-engine", version = "0.11.0", features = ["conformance"] }
 prost = { workspace = true }

@@ -128,7 +128,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   of the endpoint with the most waiting is dropped instead of pushing back on the
   peer, so the newest value of every endpoint arrives, and a warning with the
   totals appears at most every 5 s. A request beyond 64 more is answered with
-  `host busy`.
+  `busy` (`reiny_link::BUSY`; a `reiny` or `Host` caller gets `CallError::Busy`), the same
+  error as a full RPC server queue.
 - A restart or disconnection of the peer ends its session: its requests that have
   not been delivered yet are dropped, replies to requests of an earlier session
   are not sent, and nothing still queued for it goes to the next one (after a
@@ -199,6 +200,12 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   errors apply there too: an application argument `--log-level x` behind `--` now
   fails the launch.
 - `--log-level off` turns reiny's logging off. Before, it was ignored.
+- A server holding 256 unreceived requests answers a further one at once with
+  `busy` instead of blocking the delivery thread of the engine, which also
+  stalled the module's subscriptions and `@stop`. The caller gets
+  `CallError::Busy`. A queued request whose caller timed out is still executed,
+  as before. With iceoryx2 the queue cannot fill (4 requests in flight per
+  client).
 
 ### Fixed
 
@@ -241,6 +248,13 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Breaking Rust API
 
+- `reiny::CallError` and `reiny_link::CallError` add `Busy`: an exhaustive
+  `match` needs the new arm. A handler that answers exactly `busy` reads as
+  `Busy` too, no longer as `Remote`.
+- The C ABI adds the status `REINY_EXEC_BUSY` (-17) and Python `BusyError`. It
+  is not a `RemoteError`: `except RemoteError` does not catch it, also when a
+  handler answered `busy`. No function signature changes. `reiny service call`
+  prints `the request queue of the server is full`.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the

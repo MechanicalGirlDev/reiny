@@ -129,7 +129,7 @@ async fn losses_behind_a_stuck_subscriber_are_reported() {
         }
     };
     drop(release);
-    assert!(matches!(answer, Err(CallError::Remote(_))), "{answer:?}");
+    assert!(matches!(answer, Err(CallError::Busy)), "{answer:?}");
     // The first line comes with the first loss; the total, when the link ends.
     let early = lines("events are not being taken").len();
     assert!(early >= 1, "nothing logged while the link is up");

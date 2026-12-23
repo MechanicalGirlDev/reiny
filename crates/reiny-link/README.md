@@ -82,4 +82,10 @@ a live call when its sequence wraps.
 Bridge raw operations are internal transport implementation. Transport tools
 construct them with `Host::bridge`; a bridge host has no typed application ports.
 
+A request refused because the receiving side is not keeping up gets the error
+`busy` (`reiny_link::BUSY`); it was never handed to the application there. The
+wire has only the text, so a handler that itself answers `busy` reads the same:
+do that only for a request it did not carry out. A `Host` caller gets
+`CallError::Busy`.
+
 License: MIT

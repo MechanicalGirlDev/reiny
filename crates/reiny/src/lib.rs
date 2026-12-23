@@ -57,6 +57,9 @@ pub mod job;
 mod managed;
 mod pubsub;
 mod runtime;
+#[cfg(test)]
+#[path = "sdk_tests/busy.rs"]
+mod sdk_busy;
 #[cfg(any(test, feature = "conformance"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 #[path = "sdk_tests/conformance.rs"]
