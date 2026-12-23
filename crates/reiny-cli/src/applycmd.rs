@@ -131,18 +131,10 @@ fn apply(
             })?;
         } else {
             owner = Some(Owner::start(prepared, !detach, timeout, control, protocol)?);
+            // Not abandoned on cancellation: without this endpoint the owner could only
+            // be killed, which leaves its modules running.
+            client = DeploymentClient::find(&prepared.root)?;
             control.check()?;
-            client = interruptible(
-                &runtime,
-                control,
-                || DeploymentClient::find(&prepared.root),
-                || {
-                    if let Some(owner) = &owner {
-                        owner.revoke()?;
-                    }
-                    Ok(())
-                },
-            )?;
         }
         let client = client
             .as_ref()
