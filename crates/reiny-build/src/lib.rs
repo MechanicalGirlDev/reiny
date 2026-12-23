@@ -203,10 +203,8 @@ impl Entry {
 
     /// The type path as seen from `__reiny_generated` (e.g. `__pb::ping::Ping`).
     fn type_path(&self) -> String {
-        let mut segs = vec!["__pb".to_string()];
-        segs.extend(self.package.iter().cloned());
-        segs.push(self.ident.clone());
-        segs.join("::")
+        let path = names::rust_path(self.package.iter().map(String::as_str), &self.ident);
+        format!("__pb::{path}")
     }
 }
 
@@ -528,6 +526,7 @@ fn project_infos(manifest: &Manifest) -> Vec<ProjectInfo> {
 // ---------------------------------------------------------------------------
 
 mod discovery;
+mod names;
 use discovery::{find_manifest, parse_manifest, parse_yaml};
 mod ports;
 pub use ports::compile_ports;
@@ -613,8 +612,8 @@ fn resolve_workspace(
     } else {
         let names: Vec<&str> = parts.iter().map(|p| p.crate_name.as_str()).collect();
         bail!(
-            "package '{pkg_name}' は {} の [projects.{pkg_name}] にも、スキーマクレート \
-             ({}) のいずれにも該当しません",
+            "package '{pkg_name}' matches neither [projects.{pkg_name}] in {} nor a schema crate \
+             ({})",
             manifest_path.display(),
             names.join(" / ")
         );
@@ -655,23 +654,18 @@ fn normalize_schema(manifest: &Manifest, root: &Path) -> Result<Vec<SchemaPart>>
         return Ok(Vec::new());
     };
     if map.is_empty() {
-        bail!("[schema_crates] に区画がありません([schema_crates.<name>] を書いてください)");
+        bail!("[schema_crates] has no parts (write [schema_crates.<name>])");
     }
     let mut parts = Vec::new();
     for (name, def) in map {
         if def.protos.is_empty() {
-            bail!(
-                "[schema_crates.{name}] の protos が空です(この区画が所有する proto を列挙してください)"
-            );
+            bail!("[schema_crates.{name}]: protos is empty (list the protos this part owns)");
         }
         let mut protos = Vec::new();
         for p in &def.protos {
             let abs = resolve_relative(root, Path::new(p));
             if !abs.is_file() {
-                bail!(
-                    "[schema_crates.{name}] の proto が見つかりません: {}",
-                    abs.display()
-                );
+                bail!("[schema_crates.{name}]: proto not found: {}", abs.display());
             }
             protos.push(abs);
         }
@@ -703,10 +697,10 @@ fn validate_depends(parts: &[SchemaPart]) -> Result<()> {
         let me = p.name.as_str();
         for dep in &p.depends_on {
             if dep == me {
-                bail!("[schema_crates.{me}] の depends_on が自分自身を指しています");
+                bail!("[schema_crates.{me}]: depends_on points to itself");
             }
             if !by_name.contains_key(dep.as_str()) {
-                bail!("[schema_crates.{me}] の depends_on にある `{dep}` という区画がありません");
+                bail!("[schema_crates.{me}]: depends_on names a part `{dep}` that does not exist");
             }
         }
         // Walk the transitive closure and name what was left undeclared (this catches cycles too).
@@ -714,7 +708,7 @@ fn validate_depends(parts: &[SchemaPart]) -> Result<()> {
         let mut seen: Vec<&str> = Vec::new();
         while let Some(cur) = stack.pop() {
             if cur == me {
-                bail!("[schema_crates] の depends_on に循環があります(`{me}` に戻ってきました)");
+                bail!("[schema_crates]: depends_on has a cycle (it returns to `{me}`)");
             }
             if seen.contains(&cur) {
                 continue;
@@ -726,9 +720,9 @@ fn validate_depends(parts: &[SchemaPart]) -> Result<()> {
             for next in &part.depends_on {
                 if !p.depends_on.iter().any(|d| d == next) {
                     bail!(
-                        "[schema_crates.{me}] の depends_on は推移的に閉じている必要があります: \
-                         `{cur}` が `{next}` に依存しているので、[schema_crates.{me}] の depends_on にも \
-                         `{next}` を、Cargo の依存にもそのクレートを足してください"
+                        "[schema_crates.{me}]: depends_on must be transitively closed: \
+                         `{cur}` depends on `{next}`, so add `{next}` to the depends_on of [schema_crates.{me}] \
+                         and its crate to the Cargo dependencies"
                     );
                 }
                 stack.push(next);
@@ -753,7 +747,7 @@ fn assign_owners(entries: &mut [Entry], parts: &[SchemaPart], manifest_path: &Pa
             let key = canonical(proto);
             if let Some(prev) = owner_of.get(&key) {
                 bail!(
-                    "proto {} を [schema_crates.{prev}] と [schema_crates.{name}] が両方 protos に挙げています",
+                    "proto {} is listed in protos by both [schema_crates.{prev}] and [schema_crates.{name}]",
                     proto.display()
                 );
             }
@@ -765,8 +759,8 @@ fn assign_owners(entries: &mut [Entry], parts: &[SchemaPart], manifest_path: &Pa
         let key = canonical(&e.proto);
         let Some(owner) = owner_of.get(&key) else {
             bail!(
-                "{} の [shared_types] `{}` が使う proto {} は、どの [schema_crates.<name>] の protos にも \
-                 挙がっていません(所有区画は proto パスで決まります)",
+                "{}: [shared_types] `{}` uses proto {}, which is in no [schema_crates.<name>] \
+                 protos list (the owning part is decided by proto path)",
                 manifest_path.display(),
                 e.alias,
                 e.proto.display()
@@ -1234,11 +1228,12 @@ fn ensure_rust_ident(name: &str, what: &str, section: &str) -> Result<()> {
     }
     let suggestion = name.replace('-', "_");
     let hint = if suggestion != name && is_valid_rust_ident(&suggestion) {
-        format!(" — ハイフン等は使えません。`{suggestion}` のような識別子にしてください")
+        format!(" — hyphens and the like are not allowed. Use an identifier such as `{suggestion}`")
     } else {
-        " — 先頭は英字か `_`、以降は英数字か `_` のみ、予約語は不可".to_string()
+        " — start with a letter or `_`, continue with letters, digits or `_`, and avoid keywords"
+            .to_string()
     };
-    bail!("{section} の {what} `{name}` は Rust 識別子として無効です{hint}");
+    bail!("{what} `{name}` in {section} is not a valid Rust identifier{hint}");
 }
 
 /// `[config]` keys become struct fields verbatim and only scalars have a Rust type to become, so both
@@ -1265,6 +1260,19 @@ fn validate_config(config: Option<&toml::Table>) -> Result<()> {
 /// Whether two different types were assigned the same topic segment (type name). Since type = topic, two
 /// different types sharing a segment collide on the wire. Reject that early.
 fn validate_no_topic_collision(entries: &[Entry], manifest_path: &Path) -> Result<()> {
+    let mut by_path: BTreeMap<String, String> = BTreeMap::new();
+    for e in entries {
+        if let Some(other) = by_path.insert(e.type_path(), e.fq_name())
+            && other != e.fq_name()
+        {
+            bail!(
+                "messages `{other}` and `{}` get the same Rust name `{}` ({})",
+                e.fq_name(),
+                e.type_path(),
+                manifest_path.display()
+            );
+        }
+    }
     // Complete protobuf name → the first type path seen.
     let mut by_segment: BTreeMap<String, String> = BTreeMap::new();
     for e in entries {
@@ -1273,8 +1281,8 @@ fn validate_no_topic_collision(entries: &[Entry], manifest_path: &Path) -> Resul
             // Another alias for the same type is not a collision. A different type would cross the wiring.
             if *prev != path {
                 bail!(
-                    "トピックセグメント `{}` が異なる型に重複しています(`{}` と `{}`)。\
-                     型 = トピックなので衝突します({})",
+                    "topic segment `{}` is shared by different types (`{}` and `{}`). \
+                     Types are identified on the wire by this name, so they collide ({})",
                     e.fq_name(),
                     prev,
                     path,
@@ -1308,8 +1316,8 @@ fn resolve_services(
         let lookup = |what: &str, alias: &str| -> Result<usize> {
             find_alias(entries, alias).with_context(|| {
                 format!(
-                    "[services] `{name}` の {what} `{alias}` はカタログにありません\
-                     ([exported_types] / [shared_types] のキー、または依存型なら `<dep>::<Alias>`)({})",
+                    "[services] `{name}`: {what} `{alias}` is not in the catalog \
+                     (use an [exported_types] / [shared_types] key, or `<dep>::<Alias>` for a dependency type) ({})",
                     manifest_path.display()
                 )
             })
@@ -1319,8 +1327,8 @@ fn resolve_services(
         let req = &entries[request];
         if let Some(prev) = by_request.insert(req.type_path(), name.clone()) {
             bail!(
-                "[services] `{prev}` と `{name}` が同じ request 型 `{}` を使っています。\
-                 request 型 1 つにつき response 型は 1 つです({})",
+                "[services] `{prev}` and `{name}` use the same request type `{}`. \
+                 Each request type has exactly one response type ({})",
                 def.request,
                 manifest_path.display()
             );
@@ -1337,9 +1345,9 @@ fn resolve_services(
             });
             if !reachable {
                 bail!(
-                    "[services] `{name}` の response `{}` は [schema_crates.{}] が所有していますが、\
-                     request `{}` を所有する [schema_crates.{req_owner}] の depends_on に入っていません\
-                     (impl は request 型を定義するクレートに出ます)({})",
+                    "[services] `{name}`: response `{}` is owned by [schema_crates.{}], but \
+                     [schema_crates.{req_owner}], which owns request `{}`, does not list it in depends_on \
+                     (the impl is generated in the crate that defines the request type) ({})",
                     def.response,
                     resp.owner.as_deref().unwrap_or("?"),
                     def.request,
@@ -1543,7 +1551,7 @@ mod tests {
         let err = validate_depends(&[part("a", &["a"])])
             .unwrap_err()
             .to_string();
-        assert!(err.contains("自分自身"), "got: {err}");
+        assert!(err.contains("itself"), "got: {err}");
 
         let parts = vec![part("a", &["b"]), part("b", &["a"])];
         assert!(validate_depends(&parts).is_err());
@@ -1746,7 +1754,7 @@ mod tests {
         );
         let err =
             resolve_services(&m, &svc_entries(), &[], Path::new("/x/schema.yaml")).unwrap_err();
-        assert!(err.to_string().contains("同じ request 型"), "{err}");
+        assert!(err.to_string().contains("same request type"), "{err}");
     }
 
     #[test]

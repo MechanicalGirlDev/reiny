@@ -2,10 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-echo "==> cd pong && reiny add ../ping   (pong → Ping を購読)"
+echo "==> cd pong && reiny add ../ping   (pong subscribes to Ping)"
 ( cd pong && reiny add ../ping )
 
-echo "==> cd ping && reiny add ../pong   (ping → Pong を購読)"
+echo "==> cd ping && reiny add ../pong   (ping subscribes to Pong)"
 ( cd ping && reiny add ../pong )
 
 for proj in ping pong; do
@@ -15,4 +15,4 @@ for proj in ping pong; do
 done
 
 echo
-echo "    雙方向の購読を配線した。次は 04-build.sh(codegen + build)。"
+echo "    wired subscriptions in both directions. next: 04-build.sh (codegen + build)."

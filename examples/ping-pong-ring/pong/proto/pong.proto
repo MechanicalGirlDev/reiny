@@ -1,14 +1,14 @@
 syntax = "proto3";
 
-// pong が公開する型 Pong。publish は reiny/<id>/Pong、購読は reiny/*/Pong。
+// Pong, the type pong publishes. Key: reiny/v3/<domain>/<namespace>/@out/pong/pong.Pong.
 package pong;
 
-// Pong: 受け取った Ping への返球。
+// Pong: the return for a received Ping.
 message Pong {
-  // 対応する Ping の seq をそのまま返す。送り主が往復を突き合わせられる。
+  // Echoes the seq of the corresponding Ping so the sender can match the round trip.
   uint64 seq = 1;
-  // 任意のメッセージ本文。
+  // Arbitrary message body.
   string message = 2;
-  // 返球時刻(Unix 秒)。
+  // Return time (Unix seconds).
   int64 replied_unix = 3;
 }

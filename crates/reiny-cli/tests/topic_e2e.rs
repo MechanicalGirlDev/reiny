@@ -20,8 +20,16 @@ use prost_types::{
 };
 use reiny_engine_zenoh::zenoh::{self, Wait};
 
-/// The loopback port for this test alone (the next one after e2e's 37447, `bag_e2e`'s 37448 and `rpc_e2e`'s 37449).
-const ENDPOINT: &str = "tcp/127.0.0.1:37450";
+/// Port 0: the kernel picks a free port, so concurrent runs on one host never collide.
+const LISTEN: &str = "tcp/127.0.0.1:0";
+/// The locator the fabric actually got, for the subprocesses to connect to.
+static ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn endpoint() -> &'static str {
+    ENDPOINT
+        .get()
+        .expect("fabric() opens before any subprocess")
+}
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
 
 #[derive(Clone, PartialEq, Message)]
@@ -94,12 +102,22 @@ fn file_set() -> Vec<u8> {
 fn fabric() -> zenoh::Session {
     let mut config = zenoh::Config::default();
     for (k, v) in [
-        ("listen/endpoints", format!("[\"{ENDPOINT}\"]")),
+        ("listen/endpoints", format!("[\"{LISTEN}\"]")),
         ("scouting/multicast/enabled", "false".to_string()),
     ] {
         config.insert_json5(k, &v).expect("zenoh config");
     }
-    zenoh::open(config).wait().expect("fabric session")
+    let session = zenoh::open(config).wait().expect("fabric session");
+    let locator = session
+        .info()
+        .locators()
+        .wait()
+        .into_iter()
+        .map(|locator| locator.to_string())
+        .find(|locator| locator.starts_with("tcp/127.0.0.1:"))
+        .expect("loopback locator");
+    ENDPOINT.set(locator).expect("one fabric per test binary");
+    session
 }
 
 fn reiny(args: &[&str]) -> Output {
@@ -149,7 +167,7 @@ fn reiny_with_policy(
             "--domain",
             "lab",
             "--connect",
-            ENDPOINT,
+            endpoint(),
             "--zenoh-mode",
             "client",
         ])

@@ -1,10 +1,10 @@
 syntax = "proto3";
 
-// リーフのスキーマ区画([schema.geometry])。msg 側からも import されるが、
-// 生成されるのは pingpong-geometry クレートの中だけ。
+// Leaf schema part (schema_crates.geometry). The msg side imports it too, but it is
+// generated only inside the pingpong-geometry crate.
 package pingpong;
 
-// Point: 打球の位置。Ping / Pong の両方から参照される。
+// Point: position of the ball. Referenced by both Ping and Pong.
 message Point {
   double x = 1;
   double y = 2;
