@@ -22,6 +22,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -45,6 +46,8 @@ use reiny_engine::{
 type S = ipc_threadsafe::Service;
 type PubSubFactory = iceoryx2::service::port_factory::publish_subscribe::PortFactory<S, [u8], Meta>;
 type AliveFactory = iceoryx2::service::port_factory::publish_subscribe::PortFactory<S, u8, ()>;
+/// The presence tokens, kept by the engine so that it can withdraw them when it dies.
+type Tokens = Arc<Mutex<Vec<(u64, AliveFactory)>>>;
 type EventFactory = iceoryx2::service::port_factory::event::PortFactory<S>;
 type RrFactory =
     iceoryx2::service::port_factory::request_response::PortFactory<S, [u8], Meta, [u8], Meta>;
@@ -215,6 +218,9 @@ pub struct Iceoryx2 {
     stop: Arc<AtomicBool>,
     /// The per-type request-response client (so a port is not created per query).
     clients: Mutex<HashMap<String, Arc<ClientSlot>>>,
+    /// A callback panicked: the engine thread is gone and the engine with it.
+    dead: Arc<AtomicBool>,
+    tokens: Tokens,
 }
 
 /// The ports of one type, locked while they are being created.
@@ -294,6 +300,10 @@ impl Iceoryx2 {
         let node = Arc::new(Mutex::new(node));
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
+        let dead: Arc<AtomicBool> = Arc::default();
+        let tokens = Tokens::default();
+        let (their_dead, their_state, their_tokens) =
+            (Arc::clone(&dead), Arc::clone(&state), Arc::clone(&tokens));
         let thread = Thread {
             node: Arc::clone(&node),
             config: config.clone(),
@@ -303,7 +313,11 @@ impl Iceoryx2 {
         };
         std::thread::Builder::new()
             .name("reiny-engine-iceoryx2".into())
-            .spawn(move || thread.run())
+            .spawn(move || {
+                if catch_unwind(AssertUnwindSafe(move || thread.run())).is_err() {
+                    end(&their_dead, &their_state, &their_tokens);
+                }
+            })
             .map_err(err)?;
         Ok(Self {
             node,
@@ -311,6 +325,8 @@ impl Iceoryx2 {
             state,
             wake,
             stop,
+            dead,
+            tokens,
             clients: Mutex::new(HashMap::new()),
         })
     }
@@ -419,6 +435,27 @@ fn list_alive(config: &Config) -> Vec<Key> {
     keys
 }
 
+/// `Err` once a callback has panicked.
+fn check(dead: &AtomicBool) -> Result<()> {
+    anyhow::ensure!(
+        !dead.load(Ordering::Acquire),
+        "iceoryx2: a callback panicked and the engine was closed"
+    );
+    Ok(())
+}
+
+/// What the engine thread leaves behind when a callback panics: nothing that looks alive.
+fn end(dead: &AtomicBool, state: &Mutex<State>, tokens: &Tokens) {
+    // Set first: whoever declares after the lists are emptied sees it under the same lock.
+    dead.store(true, Ordering::Release);
+    lock(tokens).clear();
+    // Dropped with the lock released: a callback may own a guard of this engine.
+    let declared = std::mem::take(&mut *lock(state));
+    drop(declared);
+    // Last, and caught: a log that cannot be written is one of the things that panics here.
+    let _ = catch_unwind(|| tracing::error!("iceoryx2: a callback panicked; closing the engine"));
+}
+
 impl Drop for Iceoryx2 {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -440,6 +477,7 @@ impl Engine for Iceoryx2 {
     }
 
     fn publisher(&self, key: &Key, qos: &Qos) -> Result<Box<dyn RawPublisher>> {
+        check(&self.dead)?;
         // Fail at declaration, not on the first put, if the complete namespace cannot fit.
         Meta::new(key, None, 0)?;
         let ty = type_of(key)?;
@@ -460,6 +498,7 @@ impl Engine for Iceoryx2 {
             .create()
             .map_err(err)?;
         Ok(Box::new(Iox2Publisher {
+            dead: Arc::clone(&self.dead),
             key: key.clone(),
             publisher,
             notifier,
@@ -481,7 +520,9 @@ impl Engine for Iceoryx2 {
             .create()
             .map_err(err)?;
         let id = next_id();
-        lock(&self.state).subscribers.push(SubEntry {
+        let mut state = lock(&self.state);
+        check(&self.dead)?;
+        state.subscribers.push(SubEntry {
             id,
             pattern: key.clone(),
             subscriber: Arc::new(subscriber),
@@ -501,8 +542,18 @@ impl Engine for Iceoryx2 {
             .open_or_create()
             .map_err(err)?;
         // The service exists exactly while it is held = alive. No port is needed.
+        let id = next_id();
+        {
+            let mut tokens = lock(&self.tokens);
+            check(&self.dead)?;
+            tokens.push((id, factory));
+        }
         self.wake();
-        Ok(Box::new(factory))
+        Ok(Box::new(Iox2Token {
+            tokens: Arc::clone(&self.tokens),
+            wake: Arc::clone(&self.wake),
+            id,
+        }))
     }
 
     fn alive(&self, key: &Key, _timeout: Duration) -> BoxFuture<'_, Result<Vec<Key>>> {
@@ -516,7 +567,9 @@ impl Engine for Iceoryx2 {
     fn watch_alive(&self, key: &Key, on_event: Callback<Presence>) -> Result<Guard> {
         key.validate()?;
         let id = next_id();
-        lock(&self.state).watchers.push(WatchEntry {
+        let mut state = lock(&self.state);
+        check(&self.dead)?;
+        state.watchers.push(WatchEntry {
             id,
             pattern: key.clone(),
             on_event: Arc::new(on_event),
@@ -541,7 +594,9 @@ impl Engine for Iceoryx2 {
             .create()
             .map_err(err)?;
         let id = next_id();
-        lock(&self.state).servers.push(SrvEntry {
+        let mut state = lock(&self.state);
+        check(&self.dead)?;
+        state.servers.push(SrvEntry {
             id,
             key: key.clone(),
             server: Arc::new(server),
@@ -553,6 +608,7 @@ impl Engine for Iceoryx2 {
 
     fn query(&self, key: &Key, params: QueryParams) -> Result<Box<dyn RawReplies>> {
         key.validate()?;
+        check(&self.dead)?;
         let ty = type_of(key)?;
         let started = Instant::now();
         let ports = self.rr_ports(&key.domain, ty)?;
@@ -806,7 +862,21 @@ impl Drop for Iox2Guard {
     }
 }
 
+struct Iox2Token {
+    tokens: Tokens,
+    wake: Arc<Notifier<S>>,
+    id: u64,
+}
+
+impl Drop for Iox2Token {
+    fn drop(&mut self) {
+        lock(&self.tokens).retain(|(id, _)| *id != self.id);
+        let _ = self.wake.notify();
+    }
+}
+
 struct Iox2Publisher {
+    dead: Arc<AtomicBool>,
     key: Key,
     publisher: Pub,
     notifier: Notifier<S>,
@@ -814,6 +884,7 @@ struct Iox2Publisher {
 
 impl RawPublisher for Iox2Publisher {
     fn put(&self, payload: Vec<u8>, attachment: Option<Vec<u8>>) -> Result<()> {
+        check(&self.dead)?;
         let meta = Meta::new(&self.key, attachment.as_deref(), 0)?;
         let mut sample = self
             .publisher
