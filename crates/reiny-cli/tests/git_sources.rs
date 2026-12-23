@@ -336,6 +336,197 @@ fn a_checkout_with_a_broken_repository_is_materialised_again() {
     assert_ne!(std::fs::read_to_string(head).unwrap(), "");
 }
 
+impl Fixture {
+    /// The deployment `name` in `file`, with one instance of the remote per `(module, path)`.
+    fn deployment(&self, file: &str, name: &str, modules: &[(&str, &str)]) {
+        let mut text = format!(
+            "version: 3\ndeployment: {name}\nproviders:\n  process: {{type: process, bin_dir: bin}}\nmodules:\n"
+        );
+        for (module, path) in modules {
+            std::fmt::Write::write_fmt(
+                &mut text,
+                format_args!(
+                    "  {module}: {{source: {{git: ../remote, ref: main, path: {path}}}}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        write(&self.app(), file, &text);
+    }
+
+    fn head(&self) -> String {
+        git(&self.remote(), &["rev-parse", "HEAD"])
+    }
+
+    /// The remote's first commit, which has a second module directory `sub`, and a later one.
+    fn two_commits() -> (Self, String, String) {
+        let fixture = Self::new();
+        write(
+            &fixture.remote(),
+            "sub/main.yaml",
+            "version: 3\nrun: {provider: process, bin: node}\n",
+        );
+        fixture.advance_remote();
+        let first = fixture.head();
+        fixture.deployment("main.yaml", "robot", &[("cam", ".")]);
+        fixture.plan();
+        write(&fixture.remote(), "extra", "third");
+        git(&fixture.remote(), &["add", "."]);
+        git(&fixture.remote(), &["commit", "-qm", "three"]);
+        let second = fixture.head();
+        (fixture, first, second)
+    }
+
+    fn lock(&self) -> String {
+        std::fs::read_to_string(self.app().join("lock.yaml")).unwrap()
+    }
+
+    /// Namespace to pinned commit.
+    fn lock_commits(&self) -> std::collections::BTreeMap<String, String> {
+        let lock: serde_yaml::Value = serde_yaml::from_str(&self.lock()).unwrap();
+        lock["modules"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .map(|(name, record)| {
+                (
+                    name.as_str().unwrap().to_owned(),
+                    record["commit"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// Add a record to the lock that pins `commit`, as an older launcher could.
+    fn add_record(&self, namespace: &str, commit: &str) {
+        let mut lock: serde_yaml::Value = serde_yaml::from_str(&self.lock()).unwrap();
+        let modules = lock["modules"].as_mapping_mut().unwrap();
+        let mut record = modules.values().next().unwrap().clone();
+        record["commit"] = commit.into();
+        modules.insert(namespace.into(), record);
+        write(
+            &self.app(),
+            "lock.yaml",
+            &serde_yaml::to_string(&lock).unwrap(),
+        );
+    }
+
+    fn refused(&self, command: &str, names: &[&str]) {
+        let before = self.lock();
+        let output = self.reiny(&[command, "."]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{}", output_text(&output));
+        for name in names.iter().chain(&["reiny update"]) {
+            assert!(stderr.contains(name), "{name}: {}", output_text(&output));
+        }
+        assert_eq!(self.lock(), before, "{command} rewrote the lock");
+    }
+}
+
+#[test]
+fn a_new_instance_takes_the_commit_already_pinned_for_its_url_and_ref() {
+    let (fixture, first, _) = Fixture::two_commits();
+    // Visited before and after the pinned instance.
+    fixture.deployment(
+        "main.yaml",
+        "robot",
+        &[("arm", "."), ("cam", "."), ("lidar", "sub")],
+    );
+    fixture.plan();
+    let commits = fixture.lock_commits();
+    assert!(
+        commits.values().all(|commit| *commit == first),
+        "{commits:?}"
+    );
+    assert_eq!(commits.len(), 3);
+}
+
+#[test]
+fn a_renamed_instance_keeps_the_commit() {
+    let (fixture, first, _) = Fixture::two_commits();
+    fixture.deployment("main.yaml", "robot", &[("camera", ".")]);
+    fixture.plan();
+    assert_eq!(fixture.lock_commits()["robot/camera"], first);
+}
+
+#[test]
+fn a_changed_module_path_keeps_the_commit() {
+    let (fixture, first, _) = Fixture::two_commits();
+    fixture.deployment("main.yaml", "robot", &[("cam", "sub")]);
+    fixture.plan();
+    assert_eq!(fixture.lock_commits()["robot/cam"], first);
+}
+
+#[test]
+fn instances_pinned_at_different_commits_are_refused() {
+    let (fixture, first, second) = Fixture::two_commits();
+    fixture.add_record("robot/lidar", &second);
+    fixture.deployment("main.yaml", "robot", &[("cam", "."), ("lidar", ".")]);
+    for command in ["plan", "run"] {
+        fixture.refused(command, &["robot/cam", "robot/lidar", &first, &second]);
+    }
+}
+
+#[test]
+fn a_new_instance_beside_disagreeing_records_is_refused() {
+    let (fixture, first, second) = Fixture::two_commits();
+    fixture.add_record("robot/removed", &second);
+    // The new instance is visited after the pinned one, then before it.
+    for new in ["lidar", "arm"] {
+        fixture.deployment("main.yaml", "robot", &[("cam", "."), (new, ".")]);
+        fixture.refused("plan", &["robot/cam", "robot/removed", &first, &second]);
+    }
+}
+
+/// A leftover record of a removed module must not stop a deployment that is consistent.
+#[test]
+fn a_leftover_record_does_not_block_consistent_instances() {
+    let (fixture, first, second) = Fixture::two_commits();
+    fixture.add_record("robot/removed", &second);
+    fixture.plan();
+    assert_eq!(fixture.lock_commits()["robot/cam"], first);
+}
+
+#[test]
+fn update_moves_every_record_of_the_url_and_ref_together() {
+    let (fixture, _, second) = Fixture::two_commits();
+    fixture.add_record("robot/removed", &second);
+    let first = fixture.lock_commits()["robot/cam"].clone();
+    fixture.add_record("robot/lidar", &first);
+    fixture.deployment("main.yaml", "robot", &[("cam", "."), ("lidar", ".")]);
+    write(&fixture.remote(), "extra", "fourth");
+    git(&fixture.remote(), &["add", "."]);
+    git(&fixture.remote(), &["commit", "-qm", "four"]);
+    let output = fixture.reiny(&["update", "."]).output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let commits = fixture.lock_commits();
+    assert_eq!(commits.len(), 3);
+    assert!(
+        commits.values().all(|commit| *commit == fixture.head()),
+        "{commits:?}"
+    );
+    fixture.plan();
+}
+
+/// Deployments sharing a directory, and so a lock, keep their own pins.
+#[test]
+fn another_deployment_in_the_same_lock_is_independent() {
+    let (fixture, first, second) = Fixture::two_commits();
+    fixture.deployment("sim.yaml", "sim", &[("cam", ".")]);
+    let plan = fixture.reiny(&["plan", "sim.yaml"]).output().unwrap();
+    assert!(plan.status.success(), "{}", output_text(&plan));
+    assert_eq!(fixture.lock_commits()["sim/cam"], second);
+    write(&fixture.remote(), "extra", "fourth");
+    git(&fixture.remote(), &["add", "."]);
+    git(&fixture.remote(), &["commit", "-qm", "four"]);
+    let update = fixture.reiny(&["update", "sim.yaml"]).output().unwrap();
+    assert!(update.status.success(), "{}", output_text(&update));
+    let commits = fixture.lock_commits();
+    assert_eq!(commits["robot/cam"], first);
+    assert_eq!(commits["sim/cam"], fixture.head());
+    fixture.plan();
+}
+
 /// A repository that could not be created is not a damaged one.
 #[test]
 fn a_failed_cache_initialisation_reports_why() {
@@ -354,4 +545,30 @@ fn a_failed_cache_initialisation_reports_why() {
         "{}",
         output_text(&output)
     );
+}
+
+/// Giving a module's name to another repository must not lose the pin its old record
+/// held for the instances that stay on the first one.
+#[test]
+fn a_name_reused_for_another_repository_keeps_the_old_pin_for_the_others() {
+    let (fixture, first, _) = Fixture::two_commits();
+    let other = fixture.dir.path().join("other");
+    write(
+        &other,
+        "main.yaml",
+        "version: 3\nrun: {provider: process, bin: node}\n",
+    );
+    git(&other, &["init", "-q", "-b", "main"]);
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-qm", "one"]);
+    // `cam` is visited before `lidar` and replaces its record first.
+    write(
+        &fixture.app(),
+        "main.yaml",
+        &format!(
+            "{ROOT}modules:\n  cam: {{source: {{git: ../other, ref: main}}}}\n  lidar: {{source: {{git: ../remote, ref: main}}}}\n"
+        ),
+    );
+    fixture.plan();
+    assert_eq!(fixture.lock_commits()["robot/lidar"], first);
 }

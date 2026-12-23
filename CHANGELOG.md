@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### One commit per Git URL and ref
+
+- All instances of a deployment with the same `git` URL and `ref` use the same
+  commit. An instance that is added or renamed later takes the pin in `lock.yaml`
+  instead of fetching the ref again, and `reiny update` moves them together,
+  including the records of removed modules.
+- A `lock.yaml` that already pins two commits for one URL and ref is now an error
+  naming both; run `reiny update`. The lock format is unchanged. Different
+  spellings of a URL are not treated as the same repository.
+
 ### Breaking: `[config]` integers are `i64`
 
 - Integer fields of the generated `config::Config` are `i64`, not `u64`. A negative
