@@ -25,7 +25,8 @@ covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 - The SDK (`run_with` and `ModuleContext::open`, so every language) uses the
   descriptor only if it is a pipe with the named device and inode, and looks again
   at its end of file, before anything is stopped. Anything else is left alone, with
-  one warning: a mistake must leave a module running, not stop one.
+  one warning: a mistake must leave a module running, not stop one. A number that
+  the program merely closed still counts: the read under way was on the pipe.
 - `open` fails if the owner is gone by the time it would return.
 - On EOF it requests shutdown and ends the process if it is still there after 2 s,
   with `_exit`, so that no exit handler can keep it. Only that process ends.

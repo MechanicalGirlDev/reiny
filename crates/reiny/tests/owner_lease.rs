@@ -87,24 +87,63 @@ fn block_at_exit() {
     assert_eq!(unsafe { libc::atexit(forever) }, 0);
 }
 
+/// Every number that names the owner's pipe.
+fn lease_numbers() -> Vec<i32> {
+    let value = std::env::var(LEASE).unwrap();
+    let (_, pipe) = value.split_once(':').unwrap();
+    (3..1024)
+        .filter(|number| {
+            // SAFETY: `fstat` only writes into the zeroed struct, or fails for a closed number.
+            let mut found: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            let open = unsafe { libc::fstat(*number, &raw mut found) } == 0;
+            open && format!("{}:{}", found.st_dev, found.st_ino) == pipe
+        })
+        .collect()
+}
+
 /// Put an ended pipe on every number that names the owner's pipe, as a program does that
 /// reuses numbers it takes for its own.
 fn replace_the_lease_descriptors() {
-    let value = std::env::var(LEASE).unwrap();
-    let (_, pipe) = value.split_once(':').unwrap();
     let (read, write) = std::io::pipe().unwrap();
     drop(write);
-    for number in 3..1024 {
-        // SAFETY: `fstat` only writes into the zeroed struct, or fails for a closed number.
-        let mut found: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
-        if unsafe { libc::fstat(number, &raw mut found) } == 0
-            && format!("{}:{}", found.st_dev, found.st_ino) == pipe
-        {
-            // SAFETY: both are open descriptors; `dup2` replaces `number` atomically.
-            assert_eq!(unsafe { libc::dup2(read.as_raw_fd(), number) }, number);
-        }
+    for number in lease_numbers() {
+        // SAFETY: both are open descriptors; `dup2` replaces `number` atomically.
+        assert_eq!(unsafe { libc::dup2(read.as_raw_fd(), number) }, number);
     }
+}
+
+/// Close every number of the owner's pipe, as a program does that closes all descriptors it did
+/// not open itself. Only once the watcher reads: before that there is no end it could see.
+#[cfg(target_os = "linux")]
+fn close_the_lease_descriptors() {
+    let numbers = lease_numbers();
+    let deadline = Instant::now() + PATIENCE;
+    while !is_read(&numbers) {
+        assert!(Instant::now() < deadline, "the watcher does not read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for number in numbers {
+        // SAFETY: the number is open, and what owns it never closes it again.
+        assert_eq!(unsafe { libc::close(number) }, 0);
+    }
+}
+
+/// Whether a thread of this process is inside `read` on one of `numbers`.
+#[cfg(target_os = "linux")]
+fn is_read(numbers: &[i32]) -> bool {
+    let tasks = std::fs::read_dir("/proc/self/task").unwrap();
+    tasks.filter_map(Result::ok).any(|task| {
+        let Ok(syscall) = std::fs::read_to_string(task.path().join("syscall")) else {
+            return false;
+        };
+        let mut fields = syscall.split_ascii_whitespace();
+        fields.next() == Some(&libc::SYS_read.to_string())
+            && fields
+                .next()
+                .and_then(|first| i32::from_str_radix(first.trim_start_matches("0x"), 16).ok())
+                .is_some_and(|number| numbers.contains(&number))
+    })
 }
 
 fn serve_until_shutdown() {
@@ -233,6 +272,27 @@ fn helper() {
             Ok(())
         })
         .expect("clean exit"),
+        #[cfg(target_os = "linux")]
+        "number-closed" => run_with(options(), |cloudy| async move {
+            close_the_lease_descriptors();
+            say("up");
+            cloudy.shutdown().await;
+            say("shutdown");
+            Ok(())
+        })
+        .expect("clean exit"),
+        #[cfg(target_os = "linux")]
+        "number-closed-late-context" => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let first = ModuleContext::open(options()).await.unwrap();
+                close_the_lease_descriptors();
+                say("up");
+                first.shutdown().await;
+                assert!(ModuleContext::open(options()).await.is_err());
+                say("second refused");
+            });
+        }
         other => panic!("unknown mode {other}"),
     }
 }
@@ -446,6 +506,28 @@ fn every_context_of_a_process_is_shut_down() {
     assert!(module.exit().success());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_closed_number_does_not_keep_the_module_going() {
+    let (mut module, owner) = Module::spawn("number-closed");
+    module.wait_for("up");
+    drop(owner);
+    module.wait_for("shutdown");
+    assert!(module.exit().success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_context_is_refused_after_the_owner_is_gone_although_the_number_is_closed() {
+    let (mut module, owner) = Module::spawn("number-closed-late-context");
+    module.wait_for("up");
+    drop(owner);
+    module.wait_for("second refused");
+    assert!(module.exit().success());
+}
+
+/// The same holds for a closed number that another file has taken by the time the owner dies:
+/// the module goes on. A limit, so that nothing stops it for the end of another file.
 #[test]
 fn another_file_put_on_the_number_stops_nothing() {
     let (mut module, mut owner) = Module::spawn("number-replaced");

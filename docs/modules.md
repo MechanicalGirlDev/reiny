@@ -936,6 +936,9 @@ process has ended. A stopped or slow owner and a network fault end nothing.
 - If a module `exec`s another program after it opened its context, the watching
   ends with it and the new program keeps running.
 - Programs that a module starts after it has opened its context do not get it.
+- A program that closes descriptors it did not open still stops, as a rule. If
+  another file has taken the number by the time the owner dies, or `dup2` put one
+  there, the module goes on until the next `apply` or `stop`.
 
 The process the owner started is the one that is watched; `reiny stop` of a live
 owner is unchanged. On Windows the job object ends the modules with the owner,

@@ -26,6 +26,9 @@ rest, both naming the process ID and the command. `reiny stop` also works withou
 a live owner. A detached daemon built on the SDK is now stopped with its
 deployment. See `docs/modules.md`, "When the owner is gone".
 
+A module whose program closed the descriptor of the owner's pipe now stops when
+the owner is gone; 0.12.0 keeps it running.
+
 **Run `reiny stop` before updating from 0.12.0 as well.** 0.12.0 writes no
 records, so what its owners left cannot be found.
 
