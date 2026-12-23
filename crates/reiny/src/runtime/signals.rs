@@ -159,49 +159,66 @@ fn log_aside(log: impl FnOnce() + Send + 'static) {
 /// What the watching thread runs.
 type Watch = Box<dyn FnOnce() + Send>;
 
-#[cfg(unix)]
+/// Start the watching thread and subscribe the signals on it. Nothing is installed before the
+/// thread that reads it runs: a handler without a reader would swallow the signal for good.
 fn subscribe(start: impl FnOnce(Watch) -> std::io::Result<()>) -> std::io::Result<()> {
+    let (report, subscribed) = mpsc::channel();
+    start(Box::new(move || run_watch(&report)))?;
+    subscribed
+        .recv()
+        .unwrap_or_else(|_| Err(std::io::Error::other("the watching thread ended")))
+}
+
+/// The watching thread. It never returns once it has a runtime.
+fn run_watch(report: &mpsc::Sender<std::io::Result<()>>) {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(async {
+            let _ = report.send(listen());
+            std::future::pending::<()>().await;
+        }),
+        Err(error) => {
+            let _ = report.send(Err(error));
+        }
+    }
+}
+
+/// Subscribe the signals, each with a task that reads it, so that one which was subscribed
+/// before another failed is still read.
+#[cfg(unix)]
+fn listen() -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let (mut interrupt, mut terminate) = {
-        let _entered = runtime.enter();
-        (
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
-        )
-    };
-    start(Box::new(move || {
-        runtime.block_on(async {
-            loop {
-                tokio::select! {
-                    Some(()) = interrupt.recv() => received("Ctrl+C", 130),
-                    Some(()) = terminate.recv() => received("SIGTERM", 143),
-                    else => break,
-                }
+    let mut outcome = Ok(());
+    for (kind, name, code) in [
+        (SignalKind::interrupt(), "Ctrl+C", 130),
+        (SignalKind::terminate(), "SIGTERM", 143),
+    ] {
+        match signal(kind) {
+            Ok(mut signals) => {
+                tokio::spawn(async move {
+                    while signals.recv().await.is_some() {
+                        received(name, code);
+                    }
+                });
             }
-        });
-    }))
+            Err(error) => outcome = Err(error),
+        }
+    }
+    outcome
 }
 
 #[cfg(windows)]
-fn subscribe(start: impl FnOnce(Watch) -> std::io::Result<()>) -> std::io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let mut interrupt = {
-        let _entered = runtime.enter();
-        tokio::signal::windows::ctrl_c()?
-    };
-    start(Box::new(move || {
-        runtime.block_on(async {
-            while interrupt.recv().await.is_some() {
-                received("Ctrl+C", 130);
-            }
-        });
-    }))
+fn listen() -> std::io::Result<()> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    tokio::spawn(async move {
+        while interrupt.recv().await.is_some() {
+            received("Ctrl+C", 130);
+        }
+    });
+    Ok(())
 }
 
 fn spawn(watch: Watch) -> std::io::Result<()> {
