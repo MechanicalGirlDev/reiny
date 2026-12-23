@@ -8,6 +8,8 @@
   (`expected , found ...`). It is now compared with the type of the source.
 - A `ref` that looks like an abbreviated commit id now fails with that reason. Git
   cannot fetch one; write the full id.
+- `reiny-build` builds with `default-features = false`, with and without the
+  `descriptors` feature.
 
 ### One commit per Git URL and ref
 
