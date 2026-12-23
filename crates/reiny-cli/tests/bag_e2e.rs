@@ -117,7 +117,18 @@ fn prepare_recording_bindings(path: &std::path::Path) -> reiny::bindings::Module
     bindings
 }
 
+/// A looping player, killed when the test is done with it, however the test ends.
+struct Player(std::process::Child);
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
+#[allow(clippy::too_many_lines)] // one pass end to end, over one recording
 fn record_info_play_round_trip_and_live_guard() {
     let bindings_path =
         std::env::temp_dir().join(format!("reiny-bag-bindings-{}.json", std::process::id()));
@@ -230,54 +241,86 @@ fn record_info_play_round_trip_and_live_guard() {
         serde_json::to_vec(&playing_bindings).unwrap(),
     )
     .unwrap();
-    let collected = fab
-        .declare_subscriber("reiny/v3/replay/**/@out/*/*")
-        .wait()
-        .expect("replay sub");
-    let play = Command::new(BIN)
-        .args(["bag", "play"])
-        .arg(&bag)
-        .args(bus_args("replay"))
-        .args([
+    let play_args = |domain: &str| {
+        let mut args = bus_args(domain);
+        for argument in [
             "--map",
             "reiny/v3/lab/ctrl/@out/probe/bag.Probe=probe",
             "--map",
             "reiny/v3/lab/cfg/@out/config/bag.Config=config",
-        ])
-        .args(["--as", "bag", "--rate", "8"])
+            "--as",
+            "bag",
+            "--rate",
+            "8",
+        ] {
+            args.push(argument.into());
+        }
+        args
+    };
+    // Played once, into a domain nobody watches: it ends by itself. What it sends last is not
+    // asserted here, because the process exits without waiting for that to leave it.
+    let once = Command::new(BIN)
+        .args(["bag", "play"])
+        .arg(&bag)
+        .args(play_args("once"))
         .output()
         .expect("play");
     assert!(
-        play.status.success(),
+        once.status.success(),
         "play failed: {}",
-        String::from_utf8_lossy(&play.stderr)
+        String::from_utf8_lossy(&once.stderr)
     );
 
-    // Collect: Probe comes back from the source bag with its fingerprint restored. cfg (latched) may be empty.
+    let collected = fab
+        .declare_subscriber("reiny/v3/replay/**/@out/*/*")
+        .wait()
+        .expect("replay sub");
+    // Looped, so that the player is still up while its messages arrive.
+    let player = Player(
+        Command::new(BIN)
+            .args(["bag", "play"])
+            .arg(&bag)
+            .args(play_args("replay"))
+            .arg("--loop")
+            .spawn()
+            .expect("spawn play"),
+    );
+
+    // Collect one whole pass, from a first Probe to the next one: Probe comes back from the source
+    // bag with its fingerprint restored, and cfg once.
     let mut probe_values = Vec::new();
+    let mut configs = 0;
     let mut saw_fp = false;
-    for _ in 0..6 {
+    loop {
         let sample = collected
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .expect("each replay message");
         let key = sample.key_expr().as_str().to_string();
         if key == "reiny/v3/replay/bag/@out/probe/bag.Probe" {
-            probe_values.push(
-                Probe::decode(sample.payload().to_bytes().as_ref())
-                    .unwrap()
-                    .seq,
-            );
+            let seq = Probe::decode(sample.payload().to_bytes().as_ref())
+                .unwrap()
+                .seq;
+            if seq == 0 && !probe_values.is_empty() {
+                break;
+            }
+            if seq == 0 || !probe_values.is_empty() {
+                probe_values.push(seq);
+            }
             if let Some(att) = sample.attachment()
                 && let Ok(raw) = <[u8; 8]>::try_from(att.to_bytes().as_ref())
                 && u64::from_le_bytes(raw) == probe_fp
             {
                 saw_fp = true;
             }
+        } else if key == "reiny/v3/replay/bag/@out/config/bag.Config" && !probe_values.is_empty() {
+            configs += 1;
         }
     }
-    probe_values.sort_unstable();
+    drop(player);
+    drop(collected);
     assert_eq!(probe_values, [0, 1, 2, 3, 4], "replayed Probe values");
+    assert_eq!(configs, 1, "the latched cfg is replayed once a pass");
     assert!(saw_fp, "fingerprint attachment was not restored on replay");
 
     // --- the safety catch: replaying into domain lab, where a live ctrl/Probe is, without --force → refused ---

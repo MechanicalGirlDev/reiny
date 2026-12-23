@@ -26,6 +26,10 @@ object = { version = "0.40", default-features = false, features = ["read_core", 
 process-wrap = { version = "10.0.1", default-features = false, features = ["tokio1", "job-object", "process-group", "kill-on-drop"] }
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Only for the owner lease: descriptor flags and duplication.
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
 

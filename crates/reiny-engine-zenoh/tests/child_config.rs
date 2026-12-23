@@ -2,6 +2,8 @@
 
 #![allow(clippy::expect_used)]
 
+mod reservation;
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -75,8 +77,10 @@ fn host_bindings() -> ModuleBindings {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listener() {
     let mut config = zenoh::Config::default();
+    // Children are told the configured address (port 0 is left out), so it has to be a known one.
+    let (_reserved, endpoint) = reservation::reserve();
     config
-        .insert_json5("listen/endpoints", r#"["tcp/127.0.0.1:37463"]"#)
+        .insert_json5("listen/endpoints", &format!(r#"["{endpoint}"]"#))
         .expect("listener");
     config
         .insert_json5("scouting/multicast/enabled", "false")
@@ -103,7 +107,7 @@ async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listen
     assert_eq!(parsed["listen"]["endpoints"], serde_json::json!([]));
     assert_eq!(
         parsed["connect"]["endpoints"],
-        serde_json::json!(["tcp/127.0.0.1:37463"])
+        serde_json::json!([endpoint])
     );
     let mut child_binding = binding.clone();
     child_binding.namespace = format!("{SENDER}/owned/driver");

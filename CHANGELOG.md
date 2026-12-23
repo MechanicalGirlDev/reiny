@@ -19,18 +19,39 @@
 - `reiny_launch::StopRequests` is new; `DeploymentClient::stop` leaves a note in
   `.reiny/stop-request` before it asks the owner.
 
+### Modules stop when their deployment owner is gone
+
+On Unix, a module built on the SDK now requests shutdown when the owner process
+is killed or crashes, and exits two seconds later if it has not; only the module's
+own process is ended. `ModuleContext::open` fails if the owner is gone already.
+Such modules used to keep running with no owner. A stopped or slow owner and network faults
+change nothing. Modules without the SDK, with an older SDK, or behind a wrapper
+that closes inherited descriptors keep running as before. See
+`docs/modules.md`, "When the owner is gone".
+
+**Before updating to 0.12.0, run `reiny stop` on every deployment.** This release
+does not look for processes left without an owner: neither those an older reiny
+left nor those it leaves itself are found.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same
   commit. An instance that is added or renamed later takes the pin in `lock.yaml`
   instead of fetching the ref again, and `reiny update` moves them together,
   including the records of removed modules.
+- A change of `path` alone keeps the pin too; 0.11.0 fetched the `ref` again. A
+  `path` that the pinned commit does not have, such as a module added to a
+  monorepo later, is therefore an error. It names the commit and `reiny update`.
 - A `lock.yaml` that already pins two commits for one URL and ref is now an error
-  naming both; run `reiny update`. The lock format is unchanged. Different
+  naming both and the `reiny update` command for the manifest in use. The lock
+  format is unchanged. Different
   spellings of a URL are not treated as the same repository.
 
 ### Breaking: `[config]` integers are `i64`
 
+- **Build every module again.** The conversion is in the generated code, so a
+  module built with 0.11.0 still turns `-3` into 18446744073709551613, without a
+  warning, also when a new launcher gives it the value.
 - Integer fields of the generated `config::Config` are `i64`, not `u64`. A negative
   default now builds, and a negative override such as `-3` arrives as `-3` instead of
   a huge positive number. Code that needs an unsigned value converts explicitly, for
@@ -38,6 +59,9 @@
 - An integer outside `i64` in a configuration file or a component graph is an error
   naming the file or graph entry and the key. JSON used to round one beyond `u64` to
   a float.
+- Limit: in YAML, an integer of 2^128 or more (or below -2^127) is still read as a
+  float. In a `--config` file an integer field then warns and keeps its default;
+  as a `[config]` default in `schema.yaml` it makes an `f64` field.
 - Unchanged: floats stay floats, and an override of another type (an integer for a
   float field included) is warned about and keeps the default. No schema fingerprint,
   key or report changes.
@@ -46,7 +70,8 @@
 
 - `reiny new <name>` without `--publish`, the command in the README, created a module
   whose build failed with `protoc failed: Missing input file`. `reiny-build` now
-  generates nothing for a `schema.yaml` that declares no types.
+  runs `protoc` only when `schema.yaml` declares types; `config::Config` and the
+  rest are generated either way.
 
 ### CLI: what was accepted and then did not work
 
@@ -248,8 +273,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   while running the old one.
 - SIGTERM and SIGHUP sent to the deployment owner killed it and left every module
   running. They now stop the deployment as SIGINT does (Unix). A SIGHUP ignored
-  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still leave the
-  modules running.
+  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still kill only
+  the owner; see "When the owner is gone" above.
 - A task that reported and ended between two observations of the owner had its
   report ignored, which failed a deployment with a connection to that task. Such
   a task with an invalid report now fails; it used to be `Completed`.
@@ -294,6 +319,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `reiny-launch` exposes preparation progress/cancellation types and
   `PreparedDeployment` file verification APIs. The CLI adds versioned
   `prepare`, `apply --prepared`, and `capabilities --json` contracts.
+
+### A stopping module no longer exits under its answer to `@stop`
+
+A module could end before its acknowledgement had been sent. The shutdown is still
+triggered first and at once, the reply now runs on a thread of its own, and dropping
+the `ModuleContext` (after your cleanup, if you hold it that long) waits at most 100 ms
+for it. Without a `@stop` there is no wait. A forced exit does not run destructors and
+so does not wait either. Delivery is still not guaranteed: zenoh 1.10.1 flushes what is
+queued when a session closes, but drops the batch it is writing at that moment.
 
 ## 0.11.0 - 2026-10-14
 
