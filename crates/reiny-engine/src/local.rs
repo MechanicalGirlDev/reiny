@@ -63,6 +63,9 @@ impl Local {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Longer query timeouts are cut to this (30 years), which an `Instant` can still hold.
+const LONGEST_WAIT: Duration = Duration::from_hours(30 * 365 * 24);
+
 fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
@@ -105,13 +108,20 @@ impl Engine for Local {
         Ok(self.guard(Slot::Token, id))
     }
 
-    fn alive(&self, key: &Key, _timeout: Duration) -> BoxFuture<'_, Result<Vec<Key>>> {
+    fn alive(&self, key: &Key, timeout: Duration) -> BoxFuture<'_, Result<Vec<Key>>> {
         if let Err(error) = key.validate() {
             return Box::pin(std::future::ready(Err(error)));
         }
         let (tx, rx) = oneshot::channel();
         self.register(Op::Alive(key.clone(), tx));
-        Box::pin(async move { Ok(rx.await.unwrap_or_default()) })
+        // A subscriber that is full holds the delivery thread, so the answer may be late.
+        Box::pin(async move {
+            let answer = tokio::time::timeout(timeout, rx).await;
+            Ok(answer
+                .ok()
+                .and_then(std::result::Result::ok)
+                .unwrap_or_default())
+        })
     }
 
     fn watch_alive(&self, key: &Key, on_event: Callback<Presence>) -> Result<Guard> {
@@ -139,7 +149,7 @@ impl Engine for Local {
         });
         Ok(Box::new(LocalReplies {
             rx,
-            deadline: tokio::time::Instant::now() + params.timeout,
+            deadline: tokio::time::Instant::now() + params.timeout.min(LONGEST_WAIT),
         }))
     }
 

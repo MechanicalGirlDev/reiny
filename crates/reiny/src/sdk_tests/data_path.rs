@@ -93,7 +93,10 @@ struct Source {
 
 impl Source {
     fn new(bus: &Local, namespace: &str) -> Self {
-        let key = source_key(namespace);
+        Self::at(bus, source_key(namespace))
+    }
+
+    fn at(bus: &Local, key: Key) -> Self {
         let held: Arc<Mutex<Vec<Box<dyn RawQuery>>>> = Arc::default();
         let sink = held.clone();
         let responder = bus
@@ -180,6 +183,36 @@ async fn latched_reply_of_a_quiet_source_survives_another_sources_queue() {
     let mut sorted = got.clone();
     sorted.sort_unstable();
     assert_eq!(sorted, [10, 20], "received {got:?}");
+}
+
+/// A live sample evicted from a `latest` ring is not waiting any more.
+#[tokio::test]
+async fn latched_reply_survives_when_its_live_sample_was_evicted() {
+    let bus = Arc::new(Local::new());
+    let receiver = cloudy(bus.clone(), "receiver").await;
+    let key = |source| Key::output(receiver.domain(), source, "state", Seq::TYPE_NAME);
+    let sources = ["a", "b"].map(|name| Source::at(&bus, key(name)));
+    let mut input = receiver
+        .subscriber::<Seq>()
+        .latched()
+        .latest(1)
+        .build()
+        .expect("subscriber");
+    assert!(
+        timeout(Duration::from_millis(50), input.recv())
+            .await
+            .is_err()
+    );
+    sources[0].put(2);
+    sources[1].put(20); // evicts the sample of "a"
+    sources[0].reply(1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut got = Vec::new();
+    while let Ok(Some(message)) = timeout(Duration::from_millis(200), input.recv()).await {
+        got.push(message.value);
+    }
+    got.sort_unstable();
+    assert_eq!(got, [1, 20]);
 }
 
 #[derive(Clone, Default)]

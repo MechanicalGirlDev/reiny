@@ -84,7 +84,7 @@ async fn a_huge_call_timeout_is_not_a_panic() {
     let caller = ctx.caller::<Seq>().to("solo").build().expect("caller");
     let call = tokio::spawn(async move {
         caller
-            .call_with_timeout(Seq { value: 1 }, Duration::MAX - Duration::from_secs(5))
+            .call_with_timeout(Seq { value: 1 }, Duration::from_secs(u64::MAX - 5))
             .await
             .map_err(|e| e.to_string())
     });
