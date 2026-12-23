@@ -28,6 +28,7 @@ pub(super) fn copy_tree(
         if name == ".git"
             || name == ".reiny"
             || is_cargo_output(&entry.path())
+            || is_build_cache(&entry.path())
             || (omit_manifest && name == "main.yaml")
         {
             continue;
@@ -57,6 +58,22 @@ pub(super) fn is_cargo_output(directory: &Path) -> bool {
     directory.join(".rustc_info.json").is_file()
         || std::fs::read_to_string(directory.join("CACHEDIR.TAG"))
             .is_ok_and(|tag| tag.contains("created by cargo"))
+}
+
+/// reiny's own cache, `<base>/cargo/<digest>`: with `CARGO_TARGET_DIR` as the base,
+/// Cargo tags only the digest directories.
+fn is_build_cache(directory: &Path) -> bool {
+    directory.file_name().is_some_and(|name| name == "cargo")
+        && std::fs::read_dir(directory).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                name.len() == 32
+                    && name
+                        .to_str()
+                        .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    && is_cargo_output(&entry.path())
+            })
+        })
 }
 
 pub(super) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
