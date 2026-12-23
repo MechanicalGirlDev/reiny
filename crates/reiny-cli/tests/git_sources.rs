@@ -311,5 +311,5 @@ fn a_checkout_with_a_broken_repository_is_materialised_again() {
     let head = fixture.cached("checkouts").join(".git/HEAD");
     std::fs::write(&head, "").unwrap();
     fixture.plan();
-    assert!(!std::fs::read_to_string(head).unwrap().is_empty());
+    assert_ne!(std::fs::read_to_string(head).unwrap(), "");
 }

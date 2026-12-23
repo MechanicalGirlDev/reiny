@@ -14,6 +14,26 @@ use crate::file_lock::FileLock;
 use crate::progress::CancelToken;
 use crate::runner::{self, Stream};
 
+/// What `git rev-parse --local-env-vars` lists: variables that point Git at the
+/// caller's repository, as a hook's `GIT_DIR` does. `GIT_CONFIG_PARAMETERS` and
+/// `GIT_CONFIG_COUNT` stay, as Git keeps them for its own submodules: they carry
+/// configuration such as credentials and URL rewrites.
+const REPOSITORY_VARIABLES: [&str; 13] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
 /// A Git repository and an exact reference containing a module.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -184,40 +204,11 @@ impl SourceResolver {
             previous.map(|record| record.commit.clone())
         };
         let repo = self.cache.join("repos").join(hash(url.as_bytes()));
-        fs::create_dir_all(repo.parent().context("repository cache parent")?)?;
-        if !repo.exists() {
-            fs::create_dir(&repo)?;
-            if let Err(error) = self.git(&repo, &["init", "--bare", "--template="]) {
-                fs::remove_dir_all(&repo)?;
-                return Err(error);
-            }
+        let mut acquired = self.acquire(&repo, &url, &source.reference, pinned.as_deref());
+        if acquired.is_err() && self.cancel.check().is_ok() && self.is_damaged(&repo) {
+            acquired = self.rebuild(&repo, &url, &source.reference, pinned.as_deref());
         }
-        let commit = if let Some(commit) = pinned {
-            validate_commit(&commit)?;
-            if self
-                .git(&repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])
-                .is_err()
-            {
-                // Never fetch the mutable ref as a substitute for a missing pin.
-                self.git(&repo, &["fetch", "--no-tags", "--", &url, &commit])?;
-                self.git(&repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])?;
-            }
-            commit
-        } else if let Some(commit) = self.resolved.get(&(url.clone(), source.reference.clone())) {
-            commit.clone()
-        } else {
-            self.git(
-                &repo,
-                &["fetch", "--no-tags", "--", &url, &source.reference],
-            )?;
-            let commit = self.git(&repo, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
-            let commit = commit.trim().to_owned();
-            validate_commit(&commit)?;
-            self.resolved
-                .insert((url.clone(), source.reference.clone()), commit.clone());
-            commit
-        };
-        let checkout = materialize(&self.cache, &repo, &url, &commit, &self.cancel)?;
+        let (commit, checkout) = acquired?;
         let module = checkout
             .join(&source.path)
             .canonicalize()
@@ -237,6 +228,100 @@ impl SourceResolver {
             },
         );
         Ok(module)
+    }
+
+    /// The pinned (or newly fetched) commit of `url`, and its checkout.
+    fn acquire(
+        &mut self,
+        repo: &Path,
+        url: &str,
+        reference: &str,
+        pinned: Option<&str>,
+    ) -> Result<(String, PathBuf)> {
+        if !repo.exists() {
+            self.initialize(repo)?;
+        }
+        // Naming the repository keeps Git from using one further up when this one is broken.
+        let git_dir = format!("--git-dir={}", git_path(repo)?);
+        let commit = if let Some(commit) = pinned {
+            validate_commit(commit)?;
+            let object = format!("{commit}^{{commit}}");
+            let exists = [git_dir.as_str(), "cat-file", "-e", &object];
+            if self.git(&self.cache, &exists).is_err() {
+                // Never fetch the mutable ref as a substitute for a missing pin.
+                self.git(
+                    &self.cache,
+                    &[&git_dir, "fetch", "--no-tags", "--", url, commit],
+                )?;
+                self.git(&self.cache, &exists)?;
+            }
+            commit.to_owned()
+        } else if let Some(commit) = self.resolved.get(&(url.to_owned(), reference.to_owned())) {
+            commit.clone()
+        } else {
+            self.git(
+                &self.cache,
+                &[&git_dir, "fetch", "--no-tags", "--", url, reference],
+            )?;
+            let commit = self.git(
+                &self.cache,
+                &[&git_dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+            )?;
+            let commit = commit.trim().to_owned();
+            validate_commit(&commit)?;
+            commit
+        };
+        let checkout = materialize(&self.cache, repo, url, &commit, &self.cancel)?;
+        if pinned.is_none() {
+            self.resolved
+                .insert((url.to_owned(), reference.to_owned()), commit.clone());
+        }
+        Ok((commit, checkout))
+    }
+
+    /// Initialise beside the final place and rename, so that an interrupted run
+    /// leaves no half-made repository there.
+    fn initialize(&self, repo: &Path) -> Result<()> {
+        let parent = repo.parent().context("repository cache parent")?;
+        fs::create_dir_all(parent)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".repo-")
+            .tempdir_in(parent)?;
+        let stage = git_path(staging.path())?;
+        self.git(parent, &["init", "--bare", "--template=", "--", &stage])?;
+        fs::rename(staging.path(), repo)?;
+        Ok(())
+    }
+
+    fn is_damaged(&self, repo: &Path) -> bool {
+        git_path(repo).is_ok_and(|repo| {
+            self.git(&self.cache, &[&format!("--git-dir={repo}"), "fsck"])
+                .is_err()
+        }) && self.cancel.check().is_ok()
+    }
+
+    /// Acquire into a new repository. The old one comes back if that fails too, so an
+    /// unreachable remote never costs the cache.
+    fn rebuild(
+        &mut self,
+        repo: &Path,
+        url: &str,
+        reference: &str,
+        pinned: Option<&str>,
+    ) -> Result<(String, PathBuf)> {
+        let aside = tempfile::Builder::new()
+            .prefix(".damaged-")
+            .tempdir_in(repo.parent().context("repository cache parent")?)?;
+        let old = aside.path().join("repo");
+        fs::rename(repo, &old)?;
+        let acquired = self.acquire(repo, url, reference, pinned);
+        if acquired.is_err() {
+            if repo.exists() {
+                fs::remove_dir_all(repo)?;
+            }
+            fs::rename(&old, repo)?;
+        }
+        acquired
     }
 
     /// Atomically publish all successful pins to `root/lock.yaml`.
@@ -284,7 +369,20 @@ fn materialize(
     let checkout = cache
         .join("checkouts")
         .join(hash(format!("{url}\0{commit}").as_bytes()));
-    if !checkout.exists() {
+    let usable = checkout.exists()
+        && git(
+            cache,
+            &[
+                &format!("--git-dir={}", git_path(&checkout.join(".git"))?),
+                "rev-parse",
+                "--verify",
+                "HEAD",
+            ],
+            cancel,
+        )
+        .is_ok();
+    cancel.check()?;
+    if !usable {
         fs::create_dir_all(checkout.parent().context("checkout cache parent")?)?;
         let staging = tempfile::Builder::new()
             .prefix(".checkout-")
@@ -307,10 +405,21 @@ fn materialize(
             )?;
             git(
                 staging.path(),
-                &["checkout", "--detach", "--force", commit, "--"],
+                &[
+                    &format!("--git-dir={}", git_path(&staging.path().join(".git"))?),
+                    &format!("--work-tree={stage_arg}"),
+                    "checkout",
+                    "--detach",
+                    "--force",
+                    commit,
+                    "--",
+                ],
                 cancel,
             )?;
             cancel.check()?;
+            if checkout.exists() {
+                fs::remove_dir_all(&checkout)?;
+            }
             fs::rename(staging.path(), &checkout)?;
             Ok::<(), anyhow::Error>(())
         })();
@@ -419,6 +528,9 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    for name in REPOSITORY_VARIABLES {
+        command.env_remove(name);
+    }
     let mut stdout = String::new();
     let mut stderr = String::new();
     let status = runner::run(command, cancel, |stream, text| {
@@ -435,7 +547,10 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
     if !status.success() {
         bail!(
             "Git {} failed: {}",
-            args.first().copied().unwrap_or_default(),
+            args.iter()
+                .find(|arg| !arg.starts_with('-'))
+                .copied()
+                .unwrap_or_default(),
             stderr.trim()
         );
     }

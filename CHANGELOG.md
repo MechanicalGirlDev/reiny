@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Git module sources stay inside their cache
+
+- Git run by the launcher no longer inherits repository variables such as `GIT_DIR`
+  or `GIT_INDEX_FILE`. Started from a Git hook, `update` could detach the caller's
+  own HEAD. `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` still reach Git.
+- A cache repository or checkout damaged by an interrupted run or power cut is
+  rebuilt. Previously it failed every time, and Git could then fetch into the
+  repository around the deployment.
+
 ### Breaking: transports are separate engine crates
 
 `reiny` no longer depends on any transport and has no `zenoh` feature. An
