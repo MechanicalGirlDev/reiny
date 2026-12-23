@@ -40,10 +40,14 @@ pub async fn exercise(kind: Panicking, (engine, source): Side<'_>, (peer, peer_s
     until_alive(peer.as_ref(), &token_key, true).await;
     publisher.put(vec![1], None).expect("put before the panic");
 
-    let (_callback, _trigger) = trigger(kind, &engine, source, &peer, peer_source, &*publisher).await;
+    let (_callback, _trigger) =
+        trigger(kind, &engine, source, &peer, peer_source, &*publisher).await;
 
     until_alive(peer.as_ref(), &token_key, false).await;
-    assert!(publisher.put(vec![2], None).is_err(), "publishing recovered");
+    assert!(
+        publisher.put(vec![2], None).is_err(),
+        "publishing recovered"
+    );
     // Whether declaring still returns `Ok` is the engine's business; being seen is not.
     let _late = engine.declare_alive(&token_key);
     sleep(Duration::from_millis(500)).await;
@@ -66,7 +70,10 @@ async fn trigger(
         Panicking::Sample => {
             let key = Key::output(DOMAIN, peer_source, "in", "Probe");
             let callback = engine
-                .subscribe(&key, Box::new(|_| panic!("conformance: panicking callback")))
+                .subscribe(
+                    &key,
+                    Box::new(|_| panic!("conformance: panicking callback")),
+                )
                 .expect("subscriber");
             // Dropping: an engine whose delivery is dead must not hold the check up.
             let mut qos = Qos::DEFAULT;
@@ -85,7 +92,10 @@ async fn trigger(
         Panicking::Presence => {
             let key = Key::launch(DOMAIN, Some(peer_source));
             let callback = engine
-                .watch_alive(&key, Box::new(|_| panic!("conformance: panicking callback")))
+                .watch_alive(
+                    &key,
+                    Box::new(|_| panic!("conformance: panicking callback")),
+                )
                 .expect("watcher");
             let token = peer.declare_alive(&key).expect("peer token");
             while !dead() {
@@ -97,7 +107,10 @@ async fn trigger(
         Panicking::Query => {
             let key = Key::output(DOMAIN, source, "serve", "Probe");
             let callback = engine
-                .respond(&key, Box::new(|_| panic!("conformance: panicking callback")))
+                .respond(
+                    &key,
+                    Box::new(|_| panic!("conformance: panicking callback")),
+                )
                 .expect("responder");
             while !dead() {
                 check();

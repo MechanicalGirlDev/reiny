@@ -3,18 +3,21 @@
 
 #![allow(clippy::expect_used, clippy::panic)] // tests may fail by panicking
 
+mod locator;
+
 use std::sync::Arc;
 
 use reiny_engine::Engine;
 use reiny_engine::panic_conformance::{Panicking, exercise};
 use reiny_engine_zenoh::{Zenoh, zenoh};
 
-async fn open(entry: &str, endpoints: &str) -> zenoh::Session {
+async fn open(connect: &[String]) -> zenoh::Session {
     let mut config = zenoh::Config::default();
+    let connect = serde_json::to_string(connect).expect("locators");
     for (key, value) in [
         ("scouting/multicast/enabled", "false"),
-        ("listen/endpoints", r#"["tcp/127.0.0.1:0"]"#),
-        (entry, endpoints),
+        ("listen/endpoints", &format!("[\"{}\"]", locator::LISTEN)),
+        ("connect/endpoints", &connect),
     ] {
         config.insert_json5(key, value).expect("config");
     }
@@ -23,10 +26,8 @@ async fn open(entry: &str, endpoints: &str) -> zenoh::Session {
 
 /// Two sessions connected over loopback, on a port of the system's choosing.
 async fn pair() -> (Zenoh, Zenoh) {
-    let first = open("scouting/gossip/enabled", "false").await;
-    let locators = first.info().locators().await;
-    let endpoints: Vec<String> = locators.iter().map(|l| format!("\"{l}\"")).collect();
-    let second = open("connect/endpoints", &format!("[{}]", endpoints.join(","))).await;
+    let first = open(&[]).await;
+    let second = open(&[locator::locator(&first)]).await;
     (Zenoh::from_session(first), Zenoh::from_session(second))
 }
 

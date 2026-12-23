@@ -3,6 +3,8 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)] // tests may fail by panicking
 
+mod locator;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,12 +19,13 @@ use tokio::time::{sleep, timeout};
 const WAIT: Duration = Duration::from_secs(10);
 const DOMAIN: &str = "panic";
 
-async fn open(entry: &str, endpoints: &str) -> zenoh::Session {
+async fn open(connect: &[String]) -> zenoh::Session {
     let mut config = zenoh::Config::default();
+    let connect = serde_json::to_string(connect).expect("locators");
     for (key, value) in [
         ("scouting/multicast/enabled", "false"),
-        ("listen/endpoints", r#"["tcp/127.0.0.1:0"]"#),
-        (entry, endpoints),
+        ("listen/endpoints", &format!("[\"{}\"]", locator::LISTEN)),
+        ("connect/endpoints", &connect),
     ] {
         config.insert_json5(key, value).expect("config");
     }
@@ -31,10 +34,8 @@ async fn open(entry: &str, endpoints: &str) -> zenoh::Session {
 
 /// Two sessions connected over loopback, on a port of the system's choosing.
 async fn pair() -> (Zenoh, Zenoh) {
-    let first = open("scouting/gossip/enabled", "false").await;
-    let locators = first.info().locators().await;
-    let endpoints: Vec<String> = locators.iter().map(|l| format!("\"{l}\"")).collect();
-    let second = open("connect/endpoints", &format!("[{}]", endpoints.join(","))).await;
+    let first = open(&[]).await;
+    let second = open(&[locator::locator(&first)]).await;
     (Zenoh::from_session(first), Zenoh::from_session(second))
 }
 
@@ -70,13 +71,23 @@ fn routed(host: &str, session: Zenoh) -> Routed {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panicking_subscriber_ends_the_session() {
     let (engine, peer) = pair().await;
-    exercise(Panicking::Sample, (shared(engine), "a"), (shared(peer), "b")).await;
+    exercise(
+        Panicking::Sample,
+        (shared(engine), "a"),
+        (shared(peer), "b"),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panicking_watcher_ends_the_session() {
     let (engine, peer) = pair().await;
-    exercise(Panicking::Presence, (shared(engine), "a"), (shared(peer), "b")).await;
+    exercise(
+        Panicking::Presence,
+        (shared(engine), "a"),
+        (shared(peer), "b"),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -126,6 +137,20 @@ async fn a_panic_inside_a_routed_host_is_seen_by_the_others() {
         };
 
         until_seen(&peer, &token, false).await;
+        // The delivery inside the host has ended too: the panic reached its bus.
+        let gone = async {
+            while engine
+                .alive(&token, Duration::from_millis(100))
+                .await
+                .is_ok_and(|keys| !keys.is_empty())
+            {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        assert!(
+            timeout(WAIT, gone).await.is_ok(),
+            "{kind:?}: the host still sees it"
+        );
     }
 }
 
@@ -140,7 +165,9 @@ async fn dropping_the_engine_closes_its_session_with_callbacks_declared() {
         engine
             .subscribe(&key, Box::new(|_| {}))
             .expect("subscriber"),
-        engine.watch_alive(&token, Box::new(|_| {})).expect("watcher"),
+        engine
+            .watch_alive(&token, Box::new(|_| {}))
+            .expect("watcher"),
         engine.respond(&key, Box::new(|_| {})).expect("responder"),
     );
     until_seen(&peer, &token, true).await;
@@ -217,4 +244,63 @@ async fn a_panic_on_the_publishing_thread_fails_the_put() {
         .unwrap();
     let publisher = engine.publisher(&key, &Qos::DEFAULT).unwrap();
     assert!(publisher.put(vec![0], None).is_err());
+}
+
+/// Nothing is accepted any more, and the other callbacks are dropped: the streams an application
+/// reads from end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dead_session_refuses_everything() {
+    let (engine, peer) = pair().await;
+    let (held, ended) = std::sync::mpsc::channel::<()>();
+    let quiet = Key::output(DOMAIN, "a", "quiet", "Probe");
+    let _quiet = engine
+        .subscribe(
+            &quiet,
+            Box::new(move |_| {
+                let _ = &held;
+            }),
+        )
+        .expect("subscriber");
+    let key = Key::output(DOMAIN, "b", "in", "Probe");
+    let _bad = engine
+        .subscribe(&key, Box::new(|_| panic!("panicking callback")))
+        .expect("subscriber");
+    let publisher = engine
+        .publisher(&Key::output(DOMAIN, "a", "out", "Probe"), &Qos::DEFAULT)
+        .expect("publisher");
+    let trigger = peer.publisher(&key, &Qos::DEFAULT).expect("peer publisher");
+    timeout(WAIT, async {
+        while publisher.put(vec![0], None).is_ok() {
+            // Fails once the peer has noticed that nobody is left.
+            let _ = trigger.put(vec![0], None);
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("publishing still succeeds");
+
+    assert_eq!(
+        ended.recv_timeout(WAIT),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        "the session keeps its callbacks"
+    );
+    let own = Key::output(DOMAIN, "a", "late", "Probe");
+    assert!(engine.publisher(&own, &Qos::DEFAULT).is_err(), "publisher");
+    assert!(
+        engine.subscribe(&own, Box::new(|_| {})).is_err(),
+        "subscribe"
+    );
+    assert!(engine.respond(&own, Box::new(|_| {})).is_err(), "respond");
+    let token = Key::launch(DOMAIN, Some("a"));
+    assert!(engine.declare_alive(&token).is_err(), "declare_alive");
+    assert!(
+        engine.watch_alive(&token, Box::new(|_| {})).is_err(),
+        "watch_alive"
+    );
+    let params = QueryParams {
+        payload: Some(vec![0]),
+        attachment: None,
+        timeout: Duration::from_millis(100),
+    };
+    assert!(engine.query(&own, params).is_err(), "query");
 }

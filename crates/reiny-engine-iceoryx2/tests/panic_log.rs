@@ -23,9 +23,8 @@ async fn a_panic_with_a_broken_log_still_ends_the_engine() {
     let mut config = Config::default();
     let prefix = format!("reiny_panic_log_{}_", std::process::id());
     config.global.prefix = FileName::new(prefix.as_bytes()).expect("prefix");
-    let open = || -> Arc<dyn Engine> {
-        Arc::new(Iceoryx2::with_config(config.clone()).expect("engine"))
-    };
+    let open =
+        || -> Arc<dyn Engine> { Arc::new(Iceoryx2::with_config(config.clone()).expect("engine")) };
     let (engine, peer) = (open(), open());
     break_logging();
     exercise(Panicking::Sample, (engine, "a"), (peer, "b")).await;
