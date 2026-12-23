@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Breaking: `[config]` integers are `i64`
+
+- Integer fields of the generated `config::Config` are `i64`, not `u64`. A negative
+  default now builds, and a negative override such as `-3` arrives as `-3` instead of
+  a huge positive number. Code that needs an unsigned value converts explicitly, for
+  example `Duration::from_millis(u64::try_from(cfg.delay_ms)?)`.
+- An integer outside `i64` in a configuration file or a component graph is an error
+  naming the file or graph entry and the key. JSON used to round one beyond `u64` to
+  a float.
+- Unchanged: floats stay floats, and an override of another type (an integer for a
+  float field included) is warned about and keeps the default. No schema fingerprint,
+  key or report changes.
+
 ### Generated code follows prost's names, and imports are tracked
 
 - Messages such as `IMUData`, nested messages and camel-case or keyword packages

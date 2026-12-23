@@ -1101,11 +1101,11 @@ fn render_config(table: &toml::Table) -> Result<String> {
             },
             toml::Value::Integer(i) => Field {
                 name: key.clone(),
-                rust_ty: "u64",
-                default_lit: format!("{i}u64"),
+                rust_ty: "i64",
+                default_lit: format!("{i}i64"),
                 getter: "as_integer",
                 expected: "integer",
-                assign: "v as u64".to_string(),
+                assign: "v".to_string(),
             },
             toml::Value::Float(fl) => Field {
                 name: key.clone(),
