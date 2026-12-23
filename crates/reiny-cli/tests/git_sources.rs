@@ -460,8 +460,11 @@ fn instances_pinned_at_different_commits_are_refused() {
 fn a_new_instance_beside_disagreeing_records_is_refused() {
     let (fixture, first, second) = Fixture::two_commits();
     fixture.add_record("robot/removed", &second);
-    fixture.deployment("main.yaml", "robot", &[("cam", "."), ("lidar", ".")]);
-    fixture.refused("plan", &["robot/cam", "robot/removed", &first, &second]);
+    // The new instance is visited after the pinned one, then before it.
+    for new in ["lidar", "arm"] {
+        fixture.deployment("main.yaml", "robot", &[("cam", "."), (new, ".")]);
+        fixture.refused("plan", &["robot/cam", "robot/removed", &first, &second]);
+    }
 }
 
 /// A leftover record of a removed module must not stop a deployment that is consistent.

@@ -163,7 +163,13 @@ modules:
 - A Git source is `{ git: <url>, ref: <branch|tag|commit>, path: <subdir> }`.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
-  `reiny update` moves it. Fetching a module never runs a build, and Reiny
+  `reiny update` moves it. All instances of a deployment that name the same
+  `git` URL and `ref` use one commit: a new or renamed instance takes the pin
+  the lock already has, `reiny update` moves every one of them together (it
+  always updates the whole deployment), and a lock that already holds two
+  commits for them is an error until `reiny update`. URLs are compared as
+  resolved, so a trailing slash, a `.git` suffix or SSH instead of HTTPS make
+  a different URL with its own pin. Fetching a module never runs a build, and Reiny
   never falls back to a newer ref or an older executable when a fetch or build
   fails.
 - `in.<port>.from` names either a sibling's output (`relay.relayed`) or an
