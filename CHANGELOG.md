@@ -69,6 +69,14 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   launch like the other flags. Before, the flag was dropped, and `--log-level`
   also took the next argument with it. `EngineSource::take_arguments` returns a
   `Result` for this.
+- A flag without its value no longer takes what stood behind one of reiny's own
+  flags: `--connect --domain lab input.txt` is an error, not an endpoint named
+  `input.txt`.
+- Nothing after `--` is read any more; it all reaches `extra_args`. Before,
+  reiny's flags and the transport flags were read there too. A launcher puts its
+  flags in front of a `--` in a module's `args`, and `spawn_owned_child` refuses
+  a command whose arguments contain `--`.
+- `--log-level off` turns reiny's logging off. Before, it was ignored.
 
 ### Fixed
 

@@ -196,7 +196,8 @@ impl ModuleContext {
     ///
     /// `directory` must be an absolute writable runtime directory. A fresh child subdirectory
     /// contains its dedicated bindings and report; stale files are never accepted. The command's
-    /// application arguments are preserved. SDK identity, domain and contract arguments are set
+    /// application arguments are preserved, and cannot contain `--`, behind which the child would
+    /// not read what is set here. SDK identity, domain and contract arguments are set
     /// here, and the child's endpoint address remains the host's public namespace.
     pub fn spawn_owned_child(
         &self,
