@@ -124,9 +124,14 @@ impl Hosted {
         matches!(self.admission, Admission::Aborting(_) | Admission::Finished)
     }
 
-    /// Whether no admission is in progress and none has failed as a whole.
-    pub(in crate::deployment) fn admitted(&self) -> bool {
+    /// Whether the graph is admitted and no host is still on its way out.
+    pub(in crate::deployment) fn settled(&self) -> bool {
         matches!(self.admission, Admission::Active)
+            && self.children.keys().all(|name| {
+                self.sessions
+                    .get(name)
+                    .is_none_or(|session| session.stop_deadline.is_none())
+            })
     }
 
     /// Take over `desired` once the retired hosts are gone. The kept sessions keep their

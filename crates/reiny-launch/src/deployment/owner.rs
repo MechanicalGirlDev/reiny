@@ -414,7 +414,7 @@ impl Owner<'_> {
                 }
                 // No component host is restarted, so an admitted graph stays as it is.
                 DeploymentPhase::Degraded
-                    if self.hosted.as_ref().is_some_and(hosted::Hosted::admitted) =>
+                    if self.hosted.as_ref().is_some_and(hosted::Hosted::settled) =>
                 {
                     return Some(Err(anyhow::anyhow!(
                         "deployment {:?}: {}",
