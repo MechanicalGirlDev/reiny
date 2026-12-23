@@ -6,7 +6,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -628,11 +628,39 @@ fn cleaned_up_under(timeout: &str, signal: &str, kind: &str, to_group: bool) -> 
     released
 }
 
+/// The `timeout` to test with. `None`: there is none to be had, as on a stock macOS.
+fn relay_timeout() -> Option<String> {
+    let named = std::env::var("RELAY_TIMEOUT").ok();
+    let program = named.clone().unwrap_or_else(|| "timeout".into());
+    match Command::new(&program).arg("--version").output() {
+        Ok(_) => Some(program),
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && named.is_none()
+                && !cfg!(target_os = "linux") =>
+        {
+            // Not `eprintln!`: the harness swallows that from a test that passes.
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED under_timeout_the_cleanup_always_runs: no `timeout` in PATH; install \
+                 GNU coreutils and set RELAY_TIMEOUT=gtimeout"
+            );
+            None
+        }
+        Err(error) => panic!(
+            "cannot run `{program}`: {error}; install GNU coreutils or name its `timeout` in \
+             RELAY_TIMEOUT"
+        ),
+    }
+}
+
 /// `RELAY_TIMEOUT` names the `timeout` to use (GNU's signals the child twice, others may not) and
 /// `RELAY_RUNS` how often each case runs.
 #[test]
 fn under_timeout_the_cleanup_always_runs() {
-    let timeout = std::env::var("RELAY_TIMEOUT").unwrap_or_else(|_| "timeout".into());
+    let Some(timeout) = relay_timeout() else {
+        return;
+    };
     let runs = std::env::var("RELAY_RUNS")
         .ok()
         .and_then(|runs| runs.parse().ok())
