@@ -6,6 +6,7 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -213,6 +214,10 @@ pub(crate) struct Settings {
     pub(crate) prepare_millis: u64,
 }
 
+/// Set by a component told to fail: its host then lingers after reporting the failure, so
+/// that an `apply` which answers before the process is gone is seen to.
+static LINGER: AtomicBool = AtomicBool::new(false);
+
 struct Factory;
 
 impl ComponentFactory for Factory {
@@ -299,6 +304,7 @@ impl Component for Node {
         Box::pin(async move {
             tokio::time::sleep(Duration::from_millis(self.settings.prepare_millis)).await;
             if self.settings.fail_prepare {
+                LINGER.store(true, Ordering::Relaxed);
                 return Err(std::io::Error::other("told to fail preparation").into());
             }
             // The reason reaches the owner only as a code; the host log keeps the text.
@@ -363,12 +369,16 @@ pub(crate) fn run() -> reiny::Result<()> {
         },
         Arc::new(Factory),
     )?;
-    match ProcessHost::run(
+    let outcome = ProcessHost::run(
         bootstrap,
         registry,
         ProcessLimits::default(),
         Some(Box::new(reiny_engine_zenoh::ZenohOptions::default())),
-    )? {
+    )?;
+    if LINGER.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    match outcome {
         HostOutcome::Stopped {} => Ok(()),
         HostOutcome::Failed { .. } | HostOutcome::Unresponsive { .. } => std::process::exit(1),
     }
