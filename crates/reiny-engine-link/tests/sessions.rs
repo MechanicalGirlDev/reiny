@@ -11,7 +11,7 @@ use std::time::Duration;
 use common::{Blob, PORTS, WAIT, blob, connect_udp};
 use prost::Message;
 use reiny_core::MessageType;
-use reiny_engine::{Engine, Key, QueryParams, RawPublisher, RawQuery};
+use reiny_engine::{Engine, Key, QueryParams, RawQuery};
 use reiny_link::transport::Udp;
 use reiny_link::{Host, HostEvent, HostLink, PortDirection, PortType, StaticPort};
 use tokio::time::timeout;
@@ -65,8 +65,8 @@ fn link() -> HostLink {
     link
 }
 
-fn fp(schema: u64) -> Option<Vec<u8>> {
-    Some(schema.to_le_bytes().to_vec())
+fn fp(schema: u64) -> Vec<u8> {
+    schema.to_le_bytes().to_vec()
 }
 
 /// Reboot the MCU on the same wire, well within the link's silence timeout.
@@ -139,7 +139,7 @@ async fn another_schema_after_a_restart_gets_nothing_of_the_old_format() {
     let mut new = HostLink::host("mcu", NEW_PORTS).unwrap();
     new.subscribes::<Blob2>("command").unwrap();
     new.rpc_server::<Blob2>("serve").unwrap();
-    let mcu = restart(mcu, new, mcu_addr, host_addr).await;
+    let mcu = Box::pin(restart(mcu, new, mcu_addr, host_addr)).await;
     until("the new firmware connects", || {
         mcu.is_connected()
             && engine.peer().is_some_and(|(_, types)| {
@@ -149,12 +149,12 @@ async fn another_schema_after_a_restart_gets_nothing_of_the_old_format() {
     .await;
 
     let old = blob(1234, 0).encode_to_vec();
-    let sent = command.put(old.clone(), fp(Blob::SCHEMA_FINGERPRINT));
+    let sent = command.put(old.clone(), Some(fp(Blob::SCHEMA_FINGERPRINT)));
     let query = engine.query(
         &Key::output("lab", "mcu", "serve", Blob::TYPE_NAME),
         QueryParams {
             payload: Some(old),
-            attachment: fp(Blob::SCHEMA_FINGERPRINT),
+            attachment: Some(fp(Blob::SCHEMA_FINGERPRINT)),
             timeout: WAIT,
         },
     );
@@ -170,7 +170,7 @@ async fn another_schema_after_a_restart_gets_nothing_of_the_old_format() {
     command
         .put(
             Blob2 { seq: 5 }.encode_to_vec(),
-            fp(Blob2::SCHEMA_FINGERPRINT),
+            Some(fp(Blob2::SCHEMA_FINGERPRINT)),
         )
         .unwrap();
     let got = received(&mcu, Duration::from_millis(500)).await;
@@ -187,7 +187,7 @@ fn answer(query: Box<dyn RawQuery>, seq: u32) -> reiny_engine::Result<()> {
     query.reply(
         &key,
         blob(seq, 0).encode_to_vec(),
-        fp(Blob::SCHEMA_FINGERPRINT),
+        Some(fp(Blob::SCHEMA_FINGERPRINT)),
     )
 }
 
@@ -236,7 +236,7 @@ async fn a_request_waiting_across_a_restart_is_not_executed() {
     old.abort();
     let _ = old.await;
 
-    let mcu = restart(mcu, link(), mcu_addr, host_addr).await;
+    let mcu = Box::pin(restart(mcu, link(), mcu_addr, host_addr)).await;
     until("the MCU reconnects", || mcu.is_connected()).await;
     let new = ask(&mcu, 222);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -264,7 +264,7 @@ async fn a_reply_of_an_earlier_session_is_not_sent() {
         let stale = timeout(WAIT, queries.recv()).await.unwrap().unwrap();
         old.abort();
         let _ = old.await;
-        mcu = restart(mcu, link(), mcu_addr, host_addr).await;
+        mcu = Box::pin(restart(mcu, link(), mcu_addr, host_addr)).await;
         until("the MCU reconnects", || mcu.is_connected()).await;
         // Both sessions start at the same correlation number.
         let new = ask(&mcu, 222);
@@ -278,7 +278,7 @@ async fn a_reply_of_an_earlier_session_is_not_sent() {
         answer(fresh, 222).unwrap();
         assert_eq!(new.await.unwrap(), Ok(222), "round {round}");
         // The next round starts from a fresh correlation number again.
-        mcu = restart(mcu, link(), mcu_addr, host_addr).await;
+        mcu = Box::pin(restart(mcu, link(), mcu_addr, host_addr)).await;
         until("the MCU reconnects", || mcu.is_connected()).await;
     }
 }
