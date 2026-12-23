@@ -85,20 +85,33 @@ A `Link` gives up a request that has had no Reply or Error for
 `LinkConfig::reply_timeout_ms` (default 10 000, `0` = never): the slot is freed
 and `Event::Unanswered { hash, seq }` is returned by `tick` / `next`. The same
 happens to the open calls when the peer starts a new session. A link that goes
-`Disconnected` ends them without individual events. The server may still have
-executed, or still execute, such a request.
+`Disconnected` ends them without individual events.
+
+**The server may have executed such a request, or may still execute it. Sending
+it again without looking can execute it twice.**
 
 - The time runs from the first `tick` after the request, so a call is never
   given up early; how late depends on how often you call `tick`. It is per call;
   `timeout_ms` is about the link.
+- Keep it at 500 ms or more. The numbers of abandoned calls are shared by all
+  services, so with a short time and one service that never answers, `request`
+  returns `TableFull` for the healthy ones too.
+- A new session is seen by a Hello from a peer that had heard us: it had sent an
+  ack or any other frame since its Hello before. A Hello that was merely sent
+  twice releases nothing. A peer that restarts before it showed that it heard us
+  is not seen, and its calls end by the time above.
 - The number of an abandoned call is not used again for at least
   `max(reply_timeout_ms, 10 000)` ms, so its late Reply is dropped. A Reply
   that is later than that can be taken for a newer call's, but only if the
   8-bit counter has also come round to the same number for the same service.
   The wire has no session number that would rule this out.
+- The same holds, without any wait, after the *calling* side restarts: it counts
+  from 0 again, so a server still working on a request of the old session can
+  answer a new call for the same service.
 - If 256 calls are abandoned within that time, `request` returns `TableFull`
   until numbers are free again.
-- `Host` has its own timeout per call and does not use this one.
+- `Host` does not use any of this: it waits for each call until the timeout of
+  that call, through a new session of the peer too.
 
 Bridge raw operations are internal transport implementation. Transport tools
 construct them with `Host::bridge`; a bridge host has no typed application ports.

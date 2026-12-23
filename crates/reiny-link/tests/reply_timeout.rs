@@ -353,9 +353,9 @@ fn a_second_hello_already_on_its_way_releases_nothing() {
         }
     }
     // The server now reads the client's Hello, ack and request, in that order.
-    let mut served = Vec::new();
-    carry(&mut client, &mut server, &mut served);
-    let seq = served
+    let mut at_server = Vec::new();
+    carry(&mut client, &mut server, &mut at_server);
+    let seq = at_server
         .iter()
         .find_map(|e| match e {
             Event::Request(f) => Some(f.seq),
@@ -428,13 +428,15 @@ fn a_restart_whose_first_hello_is_lost_is_noticed_by_the_next() {
 /// Restarting twice: the second time the new server has only acked, too.
 #[test]
 fn every_restart_is_noticed() {
-    let (mut client, _old) = just_connected();
+    let (mut client, mut old) = just_connected();
     for i in 0..3 {
         client.request::<Ask>("ask", &Ask { v: i }).unwrap();
+        carry(&mut client, &mut old, &mut Vec::new());
         let (mut new, events) = reboot(&mut client);
         assert_eq!(given_up(&events), 1, "restart {i}: {events:?}");
         carry(&mut client, &mut new, &mut Vec::new());
         carry(&mut new, &mut client, &mut Vec::new());
+        old = new;
     }
 }
 
@@ -455,6 +457,21 @@ fn a_server_that_restarts_before_showing_it_heard_us_is_left_to_the_reply_timeou
         carry(&mut client, &mut new, &mut Vec::new());
         carry(&mut new, &mut client, &mut events);
     }
+    assert_eq!(given_up(&events), 1, "{events:?}");
+}
+
+/// The other way round of connecting: the server boots into a client that is already saying
+/// Hello, so it gets an ack and sends none. It may restart before any data has moved.
+#[test]
+fn a_restart_of_a_server_connected_by_our_ack_is_noticed() {
+    let mut client = client(LinkConfig::default());
+    client.tick(0); // nobody is there yet
+    assert!(client.drain(&mut [0u8; 1024]) > 0);
+    let (mut first, _) = reboot(&mut client);
+    carry(&mut client, &mut first, &mut Vec::new());
+    carry(&mut first, &mut client, &mut Vec::new());
+    client.request::<Ask>("ask", &Ask { v: 1 }).unwrap();
+    let (_new, events) = reboot(&mut client);
     assert_eq!(given_up(&events), 1, "{events:?}");
 }
 

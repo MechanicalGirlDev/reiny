@@ -123,8 +123,10 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `reiny_link::Event` adds `Unanswered { hash, seq }`. A `Link` now gives up a
   request without an answer after that time, or when the peer starts a new
   session, instead of holding its slot until the link drops. Update struct
-  literals with `..LinkConfig::default()` and add the match arm. `Host` is
-  unaffected. The wire format is unchanged.
+  literals with `..LinkConfig::default()` and add the match arm. A request given
+  up this way may still have been executed. `Host` keeps waiting for each call
+  until the timeout of that call, as before. A link that connects through an ack
+  now sends a Ping at once. The wire format is unchanged.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the

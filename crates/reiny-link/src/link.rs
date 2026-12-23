@@ -39,7 +39,12 @@ pub struct LinkConfig {
     pub timeout_ms: u32,
     /// How long one [`Link::request`] waits for its Reply or Error. When it passes, only that
     /// call is given up: its slot is freed and [`Event::Unanswered`] is reported; the link stays
-    /// up, and the server may still execute the request. `0` means never.
+    /// up. **The server may have executed the request, or may still execute it**, so sending it
+    /// again without looking can execute it twice. `0` means never.
+    ///
+    /// Keep it at 500 ms or more: the numbers of abandoned calls are shared by all services, so
+    /// with a short time and one service that never answers, `request` returns
+    /// [`Error::TableFull`] for the healthy ones too.
     ///
     /// Not to be confused with `timeout_ms`, which watches the link: any frame from the peer
     /// restarts that one, and nothing but this call's answer stops this one.
@@ -171,9 +176,11 @@ pub enum Event {
     Reply(Frame),
     /// An error response to our own [`Link::request`] (see [`Link::error_message`]).
     Error(Frame),
-    /// Our request `seq` will get no answer: its [`LinkConfig::reply_timeout_ms`] passed, or the
-    /// peer started a new session. The slot is free again. A later Reply is dropped. The server
-    /// may or may not have executed the request.
+    /// Our request `seq` is given up: its [`LinkConfig::reply_timeout_ms`] passed, or the peer
+    /// started a new session. The slot is free again and a later Reply is dropped.
+    ///
+    /// **The server may have executed the request, or may still execute it.** Sending it again
+    /// without looking can execute it twice.
     ///
     /// [`Event::Disconnected`] ends every open call without reporting them one by one.
     Unanswered {
@@ -310,6 +317,11 @@ pub struct Link<B, const N: usize, const FRAME: usize = 256> {
     bridge: bool,
     /// The peer declared itself a bridge.
     peer_bridge: bool,
+    /// The peer has sent something that it only sends once it has heard us, an ack or any other
+    /// frame, since its last Hello that asked for one.
+    peer_heard_us: bool,
+    /// Open calls are not given up here: whoever made them waits for each and cancels it.
+    calls_kept_by_caller: bool,
     data_seq: u8,
     req_seq: u8,
     now_ms: u32,
@@ -406,6 +418,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             connected: false,
             bridge: false,
             peer_bridge: false,
+            peer_heard_us: false,
+            calls_kept_by_caller: false,
             data_seq: 0,
             req_seq: 0,
             now_ms: 0,
@@ -694,10 +708,12 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         }
     }
 
-    /// The host has a timeout per call and cancels by itself.
+    /// For [`crate::Host`]: it waits for each call itself and takes the slot back when it stops
+    /// waiting, so this link must not free one, by time or for a new session of the peer.
+    /// Freed under it, the number would be handed out again while the old call still waits.
     #[cfg(feature = "std")]
-    pub(crate) fn clear_reply_timeout(&mut self) {
-        self.config.reply_timeout_ms = 0;
+    pub(crate) fn keep_calls_for_caller(&mut self) {
+        self.calls_kept_by_caller = true;
     }
 
     fn is_pending(&self, hash: u32, seq: u8) -> bool {
@@ -856,6 +872,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
                     call.age = Age::Waiting;
                 } else if call.age == Age::Waiting
                     && reply_timeout != 0
+                    && !self.calls_kept_by_caller
                     && now_ms.wrapping_sub(call.since_ms) >= reply_timeout
                 {
                     call.age = Age::Unanswered;
@@ -945,6 +962,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
 
     /// Handle a decoded frame according to its kind. `Some` if it goes back to the caller.
     fn dispatch(&mut self, frame: Frame) -> Option<Event> {
+        if frame.kind != Kind::Hello {
+            self.peer_heard_us = true;
+        }
         match frame.kind {
             Kind::Hello => self.on_hello(frame),
             Kind::Ping => None,
@@ -1029,15 +1049,22 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         self.peer_bridge = bridge;
         self.remote = remote;
         self.connected = true;
-        // A Hello that asks for an ack while we are connected: the peer was not connected when it
-        // sent it, so what we had asked of it is lost or will be refused.
-        if !ack && was_connected {
+        // A Hello that asks for an ack, from a peer that had heard us: it has started over, and
+        // what we had asked of it is lost. Without the second condition a Hello that the peer
+        // sent twice before it heard us would give up calls that it goes on to serve.
+        let started_over = !ack && was_connected && self.peer_heard_us;
+        self.peer_heard_us = ack;
+        if started_over && !self.calls_kept_by_caller {
             for call in self.pending.iter_mut().flatten() {
                 call.age = Age::Unanswered;
             }
         }
         if !ack {
             let _ = self.queue_hello(true);
+        } else if !was_connected {
+            // The peer has answered our Hello and may send nothing for a while. Say at once
+            // that we heard it, so that it can tell a restart of ours from a repeated Hello.
+            let _ = self.emit(Kind::Ping, 0, 0, 0);
         }
         (!ack || !was_connected).then_some(Event::Connected(frame))
     }
