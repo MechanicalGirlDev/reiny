@@ -328,3 +328,23 @@ fn a_checkout_with_a_broken_repository_is_materialised_again() {
     fixture.plan();
     assert_ne!(std::fs::read_to_string(head).unwrap(), "");
 }
+
+/// A repository that could not be created is not a damaged one.
+#[test]
+fn a_failed_cache_initialisation_reports_why() {
+    let fixture = Fixture::new();
+    let path = fixture.shim(
+        "case \"$*\" in *\" init --bare \"*) echo 'fatal: No space left on device' >&2; exit 128 ;; esac",
+    );
+    let output = fixture
+        .reiny(&["plan", "."])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("No space left on device"),
+        "{}",
+        output_text(&output)
+    );
+}

@@ -556,3 +556,25 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
     }
     Ok(stdout)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_broken_repository_counts_as_damaged() {
+        let directory = tempfile::tempdir().unwrap();
+        let resolver = SourceResolver::open(directory.path(), false).unwrap();
+        let repo = resolver.cache.join("repos/one");
+        assert!(!resolver.is_damaged(&repo), "there is nothing to rebuild");
+        resolver.initialize(&repo).unwrap();
+        assert!(!resolver.is_damaged(&repo), "a sound repository");
+        fs::write(repo.join("HEAD"), "").unwrap();
+        assert!(resolver.is_damaged(&repo));
+        resolver.cancel.cancel();
+        assert!(
+            !resolver.is_damaged(&repo),
+            "a cancelled check says nothing about the repository"
+        );
+    }
+}
