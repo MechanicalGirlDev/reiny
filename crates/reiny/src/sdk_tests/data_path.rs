@@ -1144,3 +1144,24 @@ async fn an_undecodable_live_sample_keeps_the_retained_value() {
         }
     }
 }
+
+/// (c) A reply that repeats nothing that waits may be older than what was read: it must not stand
+/// in for anything.
+#[tokio::test]
+async fn a_departed_publishers_other_reply_does_not_stand_in() {
+    let mut sub = Latched::new(Some(2)).await;
+    let (a, b) = (sub.source("a"), sub.source("b"));
+    sub.idle().await;
+    a.put(5);
+    assert_eq!(sub.next().await, Some(5));
+    b.put(100);
+    a.put(6);
+    a.reply(4);
+    drop(a);
+    settle().await;
+    assert_eq!(sub.next().await, Some(100));
+    b.put(101);
+    b.put(102);
+    settle().await;
+    assert_eq!(of_a(sub.rest().await), [] as [u32; 0]);
+}
