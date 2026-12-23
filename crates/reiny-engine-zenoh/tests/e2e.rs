@@ -21,7 +21,9 @@ use reiny::engine::{
 use reiny::{Descriptor, History, MessageType, ModuleContext, PresenceEvent, Qos};
 use reiny_engine_zenoh::{Zenoh, zenoh};
 
+mod locator;
 mod peers;
+mod reservation;
 use peers::wait_peers;
 
 /// A wire type just for these tests. `impl MessageType` is hand-written because that is precisely reiny's
@@ -81,21 +83,15 @@ impl MessageType for Described {
     });
 }
 
-/// The loopback port. These tests **run in parallel**, so every test needs its own
-/// (`rpc_e2e.rs` uses 37449 — overlapping makes a listen fail and takes another test down with it).
-const ENDPOINT: &str = "tcp/127.0.0.1:37447";
-/// The rendezvous point of the late-link test. Both sides retry-connect to it; it is opened only
-/// after both have declared, so the link is genuinely late.
-const LATE_LINK_HUB: &str = "tcp/127.0.0.1:37451";
+/// A peer session with multicast off, listening on a port the kernel picks.
+async fn listen() -> zenoh::Session {
+    open_session(&[("listen/endpoints", format!("[\"{}\"]", locator::LISTEN))]).await
+}
 
-/// A peer session with multicast off. One side `listen`s; the others `connect`.
-async fn session(listen: bool) -> zenoh::Session {
-    let key = if listen {
-        "listen/endpoints"
-    } else {
-        "connect/endpoints"
-    };
-    open_session(&[(key, format!("[\"{ENDPOINT}\"]"))]).await
+/// A peer session with multicast off, connected to `hub`.
+async fn connect(hub: &zenoh::Session) -> zenoh::Session {
+    let endpoint = locator::locator(hub);
+    open_session(&[("connect/endpoints", format!("[\"{endpoint}\"]"))]).await
 }
 
 /// A peer session with multicast off, opened with extra configuration layered on.
@@ -249,9 +245,9 @@ async fn buffered_samples(buffered: &flume::Receiver<Sample>, ty: &str, count: u
 
 #[tokio::test(flavor = "multi_thread")]
 async fn presence_latched_and_domain_isolation() {
-    let alpha = cloudy(session(true).await, "alpha", "lab").await;
+    let alpha = cloudy(listen().await, "alpha", "lab").await;
     let (buffered_tx, buffered) = flume::unbounded();
-    let beta_session = session(false).await;
+    let beta_session = connect(alpha.session()).await;
     let observed = Arc::new(Observed {
         zenoh: Zenoh::from_session(beta_session.clone()),
         buffered: buffered_tx,
@@ -260,7 +256,7 @@ async fn presence_latched_and_domain_isolation() {
         context: cloudy_in(observed, "beta", "lab").await,
         session: beta_session,
     };
-    let gamma = cloudy(session(false).await, "gamma", "other").await;
+    let gamma = cloudy(connect(alpha.session()).await, "gamma", "other").await;
     // Until the sessions are connected (beta / gamma attached to alpha).
     wait_peers(alpha.session(), 2).await;
 
@@ -553,9 +549,11 @@ async fn latched_survives_a_link_that_comes_up_late() {
     // learn about each other and nothing here would ever link up.)
     // The `#retry_...` suffix is zenoh's per-endpoint connect config: retry briskly so the link
     // forms well inside `PATIENCE` once the hub appears.
+    // Its address is needed before it opens, so it is reserved rather than picked by the listener.
+    let (_reserved, hub) = reservation::reserve();
     let island = [(
         "connect/endpoints",
-        format!("[\"{LATE_LINK_HUB}#retry_period_init_ms=50;retry_period_max_ms=200\"]"),
+        format!("[\"{hub}#retry_period_init_ms=50;retry_period_max_ms=200\"]"),
     )];
 
     // 1) The publisher side: isolated, sends its latched value exactly once.
@@ -576,7 +574,7 @@ async fn latched_survives_a_link_that_comes_up_late() {
         .expect("latched subscriber");
 
     // 3) The hub the two have been retrying against. Only now does alpha's declaration reach beta.
-    let _hub = open_session(&[("listen/endpoints", format!("[\"{LATE_LINK_HUB}\"]"))]).await;
+    let _hub = open_session(&[("listen/endpoints", format!("[\"{hub}\"]"))]).await;
 
     let envelope = timeout(PATIENCE, sub.recv_envelope())
         .await
