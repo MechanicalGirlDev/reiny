@@ -11,8 +11,8 @@ use super::*;
 use crate::{FailurePolicy, ProviderKind, ProviderSpec, RunSpec};
 
 const EXIT_AT_ONCE: &str = "exit 7";
-const STAY_UP: &str = "exec sleep 60";
-const EXIT_WHEN_TOLD: &str = "while [ ! -e exit-code ]; do sleep 0.01; done; \
+pub(super) const STAY_UP: &str = "exec sleep 60";
+pub(super) const EXIT_WHEN_TOLD: &str = "while [ ! -e exit-code ]; do sleep 0.01; done; \
      read code < exit-code; rm exit-code; exit $code";
 /// How long a test waits for a script to exit.
 const EXIT_PATIENCE: Duration = Duration::from_secs(10);
@@ -20,9 +20,9 @@ const EXIT_PATIENCE: Duration = Duration::from_secs(10);
 const SCHEDULING_SLACK: Duration = Duration::from_secs(1);
 
 /// An owner of running modules; the helpers act on the one named `module`.
-struct Deployment {
+pub(super) struct Deployment {
     root: TempDir,
-    owner: Owner<'static>,
+    pub(super) owner: Owner<'static>,
     name: String,
 }
 
@@ -38,7 +38,7 @@ impl Deployment {
     }
 
     /// Start `module` running `script` and one more module per `(name, script)`.
-    fn start_beside(script: &str, others: &[(&str, &str)]) -> Result<Self> {
+    pub(super) fn start_beside(script: &str, others: &[(&str, &str)]) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let mut prepared = one_module(root.path(), script, |_| {})?;
         for (name, script) in others {
@@ -97,7 +97,7 @@ impl Deployment {
     }
 
     /// Deliver the running process's readiness report and let the owner accept it.
-    fn accept_report(&mut self) -> Result<()> {
+    pub(super) fn accept_report(&mut self) -> Result<()> {
         let bindings = &self.owner.desired.nodes[0].bindings;
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
@@ -115,7 +115,7 @@ impl Deployment {
         Ok(())
     }
 
-    fn exit_with(&mut self, code: u8) -> Result<Option<Duration>> {
+    pub(super) fn exit_with(&mut self, code: u8) -> Result<Option<Duration>> {
         std::fs::write(self.root.path().join("exit-code.tmp"), format!("{code}\n"))?;
         std::fs::rename(
             self.root.path().join("exit-code.tmp"),
@@ -188,7 +188,7 @@ fn one_module(
 }
 
 #[track_caller]
-fn assert_delay(actual: Option<Duration>, expected: Duration) {
+pub(super) fn assert_delay(actual: Option<Duration>, expected: Duration) {
     assert!(
         actual.is_some_and(|actual| actual >= expected && actual < expected + SCHEDULING_SLACK),
         "delay {actual:?}, expected {expected:?}"
