@@ -39,6 +39,11 @@ fn spawn_registered(
     Ok((process, pid))
 }
 
+#[cfg(test)]
+pub(crate) fn is_listed(pid: u32) -> bool {
+    running().contains_key(&pid)
+}
+
 /// Kill the owned children and exit, without running destructors.
 pub(crate) fn exit_now(code: i32) -> ! {
     // Held to the end: no child can be spawned behind this.

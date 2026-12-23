@@ -191,6 +191,22 @@ fn signalled(mode: &str) {
             .await?
         })
         .expect("clean exit"),
+        // Returns by itself and leaves its cleanup to a blocking worker, which run_with waits
+        // for while it drops the runtime.
+        "cleans-while-dropping" => run_with(options("m"), |cloudy| async move {
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                handle.block_on(cloudy.shutdown());
+                say("cleaning");
+                std::io::stdin()
+                    .read_line(&mut String::new())
+                    .expect("gate");
+                say("released");
+            });
+            say("ready");
+            Ok(())
+        })
+        .expect("run"),
         // Its log goes to a pipe that nobody drains.
         "blocked-log" => {
             let mut opts = options("m");
@@ -439,6 +455,18 @@ fn what_follows_a_stopped_run_is_not_cut_short_by_a_copy_of_the_signal() {
     let mut helper = Helper::spawn("cleans-after-run");
     helper.terminate();
     helper.expect_line("returned");
+    helper.terminate();
+    assert_eq!(helper.exit_within(NOTICE), None);
+    helper.open_gate();
+    helper.expect_line("released");
+    let status = helper.exit_within(PATIENCE).expect("exit");
+    assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn a_first_signal_does_not_cut_off_a_cleanup_that_run_with_is_waiting_for() {
+    let mut helper = Helper::spawn("cleans-while-dropping");
+    helper.expect_line("cleaning");
     helper.terminate();
     assert_eq!(helper.exit_within(NOTICE), None);
     helper.open_gate();

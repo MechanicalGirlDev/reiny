@@ -382,3 +382,24 @@ async fn host_shutdown_delivers_child_stop_before_enforcing_process_reaping() {
         .expect("bounded reaping")
         .expect("reaped process");
 }
+
+// The runtime drops the supervisor, which kills the child: its pid may be reused after that, so a
+// later forced exit must not signal it.
+#[cfg(unix)]
+#[test]
+fn a_child_dropped_with_its_runtime_leaves_the_forced_exit_list() {
+    let directory = Directory::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (_host, child, _stdin) = runtime.block_on(spawn_fixture(
+        Arc::new(Local::new()),
+        &directory,
+        host_bindings(),
+    ));
+    runtime.block_on(tokio::task::yield_now());
+    assert!(crate::managed::owned::is_listed(child.id()));
+    drop(runtime);
+    assert!(!crate::managed::owned::is_listed(child.id()));
+}
