@@ -234,6 +234,18 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Fixed
 
+- A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
+  `Local` and a link. Before, delivery stopped while publishing still returned
+  `Ok`, peers kept seeing the module and it stayed `ready`. Now the zenoh session
+  is closed (a session handed to `Zenoh::from_session` too), or the iceoryx2
+  engine is closed: publishing, declaring and querying fail, presence is
+  withdrawn and the other callbacks are dropped, so their streams end. What
+  happens to the process then follows the rules there were: a module that drops a
+  port after its stream ends shuts down; one that stays without presence is
+  stopped by the owner 30 s after its start at the earliest and left `failed`.
+  A module older than that is restarted only if it has exited before the owner
+  looks again.
+- A link is closed after a callback panic also when the log cannot be written.
 - A latched subscriber no longer follows queued live samples with an older
   retained value, or repeats one of them. While a live sample of a source waits to
   be received, its retained reply is held, and delivered only if that sample is
