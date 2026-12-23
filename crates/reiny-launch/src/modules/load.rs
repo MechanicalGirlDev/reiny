@@ -1,6 +1,7 @@
 use super::{
-    BTreeMap, Instance, Loader, ModuleError, ModuleManifest, ModuleSource, Path, PortAddress,
-    ProviderSpec, absolute, check_type, invalid, read_manifest, validate_manifest, validate_name,
+    BTreeMap, BTreeSet, Instance, Loader, ModuleCall, ModuleError, ModuleManifest, ModuleSource,
+    Path, PortAddress, ProviderSpec, absolute, check_type, invalid, read_manifest,
+    validate_manifest, validate_name,
 };
 
 impl Loader {
@@ -93,6 +94,7 @@ impl Loader {
                 child_providers.insert(slot.clone(), provider.clone());
             }
             self.visit(&child_namespace, &child_dir, child, child_providers, false)?;
+            self.check_mapped_slots(&child_namespace, call, &providers)?;
         }
         self.source_stack.pop();
         self.instances.insert(
@@ -104,6 +106,58 @@ impl Loader {
             },
         );
         Ok(())
+    }
+
+    /// A mapping the called module never looks up would leave it on the inherited
+    /// provider, for instance a simulator where hardware was meant.
+    fn check_mapped_slots(
+        &self,
+        namespace: &str,
+        call: &ModuleCall,
+        providers: &BTreeMap<String, ProviderSpec>,
+    ) -> Result<(), ModuleError> {
+        // `bundle` renames every executable's slot and keeps the mappings it replaced.
+        if providers.keys().any(|name| name.starts_with("__bundle_")) {
+            return Ok(());
+        }
+        let used = self.used_slots(namespace);
+        let Some(unused) = call
+            .providers
+            .keys()
+            .find(|slot| !used.contains(slot.as_str()))
+        else {
+            return Ok(());
+        };
+        let used: Vec<_> = used.iter().map(|slot| format!("'{slot}'")).collect();
+        let used = if used.is_empty() {
+            "none".to_owned()
+        } else {
+            used.join(", ")
+        };
+        Err(invalid(
+            namespace,
+            format!(
+                "the call maps provider slot '{unused}', which this module does not use; it uses {used}"
+            ),
+        ))
+    }
+
+    /// The slots a resolved module looks up in what its caller gives it: its own and,
+    /// under the caller's names, those of the modules below it.
+    fn used_slots(&self, namespace: &str) -> BTreeSet<&str> {
+        let manifest = &self.instances[namespace].manifest;
+        let mut slots: BTreeSet<&str> = manifest
+            .run
+            .iter()
+            .map(|run| run.provider.as_str())
+            .chain(manifest.resources.values().map(|res| res.provider.as_str()))
+            .collect();
+        for (name, call) in &manifest.modules {
+            for slot in self.used_slots(&format!("{namespace}/{name}")) {
+                slots.insert(call.providers.get(slot).map_or(slot, String::as_str));
+            }
+        }
+        slots
     }
 
     pub(super) fn reference(

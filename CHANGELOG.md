@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Breaking: a mistyped provider slot, and `stop` with another manifest
+
+- A `providers` mapping of a module call whose slot the called module does not use
+  is an error naming the module, the slot and the slots it has. It used to be
+  accepted, and the module ran on the provider it inherited.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same

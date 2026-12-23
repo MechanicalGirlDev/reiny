@@ -125,7 +125,11 @@ Two built-in provider types ship today:
 
 There is no plugin mechanism for external providers. A child module may rename
 the root's provider slots through its call's `providers` map
-(`child_slot: root_slot`), but it can't define new providers.
+(`child_slot: root_slot`), but it can't define new providers. `child_slot` has to
+be a slot the called module uses, itself or through a module below it (`run`
+or `resources`); any other is an error, so a misspelling can't leave a module
+on the provider it inherits. Components run on the root's `component_hosts`
+and use no slot.
 
 ## Composite modules
 

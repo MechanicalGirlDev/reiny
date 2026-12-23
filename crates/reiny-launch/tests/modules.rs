@@ -1028,3 +1028,98 @@ fn explicit_caller_defaults_preserve_app_owned_endpoint_policies() {
         [endpoint("test/a", "state")]
     );
 }
+
+/// A mapping the called module never looks up would leave it on the inherited provider,
+/// for instance a simulator where hardware was meant.
+#[test]
+fn a_provider_slot_the_called_module_does_not_use_is_refused() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let dir = fixture.path();
+    write(dir, "leaf/main.yaml", PRODUCER);
+    write(
+        dir,
+        "renamed/main.yaml",
+        "version: 3\nmodules:\n  leaf: {source: ../leaf, providers: {process: gpu}}\n",
+    );
+    for (source, slot, used) in [
+        ("leaf", "proces", "'process'"),
+        ("renamed", "process", "'gpu'"),
+    ] {
+        write(
+            dir,
+            "main.yaml",
+            &format!(
+                "{PROVIDER}  gpu: {{type: process}}\n  remote: {{type: process}}\nmodules:\n  child: {{source: {source}, providers: {{{slot}: remote}}}}\n"
+            ),
+        );
+        let error = DeploymentPlan::load(dir, false).expect_err(slot);
+        assert!(
+            matches!(&error, ModuleError::Invalid { module, message }
+                if module == "test/child" && message.contains(&format!("'{slot}'")) && message.contains(used)),
+            "{slot}: {error}"
+        );
+    }
+}
+
+/// A slot is used by the module itself or by a module below it, also under another name.
+#[test]
+fn a_provider_slot_used_further_down_may_be_mapped() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let dir = fixture.path();
+    write(dir, "leaf/main.yaml", PRODUCER);
+    write(
+        dir,
+        "passed/main.yaml",
+        "version: 3\nmodules:\n  leaf: {source: ../leaf}\n",
+    );
+    write(
+        dir,
+        "renamed/main.yaml",
+        "version: 3\nmodules:\n  leaf: {source: ../leaf, providers: {process: gpu}}\n",
+    );
+    write(dir, "stored/table.bin", "table");
+    write(
+        dir,
+        "stored/main.yaml",
+        "version: 3\nrun: {provider: process, bin: consumer}\nresources:\n  table: {type: artifact.file, provider: files, source: table.bin}\n",
+    );
+    write(
+        dir,
+        "main.yaml",
+        &format!(
+            "{PROVIDER}  gpu: {{type: process}}\n  remote: {{type: process, bin_dir: remote-bin}}\n  files: {{type: artifact}}\n  other: {{type: artifact}}\nmodules:\n  passed: {{source: passed, providers: {{process: remote}}}}\n  renamed: {{source: renamed, providers: {{gpu: remote}}}}\n  stored: {{source: stored, providers: {{files: other}}}}\n"
+        ),
+    );
+    let plan = DeploymentPlan::load(dir, false).expect("every slot is used");
+    for namespace in ["test/passed/leaf", "test/renamed/leaf"] {
+        let node = plan.nodes.iter().find(|node| node.namespace == namespace);
+        assert!(
+            node.expect(namespace)
+                .provider
+                .bin_dir
+                .ends_with("remote-bin"),
+            "{namespace}"
+        );
+    }
+}
+
+/// `bundle` renames every executable's slot and keeps the mappings it replaced, also in
+/// bundles that exist already.
+#[test]
+fn mappings_left_over_in_a_bundle_are_accepted() {
+    let fixture = tempfile::tempdir().expect("fixture");
+    let dir = fixture.path();
+    write(
+        dir,
+        "child/main.yaml",
+        &PRODUCER.replace("provider: process", "provider: __bundle_0"),
+    );
+    write(
+        dir,
+        "main.yaml",
+        &format!(
+            "{PROVIDER}  remote: {{type: process}}\n  __bundle_0: {{type: process}}\nmodules:\n  child: {{source: child, providers: {{process: remote}}}}\n"
+        ),
+    );
+    DeploymentPlan::load(dir, false).expect("a bundle");
+}
