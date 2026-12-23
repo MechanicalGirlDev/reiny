@@ -16,6 +16,16 @@ that closes inherited descriptors keep running as before. See
 does not look for processes left without an owner: neither those an older reiny
 left nor those it leaves itself are found.
 
+### `qos` in component hosts, and why a host failed
+
+- Component hosts with the `routed_zenoh` transport accept `qos: command` and
+  `qos: sensor` outputs; they failed in preparation before. Readers on the same
+  host are served by the unbounded Local queue, which neither blocks nor drops.
+- The reason a component host failed reaches its owner: `reiny status` and the
+  `apply` error show the component's error with its context chain, as one line of
+  at most 1 KiB, instead of only the failure category. Do not put secrets into
+  the errors of a component.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same

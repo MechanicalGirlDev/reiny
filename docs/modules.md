@@ -288,6 +288,9 @@ SDK ProcessHosts through private inherited bootstrap channels. The owner validat
 every compiled report and completes the Prepare/Commit barrier before sending
 Run. Identical re-apply retains live host PIDs and generations; changes require
 manual whole-graph recovery. Status retains host exits and component failures.
+A failed component carries its error with the context chain, as one line of at
+most 1 KiB; `reiny status` and the `apply` error show it, so a component must
+not put secrets into its errors.
 Cooperative stop waits for owned hosts to exit and be reaped; a dead owner's
 retained status is not a postmortem cleanup receipt.
 
@@ -484,6 +487,9 @@ Local queues sends without a bound; Link reports a full send buffer as an
 error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
+In a routed component host, a reader on the same host is served by the Local
+queue, which is unbounded: it never congests, so there `command` never blocks
+and `sensor` never drops. Readers on other hosts get the Zenoh policy.
 
 ### What `retention: last` and `replay: last` promise
 
