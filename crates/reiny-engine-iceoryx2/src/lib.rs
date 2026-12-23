@@ -70,6 +70,8 @@ const REQUESTS: usize = 4;
 const POLL: Duration = Duration::from_millis(200);
 /// The poll interval while waiting for a query's reply. `// ponytail: 1 ms poll; wait on a qev listener if a µs call is ever needed`
 const REPLY_POLL: Duration = Duration::from_millis(1);
+/// Longer query timeouts are cut to this (30 years), which an `Instant` can still hold.
+const LONGEST_WAIT: Duration = Duration::from_hours(30 * 365 * 24);
 
 const KEY_MAX: usize = 224;
 const ATTACHMENT_MAX: usize = 32;
@@ -577,7 +579,7 @@ impl Engine for Iceoryx2 {
         Ok(Box::new(Iox2Replies {
             pending,
             pattern: key.clone(),
-            deadline: tokio::time::Instant::now() + params.timeout,
+            deadline: tokio::time::Instant::now() + params.timeout.min(LONGEST_WAIT),
         }))
     }
 
