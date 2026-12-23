@@ -14,12 +14,17 @@
 //! | query (no payload = latched) | the engine remembers the peer's most recent Data for LATCHED types and answers with it |
 //! | respond | A Request goes only to its declared destination server. Dropping it sends `Error("no reply")` |
 //!
+//! Callbacks run one at a time on a thread of the engine's own. One that does not return holds up
+//! what is delivered after it, never what is sent: the driver keeps the link alive and keeps what
+//! arrives, within [`Host::recv`](reiny_link::Host::recv)'s limits. Replies to `query` do not wait
+//! in that line.
+//!
 //! `Caps.attachment = false`: fingerprints travel in Hello, not arbitrary per-frame attachments.
 //! Outgoing data and requests must supply a matching fingerprint before reaching the link.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use reiny_core::{CongestionControl, Qos};
@@ -28,8 +33,8 @@ use reiny_engine::{
     QueryParams, RawPublisher, RawQuery, RawReplies, ReplyResult, Result, SERVICE_CHUNK, SUB_CHUNK,
     Sample, now_unix_ns,
 };
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
 use reiny_link::wire::{self, flags};
 use reiny_link::{CallError, Host, HostEvent, PeerType};
@@ -40,7 +45,8 @@ pub struct LinkEngine {
     host: Arc<Host>,
     domain: String,
     state: Arc<Mutex<State>>,
-    task: JoinHandle<()>,
+    /// Dropped with the engine, which ends [`run`].
+    _stop: oneshot::Sender<()>,
 }
 
 type Shared<T> = Arc<dyn Fn(T) + Send + Sync>;
@@ -136,16 +142,18 @@ impl LinkEngine {
     pub fn spawn(host: Host, domain: &str) -> Self {
         let host = Arc::new(host);
         let state = Arc::new(Mutex::new(State::default()));
-        let task = tokio::spawn(run(
-            Arc::clone(&host),
-            domain.to_string(),
-            Arc::clone(&state),
-        ));
+        let (stop, stopped) = oneshot::channel();
+        // A thread of its own: a callback may block (a full Fifo), and on a runtime worker it
+        // would take the driver, and with it every send, down with it.
+        let runtime = Handle::current();
+        let events = Arc::downgrade(&host);
+        let (their_domain, their_state) = (domain.to_string(), Arc::clone(&state));
+        std::thread::spawn(move || run(&runtime, &events, stopped, &their_domain, &their_state));
         Self {
             host,
             domain: domain.to_string(),
             state,
-            task,
+            _stop: stop,
         }
     }
 
@@ -167,12 +175,6 @@ impl LinkEngine {
             slot,
             id,
         })
-    }
-}
-
-impl Drop for LinkEngine {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -198,32 +200,56 @@ fn endpoint_of(key: &Key) -> Result<u32> {
     Ok(wire::endpoint_hash(namespace, port))
 }
 
-async fn run(host: Arc<Host>, domain: String, state: Arc<Mutex<State>>) {
-    while let Some(event) = host.recv().await {
+/// Hand the host's events to the callbacks until the engine is dropped or the driver stops.
+///
+/// The host is held only while waiting, so that a callback that never returns does not keep the
+/// link alive once the engine and its publishers are gone.
+fn run(
+    runtime: &Handle,
+    events: &Weak<Host>,
+    mut stopped: oneshot::Receiver<()>,
+    domain: &str,
+    state: &Mutex<State>,
+) {
+    let _context = runtime.enter(); // callbacks may spawn
+    while let Some(host) = events.upgrade() {
+        let event = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => None,
+                event = host.recv() => Some(event),
+            }
+        });
+        let Some(event) = event else {
+            return; // the engine was dropped
+        };
+        let Some(event) = event else {
+            break;
+        };
         match event {
             HostEvent::Connected { id, types } => {
-                if Key::module(&domain, Some(&id), "@launch")
+                if Key::module(domain, Some(&id), "@launch")
                     .validate()
                     .is_err()
                     || types.iter().any(|t| {
-                        Key::output(&domain, &id, &t.port, &t.name)
+                        Key::output(domain, &id, &t.port, &t.name)
                             .validate()
                             .is_err()
                             || wire::endpoint_hash(&id, &t.port) != t.hash
                     })
                 {
                     tracing::warn!(%id, "link: peer Hello has an invalid namespace or type identity");
-                    drop_peer(&domain, &state);
+                    drop_peer(domain, state);
                     continue;
                 }
-                let mut st = lock(&state);
+                let mut st = lock(state);
                 let old = st
                     .peer
                     .take()
-                    .map(|p| peer_keys(&domain, &p))
+                    .map(|p| peer_keys(domain, &p))
                     .unwrap_or_default();
                 let info = PeerInfo { id, types };
-                let new = peer_keys(&domain, &info);
+                let new = peer_keys(domain, &info);
                 st.peer = Some(info);
                 st.last.clear();
                 for key in old.iter().filter(|k| !new.contains(k)) {
@@ -233,19 +259,20 @@ async fn run(host: Arc<Host>, domain: String, state: Arc<Mutex<State>>) {
                     st.emit(&Presence::Joined(key.clone()));
                 }
             }
-            HostEvent::Disconnected => drop_peer(&domain, &state),
+            HostEvent::Disconnected => drop_peer(domain, state),
             HostEvent::Data { hash, payload, .. } => {
-                deliver_data(&domain, &state, hash, payload);
+                drop(host);
+                deliver_data(domain, state, hash, payload);
             }
             HostEvent::Request {
                 hash, seq, payload, ..
-            } => deliver_request(&host, &domain, &state, hash, seq, payload),
+            } => deliver_request(&host, domain, state, hash, seq, payload),
         }
     }
     // The driver stopped: the transport hit EOF or an error, so the peer is gone even though no
     // `Disconnected` (which is the link's own silence timer) was ever reported. Retract its presence
     // here too, or watchers would keep believing in a peer nothing can reach.
-    drop_peer(&domain, &state);
+    drop_peer(domain, state);
 }
 
 /// Hand the peer's data to the matching subscribers. Only [`run`] calls this, so each subscriber
@@ -543,11 +570,14 @@ impl RawPublisher for LinkPublisher {
             };
             check_fingerprint(attachment.as_deref(), t.schema)?;
         }
-        // `Ok(false)` when the peer does not subscribe = simply dropped (publish is fire and forget).
-        self.host
+        let sent = self
+            .host
             .send_raw(self.hash, &payload)
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("link: {e}"))
+            .map_err(|e| anyhow::anyhow!("link: {e}"))?;
+        // The engine still has a subscriber but the link no longer does: the peer is gone and the
+        // news is on its way (behind data a callback has not taken, say).
+        anyhow::ensure!(sent, "link: the peer is gone, not sent");
+        Ok(())
     }
 }
 
@@ -617,8 +647,10 @@ impl Drop for LinkQuery {
         // A link has no finalize: a request dropped without an answer, or whose answer could not
         // be sent, is turned into an error so the peer is not left waiting (the counterpart of
         // zenoh's "no replies = NoReply").
-        if !self.answered {
-            let _ = self.host.reply_err_raw(self.seq, self.hash, "no reply");
+        if !self.answered
+            && let Err(error) = self.host.reply_err_raw(self.seq, self.hash, "no reply")
+        {
+            tracing::warn!(%error, key = %self.key, "link: no reply could not be sent; the caller times out");
         }
     }
 }
