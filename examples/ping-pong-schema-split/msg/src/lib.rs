@@ -1,6 +1,6 @@
-//! Ping / Pong のスキーマクレート。`Point` は再生成せず geometry のものを使う。
+//! Schema crate for Ping / Pong. `Point` is not regenerated; geometry's is used.
 
 reiny::schema!();
 
-/// `Point` を素通しで再エクスポートしておく(利用側が両方のクレートを名指ししなくて済む)。
+/// Re-export `Point` as is (so that users need not name both crates).
 pub use pingpong_geometry::shared_types::Point;

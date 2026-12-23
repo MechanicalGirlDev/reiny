@@ -2,14 +2,14 @@ syntax = "proto3";
 
 package relay;
 
-// Relayed: 中継ノードが Ping を変換して流す型。
+// Relayed: what the relay node turns a Ping into and sends on.
 message Relayed {
-  // 元の Ping の seq を引き継ぐ。
+  // Carries over the seq of the original Ping.
   uint64 seq = 1;
-  // 経由した中継ノードの id(例 "relay-1")。
+  // id of the relay node passed through (e.g. "relay-1").
   string via = 2;
-  // ホップ数(この例では常に 1。多段中継なら増やす)。
+  // Hop count (always 1 in this example; increase it for multi-stage relays).
   uint32 hops = 3;
-  // 元の Ping の送信時刻(Unix 秒)。sink で end-to-end の経過を測れる。
+  // Send time of the original Ping (Unix seconds). The sink can measure end-to-end elapsed time.
   int64 origin_unix = 4;
 }
