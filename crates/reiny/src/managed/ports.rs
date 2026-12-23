@@ -98,6 +98,8 @@ impl ModuleContext {
 
     /// Open a stream input from exactly its configured sources, with app-owned replay and buffering.
     ///
+    /// `replay: last` is for state, not for commands: see the `latched` section of [`Subscriber`].
+    ///
     /// Use [`ModuleContext::watch_input_ready`] before [`ModuleContext::ready`] when an initial volatile
     /// publication must wait for a connected application to finish opening its ports.
     pub fn input<T: prost::Message + Default + MessageType>(
@@ -150,6 +152,9 @@ impl ModuleContext {
     }
 
     /// Open a stream output using the app's transport policy and retained history.
+    ///
+    /// `retention: last` gives a late subscriber the last value; it does not make delivery certain.
+    /// A command that is sent once belongs in an RPC: see [`Publisher::send`].
     pub fn output<T: prost::Message + MessageType>(&self, name: &str) -> Result<Publisher<T>> {
         let contract = self.named_contract(name, false, PortKind::Stream)?;
         let mut ports = self.lock_ports(name, false)?;
