@@ -1992,6 +1992,7 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "flume 0.12.0",
+ "libc",
  "prost",
  "reiny-core",
  "reiny-engine",
