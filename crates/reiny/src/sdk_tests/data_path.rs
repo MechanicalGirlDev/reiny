@@ -521,15 +521,6 @@ async fn cancelled_receives_do_not_lose_a_held_value() {
 }
 
 #[tokio::test]
-async fn a_held_value_is_forgotten_when_its_source_leaves() {
-    let (mut sub, a, b) = evicted_by_another_source(1).await;
-    drop(a);
-    b.put(21);
-    settle().await;
-    assert_eq!(sub.rest().await, [21]);
-}
-
-#[tokio::test]
 async fn a_rejected_sample_does_not_hide_the_retained_value() {
     let bus = Arc::new(Local::new());
     let ctx = open_with_input(bus.clone(), Replay::Last, &["tx"]).await;
@@ -661,4 +652,276 @@ async fn a_reply_from_before_the_restart_is_dropped() {
     settle().await;
     new.reply(6);
     assert_eq!(sub.rest().await, [6]);
+}
+
+const MODES: [Option<usize>; 3] = [Some(1), Some(2), None];
+
+/// The value 10 of "a" is in the buffer, unread, and its retained value 10 is read and held.
+/// Further sources ("decoys") let a test read replies without touching the buffer: queries are
+/// answered in the order they were made, and a reply is handed out before what is queued.
+struct Behind {
+    sub: Latched,
+    a: Option<Source>,
+    b: Source,
+    decoy: Source,
+    read_decoys: Vec<Source>,
+    latest: Option<usize>,
+}
+
+impl Behind {
+    async fn new(latest: Option<usize>) -> Self {
+        let mut sub = Latched::new(latest).await;
+        let (a, b) = (sub.source("a"), sub.source("b"));
+        let decoy = sub.source("decoy0");
+        sub.idle().await;
+        a.put(10);
+        a.reply(10);
+        b.reply(20);
+        settle().await;
+        assert_eq!(sub.next().await, Some(20));
+        Self {
+            sub,
+            a: Some(a),
+            b,
+            decoy,
+            read_decoys: Vec::new(),
+            latest,
+        }
+    }
+
+    fn leave(&mut self) {
+        self.a = None;
+    }
+
+    fn join(&mut self) {
+        self.a = Some(self.sub.source("a"));
+    }
+
+    fn a(&self) -> &Source {
+        self.a.as_ref().expect("\"a\" is there")
+    }
+
+    /// Let the subscriber see every join, leave and reply so far. The next decoy joins first, so
+    /// that its query comes after those of the sources that joined before this call.
+    async fn see(&mut self) {
+        let index = self.read_decoys.len() + 1;
+        let next = self.sub.source(&format!("decoy{index}"));
+        let decoy = std::mem::replace(&mut self.decoy, next);
+        settle().await;
+        let value = 30 + u32::try_from(index).expect("small");
+        decoy.reply(value);
+        // Kept, so that it does not leave.
+        self.read_decoys.push(decoy);
+        settle().await;
+        assert_eq!(self.sub.next().await, Some(value));
+        // The queries made meanwhile have reached their responders.
+        settle().await;
+    }
+
+    /// Push the samples of "a" out of a ring (nothing goes from the Fifo) and read the rest.
+    /// Only the values of "a" are returned.
+    async fn evict_and_read(&mut self) -> Vec<u32> {
+        for value in 0..self.latest.unwrap_or(1) {
+            self.b.put(100 + u32::try_from(value).expect("small"));
+        }
+        settle().await;
+        self.read().await
+    }
+
+    async fn read(&mut self) -> Vec<u32> {
+        let mut got = self.sub.rest().await;
+        got.retain(|value| *value < 20);
+        got
+    }
+}
+
+#[tokio::test]
+async fn a_value_sent_once_arrives_although_its_publisher_left() {
+    for latest in MODES {
+        let mut t = Behind::new(latest).await;
+        t.leave();
+        t.see().await;
+        let got = t.evict_and_read().await;
+        eprintln!("SEQ sent-once-and-left latest={latest:?} {got:?}");
+        assert_eq!(got, [10], "latest={latest:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_not_read_yet_survives_its_publisher_leaving() {
+    for latest in MODES {
+        let mut sub = Latched::new(latest).await;
+        let a = sub.source("a");
+        sub.idle().await;
+        a.reply(10);
+        drop(a);
+        settle().await;
+        let got = sub.rest().await;
+        eprintln!("SEQ reply-unread-and-left latest={latest:?} {got:?}");
+        assert_eq!(got, [10], "latest={latest:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_reply_replaces_the_held_value_of_the_old_publisher() {
+    for latest in MODES {
+        let mut t = Behind::new(latest).await;
+        t.leave();
+        t.join();
+        t.see().await;
+        t.a().reply(11);
+        t.see().await;
+        let got = t.evict_and_read().await;
+        eprintln!("SEQ rejoin-reply-then-eviction latest={latest:?} {got:?}");
+        // The Fifo keeps the old live value, which comes first.
+        let expected: &[u32] = if latest.is_some() { &[11] } else { &[10, 11] };
+        assert_eq!(got, expected, "latest={latest:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_old_held_value_comes_before_a_reply_that_is_late() {
+    for latest in MODES {
+        let mut t = Behind::new(latest).await;
+        t.leave();
+        t.join();
+        t.see().await;
+        let mut got = t.evict_and_read().await;
+        t.a().reply(11);
+        settle().await;
+        got.extend(t.read().await);
+        eprintln!("SEQ rejoin-eviction-then-reply latest={latest:?} {got:?}");
+        assert_eq!(got, [10, 11], "latest={latest:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_old_held_value_never_follows_a_live_value_of_the_new_publisher() {
+    for latest in MODES {
+        for evict in [false, true] {
+            let mut t = Behind::new(latest).await;
+            t.leave();
+            t.join();
+            t.a().put(12);
+            settle().await;
+            let got = if evict && latest == Some(2) {
+                // Only the old sample goes, the new one stays.
+                t.b.put(100);
+                settle().await;
+                t.read().await
+            } else {
+                t.read().await
+            };
+            eprintln!("SEQ rejoin-live12 latest={latest:?} evict={evict} {got:?}");
+            let expected: &[u32] = if latest == Some(1) || (evict && latest == Some(2)) {
+                &[12]
+            } else {
+                &[10, 12]
+            };
+            assert_eq!(got, expected, "latest={latest:?} evict={evict}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn after_two_restarts_only_the_last_publishers_value_follows() {
+    for latest in MODES {
+        let mut t = Behind::new(latest).await;
+        for value in [11, 12] {
+            t.leave();
+            t.join();
+            t.see().await;
+            t.a().reply(value);
+            t.see().await;
+        }
+        let got = t.evict_and_read().await;
+        eprintln!("SEQ two-rejoins latest={latest:?} {got:?}");
+        let expected: &[u32] = if latest.is_some() { &[12] } else { &[10, 12] };
+        assert_eq!(got, expected, "latest={latest:?}");
+    }
+}
+
+/// The second publisher's value was asked for after the first one's sample arrived, so that
+/// sample does not supersede it, not even once the second publisher has left too.
+#[tokio::test]
+async fn a_held_value_outlives_its_own_publisher() {
+    for latest in MODES {
+        let mut t = Behind::new(latest).await;
+        t.leave();
+        t.join();
+        t.see().await;
+        t.a().reply(11);
+        t.see().await;
+        t.leave();
+        t.see().await;
+        let got = t.read().await;
+        eprintln!("SEQ second-publisher-left latest={latest:?} {got:?}");
+        assert_eq!(got, [10, 11], "latest={latest:?}");
+    }
+}
+
+/// The reply of a publisher that has left is still unread, and so is its live value.
+#[tokio::test]
+async fn an_unread_reply_of_a_departed_publisher_does_not_repeat_its_live_value() {
+    for latest in MODES {
+        let mut sub = Latched::new(latest).await;
+        let a = sub.source("a");
+        sub.idle().await;
+        a.put(10);
+        a.reply(10);
+        drop(a);
+        settle().await;
+        let got = sub.rest().await;
+        eprintln!("SEQ live10-reply10-unread-and-left latest={latest:?} {got:?}");
+        assert_eq!(got, [10], "latest={latest:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unread_reply_does_not_follow_a_newer_value_of_a_departed_publisher() {
+    for latest in MODES {
+        let mut sub = Latched::new(latest).await;
+        let a = sub.source("a");
+        sub.idle().await;
+        a.put(5);
+        assert_eq!(sub.next().await, Some(5));
+        a.reply(4);
+        drop(a);
+        settle().await;
+        let got = sub.rest().await;
+        eprintln!("SEQ read5-reply4-unread-and-left latest={latest:?} [5, then] {got:?}");
+        assert_eq!(got, [] as [u32; 0], "latest={latest:?}");
+    }
+}
+
+/// A reply of another schema, which nothing is handed out for, must not take the place of a
+/// held value.
+#[tokio::test]
+async fn a_rejected_reply_does_not_replace_the_held_value() {
+    let mut sub = Latched::new(Some(1)).await;
+    let (a, b) = (sub.source("a"), sub.source("b"));
+    let held = a.held.clone();
+    let _second = sub
+        .bus
+        .respond(
+            &a.key,
+            Box::new(move |query| held.lock().expect("held").push(query)),
+        )
+        .expect("second responder");
+    sub.idle().await;
+    a.put(10);
+    a.reply(11);
+    let other_schema = a.held.lock().expect("held").pop().expect("query");
+    other_schema
+        .reply(&a.key, Seq { value: 12 }.encode_to_vec(), Some(vec![0; 8]))
+        .expect("reply");
+    b.reply(20);
+    settle().await;
+    assert_eq!(sub.next().await, Some(20));
+    b.put(21);
+    settle().await;
+    let mut got = sub.rest().await;
+    got.sort_unstable();
+    eprintln!("SEQ good-then-rejected-reply [20, then] {got:?}");
+    assert_eq!(got, [11, 21]);
 }
