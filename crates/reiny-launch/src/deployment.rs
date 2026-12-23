@@ -105,6 +105,7 @@ mod contracts;
 mod hosted;
 mod io;
 mod lease;
+mod leftovers;
 mod owner;
 mod process;
 mod remote;
@@ -114,6 +115,7 @@ use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
     receive, reply, write_frame,
 };
+pub use leftovers::{Leftovers, clear_leftovers, stop_leftovers};
 pub use owner::{serve, serve_remote};
 use process::{OwnedProcess, ProcessLauncher, ProcessObservation};
 pub use remote::{

@@ -11,7 +11,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use reiny_engine_zenoh::ZenohOptions;
 use reiny_engine_zenoh::zenoh::{self, Wait};
-use reiny_launch::{DeploymentClient, DeploymentPlan, ModuleObserver, PreparedDeployment};
+use reiny_launch::{
+    DeploymentClient, DeploymentPhase, DeploymentPlan, DeploymentStatus, ModuleObserver,
+    PreparedDeployment,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::KEY_ROOT;
@@ -37,14 +40,36 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
 
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
-    let client = DeploymentClient::find(&root)?.context("deployment has no live owner")?;
-    let state = client.stop()?;
+    let state = match DeploymentClient::find(&root)? {
+        // The owner stops its modules, then whatever recorded itself and is still there.
+        Some(client) => client.stop()?,
+        None => stop_left(&root)?,
+    };
     if json {
         print_json(&state)
     } else {
         println!("{}", serde_json::to_string_pretty(&state)?);
         Ok(())
     }
+}
+
+/// Without an owner, stop what a dead one left. Everything certain is stopped before what
+/// could not be decided fails the command.
+fn stop_left(root: &Path) -> Result<DeploymentStatus> {
+    let leftovers = reiny_launch::stop_leftovers(root)?.context("deployment has no live owner")?;
+    for line in &leftovers.stopped {
+        eprintln!("reiny: {line}");
+    }
+    if let Some(failure) = leftovers.failure() {
+        anyhow::bail!(failure);
+    }
+    let mut state = reiny_launch::last_status(root)?.context("deployment has no recorded state")?;
+    state.phase = DeploymentPhase::Stopped;
+    for module in state.modules.values_mut() {
+        module.phase = DeploymentPhase::Stopped;
+        module.pid = None;
+    }
+    Ok(state)
 }
 
 pub(crate) fn supervise(path: &Path) -> Result<()> {

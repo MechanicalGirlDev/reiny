@@ -24,6 +24,14 @@ pub mod bindings;
 #[cfg(feature = "bindings")]
 pub mod host_protocol;
 
+#[cfg(all(feature = "owner-record", target_os = "linux"))]
+extern crate std;
+
+/// A protocol between the launcher and the SDK, not for users of reiny.
+#[cfg(all(feature = "owner-record", target_os = "linux"))]
+#[doc(hidden)]
+pub mod owner_record;
+
 mod qos;
 
 pub use qos::{CongestionControl, Durability, History, Priority, Qos};

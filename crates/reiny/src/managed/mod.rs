@@ -23,6 +23,8 @@ pub use dynamic::DeclaredPublisher;
 pub(crate) mod lease;
 mod owned;
 mod ports;
+#[cfg(target_os = "linux")]
+pub(crate) mod record;
 mod report;
 pub use owned::OwnedChild;
 #[cfg(test)]

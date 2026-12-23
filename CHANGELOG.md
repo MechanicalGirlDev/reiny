@@ -14,6 +14,19 @@ that closes inherited descriptors keep running as before. See
 **Before updating to 0.12.0, run `reiny stop` on every deployment.** Modules that
 an owner of an older reiny left behind cannot be found.
 
+### `apply` and `stop` clear up after a dead owner
+
+On Linux, processes that a dead owner left are now found by the records that the
+owner and SDK processes write, and stopped before a new owner starts anything:
+`SIGTERM`, then `SIGKILL` two seconds later. What cannot be told apart is not
+touched: `apply` then starts nothing, and `reiny stop` fails after stopping the
+rest, both naming the process ID and the command. `reiny stop` also works without
+a live owner. A detached daemon built on the SDK is now stopped with its
+deployment. See `docs/modules.md`, "When the owner is gone".
+
+**Run `reiny stop` before updating from 0.12.0 as well.** 0.12.0 writes no
+records, so what its owners left cannot be found.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same

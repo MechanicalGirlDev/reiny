@@ -83,6 +83,8 @@ impl ModuleContext {
         // Before the engine opens, which can take long: the owner may be gone by then.
         #[cfg(unix)]
         crate::managed::lease::watch(&shutdown);
+        #[cfg(target_os = "linux")]
+        crate::managed::record::write_own(&opts.id);
         let inputs = opts.resolve().await?;
         tracing::info!(id = %inputs.id, domain = %inputs.domain, "reiny launch up");
         let mut cloudy = ModuleContext::new(

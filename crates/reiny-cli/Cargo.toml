@@ -67,5 +67,9 @@ tempfile = "3"
 name = "owner_lease"
 harness = false
 
+[[test]]
+name = "owner_leftovers"
+harness = false
+
 [lints]
 workspace = true

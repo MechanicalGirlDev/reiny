@@ -1,7 +1,7 @@
 # Design: modules of an owner that died without cleaning up
 
-Status: decided (2026-12-24). (c), below, is implemented; (b) follows. Unix only;
-it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
+Status: decided (2026-12-24) and implemented: (c) on Unix, (b) on Linux. It
+covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 
 ```
  owner ── holds W, the only write end of one pipe; never writes to it
@@ -43,46 +43,52 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 
 ## (b) The next `apply` and `stop` remove what is left
 
-Planned, not implemented. D1 and D2 are open.
-
 ```
  owner, holding both locks
-   ├─ before the first spawn: a random token, kept with the records
-   │  (.reiny/processes.json and the global lock directory)
-   └─ each spawn: env REINY_OWNER_TOKEN; record {module, boot id, pid, start time}
+   ├─ before the first spawn: a random token; a directory of its own for records,
+   │  in .reiny/records/ and in the lock directory that all roots share (0700)
+   ├─ each spawn: env REINY_OWNER_TOKEN, REINY_OWNER_RECORDS
+   │              record {module, token, boot id, pid, start time, process group}
+   └─ SDK process (wrapped module, owned child, detached daemon): records itself
 
  next apply, or stop without an owner: the records and /proc, own user only
-   record and token match ───────────────▶ SIGTERM ─ 2 s ─ SIGKILL ─ 5 s ─▶ gone: go on
-   record matches, environment unreadable ▶ D1                             └▶ refuse
-   token but no record ──────────────────▶ refuse, name the pid
-   in a recorded group, unreadable ──────▶ refuse, name the pid
-   anything else ────────────────────────▶ not touched
+   wait up to 2 s for those the pipe is already ending
+   record matches, token matches ─────────┐
+   record matches, environment unreadable ┴▶ SIGTERM ─ 2 s ─ SIGKILL ─ 5 s ─▶ gone?
+   record matches, anything else ──────────▶ refuse, name the pid             └▶ else refuse
+   token but no record ────────────────────▶ refuse, name the pid
+   in a recorded group, unreadable ────────▶ refuse, name the pid
+   anything else ──────────────────────────▶ not touched
 ```
 
-- A signal goes through a pidfd opened before the checks, so a reused pid cannot
-  be hit. Linux only; elsewhere `apply` and `stop` say that they cannot look.
-- The whole of `/proc` is searched for the token. A recorded process group is not
-  enough: a daemon that detached itself has a group of its own.
-- The token cannot be read from a process with file capabilities, from a
-  non-dumpable one, or from one that wrote over its environment. Such a process
-  without a record and outside the recorded groups **cannot be found**.
-- No bus `@stop` for leftovers: it is addressed to a namespace, not to a
-  process. `SIGTERM` is cooperative only for Rust modules under `run_with`, 0.11.0
-  included. A module with its own runtime around `ModuleContext::open`, and the
-  Python, Node and C bindings, die of it without a cooperative shutdown.
-- Owners up to 0.12.0 write no records: what they left cannot be found. Run
-  `reiny stop` before updating.
+- **Identity.** Boot id, pid and start time name one process. The pidfd is opened
+  first and the start time compared again, so the signal cannot reach a reused
+  pid. The token is a second check where the environment can be read: one that is
+  missing or different protects the process.
+- **A record is believed** only if the file and its directory belong to this user,
+  others cannot write them and neither is a link. A damaged or half-written one
+  counts as "cannot tell" while its process lives. Records of processes that are
+  gone are removed without a signal.
+- **Writing** never delays or stops a start: the SDK writes on a thread of its own,
+  without `fsync` (a record only matters during the boot that made it), and a
+  failure is a warning. A process removes what it wrote when it ends normally.
+- **A live owner** removes a record when it reaps the process. When it stops, it
+  also stops the processes that recorded themselves and are still there.
+- **The CLI sweeps before it starts an owner**, so that a refusal reaches the
+  caller; the owner sweeps again under its own locks.
+- No bus `@stop` for leftovers: it is addressed to a namespace, not to a process.
+  `SIGTERM` is cooperative only for Rust modules under `run_with`. In C, Python,
+  Node and in a module with its own runtime it ends the process without any
+  cleanup (run, 2026-12-24).
+- What cannot be found is listed in `docs/modules.md`, "When the owner is gone".
 
-Open:
+### Proposal: a cooperative `SIGTERM` for the bindings (not implemented)
 
-- **D1.** A recorded process whose environment cannot be read. Either refuse and
-  name the pid, as for every process that does not match in all four values, or
-  signal it: boot id, pid and start time already name exactly one process.
-  Recommended: signal, or every driver with file capabilities that the pipe did
-  not end has to be killed by hand.
-- **D2.** Whether an SDK process writes its own record when it starts. Without it,
-  SDK modules behind a wrapper that closes descriptors, and owned children, have
-  no record and are only named. Recommended: yes.
+In the sessions of `reiny-ffi` only: if the program has left `SIGTERM` at its
+default, watch it and request shutdown, as for the owner's pipe, and end the
+process two seconds later. `receive` then returns and the program's own cleanup
+runs, in every language and whatever the receive timeout. A program with a handler
+of its own keeps it.
 
 ## Modules that now stop although they went on running
 
@@ -100,6 +106,11 @@ of a live owner.
 
 - A module is ended by force 2 s after it noticed that the owner is gone.
 - Leftovers without the SDK get `SIGTERM` before `SIGKILL`.
+- A leftover whose record matches and whose token cannot be read is signalled;
+  one whose token can be read and does not match is not.
+- An SDK process records itself, so a detached SDK daemon is stopped too.
+- `stop` stops what is certain before it reports the rest; it never refuses as a
+  whole.
 - An `apply` is not refused because a namespace already answers ready: a network
   answer must not block a start.
 - The host of an owned child behaves as before when its child's readiness is lost.

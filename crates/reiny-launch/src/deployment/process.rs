@@ -2,6 +2,7 @@ use std::fs::File;
 use std::process::Stdio;
 
 use super::lease::OwnerLease;
+use super::leftovers::OwnerRecords;
 use super::{
     Arc, ChildWrapper, Command, CommandWrap, Context, Instant, PathBuf, PreparedModule, Result,
     atomic_json,
@@ -14,14 +15,16 @@ pub(super) struct ProcessLauncher {
     runtime: Arc<tokio::runtime::Runtime>,
     /// One for all modules of this owner; dropped only with it.
     lease: OwnerLease,
+    records: Option<OwnerRecords>,
 }
 
 impl ProcessLauncher {
-    pub(super) fn new(directory: PathBuf) -> Result<Self> {
+    pub(super) fn new(directory: PathBuf, records: Option<OwnerRecords>) -> Result<Self> {
         Ok(Self {
             generation: 0,
             directory,
             lease: OwnerLease::new()?,
+            records,
             runtime: Arc::new(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -86,6 +89,7 @@ impl ProcessLauncher {
         let process = self
             .spawn(
                 command,
+                &node.namespace,
                 ProcessObservation::Module {
                     report_path,
                     started: Instant::now(),
@@ -95,12 +99,28 @@ impl ProcessLauncher {
         Ok((generation, process))
     }
 
+    /// Start one process of the deployment and record it as `module`.
     pub(super) fn spawn(
         &self,
-        command: Command,
+        mut command: Command,
+        module: &str,
         observation: ProcessObservation,
     ) -> Result<OwnedProcess> {
-        OwnedProcess::spawn(command, observation, Arc::clone(&self.runtime))
+        OwnerRecords::hand_to(self.records.as_ref(), &mut command);
+        let mut process = OwnedProcess::spawn(command, observation, Arc::clone(&self.runtime))?;
+        if let (Some(records), Some(pid)) = (&self.records, process.id()) {
+            process.records = records.record(pid, module);
+        }
+        Ok(process)
+    }
+
+    /// Stop what recorded itself and outlived its module, and forget this owner's records.
+    pub(super) fn finish_records(&self) -> Result<()> {
+        let leftovers = self.records.as_ref().map(OwnerRecords::finish);
+        match leftovers.and_then(|leftovers| leftovers.failure()) {
+            Some(failure) => Err(anyhow::anyhow!(failure)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -109,6 +129,8 @@ pub(super) struct OwnedProcess {
     observation: ProcessObservation,
     reaped: bool,
     runtime: Arc<tokio::runtime::Runtime>,
+    /// The records to remove once the process is gone.
+    records: Vec<PathBuf>,
 }
 
 pub(super) enum ProcessObservation {
@@ -143,6 +165,7 @@ impl OwnedProcess {
             observation,
             reaped: false,
             runtime,
+            records: Vec::new(),
         })
     }
 
@@ -181,6 +204,15 @@ impl OwnedProcess {
             .block_on(self.child.wait())
             .context("reaping owned process tree");
         self.reaped = waited.is_ok();
+        if self.reaped {
+            for record in self.records.drain(..) {
+                if let Err(error) = std::fs::remove_file(&record)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(%error, "removing the record of a reaped process");
+                }
+            }
+        }
         killed.and(waited.map(|_| ()))
     }
 }

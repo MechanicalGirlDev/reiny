@@ -685,6 +685,16 @@ deployment stops it, and the same two seconds when the owner process is gone (se
 [when the owner is gone](#when-the-owner-is-gone)). The cooperative shutdown runs
 first, so the cleanup belongs on the path that runs after it.
 
+**`SIGTERM` is a cooperative stop only under `run_with`.** A module with its own
+runtime around `ModuleContext::open`, and a module in C, C++, Python, Node or
+another binding, dies of it at once: no `finally`, `atexit`, `exit` hook or
+destructor runs. Such a module still stops cooperatively when the deployment
+asks it to. But whatever sends `SIGTERM` (`kill`, systemd, a container, or the
+sweep of processes a dead owner left) releases nothing unless the program handles
+the signal. A handler alone is not enough in C, C++, Python and Node: it runs
+between calls, so a long `receive` delays it until `SIGKILL`. Receive with a short
+timeout and check the handler's flag between calls.
+
 Only owned children and `spawn_blocking` work are waited for. A task started with
 `tokio::spawn` is cut off when the main function ends, even if it has only just
 seen the shutdown. If such a task cleans up after shutdown (makes hardware safe,
@@ -905,13 +915,60 @@ process has ended. A stopped or slow owner and a network fault end nothing.
 - A wrapper has to hand the descriptor on to the module. `sh`, `bash`, `env`,
   `nohup`, `setsid`, `timeout`, `stdbuf`, `uv run`, `cargo run`, Python's
   `os.exec*` and `os.system` do. Python's `subprocess` (unless
-  `close_fds=False`) and `multiprocessing` with `spawn` or `forkserver`, and
-  Node's `child_process`, do not.
+  `close_fds=False`) and `multiprocessing` with `spawn` or `forkserver` do not.
+  Node's `child_process` depends on the descriptor's number, which you cannot
+  rely on: Node keeps a descriptor from its children only if no free number above
+  15 lies below it.
 - A module that did not get the descriptor, one without the SDK, and one built
-  with an older SDK **keep running**, as before. Stop them by hand.
-- Programs that a module starts after it has opened its context do not get it,
-  and so keep running.
+  with an older SDK keep running until the next `apply` or `stop` (see below).
+- Programs that a module starts after it has opened its context do not get it.
 
 The process the owner started is the one that is watched; `reiny stop` of a live
 owner is unchanged. On Windows the job object ends the modules with the owner,
 without a cooperative shutdown.
+
+#### What the next `apply` and `stop` do about what is left (Linux)
+
+The owner records every process it starts, and every process built on the SDK
+records itself, in `.reiny/records/` and in the lock directory that all
+deployments of a user share. A record names a process by boot, process ID and
+start time. An `apply` that starts a new owner, and a `reiny stop` that finds no
+owner, stop what dead owners left before anything else happens: they give it the
+grace to end by itself, then send `SIGTERM`, two seconds later `SIGKILL`, and
+wait up to five seconds. A live `reiny stop` does the same with the processes
+that recorded themselves and outlived their module.
+
+| What is found | What happens |
+|---|---|
+| a record, and the process carries the owner's token | stopped |
+| a record, and the environment of the process cannot be read (file capabilities, non-dumpable) | stopped |
+| a record, and the environment can be read without the token, another user, or a damaged record | not touched, reported |
+| the token but no record | not touched, reported |
+| no record, in the process group of a recorded module, environment unreadable | not touched, reported |
+| anything else | not touched |
+
+A process is only ever signalled if it has a record. For what is reported,
+`apply` starts nothing and names the process ID and the command to end it;
+`stop` first stops everything it is sure of and then fails with the same
+message.
+
+**A program that a module detaches on purpose belongs to the deployment.** A
+daemon built on the SDK records itself and is stopped by `reiny stop` and by the
+next `apply` after a dead owner. Any other daemon that a module started carries
+the owner's token and has no record: after a dead owner `apply` refuses until you
+end it. To keep a daemon out of this, start it outside of the deployment, for
+example as a systemd service; if a module has to start it, give it a new
+environment without the module's `REINY_*` variables (`env -i`, or `env=` in
+Python).
+
+**What cannot be found** — check by hand if you use any of these:
+
+- a process with file capabilities, or a non-dumpable one, that has no record and
+  left the module's process group: nobody can see that it was started by the
+  deployment;
+- a program that is not built on the SDK and was started with a new environment;
+- processes on other hosts (SSH component hosts);
+- what an owner of reiny 0.12.0 or older left. **Run `reiny stop` before you
+  update from such a version.**
+
+On macOS reiny cannot look, and says so when the last owner did not end cleanly.
