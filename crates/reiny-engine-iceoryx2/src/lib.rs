@@ -70,6 +70,8 @@ const REQUESTS: usize = 4;
 const POLL: Duration = Duration::from_millis(200);
 /// The poll interval while waiting for a query's reply. `// ponytail: 1 ms poll; wait on a qev listener if a µs call is ever needed`
 const REPLY_POLL: Duration = Duration::from_millis(1);
+/// Longer query timeouts are cut to this (30 years), which an `Instant` can still hold.
+const LONGEST_WAIT: Duration = Duration::from_hours(30 * 365 * 24);
 
 const KEY_MAX: usize = 224;
 const ATTACHMENT_MAX: usize = 32;
@@ -212,8 +214,11 @@ pub struct Iceoryx2 {
     wake: Arc<Notifier<S>>,
     stop: Arc<AtomicBool>,
     /// The per-type request-response client (so a port is not created per query).
-    clients: Mutex<HashMap<String, Arc<RrPorts>>>,
+    clients: Mutex<HashMap<String, Arc<ClientSlot>>>,
 }
+
+/// The ports of one type, locked while they are being created.
+type ClientSlot = Mutex<Option<Arc<RrPorts>>>;
 
 struct RrPorts {
     client: Cli,
@@ -350,7 +355,12 @@ impl Iceoryx2 {
 
     fn rr_ports(&self, domain: &str, ty: &str) -> Result<Arc<RrPorts>> {
         let name = format!("{domain}/{ty}");
-        if let Some(ports) = lock(&self.clients).get(&name) {
+        // Concurrent first queries of a type wait for one creation: every extra client would take
+        // one of the service's `PORTS`. A type whose port exists already is not held up; creating
+        // a port for another type may wait, because opening its service holds the node lock.
+        let slot = Arc::clone(lock(&self.clients).entry(name).or_default());
+        let mut slot = lock(&slot);
+        if let Some(ports) = &*slot {
             return Ok(Arc::clone(ports));
         }
         let client = self
@@ -366,7 +376,7 @@ impl Iceoryx2 {
             .create()
             .map_err(err)?;
         let ports = Arc::new(RrPorts { client, notifier });
-        lock(&self.clients).insert(name, Arc::clone(&ports));
+        *slot = Some(Arc::clone(&ports));
         Ok(ports)
     }
 
@@ -569,7 +579,7 @@ impl Engine for Iceoryx2 {
         Ok(Box::new(Iox2Replies {
             pending,
             pattern: key.clone(),
-            deadline: tokio::time::Instant::now() + params.timeout,
+            deadline: tokio::time::Instant::now() + params.timeout.min(LONGEST_WAIT),
         }))
     }
 
