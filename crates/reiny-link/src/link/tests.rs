@@ -1482,6 +1482,9 @@ fn what_a_second_hello_discards_is_logged() {
         }
     }
 
+    // With only one subscriber in the process, `tracing` caches that nobody wants an event when a
+    // test on another thread reaches it first. A second one makes it ask every time.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let written = Arc::<Mutex<Vec<u8>>>::default();
     let into = written.clone();
     let log = tracing_subscriber::fmt()
