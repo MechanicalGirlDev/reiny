@@ -408,3 +408,244 @@ async fn a_huge_query_timeout_is_not_a_panic() {
     let reply = timeout(PATIENCE, replies.next_delivery()).await;
     assert!(reply.expect("no responder closes at once").is_none());
 }
+
+/// Sources on one named input behind a `latest` ring (or the Fifo), answered by hand.
+struct Latched {
+    bus: Arc<Local>,
+    ctx: ModuleContext,
+    input: crate::Subscriber<Seq>,
+}
+
+impl Latched {
+    async fn new(latest: Option<usize>) -> Self {
+        let bus = Arc::new(Local::new());
+        let ctx = cloudy(bus.clone(), "receiver").await;
+        let mut builder = ctx.subscriber::<Seq>().latched();
+        if let Some(n) = latest {
+            builder = builder.latest(n);
+        }
+        let input = builder.build().expect("subscriber");
+        Self { bus, ctx, input }
+    }
+
+    fn source(&self, name: &str) -> Source {
+        let key = Key::output(self.ctx.domain(), name, "state", Seq::TYPE_NAME);
+        Source::at(&self.bus, key)
+    }
+
+    /// Let the subscriber see what happened so far without taking a sample that is queued.
+    async fn idle(&mut self) {
+        assert!(self.next().await.is_none(), "nothing expected yet");
+    }
+
+    async fn next(&mut self) -> Option<u32> {
+        timeout(Duration::from_millis(100), self.input.recv())
+            .await
+            .ok()
+            .map(|message| message.expect("open").value)
+    }
+
+    /// `recv`, polled once and cancelled.
+    async fn poll_once(&mut self) -> Option<u32> {
+        timeout(Duration::ZERO, self.input.recv())
+            .await
+            .ok()
+            .map(|message| message.expect("open").value)
+    }
+
+    async fn rest(&mut self) -> Vec<u32> {
+        let mut got = Vec::new();
+        while let Some(value) = self.next().await {
+            got.push(value);
+        }
+        got
+    }
+}
+
+/// Time for the bus thread to deliver what was just sent.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(30)).await;
+}
+
+/// "a" sends its state once, while a sample of "b" is ahead of it in the buffer; the retained
+/// replies of both arrive; then "b" pushes "a"'s sample out of the ring.
+async fn evicted_by_another_source(latest: usize) -> (Latched, Source, Source) {
+    let mut sub = Latched::new(Some(latest)).await;
+    let (a, b) = (sub.source("a"), sub.source("b"));
+    sub.idle().await;
+    a.put(10);
+    a.reply(10);
+    b.reply(20);
+    settle().await;
+    // With room for one, the reply of "b" comes first and "a" is still in the ring.
+    assert_eq!(sub.next().await, Some(20));
+    (sub, a, b)
+}
+
+#[tokio::test]
+async fn a_value_whose_live_sample_is_evicted_still_arrives() {
+    for latest in [1, 2] {
+        let (mut sub, _a, b) = evicted_by_another_source(latest).await;
+        for value in 0..u32::try_from(latest).expect("small") {
+            b.put(21 + value);
+        }
+        settle().await;
+        let got = sub.rest().await;
+        assert!(got.contains(&10), "latest({latest}): {got:?}");
+        assert_eq!(got.iter().filter(|v| **v == 10).count(), 1, "{got:?}");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_receives_do_not_lose_a_held_value() {
+    let (mut sub, _a, b) = evicted_by_another_source(1).await;
+    b.put(21);
+    settle().await;
+    let mut got = Vec::new();
+    for _ in 0..50 {
+        got.extend(sub.poll_once().await);
+        tokio::task::yield_now().await;
+    }
+    got.sort_unstable();
+    assert_eq!(got, [10, 21]);
+}
+
+#[tokio::test]
+async fn a_held_value_is_forgotten_when_its_source_leaves() {
+    let (mut sub, a, b) = evicted_by_another_source(1).await;
+    drop(a);
+    b.put(21);
+    settle().await;
+    assert_eq!(sub.rest().await, [21]);
+}
+
+#[tokio::test]
+async fn a_rejected_sample_does_not_hide_the_retained_value() {
+    let bus = Arc::new(Local::new());
+    let ctx = open_with_input(bus.clone(), Replay::Last, &["tx"]).await;
+    let source = Source::new(&bus, "tx");
+    let mut input = ctx.input::<Seq>("state").expect("input");
+    assert!(
+        timeout(Duration::from_millis(50), input.recv())
+            .await
+            .is_err()
+    );
+    // An old publisher of another schema, still queued when the reply arrives.
+    source
+        .publisher
+        .put(Seq { value: 1 }.encode_to_vec(), Some(vec![0; 8]))
+        .expect("wrong schema");
+    source.reply(2);
+    settle().await;
+    let got = timeout(PATIENCE, input.recv()).await.expect("retained");
+    assert_eq!(got.expect("open").value, 2);
+}
+
+/// Several replies wait for one source: the last one is kept, and only it.
+#[tokio::test]
+async fn one_value_is_held_per_source() {
+    let mut sub = Latched::new(Some(1)).await;
+    let (a, b) = (sub.source("a"), sub.source("b"));
+    let held = a.held.clone();
+    let _second = sub
+        .bus
+        .respond(
+            &a.key,
+            Box::new(move |query| held.lock().expect("held").push(query)),
+        )
+        .expect("second responder");
+    sub.idle().await;
+    a.put(10);
+    a.reply(11);
+    a.reply(12);
+    b.reply(20);
+    settle().await;
+    assert_eq!(sub.next().await, Some(20));
+    b.put(21);
+    settle().await;
+    let mut got = sub.rest().await;
+    got.sort_unstable();
+    assert_eq!(got, [12, 21]);
+}
+
+#[tokio::test]
+async fn several_publishers_each_keep_their_held_value() {
+    let mut sub = Latched::new(Some(2)).await;
+    let [a, b, c] = ["a", "b", "c"].map(|name| sub.source(name));
+    sub.idle().await;
+    a.put(10);
+    b.put(20);
+    a.reply(10);
+    b.reply(20);
+    c.reply(30);
+    settle().await;
+    assert_eq!(sub.next().await, Some(30));
+    c.put(31);
+    c.put(32);
+    settle().await;
+    let mut got = sub.rest().await;
+    got.sort_unstable();
+    assert_eq!(got, [10, 20, 31, 32]);
+}
+
+/// The old publisher's value is still unread when the restarted one answers with its own.
+/// A sample of another source ahead of it keeps it unread until the reply is there.
+async fn restart(latest: Option<usize>, script: impl FnOnce(&Source)) -> Vec<u32> {
+    let mut sub = Latched::new(latest).await;
+    let other = sub.source("other");
+    let old = sub.source("a");
+    sub.idle().await;
+    if latest.is_none() {
+        other.put(100);
+    }
+    old.put(1);
+    drop(old);
+    let new = sub.source("a");
+    settle().await;
+    let mut got = Vec::new();
+    // Sees the leave and the join, and takes the sample ahead (with `latest(1)`: the old one).
+    got.extend(sub.poll_once().await);
+    settle().await;
+    script(&new);
+    settle().await;
+    got.extend(sub.rest().await);
+    got.retain(|value| *value != 100);
+    got
+}
+
+#[tokio::test]
+async fn a_restarted_publishers_value_arrives_after_the_old_one() {
+    for latest in [None, Some(1), Some(8)] {
+        let got = restart(latest, |new| new.reply(2)).await;
+        assert_eq!(got, [1, 2], "latest={latest:?}");
+    }
+}
+
+#[tokio::test]
+async fn live_values_after_a_restart_are_not_followed_by_an_older_one() {
+    let got = restart(None, |new| {
+        new.reply(2);
+        new.put(3);
+    })
+    .await;
+    assert_eq!(got, [1, 3]);
+}
+
+/// A reply to a query made before the publisher left must not follow what was read since.
+#[tokio::test]
+async fn a_reply_from_before_the_restart_is_dropped() {
+    let mut sub = Latched::new(None).await;
+    let old = sub.source("a");
+    sub.idle().await;
+    let stale_query = old.held.lock().expect("held").pop().expect("query");
+    let key = old.key.clone();
+    old.put(5);
+    drop(old);
+    let new = sub.source("a");
+    settle().await;
+    assert_eq!(sub.next().await, Some(5));
+    // The stream it belongs to may be gone already, so the reply may be refused.
+    let _ = stale_query.reply(&key, Seq { value: 4 }.encode_to_vec(), Some(stamp()));
+    new.reply(6);
+    assert_eq!(sub.rest().await, [6]);
+}
