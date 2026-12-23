@@ -1,5 +1,6 @@
 //! Deployment lifecycle decisions and the authenticated owner event loop.
 
+use std::collections::VecDeque;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,9 +12,11 @@ use super::{
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
     ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
-    STOP_GRACE, SshTarget, TICK, Waiter, atomic_json, authenticated, digest, disconnected, ensure,
-    hosted, lock_file, nonce, private_directory, receive, remote, reply, validate_prepared,
+    STOP_GRACE, SshTarget, StopRequests, TICK, Waiter, atomic_json, authenticated, digest,
+    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
+    validate_prepared,
 };
+use crate::CancelToken;
 
 /// Run one deployment owner until stop, cancellation, or an owner error.
 ///
@@ -73,6 +76,8 @@ struct Owner<'a> {
     remote: BTreeMap<String, remote::SshTarget>,
     waiters: Vec<Waiter>,
     launcher: ProcessLauncher,
+    /// `apply` requests that have no answer yet; the first one is being verified.
+    applies: VecDeque<applying::Apply>,
 }
 
 impl Drop for Owner<'_> {
@@ -97,7 +102,7 @@ impl<'a> Owner<'a> {
         remote: BTreeMap<String, SshTarget>,
     ) -> Result<Self> {
         desired.root = std::fs::canonicalize(&desired.root)?;
-        validate_prepared(&desired)?;
+        validate_prepared(&desired, &CancelToken::default())?;
         let cache = desired.root.join(".reiny");
         private_directory(&cache)?;
         let root_lock = lock_file(&cache.join("owner.lock"))?;
@@ -155,6 +160,7 @@ impl<'a> Owner<'a> {
             remote,
             waiters: Vec::new(),
             launcher,
+            applies: VecDeque::new(),
         };
         owner.install_desired_status();
         owner.publish()?;
@@ -224,6 +230,8 @@ impl<'a> Owner<'a> {
 
 impl Owner<'_> {
     fn serve(mut self, stop: &AtomicBool, on_listening: &dyn Fn() -> Result<()>) -> Result<()> {
+        // A stop from here on means that nothing is started.
+        let stops = StopRequests::watch(&self.desired.root);
         let mut result = (|| {
             on_listening()?;
             if stop.load(Ordering::Acquire) {
@@ -233,10 +241,15 @@ impl Owner<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.reconcile()?;
+            if stops.arrived() {
+                self.status.phase = DeploymentPhase::Stopped;
+            } else {
+                self.reconcile()?;
+            }
             self.publish()?;
             self.run(stop)
         })();
+        self.refuse_applies(applying::STOPPED);
         if let Err(error) = self.stop_all() {
             result = Err(match result {
                 Ok(()) => error,
@@ -301,10 +314,12 @@ impl Owner<'_> {
                     Ok((stream, _)) => {
                         // A waiter holds its place until its event; make room
                         // by forgetting those whose client has gone.
-                        if connections.len().saturating_add(self.waiters.len()) >= MAX_CONNECTIONS {
+                        let held = self.waiters.len().saturating_add(self.applies.len());
+                        if connections.len().saturating_add(held) >= MAX_CONNECTIONS {
                             self.waiters.retain(|waiter| !disconnected(&waiter.stream));
                         }
-                        if connections.len().saturating_add(self.waiters.len()) < MAX_CONNECTIONS {
+                        let held = self.waiters.len().saturating_add(self.applies.len());
+                        if connections.len().saturating_add(held) < MAX_CONNECTIONS {
                             stream.set_nonblocking(true)?;
                             connections.push(Connection {
                                 stream,
@@ -332,8 +347,7 @@ impl Owner<'_> {
                         match request.action {
                             Action::Status => reply(connection.stream, Ok(self.status.clone())),
                             Action::Apply { prepared } => {
-                                let result = self.apply(*prepared).map(|()| self.status.clone());
-                                reply(connection.stream, result);
+                                self.queue_apply(connection.stream, prepared);
                             }
                             Action::Stop => {
                                 let result = (|| {
@@ -377,6 +391,8 @@ impl Owner<'_> {
                     }
                 }
             }
+            // After the requests, so that a stop among them wins.
+            self.advance_apply(stop);
             self.notify_waiters();
             std::thread::park_timeout(TICK);
         }
@@ -465,9 +481,20 @@ impl Owner<'_> {
         }
     }
 
+    /// What the loop does with an `apply`, in one call.
+    #[cfg(test)]
     fn apply(&mut self, mut prepared: PreparedDeployment) -> Result<()> {
         prepared.root = std::fs::canonicalize(&prepared.root)?;
-        validate_prepared(&prepared)?;
+        validate_prepared(&prepared, &CancelToken::default())?;
+        self.adopt(prepared, &|| false)
+    }
+
+    /// Adopt a verified plan. `interrupted` says whether a stop has arrived meanwhile.
+    fn adopt(
+        &mut self,
+        prepared: PreparedDeployment,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<()> {
         ensure!(
             prepared.root == self.desired.root
                 && prepared.deployment == self.desired.deployment
@@ -505,6 +532,13 @@ impl Owner<'_> {
         if let Err(error) = self.retire(&removed, &prepared) {
             self.resume_observing();
             return Err(error);
+        }
+        // Stopping what the plan replaces takes a while, in which a stop may arrive.
+        if interrupted() {
+            self.stop_all()?;
+            self.status.phase = DeploymentPhase::Stopped;
+            self.publish()?;
+            anyhow::bail!(applying::STOPPED);
         }
         self.desired = prepared;
         self.install_desired_status();
@@ -1035,6 +1069,7 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
     Ok(Some(report))
 }
 
+mod applying;
 mod attempts;
 mod connections;
 #[cfg(test)]

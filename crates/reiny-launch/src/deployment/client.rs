@@ -2,8 +2,8 @@ use std::fs::TryLockError;
 
 use super::{
     Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind, IO_TIMEOUT,
-    OpenOptions, Path, PreparedDeployment, Request, Response, Result, START_GRACE, STATUS_VERSION,
-    TcpStream, bail, ensure, read_frame, write_frame,
+    OpenOptions, Path, PathBuf, PreparedDeployment, Request, Response, Result, START_GRACE,
+    STATUS_VERSION, StopRequests, TcpStream, bail, ensure, read_frame, write_frame,
 };
 
 /// An authenticated connection capability for one owner incarnation.
@@ -12,6 +12,7 @@ use super::{
 #[derive(Clone)]
 pub struct DeploymentClient {
     control: Control,
+    root: PathBuf,
 }
 
 impl DeploymentClient {
@@ -41,7 +42,10 @@ impl DeploymentClient {
             control.version == 1 && control.address.ip().is_loopback(),
             "invalid owner control address"
         );
-        let client = Self { control };
+        let client = Self {
+            control,
+            root: root.to_owned(),
+        };
         // A newly published endpoint can still be reconciling its children.
         // Use the same bound as apply, rather than treating slow startup as stale.
         match client.request(Action::Status, Some(START_GRACE)) {
@@ -73,6 +77,10 @@ impl DeploymentClient {
 
     /// Stop all owned process trees; returns only after they have been reaped.
     pub fn stop(&self) -> Result<DeploymentStatus> {
+        // Noted first: the owner and a preparing `apply` see it before this is answered.
+        if let Err(error) = StopRequests::record(&self.root) {
+            tracing::warn!(%error, "an apply in progress may not notice this stop");
+        }
         self.request(Action::Stop, Some(START_GRACE))
     }
 

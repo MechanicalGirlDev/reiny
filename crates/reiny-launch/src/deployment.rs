@@ -108,6 +108,7 @@ mod owner;
 mod process;
 mod remote;
 mod status;
+mod stop_requests;
 pub use client::{DeploymentClient, StopSubscription, TerminalSubscription, last_status};
 use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
@@ -121,10 +122,11 @@ pub use remote::{
 pub use status::{
     ComponentHostStatus, ComponentStatus, DeploymentPhase, DeploymentStatus, ModuleStatus,
 };
-fn validate_prepared(prepared: &PreparedDeployment) -> Result<()> {
+pub use stop_requests::StopRequests;
+fn validate_prepared(prepared: &PreparedDeployment, cancel: &crate::CancelToken) -> Result<()> {
     if prepared.components.is_empty() && prepared.component_hosts.is_empty() {
         crate::prepared::validate_legacy(&prepared.deployment, &prepared.domain, &prepared.nodes)
     } else {
-        hosted::validate(prepared)
+        hosted::validate(prepared, cancel)
     }
 }

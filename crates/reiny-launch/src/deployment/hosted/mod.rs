@@ -90,6 +90,14 @@ impl Hosted {
         !self.children.is_empty()
     }
 
+    /// Whether a `suspend_deployment` failure is stopping the hosts.
+    pub(super) fn suspending(&self) -> bool {
+        matches!(
+            self.admission,
+            Admission::Aborting(DeploymentPhase::Suspended)
+        )
+    }
+
     pub(super) fn matches(&self, digest: &str) -> bool {
         matches!(
             self.admission,
@@ -101,8 +109,11 @@ impl Hosted {
     }
 }
 
-pub(super) fn validate(prepared: &crate::PreparedDeployment) -> Result<()> {
-    prepared.verify()?;
+pub(super) fn validate(
+    prepared: &crate::PreparedDeployment,
+    cancel: &crate::CancelToken,
+) -> Result<()> {
+    prepared.verify_with(cancel)?;
     ensure!(
         prepared.component_hosts.len() <= 64,
         "too many component hosts"
