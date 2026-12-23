@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use reiny_core::bindings::{
     EndpointContract, ModuleBindings, PortEndpoint, PortReport, ResponseReport,
 };
 
-use crate::engine::{ChildEngineConfig, Guard, Key, STOP_CHUNK};
+use crate::engine::{ChildEngineConfig, Guard, Key, RawQuery, STOP_CHUNK};
 use crate::{MessageType, ModuleContext, Result, Service, validate_segment};
 
 mod admission;
@@ -159,6 +160,31 @@ impl Registration {
     }
 }
 
+/// How long a stop waits for its acknowledgement to be handed to the engine.
+const STOP_ACK_PATIENCE: Duration = Duration::from_millis(100);
+
+/// Answer `@stop` before the shutdown is triggered: once it is, the process may end before an
+/// answer is sent. The stop matters more, so the reply runs on a thread of its own, as it may
+/// block (a congested link) or panic, and this returns after [`STOP_ACK_PATIENCE`] at the latest.
+/// A reply that returned is in the engine's hands, not necessarily on the wire.
+fn acknowledge(query: Box<dyn RawQuery>, key: Key) {
+    let (sending, sent) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("reiny-stop-ack".into())
+        .spawn(move || {
+            // Dropped, ending the wait, when the reply returns or unwinds.
+            let _sending = sending;
+            if let Err(error) = query.reply(&key, b"ack".to_vec(), None) {
+                tracing::warn!(%key, %error, "stop acknowledgement failed");
+            }
+        });
+    if let Err(error) = thread {
+        tracing::warn!(%error, "stop acknowledgement failed");
+    }
+    // Without a thread the closure, and `sending` with it, is already gone.
+    let _ = sent.recv_timeout(STOP_ACK_PATIENCE);
+}
+
 impl ModuleContext {
     fn port_lease(&self, live: Arc<()>) -> ManagedPort {
         ManagedPort::new(
@@ -195,10 +221,8 @@ impl ModuleContext {
         self.module.stop = Some(self.engine.respond(
             &key,
             Box::new(move |query| {
+                acknowledge(query, reply_key.clone());
                 shutdown.trigger();
-                if let Err(error) = query.reply(&reply_key, b"ack".to_vec(), None) {
-                    tracing::warn!(key = %reply_key, %error, "stop acknowledgement failed");
-                }
             }),
         )?);
         Ok(())

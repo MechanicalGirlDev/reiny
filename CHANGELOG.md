@@ -208,6 +208,14 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `PreparedDeployment` file verification APIs. The CLI adds versioned
   `prepare`, `apply --prepared`, and `capabilities --json` contracts.
 
+### `@stop` is answered before the module begins to stop
+
+A module triggered its shutdown first and sent the acknowledgement afterwards, so it
+could exit without answering. It now hands the acknowledgement to the engine first.
+The stop does not depend on it: a reply that fails or panics changes nothing, and a
+reply that blocks holds the shutdown back by 100 ms at the most. Delivery is still
+not guaranteed: an engine that sends in the background can be overtaken by the exit.
+
 ## 0.11.0 - 2026-10-14
 
 **Breaking Rust API and communication contracts.** Upgrade the SDK, CLI,

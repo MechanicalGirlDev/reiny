@@ -630,8 +630,9 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
   transport type in one executable are rejected.
 - `ready()` publishes `@ready`, which is separate from the `@launch` presence
   token. `apply` waits for it.
-- A `@stop` request is acknowledged on receipt. The ack means "stop
-  requested", not "process exited".
+- A `@stop` request is acknowledged on receipt, before the module begins to stop;
+  the stop waits at most 100 ms for that. The ack means "stop requested", not
+  "process exited", and it can still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
   applications use their own YAML-generated named port tables.
