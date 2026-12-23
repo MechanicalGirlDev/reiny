@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Generated code follows prost's names, and imports are tracked
+
+- Messages such as `IMUData`, nested messages and camel-case or keyword packages
+  in `schema.yaml` now build; `reiny check` rejects two messages that get the same
+  Rust name.
+- Editing an imported `.proto` rebuilds. Previously the old type and schema
+  fingerprint stayed until a clean build.
+
 ### Breaking: transports are separate engine crates
 
 `reiny` no longer depends on any transport and has no `zenoh` feature. An
@@ -48,6 +56,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   was 30 s old. `restart` and `on_failure`, including `suspend_deployment`, do not
   act on it, and a module that stays `Degraded` has to be restarted with
   `reiny stop` and `apply`.
+- `run_with` requests shutdown when the main function returns, fails or panics, and
+  then waits at most 1.5 seconds for owned children. Before, a main that failed
+  could leave the process running with no signal handling, and an owned child was
+  killed without its cooperative stop.
+- Ctrl+C and SIGTERM are subscribed before the main function starts.
+- Dropping an `OwnedChild`, or the context that spawned it, now asks the child to
+  stop and kills it after one second, instead of killing it at once. `kill()`
+  still kills at once, also during that second. A host that calls
+  `process::exit` or crashes within it leaves the child running.
 - Ctrl+C during an `apply` or `run` on a deployment that was already running only
   stops waiting; it used to stop the deployment. The exit status stays 130 and the
   message says what became of the new plan and how to stop the deployment. Ctrl+C

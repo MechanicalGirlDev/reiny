@@ -20,6 +20,8 @@ descriptors = ["dep:prost", "dep:prost-types", "dep:reiny-core"]
 compile = ["descriptors", "dep:prost-build", "dep:protoc-bin-vendored", "reiny-core/bindings"]
 
 [dependencies]
+# The case conversion prost-build uses, to name its types the same way.
+heck = "0.5"
 prost-build = { workspace = true, optional = true }
 # Decode descriptors for fingerprints and schema-owned message names.
 prost = { workspace = true, optional = true }
