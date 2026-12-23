@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A catalog without types builds
+
+- `reiny new <name>` without `--publish`, the command in the README, created a module
+  whose build failed with `protoc failed: Missing input file`. `reiny-build` now
+  generates nothing for a `schema.yaml` that declares no types.
+
 ### Generated code follows prost's names, and imports are tracked
 
 - Messages such as `IMUData`, nested messages and camel-case or keyword packages
