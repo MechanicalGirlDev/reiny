@@ -233,3 +233,41 @@ export!(reiny_exec_process_host_run(registry: u64, startup_ns: u64, stop_ns: u64
     out.write(reservation.publish(Object::Buffer(serde_json::to_vec(&outcome).map_err(failure)?))?);
     Ok(())
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graph_config_integers_outside_i64_are_refused_with_the_key() {
+        for (value, accepted) in [
+            ("9223372036854775807", true),
+            ("18446744073709551616", false),
+            ("-9223372036854775809", false),
+        ] {
+            let graph = format!(
+                r#"{{"version":1,"domain":"d","startup_timeout_ns":1000000000,"stop_timeout_ns":1000000000,
+                "instances":[{{"factory_id":"f","config_origin":null,"config":{{"limit":{value}}},
+                "bindings":{{"version":3,"namespace":"a","endpoint_namespace":"a","inputs":{{}},"outputs":{{}}}}}}]}}"#
+            );
+            let mut handle = 0;
+            // SAFETY: `graph` outlives the call and `handle` is writable.
+            let status = unsafe {
+                reiny_exec_graph_import(
+                    Bytes {
+                        data: graph.as_ptr(),
+                        len: graph.len(),
+                    },
+                    &raw mut handle,
+                )
+            };
+            assert_eq!(status == 0, accepted, "{value}: status {status}");
+            if !accepted {
+                // SAFETY: the last error is a NUL-terminated string owned by this thread.
+                let message = unsafe { std::ffi::CStr::from_ptr(crate::c_api::reiny_last_error()) };
+                let message = message.to_string_lossy();
+                assert!(message.contains("instances[0].config.limit"), "{message}");
+            }
+        }
+    }
+}

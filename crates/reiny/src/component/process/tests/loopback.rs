@@ -190,3 +190,35 @@ async fn each_instance_captures_its_own_config_directory() -> crate::Result<()> 
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_config_integer_outside_i64_fails_the_assignment() -> crate::Result<()> {
+    let directory = std::env::temp_dir().join(format!("reiny-config-i64-{}", std::process::id()));
+    std::fs::create_dir_all(&directory)?;
+    let directory = std::fs::canonicalize(directory)?;
+    let config = directory.join("limits.json");
+    std::fs::write(&config, r#"{"limit": 18446744073709551616}"#)?;
+    let mut fixture = Fixture::start(Behavior::Idle).await?;
+    fixture.authenticate().await?;
+    fixture
+        .prepare(vec![Some(ConfigOrigin {
+            directory: directory.to_string_lossy().into_owned(),
+            config_file: Some(config.to_string_lossy().into_owned()),
+        })])
+        .await?;
+    let outcome = fixture.outcome().await?;
+    assert!(
+        matches!(
+            &outcome,
+            HostOutcome::Failed {
+                primary: HostFailure {
+                    code: FailureCode::Assignment,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
