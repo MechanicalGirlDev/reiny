@@ -1076,3 +1076,36 @@ fn reiny_stop_does_not_wait_for_a_note_that_cannot_be_written() -> Result<()> {
     assert!(message.contains("may not notice this stop"), "{message}");
     Ok(())
 }
+
+/// The `apply` that the stop cancels must not claim more than the stop does.
+#[test]
+fn an_apply_cancelled_by_a_stop_does_not_claim_that_an_unanswering_owner_stopped() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("silent", Behaviour::Silent),
+    ])?;
+    let apply = spawn(&deployment, &["apply", "--ready-timeout", READY])?;
+    let silent = wait_started(&deployment, "silent")?;
+    signal("-STOP", &owner.to_string())?;
+    let stop = Running(
+        deployment
+            .command(&["stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let finished = finish(apply);
+    signal("-CONT", &owner.to_string())?;
+    let (code, message) = finished?;
+
+    assert_eq!(code, Some(130), "{message}");
+    assert!(message.contains("may still be running"), "{message}");
+    assert!(!message.contains("was stopped"), "{message}");
+    drop(stop);
+    deployment.command(&["stop"]).output()?;
+    wait_gone(healthy)?;
+    wait_gone(silent)
+}
