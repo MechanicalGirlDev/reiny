@@ -1,4 +1,4 @@
-use super::{Context, Path, PathBuf, Result, ensure};
+use super::{BTreeSet, Context, Path, PathBuf, Result, ensure};
 
 pub(super) fn copy_config_tree(source: &Path, destination: &Path) -> Result<()> {
     std::fs::create_dir_all(destination)?;
@@ -19,21 +19,25 @@ pub(super) fn copy_tree(
     destination: &Path,
     output: &Path,
     omit_manifest: bool,
+    left_out: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     std::fs::create_dir_all(destination)?;
     let mut entries = std::fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let name = entry.file_name();
-        if name == ".git"
-            || name == ".reiny"
-            || is_cargo_output(&entry.path())
-            || is_build_cache(&entry.path())
-            || (omit_manifest && name == "main.yaml")
-        {
+        if name == ".git" || name == ".reiny" || (omit_manifest && name == "main.yaml") {
             continue;
         }
         let path = entry.path();
+        // A symlink called `target` cannot be bundled and is build output by custom.
+        if is_cargo_output(&path)
+            || is_build_cache(&path)
+            || (name == "target" && entry.file_type()?.is_symlink())
+        {
+            left_out.insert(path);
+            continue;
+        }
         if path.canonicalize()? == output {
             continue;
         }
@@ -44,7 +48,7 @@ pub(super) fn copy_tree(
         );
         let target = destination.join(name);
         if path.is_dir() {
-            copy_tree(&path, &target, output, false)?;
+            copy_tree(&path, &target, output, false, left_out)?;
         } else {
             copy_file(&path, &target)?;
         }
@@ -162,11 +166,20 @@ pub(super) fn is_runtime_library(path: &Path) -> bool {
 }
 
 /// Linux linker-resolved dependencies supplement the immutable staged libraries.
-pub(super) fn collect_libs(bin: &Path, include_system: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn collect_libs(
+    bin: &Path,
+    library_dir: Option<&Path>,
+    include_system: bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
-    let output = std::process::Command::new("ldd")
+    let mut command = std::process::Command::new("ldd");
+    if let Some(directory) = library_dir {
+        command.env("LD_LIBRARY_PATH", directory);
+    }
+    let output = command
         .arg(bin)
         .output()
         .context("ldd is required to discover Linux runtime libraries")?;

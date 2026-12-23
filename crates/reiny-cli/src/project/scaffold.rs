@@ -31,11 +31,12 @@ pub(crate) fn init(path: Option<&Path>, publish: Option<&str>, name: Option<&str
 /// Refuse, before anything is written, a name that `plan` or Cargo would refuse later.
 fn check_names(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<()> {
     if let Some(ty) = publish {
-        let mut bytes = ty.bytes();
-        if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-            || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            bail!("--publish '{ty}' is not a protobuf message name");
+        // It becomes a type alias and a protobuf message, which starts with a letter.
+        if !reiny_build::is_valid_rust_ident(ty) || ty.starts_with('_') {
+            bail!(
+                "--publish '{ty}' cannot name a type: use letters, digits and '_', starting \
+                 with a letter, and avoid Rust keywords"
+            );
         }
     }
     // Existing files are kept, so the name matters only where one is still to be written.
@@ -140,9 +141,9 @@ fn add_in(dir: &Path, dep_path: &Path) -> Result<()> {
 fn dependency_key(doc: &Value, dir: &Path, project: &str, path: &str) -> Result<String> {
     let key = project.replace('-', "_");
     // `type`, `self` or `1x` cannot be a module name.
-    syn::parse_str::<syn::Ident>(&key).with_context(|| {
-        format!("project '{project}' cannot be a dependency name; rename it in {path}/schema.yaml")
-    })?;
+    if !reiny_build::is_valid_rust_ident(&key) {
+        bail!("project '{project}' cannot be a dependency name; rename it in {path}/schema.yaml");
+    }
     let declared = &doc["schema"]["dependencies"];
     if key != project && !declared[project].is_null() {
         bail!("schema.dependencies.{project} is not a Rust identifier; rename it to '{key}'");

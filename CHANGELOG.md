@@ -13,6 +13,9 @@
 - `init` of an existing package writes `locked: false` when it added dependencies.
 - Bundled launchers and executables run through a symlink, and a bundle can be
   bundled again.
+- `bundle` prints each build output directory it leaves out, and leaves out a
+  symlink called `target` instead of failing on it.
+- `bundle --include-system` also works on a bundle that is bundled again.
 
 ### Generated code follows prost's names, and imports are tracked
 
