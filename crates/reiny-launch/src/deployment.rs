@@ -34,7 +34,10 @@ const STATUS_VERSION: u32 = 2;
 ///
 /// Calls must have a bounded duration. A stop acknowledgement only means that
 /// the request was delivered; the owner still waits for the exact child.
-pub trait ModuleObserver {
+///
+/// The owner asks the modules it is stopping all at once, each from its own
+/// thread, so [`Self::request_stop`] must allow concurrent calls.
+pub trait ModuleObserver: Sync {
     /// Reconfigure the observer before adopting a prepared desired state.
     ///
     /// Implementations should prepare replacement sessions before swapping

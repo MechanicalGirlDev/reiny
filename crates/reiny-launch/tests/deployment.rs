@@ -24,6 +24,8 @@ use reiny_launch::{
 
 const DEADLINE: Duration = Duration::from_secs(15);
 
+#[path = "deployment/parallel_stop.rs"]
+mod parallel_stop;
 #[path = "deployment/report_contract.rs"]
 mod report_contract;
 #[cfg(unix)]

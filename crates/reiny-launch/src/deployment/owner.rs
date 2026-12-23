@@ -603,13 +603,20 @@ impl Owner<'_> {
     /// Stop and reap the processes of `names`; the deployment phase is left alone.
     fn end_processes(&mut self, names: &[String]) -> Result<()> {
         let mut errors = Vec::new();
-        for name in names {
-            if self.children.contains_key(name)
-                && let Err(error) = self.observer.request_stop(name)
-            {
-                tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
+        // Ask all of them at once: a request can wait for its whole timeout, and
+        // that must not hold back the request to another module.
+        let observer = self.observer;
+        std::thread::scope(|scope| {
+            for name in names {
+                if self.children.contains_key(name) {
+                    scope.spawn(move || {
+                        if let Err(error) = observer.request_stop(name) {
+                            tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
+                        }
+                    });
+                }
             }
-        }
+        });
         let deadline = Instant::now() + STOP_GRACE;
         let mut pending: BTreeSet<_> = names
             .iter()
