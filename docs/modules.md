@@ -232,6 +232,9 @@ out:
   state: {type: robot.State, retention: last}
 ```
 
+`retention: last` is for state, not for commands: see
+[what `last` promises](#what-retention-last-and-replay-last-promise).
+
 The root supplies process hosts and assigns every full instance namespace:
 
 ```yaml
@@ -479,6 +482,21 @@ Local queues sends without a bound; Link reports a full send buffer as an
 error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
+
+### What `retention: last` and `replay: last` promise
+
+With `retention: last` on the output and `replay: last` on the input, a
+subscriber that starts late gets the last value, while the publisher is still
+running. Values are not numbered, so:
+
+- the subscriber may see a value twice;
+- with `buffer: { latest: n }`, several sources, a restart of the publisher, or
+  just after joining, it can in rare cases miss a newer value or end on an older
+  one, until that source publishes again.
+
+Use it for state, not for commands. A command that is sent once (stop, start,
+mode change) belongs in an RPC whose reply the caller checks. `Ok` from a send is
+never a delivery receipt.
 
 ```yaml
 in:

@@ -160,3 +160,31 @@ fn raw_cargo_arguments_are_rejected_when_deployment_needs_no_build() {
     assert!(!output.status.success());
     assert!(!sandbox.0.join(".reiny/build").exists());
 }
+
+/// The command the README shows: what it creates builds as it is.
+#[test]
+fn a_module_without_publications_builds_when_created() {
+    let sandbox = Sandbox::new();
+    sandbox.success(&["new", "my-module"]);
+    let module = sandbox.0.join("my-module");
+    // The workspace lock keeps the offline build to versions this test run already has.
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+        module.join("Cargo.lock"),
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO"))
+        .current_dir(&module)
+        .args(["build", "--offline"])
+        .env(
+            "CARGO_TARGET_DIR",
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("new-module"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -12,6 +12,40 @@
   naming both; run `reiny update`. The lock format is unchanged. Different
   spellings of a URL are not treated as the same repository.
 
+### Breaking: `[config]` integers are `i64`
+
+- Integer fields of the generated `config::Config` are `i64`, not `u64`. A negative
+  default now builds, and a negative override such as `-3` arrives as `-3` instead of
+  a huge positive number. Code that needs an unsigned value converts explicitly, for
+  example `Duration::from_millis(u64::try_from(cfg.delay_ms)?)`.
+- An integer outside `i64` in a configuration file or a component graph is an error
+  naming the file or graph entry and the key. JSON used to round one beyond `u64` to
+  a float.
+- Unchanged: floats stay floats, and an override of another type (an integer for a
+  float field included) is warned about and keeps the default. No schema fingerprint,
+  key or report changes.
+
+### A catalog without types builds
+
+- `reiny new <name>` without `--publish`, the command in the README, created a module
+  whose build failed with `protoc failed: Missing input file`. `reiny-build` now
+  generates nothing for a `schema.yaml` that declares no types.
+
+### CLI: what was accepted and then did not work
+
+- `reiny <dir>` and `reiny --config <file>` reject further arguments. They used to
+  be ignored, `--detach` included.
+- `bundle` leaves out directories that Cargo created, not every directory named
+  `target`.
+- `new` and `init` refuse, before writing, a module or `--publish` name that could
+  not be planned or built. `add` declares `motor-driver` as `motor_driver`.
+- `init` of an existing package writes `locked: false` when it added dependencies.
+- Bundled launchers and executables run through a symlink, and a bundle can be
+  bundled again.
+- `bundle` prints each build output directory it leaves out, and leaves out a
+  symlink called `target` instead of failing on it.
+- `bundle --include-system` also works on a bundle that is bundled again.
+
 ### Breaking: duplicate YAML keys and unknown port sections are errors
 
 These files were accepted before and now fail to load:
