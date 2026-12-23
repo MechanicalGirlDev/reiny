@@ -25,8 +25,8 @@ default-members = [
     "crates/reiny-cli",
     "crates/reiny-build",
 ]
-# examples/ は各々が独立した cargo ワークスペース(own Cargo.lock)。ルートのビルド・
-# テストには巻き込まない(各 example は cd して個別にビルドする)。
+# Each example under examples/ is its own cargo workspace (own Cargo.lock), left out of
+# the root build and tests (cd into each example to build it).
 exclude = ["examples"]
 
 [workspace.package]
@@ -37,50 +37,50 @@ repository = "https://github.com/MechanicalGirlDev/reiny"
 homepage = "https://github.com/MechanicalGirlDev/reiny"
 readme = "README.md"
 
-# ライブラリとして公開する SDK 向けの Clippy/rustc 強化セット。
-# 各クレートは [lints] workspace = true で継承する。
-# CI ゲート `cargo clippy --all-targets -- -D warnings` を通すため、
-# 本リポジトリの方針上不要・誤検知になるものは allow で明示緩和する。
+# Stricter Clippy/rustc set for an SDK published as libraries.
+# Each crate inherits it with [lints] workspace = true.
+# To pass the CI gate `cargo clippy --all-targets -- -D warnings`,
+# lints that are unneeded or false positives here are explicitly allowed.
 [workspace.lints.rust]
-# 公開 API のドキュメント漏れを検知(ライブラリの最低限の品質)。
+# Catch undocumented public API (a library's minimum quality bar).
 missing_docs = "warn"
-# 他クレートから使えない pub は誤り。API 表面を意図どおりに保つ。
+# A pub that other crates cannot use is a mistake. Keeps the API surface as intended.
 unreachable_pub = "warn"
-# edition 2024 で unsafe fn 内の暗黙 unsafe を禁止し、SAFETY 境界を明示させる。
+# Forbid implicit unsafe inside unsafe fn (as in edition 2024) to make SAFETY boundaries explicit.
 unsafe_op_in_unsafe_fn = "warn"
 unused_lifetimes = "warn"
 
 [workspace.lints.clippy]
-# 既定の all に加え pedantic を底上げ。個別 lint より優先度を下げ、
-# 下の allow で上書きできるようにする(priority が大きいほど後勝ち)。
+# Add pedantic on top of the default all. Both get a lower priority than individual lints
+# so that the allows below can override them (higher priority wins).
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
-# --- パニック経路・お手軽コードをライブラリ本体から締め出す ---
-# 公開コードでの unwrap/expect/panic はエラー型に置き換える。テストや build.rs では
-# クレート/モジュール側で #[allow] して個別に許可する。
+# --- Keep panic paths and shortcuts out of library code ---
+# Replace unwrap/expect/panic in public code with error types. Tests and build.rs
+# allow them individually with #[allow] on the crate/module.
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
 todo = "warn"
 unimplemented = "warn"
-# unsafe ブロックには必ず SAFETY コメントを要求する。
+# Every unsafe block requires a SAFETY comment.
 undocumented_unsafe_blocks = "warn"
 
-# --- pedantic のうち本リポジトリでは方針外/ノイズになるものを緩和 ---
-# crate 名と型名の重複(例: reiny::ReinyError 相当)は意図的に許容。
+# --- Lints relaxed because they are off-policy or noise in this repository ---
+# Repetition between crate and type names (e.g. reiny::ReinyError) is intentionally allowed.
 module_name_repetitions = "allow"
-# 公開 fn ごとの # Errors / # Panics 節は今は必須にしない。
+# `# Errors` / `# Panics` sections on public fns are not required for now.
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [workspace.dependencies]
-# Protobuf(reiny-build が各 launch の proto をコンパイルするのに使う)
+# Protobuf (reiny-build uses these to compile each launch's protos)
 prost = "0.14"
 prost-build = "0.14"
-# descriptor set(prost-build が書き出すもの)を読むための型定義。
+# Type definitions for reading descriptor sets (as written by prost-build).
 prost-types = "0.14"
-# protoc バイナリをクレートとして同梱し、外部インストール不要でビルドできるようにする
+# Ships the protoc binary as a crate so that builds need no external install
 protoc-bin-vendored = "3"
 
 # Async runtime
@@ -97,20 +97,20 @@ thiserror = "2"
 # CLI
 clap = { version = "4", features = ["derive"] }
 
-# 設定ファイル(launch config の [launch] 節)
+# Serialization and TOML
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 
-# プロセス横断の Ctrl+C ハンドラ
+# Process-wide Ctrl+C handler
 ctrlc = "3"
 
 # Zenoh pub/sub
 zenoh = { version = "1.0", default-features = false, features = ["transport_tcp", "transport_udp"] }
 
-# bag の形式(`reiny bag`)。既定 feature の zstd / lz4 は他ツール製の bag を読むのにも要る。
+# Bag format (`reiny bag`). The default zstd / lz4 features are also needed to read other tools' bags.
 mcap = "0.26"
 
-# proc-macro 実装(#[reiny::main])
+# proc-macro implementation (#[reiny::main])
 syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"

@@ -12,7 +12,7 @@ mod remote;
 mod semantics;
 
 use anyhow::{Context, Result, ensure};
-use fixture::{DEADLINE, Events, Fixture, Hosts, success};
+use fixture::{DEADLINE, Events, Fixture, Hosts, describe, success};
 use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::DeploymentClient;
 use serde_json::Value;
@@ -144,8 +144,10 @@ async fn normal_delivery(hosts: &Hosts, endpoint: &str) -> Result<()> {
         }
         events.release_prepare("receiver").await
     });
-    released?;
-    success(&applied?, "hosted apply")?;
+    // The apply result carries the real error when a host never reports.
+    let applied = applied?;
+    released.with_context(|| describe(&applied))?;
+    success(&applied, "hosted apply")?;
 
     let ready = fixture.status().await?;
     let (producer_pid, consumer_pid) = check_ready(&ready)?;
