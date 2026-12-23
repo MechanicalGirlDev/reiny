@@ -564,19 +564,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_broken_repository_counts_as_damaged() {
-        let directory = tempfile::tempdir().unwrap();
-        let resolver = SourceResolver::open(directory.path(), false).unwrap();
+    fn only_a_broken_repository_counts_as_damaged() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let resolver = SourceResolver::open(directory.path(), false)?;
         let repo = resolver.cache.join("repos/one");
         assert!(!resolver.is_damaged(&repo), "there is nothing to rebuild");
-        resolver.initialize(&repo).unwrap();
+        resolver.initialize(&repo)?;
         assert!(!resolver.is_damaged(&repo), "a sound repository");
-        fs::write(repo.join("HEAD"), "").unwrap();
+        fs::write(repo.join("HEAD"), "")?;
         assert!(resolver.is_damaged(&repo));
         resolver.cancel.cancel();
         assert!(
             !resolver.is_damaged(&repo),
             "a cancelled check says nothing about the repository"
         );
+        Ok(())
     }
 }
