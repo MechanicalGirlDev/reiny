@@ -18,6 +18,9 @@ anyhow = { workspace = true }
 serde_json = "1"
 
 [dev-dependencies]
+# The session tests read `SessionInfo::locators`. Without this they compile only in a workspace
+# build, where another package enables the feature.
+zenoh = { workspace = true, features = ["unstable"] }
 reiny = { path = "../reiny", version = "0.11.0", features = ["conformance"] }
 reiny-engine = { path = "../reiny-engine", version = "0.11.0", features = ["conformance"] }
 prost = { workspace = true }

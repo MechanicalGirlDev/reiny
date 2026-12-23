@@ -51,14 +51,18 @@ async fn exercise_case(hosts: &Hosts, ssh: &Ssh, endpoint: &str, case: &str) -> 
     }
     fixture.prepare().await?;
     let prepared = PreparedDeployment::load_file(&fixture.path().join("prepared.json"))?;
-    let mut targets = ssh.targets(&prepared, fixture.path())?;
+    let (mut targets, _control_ports) = ssh.targets(&prepared, fixture.path())?;
     corrupt(case, ssh, &prepared, &mut targets)?;
     let mut owner = Owner::start(prepared.clone(), targets)?;
     let exits = match exercise_running(case, &owner, &mut events).await {
         Ok(exits) => exits,
         Err(error) => {
             dump_failure(&owner, &fixture)?;
-            return Err(error);
+            // A host that never came up shows here only as a missing event.
+            return Err(match owner.client.status()?.error {
+                Some(reported) => error.context(reported),
+                None => error,
+            });
         }
     };
     owner.finish()?;
