@@ -2015,6 +2015,7 @@ dependencies = [
  "reiny-core",
  "reiny-engine",
  "serde_json",
+ "tracing",
  "zenoh",
 ]
 
