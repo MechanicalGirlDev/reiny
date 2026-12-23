@@ -163,6 +163,13 @@ fn signalled(mode: &str) {
             Ok(())
         })
         .expect("clean exit"),
+        _ => beyond_one_run(mode),
+    }
+}
+
+/// The modes about what happens around and after a `run_with`, not only inside one.
+fn beyond_one_run(mode: &str) {
+    match mode {
         // What follows run_with is cleanup too.
         "cleans-after-run" => {
             run_with(options("m"), |cloudy| async move {

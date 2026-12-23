@@ -311,8 +311,8 @@ where
     let cloudy = rt.block_on(ModuleContext::open(opts))?;
     let shutdown = cloudy.shutdown_handle();
     let supervision = cloudy.supervision();
-    // Held until this returns, past the drop of the runtime; the watch itself outlives it.
-    let _signals = signals::watch(shutdown.clone());
+    // The watch itself outlives this registration.
+    let registration = signals::watch(shutdown.clone());
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         rt.block_on(async { user(cloudy).await })
     }));
@@ -326,6 +326,10 @@ where
             tracing::warn!("owned children were not reaped in time");
         }
     });
+    // In this order: until the runtime is gone, blocking work may still be cleaning up, and the
+    // first signal must not end the process under it.
+    drop(rt);
+    drop(registration);
     outcome.unwrap_or_else(|panic| resume_unwind(panic))
 }
 

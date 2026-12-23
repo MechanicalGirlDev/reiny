@@ -24,6 +24,18 @@ fn running() -> std::sync::MutexGuard<'static, BTreeMap<u32, mpsc::UnboundedSend
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Takes a child off [`RUNNING`] when its supervisor lets go of it: once reaped, or when the
+/// runtime drops the supervisor, which kills the child (`kill_on_drop`).
+struct Listed(Option<u32>);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            running().remove(&pid);
+        }
+    }
+}
+
 /// Spawn `command` and record it in [`RUNNING`], locked over the spawn so that a forced exit
 /// cannot miss the new child.
 fn spawn_registered(
@@ -446,7 +458,7 @@ impl ChildMonitor {
         process_tx: watch::Sender<ProcessState>,
         supervised: watch::Receiver<()>,
     ) {
-        let pid = process.id();
+        let listed = Listed(process.id());
         handle.spawn(async move {
             let Self {
                 ports: process_ports,
@@ -465,12 +477,9 @@ impl ChildMonitor {
                     stop_and_reap(&mut process, &mut kills, &engine, &stop_key).await
                 }
             };
-            // Reaped, unless waiting failed; its pid must not be signalled any more.
-            if status.is_ok()
-                && let Some(pid) = pid
-            {
-                running().remove(&pid);
-            }
+            // Reaped, unless waiting failed; its pid must not be signalled any more. After a
+            // failure it stays listed until the supervisor ends.
+            let _listed = status.is_err().then_some(listed);
             if let Some(ports) = process_ports.upgrade() {
                 let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(child) = ports.children.get_mut(&name) {
