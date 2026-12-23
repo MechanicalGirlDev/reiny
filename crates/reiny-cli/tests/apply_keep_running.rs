@@ -579,9 +579,67 @@ fn assert_cancelled_and_kept(code: Option<i32>, message: &str, plan: &str) {
     assert!(message.contains(plan), "{message}");
     assert!(message.contains("reiny status "), "{message}");
     assert!(message.contains("reiny stop "), "{message}");
+    assert!(!message.contains("preparation cancelled"), "{message}");
 }
 
 const APPLIED: &str = "the new plan was applied";
+const WAITING: &str = "waiting for the owner to answer";
+
+#[test]
+fn ctrl_c_with_an_unanswering_owner_does_not_advise_stop() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid.to_string();
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("silent", Behaviour::Silent),
+    ])?;
+    let apply = spawn(&deployment, &["apply", "--ready-timeout", READY])?;
+    wait_started(&deployment, "silent")?;
+    signal("-STOP", &owner)?;
+    signal("-INT", &apply.0.id().to_string())?;
+    let finished = finish(apply);
+    signal("-CONT", &owner)?;
+    let (code, message) = finished?;
+    assert_eq!(code, Some(130), "{message}");
+    assert!(message.contains("the owner did not answer"), "{message}");
+    assert!(
+        message.contains("modules may still be running"),
+        "{message}"
+    );
+    assert!(message.contains("cannot reach them"), "{message}");
+    assert!(!message.contains("stop it with"), "{message}");
+    deployment.stop_leaves_nothing(healthy)
+}
+
+/// `--prepared` names no deployment root, so the current directory's is not its business.
+#[test]
+fn ctrl_c_while_loading_a_prepared_plan_reports_no_other_deployment() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let elsewhere = tempfile::tempdir()?;
+    let prepared = elsewhere.path().join("prepared.json");
+    ensure!(Command::new("mkfifo").arg(&prepared).status()?.success());
+    let apply = Running(
+        Command::new(BIN)
+            .args(["apply", "--detach", "--prepared"])
+            .arg(&prepared)
+            .current_dir(deployment.root.path())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    // Opens once `apply` reads the plan.
+    let mut plan = std::fs::OpenOptions::new().write(true).open(&prepared)?;
+    signal("-INT", &apply.0.id().to_string())?;
+    std::thread::sleep(Duration::from_millis(500));
+    std::io::Write::write_all(&mut plan, b"not a plan")?;
+    drop(plan);
+    let (code, message) = finish(apply)?;
+    assert_eq!(code, Some(130), "{message}");
+    assert!(!message.contains("did not stop"), "{message}");
+    assert!(!message.contains("reiny stop"), "{message}");
+    deployment.stop_leaves_nothing(healthy)
+}
 
 #[test]
 fn ctrl_c_while_a_repeated_apply_waits_leaves_the_deployment() -> Result<()> {
@@ -604,6 +662,7 @@ fn ctrl_c_while_a_repeated_apply_waits_leaves_the_deployment() -> Result<()> {
         }
         let (code, message) = finish(apply)?;
         assert_cancelled_and_kept(code, &message, APPLIED);
+        assert!(!message.contains(WAITING), "{message}");
         let status = deployment.status()?;
         assert_eq!(status.owner_pid, owner);
         assert_eq!(deployment.pid(&status, "healthy")?, healthy);
@@ -700,6 +759,7 @@ fn ctrl_c_during_the_apply_request_reports_the_applied_plan() -> Result<()> {
     signal("-INT", &apply.0.id().to_string())?;
     let (code, message) = finish(apply)?;
     assert_cancelled_and_kept(code, &message, APPLIED);
+    assert!(message.contains(WAITING), "{message}");
     assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
     assert!(!alive(removed)?);
     deployment.stop_leaves_nothing(healthy)

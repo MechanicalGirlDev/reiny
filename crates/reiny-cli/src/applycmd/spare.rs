@@ -79,7 +79,14 @@ pub(super) fn spare(
         _ => None,
     };
     let root = root.display();
-    let commands = format!("see `reiny status {root}`, stop it with `reiny stop {root}`");
+    // `reiny stop` needs an owner that answers.
+    let advice = match &status {
+        Ok(_) => format!("see `reiny status {root}`, stop it with `reiny stop {root}`"),
+        Err(_) => format!(
+            "the owner did not answer, so modules may still be running and `reiny stop {root}` \
+             cannot reach them"
+        ),
+    };
     let note = if cancelled {
         let plan = match plan {
             Plan::NotSent => "the new plan was not applied".to_owned(),
@@ -99,15 +106,14 @@ pub(super) fn spare(
                 "did not stop the deployment, which is still running"
             }
             Ok(_) => "did not stop the deployment; no module is running now",
-            Err(_) => "did not stop the deployment, whose state could not be read",
+            Err(_) => "did not stop the deployment",
         };
         Some(format!(
-            "apply was cancelled and {running}; {plan}; {commands}"
+            "apply was cancelled and {running}; {plan}; {advice}"
         ))
     } else {
-        state.map(|state| {
-            format!("the deployment was running before this apply, {state}; {commands}")
-        })
+        state
+            .map(|state| format!("the deployment was running before this apply, {state}; {advice}"))
     };
     Some(Spared { note, cancelled })
 }
@@ -242,7 +248,9 @@ mod tests {
         let plan = Plan::Unconfirmed("owner did not answer".into());
         let note = cancelled_note(Err(anyhow::anyhow!("gone")), &plan).unwrap_or_default();
         assert!(note.contains("may be partly applied"), "{note}");
-        assert!(note.contains("could not be read"), "{note}");
-        assert!(!note.contains("still running"), "{note}");
+        assert!(note.contains("the owner did not answer"), "{note}");
+        assert!(note.contains("modules may still be running"), "{note}");
+        assert!(note.contains("`reiny stop /d` cannot reach them"), "{note}");
+        assert!(!note.contains("stop it with"), "{note}");
     }
 }

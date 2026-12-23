@@ -56,6 +56,11 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         Ok(timeout) => timeout,
         Err(error) => return failed(&protocol, error),
     };
+    // A prepared plan file names no deployment to look for when it cannot be loaded.
+    let described = args
+        .prepared
+        .is_none()
+        .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
     let prepared = (|| {
         if let Some(path) = args.prepared {
             PreparedDeployment::load_file(&path)
@@ -69,8 +74,7 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         Ok(prepared) => prepared,
         Err(error) => {
             let error = control.failure(error);
-            let kept = args.path.as_deref().or(Some(Path::new(".")));
-            let error = match spare::unsent(kept, &control) {
+            let error = match spare::unsent(described.as_deref(), &control) {
                 Some(spared) => spared.annotate(error),
                 None => error,
             };
@@ -125,7 +129,7 @@ fn apply(
         client = existing;
         control.check()?;
         if let Some(existing) = &client {
-            send_plan(existing, prepared, &mut plan, control, protocol)?;
+            send_plan(existing, prepared, &mut plan, &runtime, control, protocol)?;
         } else {
             owner = Some(Owner::start(prepared, !detach, timeout, control, protocol)?);
             // Not abandoned on cancellation: without this endpoint the owner could only
@@ -196,12 +200,34 @@ fn send_plan(
     existing: &DeploymentClient,
     prepared: &PreparedDeployment,
     plan: &mut Plan,
+    runtime: &tokio::runtime::Runtime,
     control: &Control,
     protocol: &Protocol,
 ) -> Result<()> {
     // Not abandoned on cancellation: the reply says what became of the plan, and the
     // request is bounded.
-    let reply = existing.apply(prepared);
+    let reply = std::thread::scope(|scope| {
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("reiny-apply".into())
+            .spawn_scoped(scope, move || {
+                if sender.send(existing.apply(prepared)).is_err() {
+                    tracing::debug!("apply reply was not awaited");
+                }
+            })?;
+        runtime
+            .block_on(async {
+                tokio::select! {
+                    biased;
+                    reply = &mut receiver => reply,
+                    () = control.cancelled() => {
+                        eprintln!("apply was cancelled; waiting for the owner to answer");
+                        receiver.await
+                    }
+                }
+            })
+            .context("owner request thread exited")
+    })?;
     *plan = match &reply {
         Ok(_) => Plan::Applied,
         Err(error) => Plan::Unconfirmed(format!("{error:#}")),

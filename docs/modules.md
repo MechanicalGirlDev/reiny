@@ -764,18 +764,26 @@ nothing that ran before it is still running.
 ### Cancelling `apply`
 
 Ctrl+C during an `apply` (or `run`) that started the deployment stops everything
-it started; so does a cancel command, which only such an `apply` accepts.
+it started; so does a cancel command, which only such an `apply` accepts. Known
+limit, also in earlier releases: if the new owner hangs or dies during this first
+`apply`, its modules can stay running without an owner, and `reiny stop` cannot
+reach them.
 
 Ctrl+C during an `apply` on a deployment that was already running only stops
 waiting. Nothing is stopped: modules changed or added by this `apply` go on
 starting. The exit status is 130, and the message says whether the new plan was
 applied, whether anything is running, and how to see and stop the deployment.
 
-- While the owner is taking over the new plan, `apply` waits for its answer
-  before exiting (at most 30 s). If there is no answer, or an error, the message
+- While the owner is taking over the new plan, `apply` says that it is waiting
+  and waits for the answer (at most 30 s), then reads the status (at most 5 s). A
+  second Ctrl+C has no effect meanwhile. After an error or no answer, the message
   says that the plan may be partly applied.
+- An owner that does not answer cannot be reached by `reiny stop` either; its
+  modules may still be running. If it does not answer before `apply` has reached
+  it, `apply` prints only `cancelled`: the new plan was not sent. It can wait up
+  to 30 s for that owner without printing anything.
 - Ctrl+C before that, for instance during a build, leaves the plan unapplied.
-- A second Ctrl+C changes nothing.
+- A second Ctrl+C never changes the outcome.
 - A foreground `apply` or `run` that joined a running deployment leaves it
   running too. Use `reiny stop`.
 - SIGTERM and SIGHUP (a closed terminal) are not handled: `apply` dies without a
