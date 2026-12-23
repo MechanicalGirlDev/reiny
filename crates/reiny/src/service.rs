@@ -34,12 +34,6 @@ pub use raw::{DeclaredRequest, DeclaredRpcClient, DeclaredRpcServer};
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How far behind our own deadline the engine's query deadline is put (so our timer fires first).
 const ENGINE_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
-/// The [`CallError::Remote`] message of a call that found the server's request queue full.
-///
-/// A server holds 256 requests that [`RpcServer::recv`] has not taken; a further one is answered at
-/// once with this string and is never handed to the handler. Retry after a delay: every attempt
-/// costs a round trip and server time. Handlers cannot send this string (see [`Request::reply_err`]).
-pub const BUSY: &str = "busy";
 /// How many received requests are buffered. The same as zenoh's default queryable channel.
 const QUERY_CAPACITY: usize = 256;
 
@@ -48,6 +42,9 @@ const QUERY_CAPACITY: usize = 256;
 // ---------------------------------------------------------------------------
 
 /// A typed server obtained from [`crate::ModuleContext::rpc_server`].
+///
+/// It holds 256 requests that [`RpcServer::recv`] has not taken. A further one is answered at
+/// once with [`crate::BUSY`] and is never handed to the handler.
 ///
 /// Dropping it drops the liveliness token too, and [`crate::ModuleContext::watch_servers`] reports a `Left`.
 pub struct RpcServer<S> {
@@ -143,7 +140,7 @@ impl<S: Service> Request<S> {
     }
 
     /// Answer with an error. The caller receives this string as [`CallError::Remote`].
-    /// [`BUSY`] is reserved; exactly that string arrives as `busy (from the handler)`.
+    /// [`crate::BUSY`] is reserved; exactly that string arrives as `busy (from the handler)`.
     pub async fn reply_err(self, message: impl Into<String>) -> Result<()> {
         self.raw.reply_err(message).await
     }
@@ -198,7 +195,7 @@ impl<S: Service> RpcClient<S> {
     /// Call once with an explicit wait budget shared with declared encoded clients.
     /// Dropping the future after dispatch abandons observation, not server execution.
     /// A request still queued at the server when the caller times out **can still be executed**.
-    /// A full queue answers [`CallError::Remote`] with [`BUSY`].
+    /// A full queue answers [`CallError::Remote`] with [`crate::BUSY`].
     pub async fn call_with_timeout(
         &self,
         request: S,

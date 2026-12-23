@@ -1,10 +1,10 @@
 //! Shared encoded query machinery for declared raw and typed services.
 
-use super::{BUSY, CallError, DEFAULT_TIMEOUT, ENGINE_TIMEOUT_MARGIN, QUERY_CAPACITY, reply_err};
-use crate::Result;
+use super::{CallError, DEFAULT_TIMEOUT, ENGINE_TIMEOUT_MARGIN, QUERY_CAPACITY, reply_err};
 use crate::bus_metadata::{attachment_fingerprint, fingerprint};
 use crate::engine::{Engine, Guard, Key, QueryParams, RawQuery, SERVICE_CHUNK, Sample};
 use crate::shutdown::Shutdown;
+use crate::{BUSY, Result};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

@@ -266,7 +266,7 @@ impl Host {
     /// The driver does not wait for this to be called: it keeps sending, pinging and reading, so
     /// sends and [`Host::call`] work however far behind the consumer is. Up to 256 + 1024 data
     /// events wait; beyond that the oldest of the same endpoint is dropped and a warning logged.
-    /// Requests beyond 64 more are answered with the error `host busy`.
+    /// Requests beyond 64 more are answered with the error [`BUSY`](crate::BUSY).
     pub async fn recv(&self) -> Option<HostEvent> {
         self.events.lock().await.recv().await
     }
@@ -535,7 +535,7 @@ fn offer(
 ) {
     if let Some((hash, seq)) = backlog.push(event) {
         // A full send buffer leaves the peer to its own timeout; the refusal is counted anyway.
-        let _ = l.reply_err_raw(seq, hash, "host busy");
+        let _ = l.reply_err_raw(seq, hash, crate::BUSY);
     }
     while !backlog.is_empty() {
         let Ok(permit) = events.try_reserve() else {

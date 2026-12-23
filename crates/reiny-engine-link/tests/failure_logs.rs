@@ -113,7 +113,7 @@ async fn losses_behind_a_stuck_subscriber_are_reported() {
         let answer = mcu
             .call::<Blob>("ask", &blob(seq, 8), Duration::from_millis(20))
             .await;
-        refused |= matches!(&answer, Err(CallError::Remote(m)) if m == "host busy");
+        refused |= matches!(&answer, Err(CallError::Remote(m)) if m == reiny_link::BUSY);
     }
     drop(release);
     assert!(refused, "no request was refused");

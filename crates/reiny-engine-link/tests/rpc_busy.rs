@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reiny::engine::conformance::{Standalone, cloudy_in};
+use reiny::engine::{Engine, Key};
 use reiny::{MessageType, Service};
 use reiny_engine_link::LinkEngine;
 use reiny_link::transport::Stream;
@@ -26,26 +27,36 @@ impl Service for Ask {
     type Response = Ask;
 }
 
-const PORTS: &[StaticPort] = &[StaticPort {
-    name: "ask",
-    direction: PortDirection::RpcClient,
-    ty: Ask::TYPE_NAME,
-    schema: Ask::SCHEMA_FINGERPRINT,
-    sources: &[reiny_link::StaticEndpointAddress {
-        namespace: "host",
-        port: "test",
-    }],
-    response: Some(PortType {
+const PORTS: &[StaticPort] = &[
+    StaticPort {
+        name: "position",
+        direction: PortDirection::Output,
         ty: Ask::TYPE_NAME,
         schema: Ask::SCHEMA_FINGERPRINT,
-    }),
-}];
+        sources: &[],
+        response: None,
+    },
+    StaticPort {
+        name: "ask",
+        direction: PortDirection::RpcClient,
+        ty: Ask::TYPE_NAME,
+        schema: Ask::SCHEMA_FINGERPRINT,
+        sources: &[reiny_link::StaticEndpointAddress {
+            namespace: "host",
+            port: "test",
+        }],
+        response: Some(PortType {
+            ty: Ask::TYPE_NAME,
+            schema: Ask::SCHEMA_FINGERPRINT,
+        }),
+    },
+];
 
 const WAIT: Duration = Duration::from_secs(5);
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_full_queue_answers_busy_to_the_mcu() {
+async fn connect() -> (Host, Arc<LinkEngine>) {
     let mut link = HostLink::host("mcu", PORTS).unwrap();
+    link.publishes::<Ask>("position").unwrap();
     link.rpc_client::<Ask>("ask").unwrap();
     let (mcu_end, host_end) = tokio::io::duplex(65536);
     let mcu = Host::spawn(link, Stream(mcu_end));
@@ -64,6 +75,12 @@ async fn a_full_queue_answers_busy_to_the_mcu() {
     })
     .await
     .unwrap();
+    (mcu, engine)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_queue_answers_busy_to_the_mcu() {
+    let (mcu, engine) = connect().await;
     let server = cloudy_in(engine.clone(), "host", "lab").await;
     let _stuck = server.serve::<Ask>().expect("serve"); // never read
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -77,8 +94,43 @@ async fn a_full_queue_answers_busy_to_the_mcu() {
     for v in 256..276 {
         let result = mcu.call::<Ask>("ask", &Ask { v }, WAIT).await;
         assert!(
-            matches!(&result, Err(CallError::Remote(m)) if m == "busy"),
+            matches!(&result, Err(CallError::Remote(m)) if m == reiny::BUSY),
             "{v}: {result:?}"
         );
     }
+}
+
+/// The other refusal on the way: the host's own queue of requests, behind a subscriber that does
+/// not return. A caller detects it exactly as a full server queue.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_host_queue_answers_the_same_busy() {
+    let (mcu, engine) = connect().await;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let _sub = engine
+        .subscribe(
+            &Key::output("lab", "mcu", "position", Ask::TYPE_NAME),
+            Box::new(move |_| {
+                let _ = gate.lock().unwrap().recv();
+            }),
+        )
+        .unwrap();
+    assert!(mcu.send("position", &Ask { v: 0 }).unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await; // the callback holds the thread
+
+    let mut refusal = None;
+    for v in 0..400 {
+        let result = mcu
+            .call::<Ask>("ask", &Ask { v }, Duration::from_millis(5))
+            .await;
+        if !matches!(result, Err(CallError::Timeout)) {
+            refusal = Some(result);
+            break;
+        }
+    }
+    drop(release);
+    assert!(
+        matches!(&refusal, Some(Err(CallError::Remote(m))) if m == reiny_link::BUSY),
+        "{refusal:?}"
+    );
 }

@@ -58,7 +58,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   pings. Up to 1280 data events wait for a slow consumer; beyond that the oldest
   of the same endpoint is dropped instead of pushing back on the peer, and a
   warning with the totals appears at most every 5 s. A request beyond 64 more is
-  answered with `host busy`.
+  answered with `busy` (`reiny::BUSY`, `reiny_link::BUSY`), the same error as a
+  full RPC server queue.
 - A publication over a link fails when the peer is already gone instead of
   returning `Ok`. When the transport ends, `Host::send` returns `Ok(false)`.
 - Over a link, a request that cannot be queued (too large, send buffer or pending
