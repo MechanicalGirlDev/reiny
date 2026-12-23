@@ -76,7 +76,11 @@ So without SSH hosts, repeating the same plan after a failure restarts every hos
 3. Deployment `resources` are in neither fingerprint and are given to no host. A change to them restarts no host, but the owner still adopts the new plan, so the status and the saved plan show the new paths. Today such a change restarts everything.
 4. A host receives the placement of all components once. If a namespace moves or is added, restart everything, and **say so before stopping**: a kept host does not know an added namespace (`routed: unplaced namespace`). So an added host restarts everything; allowing additions needs a test first. A removed host is stopped, and a host that read from it is affected through its bindings. The others keep the old entry, which point 6's test must cover.
 5. Kept hosts keep their session identity (plan digest, graph generation); admission and the graph check must work on a subset.
-6. A kept host must survive losing a peer. The consumer host is only checked right after the producer's exit (`reiny-cli/tests/component_process.rs`, `abnormal_exit`); this needs a test over time first.
+6. A kept host survives losing a peer. `reiny-cli/tests/hosted_peer_loss.rs` keeps two hosts while
+   the third exits, crashes, is stopped in order, goes silent, returns with the same and another
+   schema, and is removed: they keep their process, their own streams and calls go on, and neither
+   memory nor the log keeps growing. Data from the lost host stops and calls to it fail. A named
+   input drops samples of another schema without a warning.
 
 SSH hosts are out of scope: a changed plan stays refused.
 
