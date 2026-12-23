@@ -3351,6 +3351,7 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "prost",
+ "reiny",
  "reiny-core",
  "reiny-engine",
  "reiny-link",
