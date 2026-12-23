@@ -839,12 +839,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         let since_tx = now_ms.wrapping_sub(self.last_tx_ms);
         if self.connected {
             if since_rx > self.config.timeout_ms {
-                self.connected = false;
-                self.peer = None;
-                self.peer_bridge = false;
-                self.remote = [None; N];
-                self.peer_hello_len = 0;
-                self.drop_calls();
+                self.disconnect();
                 return Some(Event::Disconnected);
             }
             if since_tx >= self.config.ping_interval_ms {
@@ -867,6 +862,16 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             let _ = self.queue_hello(false);
         }
         None
+    }
+
+    /// Forget the peer: nothing is sent to it until its next Hello.
+    pub(crate) fn disconnect(&mut self) {
+        self.connected = false;
+        self.peer = None;
+        self.peer_bridge = false;
+        self.remote = [None; N];
+        self.peer_hello_len = 0;
+        self.drop_calls();
     }
 
     /// Take the next event out of the receive buffer, or `None` if there is none.
@@ -1010,12 +1015,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
                 self.stats.remote_overflow = self.stats.remote_overflow.wrapping_add(1);
             }
             let connected = self.connected;
-            self.connected = false;
-            self.peer = None;
-            self.peer_bridge = false;
-            self.remote = [None; N];
-            self.peer_hello_len = 0;
-            self.drop_calls();
+            self.disconnect();
             return connected.then_some(Event::Disconnected);
         };
         let was_connected = self.connected;
