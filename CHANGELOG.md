@@ -255,6 +255,18 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   is not a `RemoteError`: `except RemoteError` does not catch it, also when a
   handler answered `busy`. No function signature changes. `reiny service call`
   prints `the request queue of the server is full`.
+- `reiny_link::LinkConfig` adds `reply_timeout_ms` (default 10 000) and
+  `reiny_link::Event` adds `Unanswered { hash, seq }`. A `Link` now gives up a
+  request without an answer after that time, or when the peer starts a new
+  session, instead of holding its slot until the link drops. Update struct
+  literals with `..LinkConfig::default()`. A request given up this way may still
+  have been executed.
+- `reiny_link::Event` is `#[non_exhaustive]`: a `match` needs a `_` arm.
+- `Link::tick` returns `Unanswered` as well as `Disconnected`: do not discard
+  what it returns.
+- `Host` keeps waiting for each call until the timeout of that call, as before. A
+  link that connects through an ack now sends a Ping at once. The wire format is
+  unchanged.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
