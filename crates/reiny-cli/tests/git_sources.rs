@@ -274,9 +274,16 @@ fn a_cache_repository_with_emptied_objects_is_rebuilt() {
     let fixture = Fixture::new();
     fixture.plan();
     let objects = fixture.cached("repos").join("objects");
+    // Git's background maintenance, which a fetch starts, keeps a lock file beside the object
+    // directories. Put one there so that the walk below always meets a plain file.
+    std::fs::write(objects.join("maintenance.lock"), "").unwrap();
     let mut emptied = 0;
     for directory in std::fs::read_dir(objects).unwrap() {
-        for file in std::fs::read_dir(directory.unwrap().path()).unwrap() {
+        let directory = directory.unwrap();
+        if !directory.file_type().unwrap().is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(directory.path()).unwrap() {
             let file = file.unwrap().path();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
             std::fs::write(file, "").unwrap();
