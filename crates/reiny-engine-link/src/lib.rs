@@ -14,12 +14,22 @@
 //! | query (no payload = latched) | the engine remembers the peer's most recent Data for LATCHED types and answers with it |
 //! | respond | A Request goes only to its declared destination server. Dropping it sends `Error("no reply")` |
 //!
+//! Subscriber and responder callbacks run one at a time on a thread of the engine's own. One that
+//! does not return holds up what is delivered after it, not the driver: that keeps what arrives,
+//! within [`Host::recv`](reiny_link::Host::recv)'s limits, and replies to `query` do not wait in
+//! that line. Presence watchers are different: they run under the engine's lock, so one that does
+//! not return can block `query`, declarations and, once the peer is gone or no longer subscribes,
+//! `put`; one that calls them can deadlock.
+//!
+//! See [`LinkEngine`] for what a sender can rely on.
+//!
 //! `Caps.attachment = false`: fingerprints travel in Hello, not arbitrary per-frame attachments.
 //! Outgoing data and requests must supply a matching fingerprint before reaching the link.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use reiny_core::{CongestionControl, Qos};
@@ -28,26 +38,54 @@ use reiny_engine::{
     QueryParams, RawPublisher, RawQuery, RawReplies, ReplyResult, Result, SERVICE_CHUNK, SUB_CHUNK,
     Sample, now_unix_ns,
 };
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
 use reiny_link::wire::{self, flags};
-use reiny_link::{CallError, Host, HostEvent, PeerType};
+use reiny_link::{CallError, Error, Host, HostEvent, PeerType};
 
 /// The [`Engine`] on top of a [`Host`]. Wrap it in an `Arc` and pass it to
 /// `RuntimeOptions::new`.
+///
+/// # What a sender can rely on
+///
+/// - `Ok` from `put` is no delivery receipt. The frame is queued for the peer that is connected
+///   now, or there is none that subscribes (nobody connected included) and nothing is sent.
+/// - A peer that falls silent counts as connected for about 3 s more (the link's timeout); what is
+///   put meanwhile is lost.
+/// - A command that must arrive is a `query` to a service of the peer: the reply is the receipt.
+/// - A consumer more than about 1280 messages behind loses the oldest data of the endpoint with the
+///   most waiting. The newest value of every endpoint is kept.
+/// - `put` and `query` are checked against what the peer declares now, even while the callbacks
+///   are behind.
+/// - Requests of a peer that has restarted since are dropped if they have not been delivered to a
+///   responder yet. One that has been delivered can still be executed (a server of the SDK keeps it
+///   queued until `recv`); its reply is thrown away.
+/// - Sending faster than the line carries for a long time also holds up reading and pinging (see
+///   [`Host::recv`](reiny_link::Host::recv)): what is put meanwhile can be lost although it
+///   returned `Ok`.
+/// - A subscriber, responder or watcher that panics on the delivery thread ends the engine: the
+///   link is closed so that the peer notices, and `put` fails. Start a new engine to go on.
 pub struct LinkEngine {
     host: Arc<Host>,
     domain: String,
     state: Arc<Mutex<State>>,
-    task: JoinHandle<()>,
+    /// Set when a callback panicked and the link was closed.
+    dead: Arc<AtomicBool>,
+    /// Dropped with the engine, which ends [`run`].
+    _stop: oneshot::Sender<()>,
 }
+
+type Shared<T> = Arc<dyn Fn(T) + Send + Sync>;
+type Responder = Shared<Box<dyn RawQuery>>;
 
 #[derive(Default)]
 struct State {
     peer: Option<PeerInfo>,
-    subscribers: Vec<(u64, Key, Callback<Sample>)>,
-    responders: Vec<(u64, Key, QueryCallback)>,
+    /// Shared so that a callback runs after the lock is released: it may block (a full Fifo) or
+    /// publish, and neither may hold up `put`.
+    subscribers: Vec<(u64, Key, Shared<Sample>)>,
+    responders: Vec<(u64, Key, Responder)>,
     watchers: Vec<(u64, Key, Callback<Presence>)>,
     /// The tokens we declared. The peer never hears about them, but `alive` / `watch_alive` do.
     tokens: Vec<(u64, Key)>,
@@ -94,13 +132,13 @@ fn fingerprint(schema: u64) -> Vec<u8> {
     schema.to_le_bytes().to_vec()
 }
 
-fn check_fingerprint(attachment: Option<&[u8]>, schema: u64) -> Result<()> {
-    anyhow::ensure!(
-        attachment == Some(schema.to_le_bytes().as_slice()),
-        "link engine: missing or mismatching schema fingerprint"
-    );
-    Ok(())
+fn schema_of(attachment: Option<&[u8]>) -> Option<u64> {
+    attachment
+        .and_then(|a| a.try_into().ok())
+        .map(u64::from_le_bytes)
 }
+
+const MISMATCH: &str = "link engine: missing or mismatching schema fingerprint";
 
 impl State {
     fn emit(&self, event: &Presence) {
@@ -131,16 +169,28 @@ impl LinkEngine {
     pub fn spawn(host: Host, domain: &str) -> Self {
         let host = Arc::new(host);
         let state = Arc::new(Mutex::new(State::default()));
-        let task = tokio::spawn(run(
-            Arc::clone(&host),
-            domain.to_string(),
-            Arc::clone(&state),
-        ));
+        let (stop, stopped) = oneshot::channel();
+        // A thread of its own: a callback may block (a full Fifo), and on a runtime worker it
+        // would take the driver, and with it every send, down with it.
+        let runtime = Handle::current();
+        let events = Arc::downgrade(&host);
+        let (their_domain, their_state) = (domain.to_string(), Arc::clone(&state));
+        let dead: Arc<AtomicBool> = Arc::default();
+        let their_dead = Arc::clone(&dead);
+        std::thread::spawn(move || {
+            let delivery = AssertUnwindSafe(|| {
+                run(&runtime, &events, stopped, &their_domain, &their_state);
+            });
+            if catch_unwind(delivery).is_err() {
+                close(&events, &their_dead, &their_domain, &their_state);
+            }
+        });
         Self {
             host,
             domain: domain.to_string(),
             state,
-            task,
+            dead,
+            _stop: stop,
         }
     }
 
@@ -162,12 +212,6 @@ impl LinkEngine {
             slot,
             id,
         })
-    }
-}
-
-impl Drop for LinkEngine {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -193,32 +237,57 @@ fn endpoint_of(key: &Key) -> Result<u32> {
     Ok(wire::endpoint_hash(namespace, port))
 }
 
-async fn run(host: Arc<Host>, domain: String, state: Arc<Mutex<State>>) {
-    while let Some(event) = host.recv().await {
+/// Hand the host's events to the callbacks until the engine is dropped or the driver stops.
+///
+/// A subscriber callback is called without holding the host, so one that never returns does not
+/// keep the link alive once the engine and its publishers are gone. A responder callback that never
+/// returns does: its query holds the host for the reply.
+fn run(
+    runtime: &Handle,
+    events: &Weak<Host>,
+    mut stopped: oneshot::Receiver<()>,
+    domain: &str,
+    state: &Mutex<State>,
+) {
+    let _context = runtime.enter(); // callbacks may spawn
+    while let Some(host) = events.upgrade() {
+        let event = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut stopped => None,
+                event = host.recv_in_session() => Some(event),
+            }
+        });
+        let Some(event) = event else {
+            return; // the engine was dropped
+        };
+        let Some((session, event)) = event else {
+            break;
+        };
         match event {
             HostEvent::Connected { id, types } => {
-                if Key::module(&domain, Some(&id), "@launch")
+                if Key::module(domain, Some(&id), "@launch")
                     .validate()
                     .is_err()
                     || types.iter().any(|t| {
-                        Key::output(&domain, &id, &t.port, &t.name)
+                        Key::output(domain, &id, &t.port, &t.name)
                             .validate()
                             .is_err()
                             || wire::endpoint_hash(&id, &t.port) != t.hash
                     })
                 {
                     tracing::warn!(%id, "link: peer Hello has an invalid namespace or type identity");
-                    drop_peer(&domain, &state);
+                    drop_peer(domain, state);
                     continue;
                 }
-                let mut st = lock(&state);
+                let mut st = lock(state);
                 let old = st
                     .peer
                     .take()
-                    .map(|p| peer_keys(&domain, &p))
+                    .map(|p| peer_keys(domain, &p))
                     .unwrap_or_default();
                 let info = PeerInfo { id, types };
-                let new = peer_keys(&domain, &info);
+                let new = peer_keys(domain, &info);
                 st.peer = Some(info);
                 st.last.clear();
                 for key in old.iter().filter(|k| !new.contains(k)) {
@@ -228,71 +297,124 @@ async fn run(host: Arc<Host>, domain: String, state: Arc<Mutex<State>>) {
                     st.emit(&Presence::Joined(key.clone()));
                 }
             }
-            HostEvent::Disconnected => drop_peer(&domain, &state),
+            HostEvent::Disconnected => drop_peer(domain, state),
             HostEvent::Data { hash, payload, .. } => {
-                let mut st = lock(&state);
-                let Some(peer) = &st.peer else { continue };
-                let Some(t) = peer
-                    .types
-                    .iter()
-                    .find(|t| t.hash == hash && t.flags & flags::PUB != 0)
-                else {
-                    continue;
-                };
-                let sample = Sample {
-                    key: Key::output(&domain, &peer.id, &t.port, &t.name),
-                    payload,
-                    attachment: Some(fingerprint(t.schema)),
-                    timestamp: now_unix_ns(),
-                };
-                if t.flags & flags::LATCHED != 0 {
-                    st.last.insert(hash, sample.clone());
-                }
-                for (_, pattern, cb) in &st.subscribers {
-                    if pattern.matches(&sample.key) {
-                        cb(sample.clone());
-                    }
-                }
+                drop(host);
+                deliver_data(domain, state, hash, payload);
             }
             HostEvent::Request {
                 hash, seq, payload, ..
-            } => {
-                let st = lock(&state);
-                let Some(peer) = &st.peer else { continue };
-                let Some(t) = peer.types.iter().find(|t| {
-                    t.flags & flags::CALLS != 0
-                        && t.sources
-                            .iter()
-                            .any(|(namespace, port)| wire::endpoint_hash(namespace, port) == hash)
-                }) else {
-                    let _ = host.reply_err_raw(seq, hash, "undeclared source");
-                    continue;
-                };
-                let Some((namespace, port)) = t.sources.first() else {
-                    continue;
-                };
-                let pattern = Key::output(&domain, namespace, port, &t.name);
-                let Some((_, _, cb)) = st.responders.iter().find(|(_, k, _)| *k == pattern) else {
-                    let _ = host.reply_err_raw(seq, hash, "no such service");
-                    continue;
-                };
-                cb(Box::new(LinkQuery {
-                    host: Arc::clone(&host),
-                    seq,
-                    hash,
-                    key: pattern,
-                    payload: Some(payload),
-                    attachment: fingerprint(t.schema),
-                    response: t.response.clone(),
-                    answered: false,
-                }));
-            }
+            } => deliver_request(&host, session, domain, state, hash, seq, payload),
         }
     }
     // The driver stopped: the transport hit EOF or an error, so the peer is gone even though no
     // `Disconnected` (which is the link's own silence timer) was ever reported. Retract its presence
     // here too, or watchers would keep believing in a peer nothing can reach.
-    drop_peer(&domain, &state);
+    drop_peer(domain, state);
+}
+
+/// A callback panicked and took the delivery thread with it. The link goes down too: a peer that
+/// still saw a healthy host would never act on the loss of communication.
+fn close(events: &Weak<Host>, dead: &AtomicBool, domain: &str, state: &Mutex<State>) {
+    tracing::error!("link: a callback panicked; closing the link");
+    dead.store(true, Ordering::Release);
+    if let Some(host) = events.upgrade() {
+        host.abort();
+    }
+    let mut st = lock(state);
+    let Some(peer) = st.peer.take() else {
+        return;
+    };
+    st.last.clear();
+    for key in peer_keys(domain, &peer) {
+        for (_, pattern, cb) in &st.watchers {
+            if pattern.matches(&key) {
+                // One that panics again must not keep the others from hearing it.
+                let _ = catch_unwind(AssertUnwindSafe(|| cb(Presence::Left(key.clone()))));
+            }
+        }
+    }
+}
+
+/// Hand the peer's data to the matching subscribers. Only [`run`] calls this, so each subscriber
+/// sees the arrival order although the lock is released before the callbacks.
+fn deliver_data(domain: &str, state: &Mutex<State>, hash: u32, payload: Vec<u8>) {
+    let mut st = lock(state);
+    let Some(peer) = &st.peer else {
+        return;
+    };
+    let Some(t) = peer
+        .types
+        .iter()
+        .find(|t| t.hash == hash && t.flags & flags::PUB != 0)
+    else {
+        return;
+    };
+    let sample = Sample {
+        key: Key::output(domain, &peer.id, &t.port, &t.name),
+        payload,
+        attachment: Some(fingerprint(t.schema)),
+        timestamp: now_unix_ns(),
+    };
+    if t.flags & flags::LATCHED != 0 {
+        st.last.insert(hash, sample.clone());
+    }
+    let matching: Vec<_> = st
+        .subscribers
+        .iter()
+        .filter(|(_, pattern, _)| pattern.matches(&sample.key))
+        .map(|(.., cb)| Arc::clone(cb))
+        .collect();
+    drop(st);
+    for cb in matching {
+        cb(sample.clone());
+    }
+}
+
+fn deliver_request(
+    host: &Arc<Host>,
+    session: u64,
+    domain: &str,
+    state: &Mutex<State>,
+    hash: u32,
+    seq: u8,
+    payload: Vec<u8>,
+) {
+    let st = lock(state);
+    let Some(peer) = &st.peer else {
+        return;
+    };
+    let Some(t) = peer.types.iter().find(|t| {
+        t.flags & flags::CALLS != 0
+            && t.sources
+                .iter()
+                .any(|(namespace, port)| wire::endpoint_hash(namespace, port) == hash)
+    }) else {
+        let _ = host.reply_err_raw_in_session(session, seq, hash, "undeclared source");
+        return;
+    };
+    let Some((namespace, port)) = t.sources.first() else {
+        return;
+    };
+    let pattern = Key::output(domain, namespace, port, &t.name);
+    let Some((_, _, cb)) = st.responders.iter().find(|(_, k, _)| *k == pattern) else {
+        let _ = host.reply_err_raw_in_session(session, seq, hash, "no such service");
+        return;
+    };
+    let cb = Arc::clone(cb);
+    let query = Box::new(LinkQuery {
+        host: Arc::clone(host),
+        session,
+        seq,
+        hash,
+        key: pattern,
+        payload: Some(payload),
+        attachment: fingerprint(t.schema),
+        response: t.response.clone(),
+        answered: false,
+    });
+    drop(st);
+    cb(query);
 }
 
 /// Forget the peer and retract every presence key its Hello implied.
@@ -329,6 +451,7 @@ impl Engine for LinkEngine {
             self.domain
         );
         Ok(Box::new(LinkPublisher {
+            dead: Arc::clone(&self.dead),
             host: Arc::clone(&self.host),
             state: Arc::clone(&self.state),
             key: key.clone(),
@@ -341,7 +464,7 @@ impl Engine for LinkEngine {
         let id = next_id();
         lock(&self.state)
             .subscribers
-            .push((id, key.clone(), on_sample));
+            .push((id, key.clone(), Arc::from(on_sample)));
         Ok(self.guard(Slot::Subscriber, id))
     }
 
@@ -385,7 +508,7 @@ impl Engine for LinkEngine {
         let id = next_id();
         lock(&self.state)
             .responders
-            .push((id, key.clone(), on_query));
+            .push((id, key.clone(), Arc::from(on_query)));
         Ok(self.guard(Slot::Responder, id))
     }
 
@@ -414,22 +537,19 @@ impl Engine for LinkEngine {
         if !key.matches(&peer_key) {
             return Ok(Box::new(Ready(None))); // wrong namespace, domain or chunk: no replies
         }
-        {
-            let st = lock(&self.state);
-            let Some(t) = st.peer.as_ref().and_then(|p| {
-                p.types
-                    .iter()
-                    .find(|t| t.hash == hash && t.flags & flags::SERVE != 0 && t.name == ty)
-            }) else {
-                return Ok(Box::new(Ready(None)));
-            };
-            check_fingerprint(params.attachment.as_deref(), t.schema)?;
-        }
         let host = Arc::clone(&self.host);
         let domain = self.domain.clone();
         let (tx, rx) = oneshot::channel();
+        // Queue the request before returning, so that one that cannot be sent is an error here.
+        let schema = schema_of(params.attachment.as_deref());
+        let pending = match host.start_call_raw_as(hash, &ty, schema, &payload) {
+            Ok(pending) => pending,
+            Err(CallError::NoPeerService) => return Ok(Box::new(Ready(None))),
+            Err(CallError::Link(Error::SchemaMismatch)) => anyhow::bail!(MISMATCH),
+            Err(e) => anyhow::bail!("link: request not sent: {e}"),
+        };
         tokio::spawn(async move {
-            let result = match host.call_raw(hash, payload, params.timeout).await {
+            let result = match pending.wait(params.timeout).await {
                 Ok((schema, bytes)) => Some(Ok(Sample {
                     key: Key::output(&domain, &peer_id, &port, &ty),
                     payload: bytes,
@@ -437,7 +557,7 @@ impl Engine for LinkEngine {
                     timestamp: now_unix_ns(),
                 })),
                 Err(CallError::Remote(message)) => Some(Err(message.into_bytes())),
-                Err(_) => None, // NoPeerService / Timeout / Closed = no replies
+                Err(_) => None, // Timeout / Closed = no replies
             };
             let _ = tx.send(result);
         });
@@ -484,37 +604,57 @@ struct LinkPublisher {
     key: Key,
     host: Arc<Host>,
     state: Arc<Mutex<State>>,
+    dead: Arc<AtomicBool>,
     hash: u32,
+}
+
+impl LinkPublisher {
+    /// Whether the peer the callbacks know of subscribes to this output.
+    fn has_subscriber(&self) -> bool {
+        lock(&self.state).peer.as_ref().is_some_and(|p| {
+            p.types.iter().any(|t| {
+                t.flags & flags::SUB != 0
+                    && t.name == self.key.ty.as_deref().unwrap_or("")
+                    && t.sources.iter().any(|(namespace, port)| {
+                        self.key.source.as_deref() == Some(namespace.as_str())
+                            && self.key.port() == Some(port.as_str())
+                    })
+            })
+        })
+    }
 }
 
 impl RawPublisher for LinkPublisher {
     fn put(&self, payload: Vec<u8>, attachment: Option<Vec<u8>>) -> Result<()> {
-        {
-            let st = lock(&self.state);
-            let Some(t) = st.peer.as_ref().and_then(|p| {
-                p.types.iter().find(|t| {
-                    t.flags & flags::SUB != 0
-                        && t.name == self.key.ty.as_deref().unwrap_or("")
-                        && t.sources.iter().any(|(namespace, port)| {
-                            self.key.source.as_deref() == Some(namespace.as_str())
-                                && self.key.port() == Some(port.as_str())
-                        })
-                })
-            }) else {
-                return Ok(()); // no subscriber
-            };
-            check_fingerprint(attachment.as_deref(), t.schema)?;
-        }
-        // `Ok(false)` when the peer does not subscribe = simply dropped (publish is fire and forget).
-        self.host
-            .send_raw(self.hash, &payload)
-            .map(|_| ())
-            .map_err(|e| anyhow::anyhow!("link: {e}"))
+        anyhow::ensure!(
+            !self.dead.load(Ordering::Acquire),
+            "link: a callback panicked and the link was closed, not sent"
+        );
+        // Against the peer the driver knows now, not the one the callbacks have got to.
+        let ty = self.key.ty.as_deref().unwrap_or("");
+        let schema = schema_of(attachment.as_deref());
+        let sent = self
+            .host
+            .send_raw_as(self.hash, ty, schema, &payload)
+            .map_err(|e| match e {
+                Error::SchemaMismatch => anyhow::anyhow!(MISMATCH),
+                e => anyhow::anyhow!("link: {e}"),
+            })?;
+        // A subscriber the callbacks still believe in: it is gone, and the news is on its way.
+        anyhow::ensure!(
+            sent || !self.has_subscriber(),
+            "link: the peer is gone or no longer subscribes, not sent"
+        );
+        Ok(())
     }
 }
 
+const ENDED: &str = "link: the peer has started a new session since this request; reply discarded";
+
 struct LinkQuery {
     host: Arc<Host>,
+    /// The peer's session the request came in.
+    session: u64,
     seq: u8,
     hash: u32,
     key: Key,
@@ -558,26 +698,38 @@ impl RawQuery for LinkQuery {
                 .is_some_and(|(_, expected)| *expected == schema),
             "link response fingerprint mismatch"
         );
+        let sent = self
+            .host
+            .reply_raw_in_session(self.session, self.seq, self.hash, schema, &payload)
+            .map_err(|e| anyhow::anyhow!("link: {e}"))?;
         self.answered = true;
-        self.host
-            .reply_raw(self.seq, self.hash, schema, &payload)
-            .map_err(|e| anyhow::anyhow!("link: {e}"))
+        anyhow::ensure!(sent, ENDED);
+        Ok(())
     }
 
     fn reply_err(mut self: Box<Self>, message: Vec<u8>) -> Result<()> {
+        let message = String::from_utf8_lossy(&message);
+        let sent = self
+            .host
+            .reply_err_raw_in_session(self.session, self.seq, self.hash, &message)
+            .map_err(|e| anyhow::anyhow!("link: {e}"))?;
         self.answered = true;
-        self.host
-            .reply_err_raw(self.seq, self.hash, &String::from_utf8_lossy(&message))
-            .map_err(|e| anyhow::anyhow!("link: {e}"))
+        anyhow::ensure!(sent, ENDED);
+        Ok(())
     }
 }
 
 impl Drop for LinkQuery {
     fn drop(&mut self) {
-        // A link has no finalize: a request dropped without an answer is turned into an error so
-        // the peer is not left waiting (the counterpart of zenoh's "no replies = NoReply").
-        if !self.answered {
-            let _ = self.host.reply_err_raw(self.seq, self.hash, "no reply");
+        // A link has no finalize: a request dropped without an answer, or whose answer could not
+        // be sent, is turned into an error so the peer is not left waiting (the counterpart of
+        // zenoh's "no replies = NoReply").
+        if !self.answered
+            && let Err(error) =
+                self.host
+                    .reply_err_raw_in_session(self.session, self.seq, self.hash, "no reply")
+        {
+            tracing::warn!(%error, key = %self.key, "link: no reply could not be sent; the caller times out");
         }
     }
 }

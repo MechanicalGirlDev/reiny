@@ -13,4 +13,5 @@ build:
   profile: debug
   features: []
   default_features: true
-  locked: true
+  # A freshly generated project has no Cargo.lock yet.
+  locked: false

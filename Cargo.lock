@@ -3355,11 +3355,13 @@ version = "0.11.0"
 dependencies = [
  "anyhow",
  "prost",
+ "reiny",
  "reiny-core",
  "reiny-engine",
  "reiny-link",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3429,6 +3431,7 @@ dependencies = [
  "reiny-core",
  "tokio",
  "tokio-serial",
+ "tracing",
 ]
 
 [[package]]

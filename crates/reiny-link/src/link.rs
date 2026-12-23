@@ -737,12 +737,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         let since_tx = now_ms.wrapping_sub(self.last_tx_ms);
         if self.connected {
             if since_rx > self.config.timeout_ms {
-                self.connected = false;
-                self.peer = None;
-                self.peer_bridge = false;
-                self.remote = [None; N];
-                self.peer_hello_len = 0;
-                self.pending = [None; N];
+                self.disconnect();
                 return Some(Event::Disconnected);
             }
             if since_tx >= self.config.ping_interval_ms {
@@ -752,6 +747,16 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             let _ = self.queue_hello(false);
         }
         None
+    }
+
+    /// Forget the peer: nothing is sent to it until its next Hello.
+    pub(crate) fn disconnect(&mut self) {
+        self.connected = false;
+        self.peer = None;
+        self.peer_bridge = false;
+        self.remote = [None; N];
+        self.peer_hello_len = 0;
+        self.pending = [None; N];
     }
 
     /// Take the next event out of the receive buffer, or `None` if there is none.
@@ -891,12 +896,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
                 self.stats.remote_overflow = self.stats.remote_overflow.wrapping_add(1);
             }
             let connected = self.connected;
-            self.connected = false;
-            self.peer = None;
-            self.peer_bridge = false;
-            self.remote = [None; N];
-            self.peer_hello_len = 0;
-            self.pending = [None; N];
+            self.disconnect();
             return connected.then_some(Event::Disconnected);
         };
         let was_connected = self.connected;
@@ -1037,6 +1037,54 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         }
         let len = self.copy_payload(payload)?;
         self.emit_data(hash, len)
+    }
+
+    /// Drop what is queued and not sent yet: everything, or only the answers to requests. For the
+    /// host driver, when a session of the peer ends: what was queued for it must not reach the next
+    /// one. The buffer must hold whole frames, as it does in a driver that drains all of it.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn discard_queued(&mut self, answers_only: bool) {
+        if !answers_only {
+            self.tx_len = 0;
+            return;
+        }
+        let tx = &mut self.tx.as_mut()[..self.tx_len];
+        let (mut read, mut kept) = (0, 0);
+        while read < tx.len() {
+            let end = tx[read..]
+                .iter()
+                .position(|&b| b == DELIMITER)
+                .map_or(tx.len(), |at| read + at + 1);
+            if !wire::is_answer(&tx[read..end]) {
+                tx.copy_within(read..end, kept);
+                kept += end - read;
+            }
+            read = end;
+        }
+        self.tx_len = kept;
+    }
+
+    /// The fingerprint the peer declares for `name` at an endpoint: with [`flags::SUB`], for what
+    /// it takes from the output `hash`; with [`flags::SERVE`], for the server `hash`.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn peer_schema(&self, hash: u32, flag: u8, name: &str) -> Option<u64> {
+        if !self.connected {
+            return None;
+        }
+        self.hello()?
+            .entries()
+            .find(|e| {
+                e.name == name
+                    && e.flags & flag != 0
+                    && if flag == flags::SUB {
+                        e.sources
+                            .iter()
+                            .any(|s| wire::endpoint_hash(s.namespace, s.port) == hash)
+                    } else {
+                        e.hash == hash
+                    }
+            })
+            .map(|e| e.schema)
     }
 
     /// Send the request type `S` and return the correlation id (`seq`). The response comes back as

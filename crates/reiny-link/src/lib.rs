@@ -77,4 +77,4 @@ mod host;
 pub mod transport;
 
 #[cfg(feature = "std")]
-pub use host::{CallError, Host, HostEvent, HostLink, PeerType};
+pub use host::{CallError, Host, HostEvent, HostLink, PeerType, PendingReply};

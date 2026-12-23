@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -21,6 +21,57 @@ use crate::engine::{
 use crate::{ModuleContext, Result};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A route that keeps failing is reported at most once per this interval.
+const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// The failed publications of one route. Dropping it, when the route ends, logs what no line has
+/// counted yet.
+#[derive(Default)]
+struct FailureLog {
+    port: String,
+    failures: u64,
+    /// How many of `failures` a log line has counted.
+    reported: u64,
+    warned_at: Option<Instant>,
+    recovered_at: Option<Instant>,
+}
+
+/// Whether a line last written `at` may be written again.
+fn due(at: Option<Instant>, now: Instant) -> bool {
+    at.is_none_or(|at| now.duration_since(at) >= FAILURE_LOG_INTERVAL)
+}
+
+impl FailureLog {
+    /// Count one failure. Returns the total so far when it is time to warn.
+    fn record(&mut self, now: Instant) -> Option<u64> {
+        self.failures += 1;
+        if !due(self.warned_at, now) {
+            return None;
+        }
+        self.warned_at = Some(now);
+        self.reported = self.failures;
+        Some(self.failures)
+    }
+
+    /// A publication succeeded. Returns the total if some failures are still uncounted and the
+    /// last such line is old enough (a route that fails every other time must not log every time).
+    fn recover(&mut self, now: Instant) -> Option<u64> {
+        if self.failures == self.reported || !due(self.recovered_at, now) {
+            return None;
+        }
+        self.recovered_at = Some(now);
+        self.reported = self.failures;
+        Some(self.failures)
+    }
+}
+
+impl Drop for FailureLog {
+    fn drop(&mut self) {
+        if self.failures != self.reported {
+            tracing::warn!(port = %self.port, failures = self.failures, "bridge route ended with failures");
+        }
+    }
+}
 
 /// Transport operations needed by declared bridges; does not grant a publisher or subscriber.
 #[derive(Clone)]
@@ -172,6 +223,10 @@ fn forward_ports(
                     publisher
                 };
                 let shutdown = into.shutdown_handle();
+                let mut failed = FailureLog {
+                    port: name.clone(),
+                    ..FailureLog::default()
+                };
                 bridge.tasks.push(tokio::spawn(async move {
                     loop {
                         let sample = tokio::select! {
@@ -182,9 +237,19 @@ fn forward_ports(
                                 None => break,
                             },
                         };
-                        if let Err(error) = publisher.send(sample.payload) {
-                            tracing::warn!(%error, "bridge publication failed");
-                            break;
+                        // The message is lost, the route is not: a full buffer or an oversized
+                        // message says nothing about the next one.
+                        match publisher.send(sample.payload) {
+                            Err(error) => {
+                                if let Some(failures) = failed.record(Instant::now()) {
+                                    tracing::warn!(%error, port = %failed.port, failures, "bridge publication failed");
+                                }
+                            }
+                            Ok(()) => {
+                                if let Some(failures) = failed.recover(Instant::now()) {
+                                    tracing::warn!(port = %failed.port, failures, "bridge publication recovered");
+                                }
+                            }
                         }
                     }
                 }));

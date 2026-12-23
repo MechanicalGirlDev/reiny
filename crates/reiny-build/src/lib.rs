@@ -1204,7 +1204,10 @@ const RUST_KEYWORDS: &[&str] = &[
 ];
 
 /// Whether `name` is a Rust identifier (ASCII, a letter or `_` first, then alphanumerics or `_`, not a keyword).
-fn is_valid_rust_ident(name: &str) -> bool {
+/// Type aliases, dependency keys and `[config]` keys have to be one; tools that write
+/// them ask here.
+#[must_use]
+pub fn is_valid_rust_ident(name: &str) -> bool {
     let mut chars = name.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
