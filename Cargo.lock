@@ -3358,6 +3358,7 @@ dependencies = [
  "reiny-link",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3426,6 +3427,7 @@ dependencies = [
  "reiny-core",
  "tokio",
  "tokio-serial",
+ "tracing",
 ]
 
 [[package]]

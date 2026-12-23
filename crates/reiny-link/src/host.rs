@@ -19,6 +19,9 @@ use crate::link::{Error, Event, Link};
 use crate::transport::Transport;
 use crate::wire;
 
+mod backlog;
+use backlog::Backlog;
+
 /// The `Link` used on a host: heap buffers, up to 64 types, 4 KiB frames.
 pub type HostLink = Link<Vec<u8>, 64, 4096>;
 
@@ -178,6 +181,34 @@ impl Drop for CallReservation {
         }
     }
 }
+
+/// A request that is queued and not answered yet. Dropping it gives the correlation id back.
+#[must_use = "dropping it gives up on the reply"]
+pub struct PendingReply {
+    rx: oneshot::Receiver<Result<Vec<u8>, String>>,
+    _reservation: CallReservation,
+}
+
+impl PendingReply {
+    /// Wait for the response. Returns the response fingerprint and prost bytes, unchecked.
+    pub async fn wait(self, timeout: Duration) -> Result<(u64, Vec<u8>), CallError> {
+        let Self { rx, _reservation } = self;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(bytes))) => {
+                let schema = bytes
+                    .get(..8)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u64::from_le_bytes)
+                    .ok_or(CallError::Link(Error::SchemaMismatch))?;
+                Ok((schema, bytes[8..].to_vec()))
+            }
+            Ok(Ok(Err(message))) => Err(CallError::Remote(message)),
+            Ok(Err(_)) => Err(CallError::Closed),
+            Err(_) => Err(CallError::Timeout),
+        }
+    }
+}
+
 type Peer = Arc<Mutex<Option<(String, Vec<PeerType>)>>>;
 
 /// The host side of one link. Dropping it stops the driver too.
@@ -231,6 +262,11 @@ impl Host {
 
     /// The next event, or `None` once the driver has stopped. Cancel-safe (no event pulled from the
     /// channel is ever held across an await point).
+    ///
+    /// The driver does not wait for this to be called: it keeps sending, pinging and reading, so
+    /// sends and [`Host::call`] work however far behind the consumer is. Up to 256 + 1024 data
+    /// events wait; beyond that the oldest of the same endpoint is dropped and a warning logged.
+    /// Requests beyond 64 more are answered with the error `host busy`.
     pub async fn recv(&self) -> Option<HostEvent> {
         self.events.lock().await.recv().await
     }
@@ -279,6 +315,12 @@ impl Host {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<(u64, Vec<u8>), CallError> {
+        self.start_call_raw(hash, &payload)?.wait(timeout).await
+    }
+
+    /// Queue a request now and wait for its response later: the first half of
+    /// [`Host::call_raw`], for callers that must know at once whether it could be sent.
+    pub fn start_call_raw(&self, hash: u32, payload: &[u8]) -> Result<PendingReply, CallError> {
         let (tx, rx) = oneshot::channel();
         let token = Arc::new(());
         let seq = {
@@ -286,7 +328,7 @@ impl Host {
             // the driver got to send it and take the reply in between, the reply would arrive
             // before the registration and be thrown away.
             let mut link = lock(&self.link);
-            let seq = link.request_raw(hash, &payload).map_err(|e| match e {
+            let seq = link.request_raw(hash, payload).map_err(|e| match e {
                 Error::NoPeerService => CallError::NoPeerService,
                 e => CallError::Link(e),
             })?;
@@ -300,7 +342,7 @@ impl Host {
             debug_assert!(previous.is_none(), "Link reserved a live correlation id");
             seq
         };
-        let _reservation = CallReservation {
+        let reservation = CallReservation {
             link: Arc::clone(&self.link),
             pending: Arc::clone(&self.pending),
             hash,
@@ -308,19 +350,10 @@ impl Host {
             token,
         };
         self.wake.notify_one();
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(bytes))) => {
-                let schema = bytes
-                    .get(..8)
-                    .and_then(|b| b.try_into().ok())
-                    .map(u64::from_le_bytes)
-                    .ok_or(CallError::Link(Error::SchemaMismatch))?;
-                Ok((schema, bytes[8..].to_vec()))
-            }
-            Ok(Ok(Err(message))) => Err(CallError::Remote(message)),
-            Ok(Err(_)) => Err(CallError::Closed),
-            Err(_) => Err(CallError::Timeout),
-        }
+        Ok(PendingReply {
+            rx,
+            _reservation: reservation,
+        })
     }
 
     /// Answer a [`HostEvent::Request`].
@@ -399,6 +432,9 @@ fn now_ms(start: Instant) -> u32 {
 
 /// The driver itself. Returns on transport EOF / error, or when the `Host` is dropped (the event
 /// receiver disappears).
+///
+/// It never waits for the consumer of the events: what does not fit the channel waits in the
+/// [`Backlog`].
 async fn drive<T: Transport>(
     link: Arc<Mutex<HostLink>>,
     mut transport: T,
@@ -407,6 +443,37 @@ async fn drive<T: Transport>(
     pending: Pending,
     peer: Peer,
 ) -> io::Result<()> {
+    let mut backlog = Backlog::default();
+    let result = exchange(
+        &link,
+        &mut transport,
+        &wake,
+        &events,
+        &pending,
+        &peer,
+        &mut backlog,
+    )
+    .await;
+    // Nothing can be sent any more: from here on a send says so and a new call is refused.
+    lock(&link).disconnect();
+    // What was received before the end is still delivered.
+    while let Some(event) = backlog.pop() {
+        if events.send(event).await.is_err() {
+            break;
+        }
+    }
+    result
+}
+
+async fn exchange<T: Transport>(
+    link: &Mutex<HostLink>,
+    transport: &mut T,
+    wake: &Notify,
+    events: &mpsc::Sender<HostEvent>,
+    pending: &Pending,
+    peer: &Peer,
+    backlog: &mut Backlog,
+) -> io::Result<()> {
     let start = Instant::now();
     let mut rx = vec![0u8; 16 * 1024];
     let mut tx = vec![0u8; HostLink::MAX_ENCODED];
@@ -414,21 +481,17 @@ async fn drive<T: Transport>(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let out = {
-            let mut l = lock(&link);
-            let mut out = Vec::new();
-            if let Some(ev) = l.tick(now_ms(start)) {
-                out.extend(convert(&l, ev, &pending, &peer));
+        {
+            let mut l = lock(link);
+            if let Some(ev) = l.tick(now_ms(start))
+                && let Some(ev) = convert(&l, ev, pending, peer)
+            {
+                offer(&mut l, ev, events, backlog);
             }
-            collect(&mut l, &mut out, &pending, &peer);
-            out
-        };
-        for ev in out {
-            if events.send(ev).await.is_err() {
-                return Ok(()); // the Host was dropped
-            }
+            collect(&mut l, events, pending, peer, backlog);
         }
-        flush::<T>(&link, &mut transport, &mut tx).await?;
+        backlog.report();
+        flush::<T>(link, transport, &mut tx).await?;
 
         tokio::select! {
             r = transport.recv(&mut rx) => {
@@ -436,28 +499,50 @@ async fn drive<T: Transport>(
                 if n == 0 && !T::DATAGRAM {
                     return Ok(()); // EOF
                 }
-                let out = {
-                    let mut l = lock(&link);
-                    let mut out = Vec::new();
+                {
+                    let mut l = lock(link);
                     let mut rest = &rx[..n];
                     while !rest.is_empty() {
                         let accepted = l.feed(rest);
                         rest = &rest[accepted..];
-                        collect(&mut l, &mut out, &pending, &peer);
+                        collect(&mut l, events, pending, peer, backlog);
                         if accepted == 0 {
                             break; // next() did not free anything: the frame is longer than the buffer
                         }
                     }
-                    out
+                }
+            }
+            permit = events.reserve(), if !backlog.is_empty() => {
+                let Ok(permit) = permit else {
+                    return Ok(()); // the Host was dropped
                 };
-                for ev in out {
-                    if events.send(ev).await.is_err() {
-                        return Ok(());
-                    }
+                if let Some(event) = backlog.pop() {
+                    permit.send(event);
                 }
             }
             () = wake.notified() => {}
             _ = ticker.tick() => {}
+        }
+    }
+}
+
+/// Queue an event and move what fits into the channel.
+fn offer(
+    l: &mut HostLink,
+    event: HostEvent,
+    events: &mpsc::Sender<HostEvent>,
+    backlog: &mut Backlog,
+) {
+    if let Some((hash, seq)) = backlog.push(event) {
+        // A full send buffer leaves the peer to its own timeout; the refusal is counted anyway.
+        let _ = l.reply_err_raw(seq, hash, "host busy");
+    }
+    while !backlog.is_empty() {
+        let Ok(permit) = events.try_reserve() else {
+            break;
+        };
+        if let Some(event) = backlog.pop() {
+            permit.send(event);
         }
     }
 }
@@ -484,9 +569,17 @@ async fn flush<T: Transport>(
     }
 }
 
-fn collect(l: &mut HostLink, out: &mut Vec<HostEvent>, pending: &Pending, peer: &Peer) {
+fn collect(
+    l: &mut HostLink,
+    events: &mpsc::Sender<HostEvent>,
+    pending: &Pending,
+    peer: &Peer,
+    backlog: &mut Backlog,
+) {
     while let Some(ev) = l.next() {
-        out.extend(convert(l, ev, pending, peer));
+        if let Some(ev) = convert(l, ev, pending, peer) {
+            offer(l, ev, events, backlog);
+        }
     }
 }
 

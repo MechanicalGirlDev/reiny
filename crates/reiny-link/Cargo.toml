@@ -13,7 +13,7 @@ categories = ["network-programming", "embedded", "no-std"]
 [features]
 default = ["std", "serial"]
 # Host side: the `Transport` trait, `Stream` / `Udp`, and `Host`, which drives a `Link` on tokio.
-std = ["dep:tokio", "prost/std", "cobs/std"]
+std = ["dep:tokio", "dep:tracing", "prost/std", "cobs/std"]
 # `transport::serial::open` (tokio-serial). Includes `std`.
 serial = ["std", "dep:tokio-serial"]
 
@@ -25,6 +25,7 @@ prost = { version = "0.14", default-features = false }
 cobs = { version = "0.5", default-features = false }
 crc = "3"
 tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 # tokio-serial's default feature set is empty and it pulls serialport with default-features = false, so libudev is not needed.
 tokio-serial = { version = "5.5", optional = true }
 

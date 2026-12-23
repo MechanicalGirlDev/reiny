@@ -45,6 +45,29 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   stops waiting; it used to stop the deployment. The exit status stays 130 and the
   message says what became of the new plan and how to stop the deployment. Ctrl+C
   still stops a deployment that this `apply` started.
+- A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
+  failed publication. The message is dropped, the route stays, and a warning with
+  the number of failures so far appears at most every 5 s. Failures not yet
+  counted are reported when the route works again or ends.
+- `LinkEngine` calls subscriber and responder callbacks on a thread of its own,
+  without holding its lock. A subscriber that does not return no longer holds up
+  publishing to the peer, pings or `query` replies, on any tokio runtime. A sample
+  that is being delivered while its subscriber is dropped may still reach the
+  callback.
+- A `reiny-link` `Host` no longer waits for `recv` before it reads, sends and
+  pings. Up to 1280 data events wait for a slow consumer; beyond that the oldest
+  of the same endpoint is dropped instead of pushing back on the peer, and a
+  warning with the totals appears at most every 5 s. A request beyond 64 more is
+  answered with `host busy`.
+- A publication over a link fails when the peer is already gone instead of
+  returning `Ok`. When the transport ends, `Host::send` returns `Ok(false)`.
+- Over a link, a request that cannot be queued (too large, send buffer or pending
+  table full) is an engine error instead of `NoReply`, and a reply that cannot be
+  queued is reported to the caller as an error instead of nothing. If even that
+  error does not fit the send buffer, it is logged and the caller times out.
+- `reiny-link` adds `Host::start_call_raw` and `PendingReply`, and logs through
+  `tracing` with the `std` feature.
+
 - A failed `apply` no longer stops the modules of a deployment that was already
   running before it. It still exits non-zero with the same reasons and says how to
   stop the deployment. Modules changed or added by that `apply` keep running;
