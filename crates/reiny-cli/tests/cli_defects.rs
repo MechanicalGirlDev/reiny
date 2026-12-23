@@ -412,7 +412,7 @@ fn bundle_with_a_configured_target_directory_outside_the_deployment() {
 /// A project name that `check` would refuse as a dependency key is refused by `add`.
 #[test]
 fn add_refuses_a_name_that_is_not_a_rust_identifier_for_reiny_build() {
-    for name in ["union", "モーター"] {
+    for name in ["union", "motör"] {
         let dir = scratch();
         for project in ["dep", "planner"] {
             succeed(REINY, dir.path(), &["new", project]);
