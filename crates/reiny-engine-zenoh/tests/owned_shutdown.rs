@@ -167,7 +167,8 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     )
     .expect("bindings");
     let marker = dir.join("marker");
-    let mut host = Command::new(std::env::current_exe().expect("exe"))
+    let mut command = Command::new(std::env::current_exe().expect("exe"));
+    command
         .arg("--zenoh-config")
         .arg(&config)
         .args(["--name", "host", "--domain"])
@@ -178,11 +179,11 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         .env(MARKER, &marker)
         .env("OWNED_RUNTIME", &runtime)
         .env("REINY_BUNDLE_DIR", &bundle)
-        .stderr(Stdio::piped())
-        // A group of its own, so that "group" can signal it as a terminal would.
-        .process_group(0)
-        .spawn()
-        .expect("spawn host");
+        .stderr(Stdio::piped());
+    // A group of its own, so that "group" can signal it as a terminal would.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut host = command.spawn().expect("spawn host");
     let stderr = host.stderr.take().expect("piped");
     let (send, lines) = mpsc::channel();
     std::thread::spawn(move || {
