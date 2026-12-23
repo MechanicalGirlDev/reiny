@@ -22,6 +22,10 @@ mod startup;
 /// a config — parallel CI jobs, for instance.
 pub const DOMAIN_ENV: &str = "REINY_DOMAIN";
 
+/// Stands in `extra_args`, while a source reads them, where a flag of reiny's was. No process
+/// argument can hold a NUL.
+const TAKEN: &str = "--\0";
+
 /// The launch runtime's startup options.
 pub struct RuntimeOptions {
     /// The instance namespace. Slash-separated module paths are preserved in the key's source.
@@ -37,6 +41,8 @@ pub struct RuntimeOptions {
     pub install_tracing: bool,
     /// The log level, when `install_tracing` is true.
     pub log_level: Level,
+    /// `--log-level off`, which [`Level`] cannot say.
+    log_off: bool,
     /// tokio's worker thread count (unset = tokio's default, the CPU count).
     pub worker_threads: Option<usize>,
     /// `--config <path>`. The raw material for [`ModuleContext::config_table`](crate::ModuleContext::config_table).
@@ -141,6 +147,7 @@ impl RuntimeOptions {
             engine: engine.into(),
             install_tracing: true,
             log_level: Level::INFO,
+            log_off: false,
             worker_threads: None,
             config_path: None,
             module_bindings: None,
@@ -160,6 +167,8 @@ impl RuntimeOptions {
     /// A built engine takes none.
     /// One of these flags, or of the source's, without its value is an error, as is an
     /// unreadable `--log-level`: the launch then fails to open.
+    /// Nothing after a `--` is read; it lands in `extra_args` with the `--`.
+    /// `--log-level off` turns reiny's logging off.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
     /// strict would break every existing launch. Catching typos is the launch's argument parser's job.
@@ -177,6 +186,20 @@ impl RuntimeOptions {
         let mut args = args.into_iter().peekable();
 
         while let Some(arg) = args.next() {
+            // What follows `--` is the application's: neither read here nor by the source.
+            if arg == "--" {
+                opts.extra_args.push(arg);
+                opts.extra_args.extend(args);
+                break;
+            }
+            // A flag of reiny's leaves a gap, so that a flag of the source in front of it does
+            // not take what stood behind it as its value.
+            if matches!(
+                arg.as_str(),
+                "--id" | "--name" | "--domain" | "--config" | "--module-bindings" | "--log-level"
+            ) {
+                opts.extra_args.push(TAKEN.to_owned());
+            }
             match arg.as_str() {
                 // The launcher passes an instance id (numbered, e.g. pong-2). `--name` means the same.
                 "--id" | "--name" | "--domain" | "--config" | "--module-bindings" => {
@@ -199,8 +222,12 @@ impl RuntimeOptions {
                     }
                 }
                 "--log-level" => match args.next_if(|value| !value.starts_with("--")) {
+                    Some(value) if value.eq_ignore_ascii_case("off") => opts.log_off = true,
                     Some(value) => match Level::from_str(&value) {
-                        Ok(level) => opts.log_level = level,
+                        Ok(level) => {
+                            opts.log_level = level;
+                            opts.log_off = false;
+                        }
                         Err(_) => opts
                             .argument_errors
                             .push(format!("invalid --log-level value '{value}'")),
@@ -211,16 +238,26 @@ impl RuntimeOptions {
             }
         }
 
+        let end = opts.extra_args.iter().position(|arg| arg == "--");
+        let application = opts
+            .extra_args
+            .split_off(end.unwrap_or(opts.extra_args.len()));
         if let EngineChoice::Source(source) = &mut opts.engine
             && let Err(error) = source.take_arguments(&mut opts.extra_args)
         {
             opts.argument_errors.push(error.to_string());
         }
+        opts.extra_args.retain(|arg| arg != TAKEN);
+        opts.extra_args.extend(application);
         opts
     }
 
     fn max_level(&self) -> LevelFilter {
-        self.log_level.into()
+        if self.log_off {
+            LevelFilter::OFF
+        } else {
+            self.log_level.into()
+        }
     }
 
     fn child_engine_config(&self) -> Result<Option<ChildEngineConfig>> {

@@ -214,6 +214,11 @@ impl ModuleContext {
             directory.is_absolute(),
             "owned child runtime directory must be absolute"
         );
+        // The launcher flags go after these arguments, and behind a `--` they would not be read.
+        anyhow::ensure!(
+            !command.as_std().get_args().any(|arg| arg == "--"),
+            "owned child arguments cannot contain '--'"
+        );
         let program = Path::new(command.as_std().get_program());
         anyhow::ensure!(
             program.is_absolute(),

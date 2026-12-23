@@ -194,7 +194,8 @@ impl Drop for OwnedProcess {
 }
 
 fn split_at_double_dash(args: &[String]) -> (&[String], &[String]) {
-    args.split_at(args.len())
+    let end = args.iter().position(|arg| arg == "--");
+    args.split_at(end.unwrap_or(args.len()))
 }
 
 #[cfg(test)]
