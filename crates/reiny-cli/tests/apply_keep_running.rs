@@ -868,8 +868,77 @@ fn ctrl_c_during_a_first_apply_cleans_up_everything() -> Result<()> {
         let (code, message) = finish(apply)?;
         assert_eq!(code, Some(130), "{message}");
         assert!(!message.contains("did not stop"), "{message}");
+        // Its own stop must not read as one from elsewhere.
+        assert!(!message.contains("was stopped"), "{message}");
         assert!(deployment.client()?.is_none());
         wait_gone(silent)?;
     }
+    Ok(())
+}
+
+/// The message of an `apply` that a `reiny stop` overtook.
+fn assert_cancelled_by_stop(code: Option<i32>, message: &str) {
+    assert_eq!(code, Some(130), "{message}");
+    assert!(message.contains("was stopped"), "{message}");
+    assert!(!message.contains("did not stop"), "{message}");
+    assert!(!message.contains("may still be running"), "{message}");
+}
+
+#[test]
+fn reiny_stop_while_apply_replaces_a_module_cancels_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    // The owner asks the module to stop before it ends it, which shows when it does.
+    let key = format!(
+        "reiny/v3/{name}/{name}/healthy/@stop",
+        name = deployment.name
+    );
+    let asked = deployment
+        .session
+        .declare_queryable(key)
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    deployment.describe(&[("healthy", Behaviour::Producer)])?;
+    let apply = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    ensure!(
+        asked
+            .recv_timeout(PATIENCE)
+            .map_err(anyhow::Error::msg)?
+            .is_some(),
+        "the owner did not start replacing the module"
+    );
+
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    let (code, message) = finish(apply)?;
+    assert_cancelled_by_stop(code, &message);
+    wait_gone(healthy)?;
+    assert!(deployment.client()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn reiny_stop_while_apply_waits_for_readiness_cancels_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("silent", Behaviour::Silent),
+    ])?;
+    let apply = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    let silent = wait_started(&deployment, "silent")?;
+
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    let (code, message) = finish(apply)?;
+    assert_cancelled_by_stop(code, &message);
+    wait_gone(healthy)?;
+    wait_gone(silent)?;
     Ok(())
 }
