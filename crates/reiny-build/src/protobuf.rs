@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::names::rust_path;
 use super::{
-    Entry, Mode, Resolution, fingerprint, render_consumer, render_generated, resolve_for,
-    service_impls,
+    Entry, Mode, Resolution, fingerprint, render_consumer, render_generated, rerun_if_changed,
+    resolve_for, service_impls,
 };
 
 /// Called from `build.rs`. Reads schema.yaml, compiles the protos and puts the output in `$OUT_DIR`.
@@ -51,6 +52,7 @@ pub fn compile_with(customize: impl FnOnce(&mut prost_build::Config)) -> Result<
     } else {
         let plan = compile_plan(&resolution)?;
         let fds = compile_protos(&plan, &out_dir, customize)?;
+        rerun_on_imports(&plan, &fds);
         let fingerprint_names = plan
             .entries
             .iter()
@@ -170,7 +172,9 @@ pub(super) fn compile_plan(resolution: &Resolution) -> Result<CompilePlan<'_>> {
         }
         let ident = dep.crate_ident();
         for fqn in types {
-            let rust = format!("::{ident}::__pb::{}", fqn.replace('.', "::"));
+            let mut modules: Vec<&str> = fqn.split('.').collect();
+            let message = modules.pop().unwrap_or_default();
+            let rust = format!("::{ident}::__pb::{}", rust_path(modules, message));
             externs.push((format!(".{fqn}"), rust));
         }
     }
@@ -322,6 +326,20 @@ pub(super) fn compile_protos(
         .with_context(|| format!("reading {}", descriptor_path.display()))?;
     <prost_types::FileDescriptorSet as prost::Message>::decode(bytes.as_slice())
         .context("decoding the descriptor set prost just wrote")
+}
+
+/// The catalog names only some files; an edit to anything they import changes the
+/// generated types too. protoc's own well-known files are not under our includes.
+fn rerun_on_imports(plan: &CompilePlan<'_>, fds: &prost_types::FileDescriptorSet) {
+    for file in &fds.file {
+        let found = plan
+            .includes
+            .iter()
+            .map(|include| include.join(file.name()));
+        if let Some(path) = found.into_iter().find(|path| path.is_file()) {
+            rerun_if_changed(&path);
+        }
+    }
 }
 
 /// Native protoc does not resolve Windows verbatim paths, unlike Rust's filesystem API.

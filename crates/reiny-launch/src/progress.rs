@@ -163,7 +163,7 @@ impl Default for PrepareOptions<'_> {
 #[derive(Debug, thiserror::Error)]
 pub enum PrepareError {
     /// The caller cancelled the transaction.
-    #[error("preparation cancelled")]
+    #[error("cancelled")]
     Cancelled,
     /// Another preparation owns this deployment root.
     #[error("another preparation holds the deployment root lock")]

@@ -1,8 +1,9 @@
 //! Real CLI processes: a failed repeated apply leaves a running deployment alone.
 #![cfg(unix)]
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -524,43 +525,351 @@ fn repeating_apply_does_not_keep_a_consumer_that_never_reported() -> Result<()> 
     deployment.stop_leaves_nothing(producer)
 }
 
-fn interrupt_once_started(deployment: &Deployment, mut apply: Running) -> Result<()> {
-    let waiting = format!("{}/silent", deployment.name);
-    let deadline = Instant::now() + PATIENCE;
-    while deployment
-        .status()?
-        .modules
-        .get(&waiting)
-        .is_none_or(|module| module.pid.is_none())
-    {
-        ensure!(
-            Instant::now() < deadline,
-            "the repeated apply did not start"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let signalled = Command::new("kill")
-        .args(["-INT", &apply.0.id().to_string()])
+/// An `apply` that is running; its stderr is collected once it exits.
+fn spawn(deployment: &Deployment, arguments: &[&str]) -> Result<Running> {
+    Ok(Running(
+        deployment
+            .command(arguments)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    ))
+}
+
+fn signal(signal: &str, target: &str) -> Result<()> {
+    Command::new("kill")
+        .args([signal, "--", target])
+        .stderr(Stdio::null())
         .status()?;
-    ensure!(signalled.success(), "interrupting apply");
-    assert_eq!(apply.0.wait()?.code(), Some(130));
     Ok(())
 }
 
+/// The exit code and stderr of an interrupted `apply`.
+fn finish(mut apply: Running) -> Result<(Option<i32>, String)> {
+    let mut message = String::new();
+    apply
+        .0
+        .stderr
+        .take()
+        .context("apply stderr")?
+        .read_to_string(&mut message)?;
+    Ok((apply.0.wait()?.code(), message))
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + PATIENCE;
+    while !done()? {
+        ensure!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Wait until the repeated `apply` has started `module`.
+fn wait_started(deployment: &Deployment, module: &str) -> Result<u32> {
+    wait_until(module, || {
+        Ok(deployment.pid(&deployment.status()?, module).is_ok())
+    })?;
+    deployment.pid(&deployment.status()?, module)
+}
+
+fn assert_cancelled_and_kept(code: Option<i32>, message: &str, plan: &str) {
+    assert_eq!(code, Some(130), "{message}");
+    assert!(message.contains("did not stop the deployment"), "{message}");
+    assert!(message.contains(plan), "{message}");
+    assert!(message.contains("reiny status "), "{message}");
+    assert!(message.contains("reiny stop "), "{message}");
+    assert!(!message.contains("preparation cancelled"), "{message}");
+}
+
+const APPLIED: &str = "the new plan was applied";
+const WAITING: &str = "waiting for the owner to answer";
+
 #[test]
-fn an_interrupted_repeated_apply_still_stops_the_deployment() -> Result<()> {
+fn ctrl_c_with_an_unanswering_owner_does_not_advise_stop() -> Result<()> {
     let mut deployment = Deployment::new()?;
     let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid.to_string();
     deployment.describe(&[
         ("healthy", Behaviour::Healthy),
         ("silent", Behaviour::Silent),
     ])?;
-    let apply = deployment
-        .command(&["apply", "--detach", "--ready-timeout", READY])
-        .stderr(Stdio::null())
-        .spawn()?;
-    interrupt_once_started(&deployment, Running(apply))?;
-    assert!(deployment.client()?.is_none());
-    assert!(!alive(healthy)?);
+    let apply = spawn(&deployment, &["apply", "--ready-timeout", READY])?;
+    wait_started(&deployment, "silent")?;
+    signal("-STOP", &owner)?;
+    signal("-INT", &apply.0.id().to_string())?;
+    let finished = finish(apply);
+    signal("-CONT", &owner)?;
+    let (code, message) = finished?;
+    assert_eq!(code, Some(130), "{message}");
+    assert!(message.contains("the owner did not answer"), "{message}");
+    assert!(
+        message.contains("modules may still be running"),
+        "{message}"
+    );
+    assert!(message.contains("cannot reach them"), "{message}");
+    assert!(!message.contains("stop it with"), "{message}");
+    deployment.stop_leaves_nothing(healthy)
+}
+
+/// `--prepared` names no deployment root, so the current directory's is not its business.
+#[test]
+fn ctrl_c_while_loading_a_prepared_plan_reports_no_other_deployment() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let elsewhere = tempfile::tempdir()?;
+    let prepared = elsewhere.path().join("prepared.json");
+    ensure!(Command::new("mkfifo").arg(&prepared).status()?.success());
+    let apply = Running(
+        Command::new(BIN)
+            .args(["apply", "--detach", "--prepared"])
+            .arg(&prepared)
+            .current_dir(deployment.root.path())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    // Opens once `apply` reads the plan.
+    let mut plan = std::fs::OpenOptions::new().write(true).open(&prepared)?;
+    signal("-INT", &apply.0.id().to_string())?;
+    std::thread::sleep(Duration::from_millis(500));
+    std::io::Write::write_all(&mut plan, b"not a plan")?;
+    drop(plan);
+    let (code, message) = finish(apply)?;
+    assert_eq!(code, Some(130), "{message}");
+    assert!(!message.contains("did not stop"), "{message}");
+    assert!(!message.contains("reiny stop"), "{message}");
+    deployment.stop_leaves_nothing(healthy)
+}
+
+#[test]
+fn ctrl_c_while_a_repeated_apply_waits_leaves_the_deployment() -> Result<()> {
+    for (detach, interrupts) in [(true, 1), (false, 1), (true, 2)] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        let owner = deployment.status()?.owner_pid;
+        deployment.describe(&[
+            ("healthy", Behaviour::Healthy),
+            ("silent", Behaviour::Silent),
+        ])?;
+        let mut arguments = vec!["apply", "--ready-timeout", READY];
+        if detach {
+            arguments.push("--detach");
+        }
+        let apply = spawn(&deployment, &arguments)?;
+        let silent = wait_started(&deployment, "silent")?;
+        for _ in 0..interrupts {
+            signal("-INT", &apply.0.id().to_string())?;
+        }
+        let (code, message) = finish(apply)?;
+        assert_cancelled_and_kept(code, &message, APPLIED);
+        assert!(!message.contains(WAITING), "{message}");
+        let status = deployment.status()?;
+        assert_eq!(status.owner_pid, owner);
+        assert_eq!(deployment.pid(&status, "healthy")?, healthy);
+        assert_eq!(deployment.pid(&status, "silent")?, silent);
+        assert!(alive(healthy)? && alive(silent)?);
+        deployment.stop_leaves_nothing(healthy)?;
+        assert!(!alive(silent)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn ctrl_c_while_a_repeated_apply_follows_is_reported_in_the_events() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let mut apply = spawn(
+        &deployment,
+        &["apply", "--events", "jsonl", "--ready-timeout", READY],
+    )?;
+    let mut events = BufReader::new(apply.0.stdout.take().context("events")?).lines();
+    loop {
+        let line = events.next().context("apply ended early")??;
+        if serde_json::from_str::<Value>(&line)?["event"] == "ready" {
+            break;
+        }
+    }
+    signal("-INT", &apply.0.id().to_string())?;
+    let last = events.last().context("finished event")??;
+    let finished: Value = serde_json::from_str(&last)?;
+    assert_eq!(finished["event"], "finished", "{last}");
+    assert_eq!(finished["status"], "cancelled", "{last}");
+    let error = finished["error"].as_str().unwrap_or_default();
+    assert!(error.contains("did not stop the deployment"), "{last}");
+    assert_eq!(finish(apply)?.0, Some(130));
+    assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
+    deployment.stop_leaves_nothing(healthy)
+}
+
+/// A script has no job control, so the owner started by its first `apply` would share
+/// the process group, and receive Ctrl+C, unless it leads a group of its own.
+#[test]
+fn ctrl_c_to_the_whole_process_group_does_not_reach_the_owner() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let script = format!(
+        "'{BIN}' apply --detach --ready-timeout {READY} \"$0\" >/dev/null && \
+         exec '{BIN}' apply --events jsonl --ready-timeout {READY} \"$0\""
+    );
+    let mut shell = Running(
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .arg(deployment.root.path())
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let mut events = BufReader::new(shell.0.stdout.take().context("events")?).lines();
+    loop {
+        let line = events.next().context("apply ended early")??;
+        if serde_json::from_str::<Value>(&line)?["event"] == "ready" {
+            break;
+        }
+    }
+    let healthy = deployment.pid(&deployment.status()?, "healthy")?;
+    signal("-INT", &format!("-{}", shell.0.id()))?;
+    let (code, message) = finish(shell)?;
+    assert_eq!(code, Some(130), "{message}");
+    assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
+    deployment.stop_leaves_nothing(healthy)
+}
+
+#[test]
+fn ctrl_c_during_the_apply_request_reports_the_applied_plan() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("removed", Behaviour::Healthy),
+    ])?;
+    ensure!(deployment.apply(READY)?.status.success(), "first apply");
+    let status = deployment.status()?;
+    let healthy = deployment.pid(&status, "healthy")?;
+    let removed = deployment.pid(&status, "removed")?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let apply = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    // The owner takes its stop grace to remove a module, before it answers.
+    wait_until("the removal", || {
+        Ok(reiny_launch::last_status(deployment.root.path())?
+            .is_some_and(|status| status.phase == DeploymentPhase::Stopping))
+    })?;
+    signal("-INT", &apply.0.id().to_string())?;
+    let (code, message) = finish(apply)?;
+    assert_cancelled_and_kept(code, &message, APPLIED);
+    assert!(message.contains(WAITING), "{message}");
+    assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
+    assert!(!alive(removed)?);
+    deployment.stop_leaves_nothing(healthy)
+}
+
+#[test]
+fn ctrl_c_while_building_leaves_the_new_plan_unapplied() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let building = deployment.root.path().join("building");
+    let script = format!("touch '{}' && exec sleep 600", building.display());
+    std::fs::write(
+        deployment.root.path().join("healthy/main.yaml"),
+        serde_yaml::to_string(&json!({
+            "version": 3,
+            "run": { "provider": "local", "bin": "module" },
+            "build": {
+                "type": "command", "argv": ["/bin/sh", "-c", script],
+                "outputs": { "module": "module" },
+            },
+        }))?,
+    )?;
+    let apply = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    wait_until("the builder", || Ok(building.exists()))?;
+    signal("-INT", &apply.0.id().to_string())?;
+    let (code, message) = finish(apply)?;
+    assert_cancelled_and_kept(code, &message, "the new plan was not applied");
+    assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
+    deployment.stop_leaves_nothing(healthy)
+}
+
+/// SIGTERM and SIGHUP are not handled: `apply` dies without a message.
+#[test]
+fn a_killed_repeated_apply_leaves_the_deployment() -> Result<()> {
+    for kind in ["-TERM", "-HUP"] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        deployment.describe(&[
+            ("healthy", Behaviour::Healthy),
+            ("silent", Behaviour::Silent),
+        ])?;
+        let apply = spawn(&deployment, &["apply", "--ready-timeout", READY])?;
+        wait_started(&deployment, "silent")?;
+        signal(kind, &apply.0.id().to_string())?;
+        assert_eq!(finish(apply)?.0, None, "{kind}");
+        assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
+        deployment.stop_leaves_nothing(healthy)?;
+    }
+    Ok(())
+}
+
+/// The owner is paused before it can answer, so that Ctrl+C arrives while `apply` has no
+/// endpoint to stop it through. Without one it would be killed, leaving its modules.
+#[test]
+fn ctrl_c_before_the_new_owner_answers_leaves_no_process() -> Result<()> {
+    for detach in [true, false] {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        let mut arguments = vec!["apply", "--events", "jsonl", "--ready-timeout", READY];
+        if detach {
+            arguments.push("--detach");
+        }
+        let mut apply = spawn(&deployment, &arguments)?;
+        let mut events = BufReader::new(apply.0.stdout.take().context("events")?).lines();
+        let owner = loop {
+            let line = events.next().context("apply ended early")??;
+            let event: Value = serde_json::from_str(&line)?;
+            if event["event"] == "owner_listening" {
+                break event["pid"].to_string();
+            }
+        };
+        signal("-STOP", &owner)?;
+        signal("-INT", &apply.0.id().to_string())?;
+        std::thread::sleep(Duration::from_millis(500));
+        signal("-CONT", &owner)?;
+        events.for_each(drop);
+        let (code, message) = finish(apply)?;
+        assert_eq!(code, Some(130), "{message}");
+        assert!(deployment.client()?.is_none());
+        wait_gone(owner.parse()?)?;
+        if let Ok(silent) = deployment.written_pid("silent") {
+            wait_gone(silent)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ctrl_c_during_a_first_apply_cleans_up_everything() -> Result<()> {
+    for arguments in [
+        &["apply", "--detach", "--ready-timeout", READY][..],
+        &["apply", "--ready-timeout", READY][..],
+    ] {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        let apply = spawn(&deployment, arguments)?;
+        wait_until("the first apply", || {
+            Ok(deployment.pid_file("silent").exists())
+        })?;
+        wait_until("its PID", || Ok(deployment.written_pid("silent").is_ok()))?;
+        let silent = deployment.written_pid("silent")?;
+        signal("-INT", &apply.0.id().to_string())?;
+        let (code, message) = finish(apply)?;
+        assert_eq!(code, Some(130), "{message}");
+        assert!(!message.contains("did not stop"), "{message}");
+        assert!(deployment.client()?.is_none());
+        wait_gone(silent)?;
+    }
     Ok(())
 }
