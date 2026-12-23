@@ -737,12 +737,10 @@ fn offer(
     events: &mpsc::Sender<(u64, HostEvent)>,
     backlog: &mut Backlog,
 ) {
-    // What was queued for a session that has ended does not go to the next one. A new Hello with
-    // the same contract keeps data and requests: only answers belong to the old session alone.
-    match event {
-        HostEvent::Connected { .. } => l.discard_queued(true),
-        HostEvent::Disconnected => l.discard_queued(false),
-        HostEvent::Data { .. } | HostEvent::Request { .. } => {}
+    // What was queued for a session that has ended does not go to the next one. A peer that says
+    // Hello again while connected: the `Link` has seen to it.
+    if matches!(event, HostEvent::Disconnected) {
+        l.discard_queued();
     }
     if let Some((hash, seq)) = backlog.push(event) {
         // A full send buffer leaves the peer to its own timeout; the refusal is counted anyway.
@@ -989,22 +987,23 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_takes_no_answer_queued_for_the_old_one() {
+    fn a_new_session_takes_nothing_queued_for_the_old_one() {
         use wire::Kind;
         let hash = wire::endpoint_hash("bridge", "command");
         let mut backlog = Backlog::default();
         let mut bridge = HostLink::host("bridge", &[]).unwrap().into_bridge();
+        bridge.prioritize(); // as `Host::spawn` does
         exchange_with(&mut bridge, &mut booted::<A>(PEER_PORTS), &mut backlog);
         let _ = queued(&mut bridge);
 
-        // The same firmware restarts: data still fits it, answers were not asked by it.
+        // The same firmware restarts.
         assert!(bridge.send_raw(hash, b"data").unwrap());
         bridge
             .reply_raw(0, hash, A::SCHEMA_FINGERPRINT, b"reply")
             .unwrap();
         bridge.reply_err_raw(1, hash, "error").unwrap();
         exchange_with(&mut bridge, &mut booted::<A>(PEER_PORTS), &mut backlog);
-        assert_eq!(queued(&mut bridge), [Kind::Data, Kind::Hello]);
+        assert_eq!(queued(&mut bridge), [Kind::Hello]);
 
         // Another firmware: the link goes down first, and nothing queued before that is sent.
         assert!(bridge.send_raw(hash, b"data").unwrap());

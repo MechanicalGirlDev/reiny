@@ -167,21 +167,14 @@ pub fn seal(buf: &mut [u8], header: Header, payload_len: usize) -> Result<usize,
     Ok(raw_len)
 }
 
-/// Whether a frame as [`encode`] wrote it is a Reply or an Error. No decoding: no header byte
-/// before the kind is zero, so the kind sits one byte further on than in the raw frame.
-#[cfg(any(feature = "std", test))]
-pub(crate) fn is_answer(encoded: &[u8]) -> bool {
-    matches!(encoded, [code, _, _, _, kind, ..]
-        if *code > 4 && (*kind == Kind::Reply as u8 || *kind == Kind::Error as u8))
-}
-
 /// Whether a frame as [`encode`] wrote it is what keeps the link working: a Hello, a Ping, a Reply
-/// or an Error. A Hello's kind is zero, which COBS turns into the first code byte.
+/// or an Error. No decoding: no header byte before the kind is zero, so the kind sits one byte
+/// further on than in the raw frame, and a Hello's kind, which is zero, is the code byte 4.
 #[cfg(any(feature = "std", test))]
 pub(crate) fn is_urgent(encoded: &[u8]) -> bool {
     matches!(encoded, [4, ..])
-        || is_answer(encoded)
-        || matches!(encoded, [code, _, _, _, kind, ..] if *code > 4 && *kind == Kind::Ping as u8)
+        || matches!(encoded, [code, _, _, _, kind, ..] if *code > 4
+            && [Kind::Ping, Kind::Reply, Kind::Error].iter().any(|k| *kind == *k as u8))
 }
 
 /// Split a raw frame (already COBS-decoded) into its header and payload. A CRC mismatch, a frame

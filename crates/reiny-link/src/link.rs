@@ -927,6 +927,12 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         self.remote = remote;
         self.connected = true;
         if !ack {
+            // The peer starts over. What is queued was meant for its previous run: it would drop
+            // that if it arrived before the HelloAck, which here goes ahead of it.
+            #[cfg(any(feature = "std", test))]
+            if self.urgent_first && was_connected {
+                self.discard_queued();
+            }
             let _ = self.queue_hello(true);
         }
         (!ack || !was_connected).then_some(Event::Connected(frame))
@@ -1059,29 +1065,11 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         self.emit_data(hash, len)
     }
 
-    /// Drop what is queued and not sent yet: everything, or only the answers to requests. For the
-    /// host driver, when a session of the peer ends: what was queued for it must not reach the next
-    /// one. The buffer must hold whole frames, as it does in a driver that drains frame by frame.
+    /// Drop what is queued and not sent yet, when a session of the peer ends: it must not reach
+    /// the next one. Only for a driver that drains whole frames.
     #[cfg(any(feature = "std", test))]
-    pub(crate) fn discard_queued(&mut self, answers_only: bool) {
-        if !answers_only {
-            self.tx_len = 0;
-            return;
-        }
-        let tx = &mut self.tx.as_mut()[..self.tx_len];
-        let (mut read, mut kept) = (0, 0);
-        while read < tx.len() {
-            let end = tx[read..]
-                .iter()
-                .position(|&b| b == DELIMITER)
-                .map_or(tx.len(), |at| read + at + 1);
-            if !wire::is_answer(&tx[read..end]) {
-                tx.copy_within(read..end, kept);
-                kept += end - read;
-            }
-            read = end;
-        }
-        self.tx_len = kept;
+    pub(crate) fn discard_queued(&mut self) {
+        self.tx_len = 0;
     }
 
     /// The fingerprint the peer declares for `name` at an endpoint: with [`flags::SUB`], for what

@@ -87,8 +87,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `host busy`.
 - A restart or disconnection of the peer ends its session: its requests that have
   not been delivered yet are dropped, replies to requests of an earlier session
-  are not sent, and nothing still queued for it goes to the next one (after a
-  restart with the same contract, only replies are discarded). A request already
+  are not sent, and nothing still queued for it goes to the next one (a call
+  whose request was still queued ends with its timeout). A request already
   delivered to a responder, such as one waiting in the queue of an SDK server, can
   still be executed.
 - `LinkEngine` checks publications and requests against what the peer declares
