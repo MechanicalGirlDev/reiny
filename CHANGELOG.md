@@ -84,6 +84,9 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   modules after it. With several of them, a module could by accident get more
   than the promised 2 s of grace; it no longer does.
 - A damaged `.reiny/control.json` blocked `apply` even with no owner left.
+- The iceoryx2 engine creates one client port per type when the first queries of
+  that type run at the same time. Before, each could create its own and exceed the
+  service's limit of 16.
 
 ### Breaking Rust API
 

@@ -1,8 +1,8 @@
-//! 共有スキーマクレート。`[shared_types]` の型をここで 1 度だけ生成し、`shared_types::*` として公開する。
+//! Shared schema crate. Generates the `[shared_types]` types once here, exposed as `shared_types::*`.
 //!
-//! `reiny::schema!()` が build.rs の生成物(`$OUT_DIR/reiny_generated.rs`)を取り込み、
-//! `pingpong_schema::shared_types::{Ping, Pong}` と、各型の `impl reiny::MessageType` / prost `Message`
-//! を提供する。消費 launch(ping/pong)はこのクレートを Cargo 依存にするだけで、自前の proto
-//! 再コンパイルが要らない。
+//! `reiny::schema!()` pulls in the build.rs output (`$OUT_DIR/reiny_generated.rs`) and provides
+//! `pingpong_schema::shared_types::{Ping, Pong}` with each type's `impl reiny::MessageType` / prost
+//! `Message`. A consuming launch (ping/pong) only needs a Cargo dependency on this crate and does
+//! not recompile protos of its own.
 
 reiny::schema!();

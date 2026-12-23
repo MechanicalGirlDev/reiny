@@ -2,12 +2,12 @@ syntax = "proto3";
 
 package pong;
 
-// Pong: 返球。どのインスタンスが返したかを from に載せる。
+// Pong: the return. from says which instance returned it.
 message Pong {
-  // 対応する Ping の seq。
+  // seq of the corresponding Ping.
   uint64 seq = 1;
-  // 返したインスタンスの id(例 "pong-2")。fanout で誰が答えたか分かる。
+  // id of the replying instance (e.g. "pong-2"). Shows who answered in the fanout.
   string from = 2;
-  // 返球時刻(Unix 秒)。
+  // Return time (Unix seconds).
   int64 replied_unix = 3;
 }
