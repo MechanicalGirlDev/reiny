@@ -14,6 +14,10 @@ categories = ["command-line-utilities", "development-tools"]
 name = "reiny"
 path = "src/main.rs"
 
+[[test]]
+name = "hosted_peer_loss"
+harness = false
+
 [features]
 # `reiny bridge iceoryx2`. Opt-in because iceoryx2 needs libclang on Windows / macOS.
 iceoryx2 = ["dep:reiny-engine-iceoryx2"]
