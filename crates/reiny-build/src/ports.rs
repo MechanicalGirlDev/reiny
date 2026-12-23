@@ -22,7 +22,26 @@ struct PortManifest {
     rpc_servers: BTreeMap<String, PortDef>,
     uses: Option<serde_yaml::Value>,
     provides: Option<serde_yaml::Value>,
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_yaml::Value>,
 }
+
+/// The app's `main.yaml` or `schema.yaml` may serve as its port table, so their other
+/// keys pass. Anything else is a misspelled section, which would grant nothing.
+const UNRELATED_KEYS: [&str; 12] = [
+    "build",
+    "component",
+    "component_hosts",
+    "deployment",
+    "domain",
+    "modules",
+    "owned_children",
+    "placement",
+    "providers",
+    "resources",
+    "run",
+    "schema",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -75,7 +94,14 @@ fn render_ports(path: &Path, resolution: &Resolution) -> Result<String> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let manifest: PortManifest =
-        serde_yaml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        super::parse_yaml(&text).with_context(|| format!("parsing {}", path.display()))?;
+    if let Some(key) = manifest
+        .other
+        .keys()
+        .find(|key| !UNRELATED_KEYS.contains(&key.as_str()))
+    {
+        bail!("{}: unknown key '{key}'", path.display());
+    }
     if manifest.version != super::STATIC_PORTS_VERSION {
         bail!(
             "{}: unsupported port contract version {} (expected {})",
@@ -313,5 +339,60 @@ mod tests {
         assert!(
             generated.contains("name: \"serve\", direction: ::reiny::PortDirection::RpcServer")
         );
+    }
+
+    #[test]
+    fn a_port_named_twice_is_rejected() {
+        let fixture = fixture("duplicate-static-port");
+        fixture.write(
+            "ports.yaml",
+            "version: 3\nout:\n  state: {type: app.State}\n  state: {type: app.Request}\n",
+        );
+        let error = render_ports(
+            &fixture.path("ports.yaml"),
+            &describe(fixture.root()).unwrap(),
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("ports.yaml") && error.contains("duplicate entry with key \"state\""),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_misspelled_section_is_rejected() {
+        let fixture = fixture("misspelled-static-section");
+        fixture.write(
+            "ports.yaml",
+            "version: 3\nrpc_server:\n  halt: {type: app.Request, response: app.Response}\n",
+        );
+        let error = render_ports(
+            &fixture.path("ports.yaml"),
+            &describe(fixture.root()).unwrap(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("rpc_server"), "{error:#}");
+    }
+
+    /// A port table may be an app's main.yaml, so every key of that file passes.
+    #[test]
+    fn every_main_yaml_key_is_still_allowed() {
+        let schema = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/main.schema.yaml"),
+        )
+        .unwrap();
+        let schema: serde_yaml::Value = serde_yaml::from_str(&schema).unwrap();
+        let fixture = fixture("main-yaml-static-ports");
+        let resolution = describe(fixture.root()).unwrap();
+        for key in schema["properties"].as_mapping().unwrap().keys() {
+            let key = key.as_str().unwrap();
+            if ["version", "in", "out"].contains(&key) {
+                continue;
+            }
+            fixture.write("main.yaml", &format!("version: 3\n{key}: null\n"));
+            let result = render_ports(&fixture.path("main.yaml"), &resolution);
+            assert!(result.is_ok(), "{key}: {result:?}");
+        }
     }
 }
