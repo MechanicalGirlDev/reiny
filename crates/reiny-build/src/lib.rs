@@ -527,7 +527,7 @@ fn project_infos(manifest: &Manifest) -> Vec<ProjectInfo> {
 
 mod discovery;
 mod names;
-use discovery::{find_manifest, parse_manifest};
+use discovery::{find_manifest, parse_manifest, parse_yaml};
 mod ports;
 pub use ports::compile_ports;
 

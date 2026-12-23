@@ -5,8 +5,10 @@
 //! already (tests, a bridge), [`ModuleContext::open`] is the async entry point.
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use tracing::Level;
 
@@ -221,8 +223,23 @@ impl RuntimeOptions {
     }
 }
 
+/// How long [`run_with`] waits for owned children after the user's main has ended: their one
+/// second of cooperative stop, then time to kill and reap the ones that did not exit.
+const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
+
 /// Build a tokio runtime, set up the engine and shutdown (Ctrl+C / SIGTERM), and run the caller's
 /// `async fn main(cloudy)`.
+///
+/// Ctrl+C and SIGTERM are subscribed before `user` is called.
+///
+/// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
+/// children are asked to stop.
+///
+/// Only two things are waited for before the runtime is dropped: owned children, for at most 1.5
+/// seconds, and `spawn_blocking` work, without a bound. A task started with `tokio::spawn` is not:
+/// it is cut off when `user` ends, even if it has only just seen the shutdown. If such a task
+/// cleans up after shutdown (makes hardware safe, say), keep its `JoinHandle` and await it inside
+/// `user`, on every way out of it.
 pub fn run_with<F, Fut>(opts: RuntimeOptions, user: F) -> Result<()>
 where
     F: FnOnce(ModuleContext) -> Fut,
@@ -240,49 +257,72 @@ where
     }
     let rt = builder.enable_all().build()?;
 
-    rt.block_on(async move {
-        let cloudy = ModuleContext::open(opts).await?;
-        let shutdown = cloudy.shutdown_handle();
-        tokio::spawn(async move {
-            wait_for_signal().await;
-            shutdown.trigger();
-        });
-        user(cloudy).await
-    })
-}
+    let cloudy = rt.block_on(ModuleContext::open(opts))?;
+    let shutdown = cloudy.shutdown_handle();
+    let supervision = cloudy.supervision();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async {
+            let signal = termination_signal();
+            let on_signal = shutdown.clone();
+            tokio::spawn(async move {
+                signal.await;
+                on_signal.trigger();
+            });
+            user(cloudy).await
+        })
+    }));
 
-/// Wait for a termination signal. On unix it watches SIGTERM too (what launchers, containers and
-/// systemd use). Where signals cannot be subscribed to it waits forever — "cannot wait" must never
-#[cfg(unix)]
-async fn wait_for_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut term = signal(SignalKind::terminate()).ok();
-    match term.as_mut() {
-        Some(term) => {
-            tokio::select! {
-                r = tokio::signal::ctrl_c() => {
-                    if r.is_err() { return std::future::pending().await; }
-                    tracing::info!("Ctrl+C received; shutting down");
-                }
-                _ = term.recv() => tracing::info!("SIGTERM received; shutting down"),
-            }
+    shutdown.trigger();
+    rt.block_on(async {
+        if tokio::time::timeout(CHILD_STOP_BOUND, supervision.closed())
+            .await
+            .is_err()
+        {
+            tracing::warn!("owned children were not reaped in time");
         }
-        None => wait_for_ctrl_c().await,
+    });
+    outcome.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+/// Subscribe to the termination signals now and return the wait for the first one. A signal raised
+/// before that future is first polled is kept. On unix that is SIGINT and SIGTERM (what
+/// launchers, containers and systemd use). Where a signal cannot be subscribed to it never
+/// arrives: "cannot wait" must not mean "exit right now".
+#[cfg(unix)]
+fn termination_signal() -> impl Future<Output = ()> + Send {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+
+    async fn received(subscription: &mut Option<Signal>) {
+        if let Some(subscription) = subscription
+            && subscription.recv().await.is_some()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
+
+    let mut interrupt = signal(SignalKind::interrupt()).ok();
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    async move {
+        tokio::select! {
+            () = received(&mut interrupt) => tracing::info!("Ctrl+C received; shutting down"),
+            () = received(&mut terminate) => tracing::info!("SIGTERM received; shutting down"),
+        }
     }
 }
 
-#[cfg(not(unix))]
-async fn wait_for_signal() {
-    wait_for_ctrl_c().await;
-}
-
-async fn wait_for_ctrl_c() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // If no handler can be installed, choose "the signal never comes" over "exit right now".
-        return std::future::pending().await;
+#[cfg(windows)]
+fn termination_signal() -> impl Future<Output = ()> + Send {
+    let interrupt = tokio::signal::windows::ctrl_c();
+    async move {
+        if let Ok(mut interrupt) = interrupt
+            && interrupt.recv().await.is_some()
+        {
+            tracing::info!("Ctrl+C received; shutting down");
+            return;
+        }
+        std::future::pending().await
     }
-    tracing::info!("Ctrl+C received; shutting down");
 }
 
 #[cfg(test)]

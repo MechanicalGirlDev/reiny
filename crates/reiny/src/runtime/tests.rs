@@ -71,6 +71,11 @@ fn config_format_follows_the_extension() {
     let toml = parse_config(Path::new("c.toml"), "delay_ms = 250\n").expect("toml");
     assert_eq!(toml["delay_ms"].as_integer(), Some(250));
     assert!(parse_config(Path::new("c.yml"), "delay_ms = 250\n").is_err());
+    // A key written twice is not a silent choice of one value.
+    for path in ["c.yaml", "c.json"] {
+        let error = parse_config(Path::new(path), "{\"limit\": 1, \"limit\": 100}");
+        assert!(format!("{error:?}").contains("limit"), "{path}: {error:?}");
+    }
 }
 
 #[test]

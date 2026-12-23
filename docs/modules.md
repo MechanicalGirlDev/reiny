@@ -642,8 +642,25 @@ The runtime directory must be absolute and writable. Keep the returned
 aggregates the child's verified endpoints into the host report.
 `child.kill().await` waits for reaping, not merely acknowledgement.
 Host shutdown first requests the child's cooperative stop and waits up to one
-second for exit before forcing termination. `child.wait().await` observes that
-reaped exit; explicit `kill()` remains a forced termination request.
+second for exit before forcing termination. Dropping the `OwnedChild` or the
+context does the same. `child.wait().await` observes that reaped exit. An explicit
+`child.kill().await` ends the child at once, also while that cooperative stop is
+under way.
+
+`run_with` (and so `#[reiny::main]`) requests shutdown however the main function
+ends, and waits at most 1.5 seconds for owned children before it drops the tokio
+runtime. With a runtime of your own (`ModuleContext::open`), call
+`cloudy.shutdown_now()` and await `child.wait()` before returning; otherwise the
+child is killed with the runtime. Before starting the same child again, await
+`wait()` of the old one, or two drivers can run at once for up to one second. A
+`process::exit` or a crash of the host within that grace period after a drop
+leaves the child running.
+
+Only owned children and `spawn_blocking` work are waited for. A task started with
+`tokio::spawn` is cut off when the main function ends, even if it has only just
+seen the shutdown. If such a task cleans up after shutdown (makes hardware safe,
+say), keep its `JoinHandle` and await it inside the main function, on every way
+out of it.
 
 The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 `artifact()` accepts only declared executable names from the frozen bundle.
@@ -661,7 +678,7 @@ publication and RPC server with a wired verification task.
 | `reiny plan [path] [--json]` | Resolve sources and show modules and connections. Builds nothing. |
 | `reiny apply [path] [--detach]` | Prepare artifacts (declared builds, staged files), start or reconcile managed processes, wait for explicit readiness and compare reported port schemas. |
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
-| `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment. |
+| `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
 | `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
 | `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
@@ -761,10 +778,47 @@ Component deployments (`component_hosts`) are an exception: a changed `apply`
 stops every host before the owner admits the new plan. If that plan then fails,
 nothing that ran before it is still running.
 
-Ctrl+C or a cancel command during `apply` still stops the deployment.
+### Cancelling `apply`
+
+Ctrl+C during an `apply` (or `run`) that started the deployment stops everything
+it started; so does a cancel command, which only such an `apply` accepts. Known
+limit, also in earlier releases: if the new owner hangs or dies during this first
+`apply`, its modules can stay running without an owner, and `reiny stop` cannot
+reach them.
+
+Ctrl+C during an `apply` on a deployment that was already running only stops
+waiting. Nothing is stopped: modules changed or added by this `apply` go on
+starting. The exit status is 130, and the message says whether the new plan was
+applied, whether anything is running, and how to see and stop the deployment.
+
+- While the owner is taking over the new plan, `apply` says that it is waiting
+  and waits for the answer (at most 30 s), then reads the status (at most 5 s). A
+  second Ctrl+C has no effect meanwhile. After an error or no answer, the message
+  says that the plan may be partly applied.
+- An owner that does not answer cannot be reached by `reiny stop` either; its
+  modules may still be running. If it does not answer before `apply` has reached
+  it, `apply` prints only `cancelled`: the new plan was not sent. It can wait up
+  to 30 s for that owner without printing anything.
+- Ctrl+C before that, for instance during a build, leaves the plan unapplied.
+- A second Ctrl+C never changes the outcome.
+- A foreground `apply` or `run` that joined a running deployment leaves it
+  running too. Use `reiny stop`.
+- SIGTERM and SIGHUP (a closed terminal) are not handled: `apply` dies without a
+  message. A running deployment stays, because its owner is not in the terminal's
+  process group. A first foreground `apply` still takes its deployment down,
+  since the owner notices that its parent is gone; a first `apply --detach`
+  killed this way leaves the owner running.
+- Windows: untested. A console sends Ctrl+C to every process attached to it,
+  which can include an owner detached from an earlier command there.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
 deployment, and `apply` keeps the existing process (and pid) of a module whose
 fingerprint didn't change. Runtime files live under the root's `.reiny/`
 directory.
+
+On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
+deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
+started, as under `nohup`, stays ignored by it and by its modules. SIGKILL cannot
+be handled and SIGQUIT is not: both leave the modules running with no owner, so
+use `reiny stop` instead.

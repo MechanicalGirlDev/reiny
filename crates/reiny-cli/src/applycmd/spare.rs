@@ -1,66 +1,121 @@
-//! Whether a failed `apply` leaves the deployment to its owner.
+//! Whether a failed or cancelled `apply` leaves the deployment to its owner.
 
 use std::path::Path;
 
 use anyhow::Result;
-use reiny_launch::{DeploymentPhase, DeploymentStatus};
+use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
 
 use crate::control::Control;
 
-/// A deployment that a failed `apply` does not stop.
+/// What became of the plan this `apply` had for a running owner.
+pub(super) enum Plan {
+    NotSent,
+    /// Sent, but the owner answered with an error or not at all.
+    Unconfirmed(String),
+    Applied,
+}
+
+/// A deployment that this `apply` does not stop.
 pub(super) struct Spared {
-    /// What to tell the user; absent when the status could not be read.
+    /// What to tell the user; absent after a failure whose status could not be read.
     note: Option<String>,
+    cancelled: bool,
 }
 
 impl Spared {
     pub(super) fn annotate(&self, error: anyhow::Error) -> anyhow::Error {
         match &self.note {
+            // Kept as context so that the error still reads as a cancellation.
+            Some(note) if self.cancelled => error.context(note.clone()),
             Some(note) => anyhow::anyhow!("{error:#}\n{note}"),
             None => error,
         }
     }
 }
 
-/// Decide for a deployment that was running before the failed `apply`; `None` stops it,
-/// as when nothing in it is left to run.
+/// The deployment running at `path` when `apply` is cancelled before reaching its owner.
+pub(super) fn unsent(path: Option<&Path>, control: &Control) -> Option<Spared> {
+    control.check().err()?;
+    let root = crate::modulecmd::root_dir(path?).ok()?;
+    let client = DeploymentClient::find(&root).ok()??;
+    spare(|| client.status(), control, &root, &Plan::NotSent)
+}
+
+/// Decide for a deployment that was running before this `apply`; `None` stops it, as
+/// after a failure that left nothing to run. Cancellation never stops it.
 pub(super) fn spare(
     read_status: impl FnOnce() -> Result<DeploymentStatus>,
     control: &Control,
     root: &Path,
+    plan: &Plan,
 ) -> Option<Spared> {
     let status = read_status();
-    // Checked after the status request, so that Ctrl+C during it still stops.
-    if control.check().is_err() {
-        return None;
-    }
-    let Ok(status) = status else {
-        return Some(Spared { note: None });
-    };
-    let state = if status
-        .component_hosts
-        .values()
-        .any(|host| host.pid.is_some())
-    {
-        "so apply did not stop it; changing a component deployment restarts every \
-         component host, so the processes running now may be new"
-    } else if status.modules.values().any(|module| module.pid.is_some()) {
-        "so apply did not stop it"
-    } else if matches!(
-        status.phase,
-        DeploymentPhase::Starting | DeploymentPhase::Degraded
-    ) {
-        "so apply left its owner running; no module is running now"
-    } else {
-        return None;
+    // Checked after the status request, so that Ctrl+C during it counts.
+    let cancelled = control.check().is_err();
+    let state = match &status {
+        Ok(status)
+            if status
+                .component_hosts
+                .values()
+                .any(|host| host.pid.is_some()) =>
+        {
+            Some(
+                "so apply did not stop it; changing a component deployment restarts every \
+                 component host, so the processes running now may be new",
+            )
+        }
+        Ok(status) if status.modules.values().any(|module| module.pid.is_some()) => {
+            Some("so apply did not stop it")
+        }
+        Ok(status)
+            if matches!(
+                status.phase,
+                DeploymentPhase::Starting | DeploymentPhase::Degraded
+            ) =>
+        {
+            Some("so apply left its owner running; no module is running now")
+        }
+        Ok(_) if !cancelled => return None,
+        _ => None,
     };
     let root = root.display();
-    Some(Spared {
-        note: Some(format!(
-            "the deployment was running before this apply, {state}; \
-             see `reiny status {root}`, stop it with `reiny stop {root}`"
-        )),
-    })
+    // `reiny stop` needs an owner that answers.
+    let advice = match &status {
+        Ok(_) => format!("see `reiny status {root}`, stop it with `reiny stop {root}`"),
+        Err(_) => format!(
+            "the owner did not answer, so modules may still be running and `reiny stop {root}` \
+             cannot reach them"
+        ),
+    };
+    let note = if cancelled {
+        let plan = match plan {
+            Plan::NotSent => "the new plan was not applied".to_owned(),
+            Plan::Unconfirmed(error) => format!(
+                "the owner did not confirm the new plan ({error}), so it may be partly applied"
+            ),
+            Plan::Applied => "the new plan was applied".to_owned(),
+        };
+        let running = match &status {
+            Ok(status)
+                if status.modules.values().any(|module| module.pid.is_some())
+                    || status
+                        .component_hosts
+                        .values()
+                        .any(|host| host.pid.is_some()) =>
+            {
+                "did not stop the deployment, which is still running"
+            }
+            Ok(_) => "did not stop the deployment; no module is running now",
+            Err(_) => "did not stop the deployment",
+        };
+        Some(format!(
+            "apply was cancelled and {running}; {plan}; {advice}"
+        ))
+    } else {
+        state
+            .map(|state| format!("the deployment was running before this apply, {state}; {advice}"))
+    };
+    Some(Spared { note, cancelled })
 }
 
 #[cfg(test)]
@@ -96,8 +151,13 @@ mod tests {
 
     fn note(phase: &str, module_pid: Option<u32>, host_pid: Option<u32>) -> Result<Option<String>> {
         let status = status(phase, module_pid, host_pid)?;
-        Ok(spare(|| Ok(status), &Control::default(), Path::new("/d"))
-            .map(|spared| spared.note.unwrap_or_default()))
+        Ok(spare(
+            || Ok(status),
+            &Control::default(),
+            Path::new("/d"),
+            &Plan::Applied,
+        )
+        .map(|spared| spared.note.unwrap_or_default()))
     }
 
     #[test]
@@ -141,23 +201,56 @@ mod tests {
             || Err(anyhow::anyhow!("owner did not answer")),
             &Control::default(),
             Path::new("/d"),
+            &Plan::Applied,
         );
         assert!(spared.is_some_and(|spared| spared.note.is_none()));
     }
 
-    #[test]
-    fn cancellation_while_reading_the_status_stops_the_deployment() -> Result<()> {
+    fn cancelled_note(status: Result<DeploymentStatus>, plan: &Plan) -> Option<String> {
         let control = Control::default();
-        let status = status("degraded", Some(7), None)?;
-        let spared = spare(
+        spare(
             || {
+                // Ctrl+C while the status is being read.
                 control.request(None);
-                Ok(status)
+                status
             },
             &control,
             Path::new("/d"),
-        );
-        assert!(spared.is_none());
+            plan,
+        )
+        .and_then(|spared| spared.note)
+    }
+
+    #[test]
+    fn cancellation_leaves_a_running_deployment_and_says_so() -> Result<()> {
+        let status = status("degraded", Some(7), None)?;
+        let note = cancelled_note(Ok(status), &Plan::Applied).unwrap_or_default();
+        assert!(note.contains("which is still running"), "{note}");
+        assert!(note.contains("the new plan was applied"), "{note}");
+        assert!(note.contains("reiny stop /d"), "{note}");
         Ok(())
+    }
+
+    #[test]
+    fn cancellation_claims_no_running_module_when_none_runs() -> Result<()> {
+        for phase in ["failed", "suspended", "degraded"] {
+            let status = status(phase, None, None)?;
+            let note = cancelled_note(Ok(status), &Plan::NotSent).unwrap_or_default();
+            assert!(note.contains("no module is running"), "{phase}: {note}");
+            assert!(!note.contains("still running"), "{phase}: {note}");
+            assert!(note.contains("the new plan was not applied"), "{note}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_reports_an_unconfirmed_plan_and_an_unreadable_status() {
+        let plan = Plan::Unconfirmed("owner did not answer".into());
+        let note = cancelled_note(Err(anyhow::anyhow!("gone")), &plan).unwrap_or_default();
+        assert!(note.contains("may be partly applied"), "{note}");
+        assert!(note.contains("the owner did not answer"), "{note}");
+        assert!(note.contains("modules may still be running"), "{note}");
+        assert!(note.contains("`reiny stop /d` cannot reach them"), "{note}");
+        assert!(!note.contains("stop it with"), "{note}");
     }
 }
