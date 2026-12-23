@@ -59,7 +59,7 @@ async fn session(listen: bool) -> zenoh::Session {
 }
 
 fn is_busy<T>(result: &Result<T, CallError>) -> bool {
-    matches!(result, Err(CallError::Remote(message)) if message == "busy")
+    matches!(result, Err(CallError::Busy))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

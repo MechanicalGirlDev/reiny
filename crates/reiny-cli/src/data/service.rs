@@ -207,10 +207,20 @@ fn call(args: &CallArgs) -> Result<()> {
             );
             Ok(())
         }
-        Err(e) => bail!(
+        Err(e) => bail!("{}", error_reply(&e.payload().to_bytes())),
+    }
+}
+
+/// An error reply as the user reads it. A refusal by a full queue is not the handler's error.
+fn error_reply(payload: &[u8]) -> String {
+    // The text every reiny transport uses for it; `CallError::Busy` in the SDK.
+    if payload == reiny_link::BUSY.as_bytes() {
+        "server busy: the request was refused; retry later".to_string()
+    } else {
+        format!(
             "server replied with error: {}",
-            String::from_utf8_lossy(&e.payload().to_bytes())
-        ),
+            String::from_utf8_lossy(payload)
+        )
     }
 }
 
@@ -223,6 +233,18 @@ fn decode_reply(codec: &Codec, payload: &[u8], fingerprint: Option<u64>) -> Resu
 #[allow(clippy::expect_used, clippy::unwrap_used)] // tests may fail by panicking
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_reply_does_not_read_as_an_error_of_the_handler() {
+        assert_eq!(
+            error_reply(b"busy"),
+            "server busy: the request was refused; retry later"
+        );
+        assert_eq!(
+            error_reply(b"busy now"),
+            "server replied with error: busy now"
+        );
+    }
 
     #[test]
     fn dynamic_reply_requires_the_response_schema_stamp() {

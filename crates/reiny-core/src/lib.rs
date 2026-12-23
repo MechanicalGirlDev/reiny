@@ -30,12 +30,14 @@ pub use qos::{CongestionControl, Durability, History, Priority, Qos};
 
 use prost::Message;
 
-/// The error message of a request refused because the receiving side's queue was full: an RPC
-/// server that does not keep up with its requests, or a `reiny-link` host whose application does
-/// not take its events. The request never reached the handler; retry after a delay.
+/// The text of the error reply that refuses a request because the receiving side's queue was
+/// full: an RPC server that does not keep up with its requests, or a `reiny-link` host whose
+/// application does not take its events. The request never reached the application there; retry
+/// after a delay.
 ///
-/// It travels as the text of the ordinary error reply (`CallError::Remote` in `reiny` and in
-/// `reiny-link`, `Link::error_message` on an MCU).
+/// `reiny` callers get `CallError::Busy` and never compare it. It is public for those who receive
+/// the text itself: firmware reading an `Event::Error` with `Link::error_message`, and users of
+/// `reiny_link::Host`, whose `CallError::Remote` carries it.
 pub const BUSY: &str = "busy";
 
 /// Version of the canonical, transitive message-schema fingerprint contract.

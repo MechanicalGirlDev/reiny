@@ -52,7 +52,10 @@ enum {
     REINY_EXEC_PANIC = -13,
     REINY_EXEC_UNSUPPORTED = -14,
     REINY_EXEC_ALREADY_COMPLETED = -15,
-    REINY_EXEC_FAILURE = -16
+    REINY_EXEC_FAILURE = -16,
+    /* The server did not keep up and refused the RPC; retry after a delay. A handler
+     * that answers the error text "busy" reads the same. */
+    REINY_EXEC_BUSY = -17
 };
 enum {
     REINY_EXEC_STARTING = 1, REINY_EXEC_PREPARED = 2,

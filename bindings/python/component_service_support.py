@@ -105,7 +105,7 @@ class Ports(Idle):
         if self.sender:
             for payload in (PAYLOAD, b""):
                 self.stream.send(payload)
-            for expected in (RESPONSE, r.RemoteError, r.NoReplyError):
+            for expected in (RESPONSE, r.RemoteError, r.BusyError, r.NoReplyError):
                 with self.rpc.call_start(PAYLOAD, NS) as operation:
                     if isinstance(expected, bytes):
                         assert operation.wait(NS) == expected
@@ -128,14 +128,16 @@ class Ports(Idle):
                     assert message.source_port == "outgoing"
                     assert message.info["schema"] == 42
             assert self.stream.stats(NS)["received"] == 2
-            for index in range(3):
+            for index in range(4):
                 with self.rpc.receive(NS) as request:
                     assert request.payload == PAYLOAD
                     if index == 0:
                         request.reply(RESPONSE)
                     elif index == 1:
                         request.reply_error("application failure")
-                    if index < 2:
+                    elif index == 2:
+                        request.reply_error("busy")
+                    if index < 3:
                         try:
                             request.reply(b"again")
                         except r.AlreadyCompletedError:

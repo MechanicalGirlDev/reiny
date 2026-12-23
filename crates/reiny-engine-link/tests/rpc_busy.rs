@@ -94,7 +94,7 @@ async fn a_full_queue_answers_busy_to_the_mcu() {
     for v in 256..276 {
         let result = mcu.call::<Ask>("ask", &Ask { v }, WAIT).await;
         assert!(
-            matches!(&result, Err(CallError::Remote(m)) if m == reiny::BUSY),
+            matches!(&result, Err(CallError::Remote(m)) if m == reiny_link::BUSY),
             "{v}: {result:?}"
         );
     }

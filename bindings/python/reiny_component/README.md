@@ -62,6 +62,7 @@ Messages, requests, operations, schemas, endpoints, observers, contexts, graphs
 and hosts own handles and support `with`/`close`. `clone()` creates another claim;
 Python copying is rejected. A request's first reply wins; a second raises
 `AlreadyCompletedError`. Closing its last unanswered claim produces NoReply.
+A call refused because the server did not keep up raises `BusyError`; retry after a delay.
 RPC operation results are retained for repeated waits and cloned observers.
 Closing the last operation abandons observation, **not server execution**.
 Never retry a mutating call automatically after a deadline.

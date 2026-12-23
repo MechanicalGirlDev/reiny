@@ -81,7 +81,6 @@ pub use bus_metadata::{Presence, PresenceEvent, RawDescriptor, RawPresence};
 pub use managed::DeclaredPublisher;
 pub use managed::{BUNDLE_DIR_ENV, CONFIG_DIR_ENV, MODULE_REPORT_ENV, OwnedChild};
 pub use pubsub::{Envelope, Publisher, RawEnvelope, RawSubscriber, Subscriber, SubscriberStats};
-pub use reiny_core::BUSY;
 pub use reiny_core::bindings;
 pub use runtime::{DOMAIN_ENV, RuntimeOptions, run_with};
 pub use service::{

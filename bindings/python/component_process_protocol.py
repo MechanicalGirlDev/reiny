@@ -6,7 +6,7 @@ import struct
 
 BUDGET = 20
 LIBRARY_SHA = "8e8341ada1f5b8399d5413ba42074ae48daffc24ff6bf028d2fcdce157816b6c"
-HEADER_SHA = "978db314fea91fe62800565890d19bad315a68e3440c4d08c0ce9522752a75ed"
+HEADER_SHA = "d62aebf88d895e73fb2deb8c48d3592fd7b4e3cba6938a44b635ca9b206e37ed"
 HERE = Path(__file__).resolve().parent
 COMPATIBILITY = {"reiny_release": "0.11.0", "bindings_version": 3,
                  "report_version": 3, "fingerprint_version": 2, "named_key_epoch": 3}

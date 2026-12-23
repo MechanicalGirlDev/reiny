@@ -1,10 +1,11 @@
 //! Shared encoded query machinery for declared raw and typed services.
 
 use super::{CallError, DEFAULT_TIMEOUT, ENGINE_TIMEOUT_MARGIN, QUERY_CAPACITY, reply_err};
+use crate::Result;
 use crate::bus_metadata::{attachment_fingerprint, fingerprint};
 use crate::engine::{Engine, Guard, Key, QueryParams, RawQuery, SERVICE_CHUNK, Sample};
 use crate::shutdown::Shutdown;
-use crate::{BUSY, Result};
+use reiny_core::BUSY;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -44,8 +45,13 @@ impl ClientCore {
         else {
             return Err(CallError::NoReply);
         };
-        let sample = reply
-            .map_err(|message| CallError::Remote(String::from_utf8_lossy(&message).into_owned()))?;
+        let sample = reply.map_err(|message| {
+            if message == BUSY.as_bytes() {
+                CallError::Busy
+            } else {
+                CallError::Remote(String::from_utf8_lossy(&message).into_owned())
+            }
+        })?;
         if exact_target && self.key != sample.key {
             return Err(CallError::Engine(anyhow::anyhow!(
                 "response came from an undeclared target"
@@ -249,13 +255,9 @@ impl DeclaredRequest {
 
     /// Consume this request with an application error, distinct from no reply.
     ///
-    /// [`crate::BUSY`] is reserved for a full request queue: a handler that passes exactly that
-    /// string has it sent as `busy (from the handler)`.
+    /// Exactly `busy` is what a full queue sends, and reads as [`CallError::Busy`]; answer it
+    /// only for a request you did not carry out.
     pub async fn reply_err(self, message: impl Into<String>) -> Result<()> {
-        let mut message = message.into();
-        if message == BUSY {
-            message.push_str(" (from the handler)");
-        }
-        std::future::ready(self.query.reply_err(message.into_bytes())).await
+        std::future::ready(self.query.reply_err(message.into().into_bytes())).await
     }
 }

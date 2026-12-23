@@ -58,7 +58,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   pings. Up to 1280 data events wait for a slow consumer; beyond that the oldest
   of the same endpoint is dropped instead of pushing back on the peer, and a
   warning with the totals appears at most every 5 s. A request beyond 64 more is
-  answered with `busy` (`reiny::BUSY`, `reiny_link::BUSY`), the same error as a
+  answered with `busy` (`reiny_link::BUSY`; a `reiny` caller gets
+  `CallError::Busy`), the same error as a
   full RPC server queue.
 - A publication over a link fails when the peer is already gone instead of
   returning `Ok`. When the transport ends, `Host::send` returns `Ok(false)`.
@@ -93,12 +94,11 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
 - A server holding 256 unreceived requests answers a further one at once with
-  `CallError::Remote("busy")` (`reiny::BUSY`) instead of blocking the delivery
-  thread of the engine, which also stalled the module's subscriptions and `@stop`.
-  A handler that passes `busy` to `reply_err` has it sent as
-  `busy (from the handler)`. A queued request whose caller timed out is still
-  executed, as before. With iceoryx2 the queue cannot fill (4 requests in flight
-  per client).
+  `busy` instead of blocking the delivery thread of the engine, which also
+  stalled the module's subscriptions and `@stop`. The caller gets
+  `CallError::Busy`. A queued request whose caller timed out is still executed,
+  as before. With iceoryx2 the queue cannot fill (4 requests in flight per
+  client).
 
 ### Fixed
 
@@ -127,6 +127,11 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Breaking Rust API
 
+- `reiny::CallError` adds `Busy`: an exhaustive `match` needs the new arm. A
+  handler that answers exactly `busy` reads as `Busy` too.
+- The C ABI adds the status `REINY_EXEC_BUSY` (-17) and Python `BusyError`, so
+  that a foreign caller no longer gets `REINY_EXEC_REMOTE_ERROR` for it. No
+  function signature changes. `reiny service call` prints `server busy: ...`.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the

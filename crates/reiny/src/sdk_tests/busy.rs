@@ -65,7 +65,7 @@ async fn fill(client: &ModuleContext) {
 }
 
 fn is_busy<T: std::fmt::Debug>(result: &Result<T, CallError>) -> bool {
-    matches!(result, Err(CallError::Remote(message)) if message == "busy")
+    matches!(result, Err(CallError::Busy))
 }
 
 async fn answer_one(srv: &mut RpcServer<Ask>) -> u32 {
@@ -88,7 +88,6 @@ async fn a_full_queue_answers_busy_and_keeps_what_it_holds() {
         let result = call(&client, 1000 + v, WAIT).await;
         assert!(is_busy(&result), "{result:?}");
     }
-    assert_eq!(crate::BUSY, "busy");
     for v in 0..HELD {
         assert_eq!(answer_one(&mut srv).await, v);
     }
@@ -96,18 +95,23 @@ async fn a_full_queue_answers_busy_and_keeps_what_it_holds() {
     assert_eq!((result.expect("after draining").v, v), (7, 7));
 }
 
+/// The wire has one error text, so a handler's `busy` cannot be told from a refusal; anything
+/// else it says stays its own error.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_handler_cannot_pass_for_a_full_queue() {
+async fn a_handler_that_answers_busy_reads_as_busy() {
     let (_bus, server, client) = launches().await;
     let mut srv = server.serve::<Ask>().expect("serve");
     let handler = tokio::spawn(async move {
-        let request = srv.recv().await.expect("request");
-        request.reply_err("busy").await.expect("reply_err");
+        for text in ["busy", "busy moving"] {
+            let request = srv.recv().await.expect("request");
+            request.reply_err(text).await.expect("reply_err");
+        }
     });
     let result = call(&client, 1, WAIT).await;
-    assert!(!is_busy(&result), "{result:?}");
+    assert!(is_busy(&result), "{result:?}");
+    let result = call(&client, 2, WAIT).await;
     assert!(
-        matches!(&result, Err(CallError::Remote(m)) if m.contains("busy")),
+        matches!(&result, Err(CallError::Remote(m)) if m == "busy moving"),
         "{result:?}"
     );
     handler.await.expect("handler");

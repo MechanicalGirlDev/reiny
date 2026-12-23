@@ -22,6 +22,7 @@ pub(super) const PANIC: i32 = -13;
 pub(super) const UNSUPPORTED: i32 = -14;
 pub(super) const COMPLETED: i32 = -15;
 pub(super) const FAILURE: i32 = -16;
+pub(super) const BUSY: i32 = -17;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]

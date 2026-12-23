@@ -44,7 +44,7 @@ const QUERY_CAPACITY: usize = 256;
 /// A typed server obtained from [`crate::ModuleContext::rpc_server`].
 ///
 /// It holds 256 requests that [`RpcServer::recv`] has not taken. A further one is answered at
-/// once with [`crate::BUSY`] and is never handed to the handler.
+/// once with `busy` (the caller gets [`CallError::Busy`]) and is never handed to the handler.
 ///
 /// Dropping it drops the liveliness token too, and [`crate::ModuleContext::watch_servers`] reports a `Left`.
 pub struct RpcServer<S> {
@@ -140,7 +140,9 @@ impl<S: Service> Request<S> {
     }
 
     /// Answer with an error. The caller receives this string as [`CallError::Remote`].
-    /// [`crate::BUSY`] is reserved; exactly that string arrives as `busy (from the handler)`.
+    ///
+    /// Exactly `busy` is what a full queue sends, and reads as [`CallError::Busy`]; answer it
+    /// only for a request you did not carry out.
     pub async fn reply_err(self, message: impl Into<String>) -> Result<()> {
         self.raw.reply_err(message).await
     }
@@ -195,7 +197,7 @@ impl<S: Service> RpcClient<S> {
     /// Call once with an explicit wait budget shared with declared encoded clients.
     /// Dropping the future after dispatch abandons observation, not server execution.
     /// A request still queued at the server when the caller times out **can still be executed**.
-    /// A full queue answers [`CallError::Remote`] with [`crate::BUSY`].
+    /// A full queue answers [`CallError::Busy`].
     pub async fn call_with_timeout(
         &self,
         request: S,
@@ -209,7 +211,7 @@ impl<S: Service> RpcClient<S> {
     }
 }
 
-/// A [`RpcClient::call`] failure. `Remote` / `NoReply` are kept apart because callers do branch on
+/// A [`RpcClient::call`] failure. `Remote` / `NoReply` / `Busy` are kept apart because callers do branch on
 /// "there is no server" versus "the server refused" (whether to enable a GUI button, say).
 #[derive(Debug)]
 pub enum CallError {
@@ -217,6 +219,10 @@ pub enum CallError {
     NoReply,
     /// No reply before the timeout.
     Timeout,
+    /// The receiving side was not keeping up and refused the request: a server holding 256
+    /// requests it has not received, or a link host whose application does not take its events.
+    /// Retry after a delay. A handler that itself answers `busy` reads the same.
+    Busy,
     /// The server called [`Request::reply_err`]. The payload is the string it passed.
     Remote(String),
     /// The reply's fingerprint differs from `Response::SCHEMA_FINGERPRINT`.
@@ -239,6 +245,7 @@ impl fmt::Display for CallError {
         match self {
             Self::NoReply => write!(f, "no reply (no server, or the server dropped the request)"),
             Self::Timeout => write!(f, "timed out waiting for a reply"),
+            Self::Busy => write!(f, "server busy: the request was refused; retry later"),
             Self::Remote(msg) => write!(f, "server replied with error: {msg}"),
             Self::Schema { expected, received } => write!(
                 f,
@@ -286,9 +293,10 @@ mod tests {
     fn call_errors_describe_themselves() {
         assert!(CallError::NoReply.to_string().contains("no reply"));
         assert!(CallError::Timeout.to_string().contains("timed out"));
+        assert!(CallError::Busy.to_string().contains("busy"));
         assert_eq!(
-            CallError::Remote("busy".into()).to_string(),
-            "server replied with error: busy"
+            CallError::Remote("refused".into()).to_string(),
+            "server replied with error: refused"
         );
         let schema = CallError::Schema {
             expected: 0xdead_beef,
@@ -314,6 +322,7 @@ mod tests {
                 .is_some()
         );
         assert!(CallError::NoReply.source().is_none());
+        assert!(CallError::Busy.source().is_none());
         assert!(CallError::Timeout.source().is_none());
         assert!(CallError::Remote("x".into()).source().is_none());
     }
