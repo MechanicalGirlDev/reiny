@@ -21,14 +21,12 @@ sensor ──┘   (never proven)    controller stopped  runs
 
 One record per module, `{fingerprint, proven}`: an accepted report creates it, passing every input sets `proven`. A later `apply` keeps a module that has completed, or is unchanged, running or waiting to restart, and has a record. Then one rule decides:
 
-> At a mismatched connection after a later `apply`, rank each end: not kept < kept, never proven < kept, proven. Stop the lower-ranked end, or both if they are equal and not proven. If both are proven, wait until all are ready and stop all (unchanged). If any such pair exists when all are ready, that wins over the single stops.
+> When a later `apply` is processed, rank each module: not kept < kept, never proven < kept, proven. At a mismatched connection, stop the end that was ranked lower, or both if they are equal and below the top rank. If both ends have the top rank (proven when the `apply` was processed), wait until all are ready and stop all (unchanged). If any such pair exists when all are ready, that wins over the single stops.
 
-- **Ranks are fixed when the `apply` is processed.** A module that becomes proven later keeps its rank until the next `apply`. Reading `proven` at the time of the mismatch would stop everything where today one module stops: a source that was silent reports first, proves the module being replaced or restarted, and both ends are then proven.
+- **Ranks are fixed when the `apply` is processed.** A module that becomes proven later keeps its rank until the next `apply`. A module whose report was accepted after one `apply` is raised to the middle rank by the next. Reading `proven` at the time of the mismatch would stop everything where today one module stops: a source that was silent reports first, proves the module being replaced or restarted, and both ends are then proven.
 - A completed task ranks as proven, as it is kept today.
 - Ranking a source and a consumer by the same rule matters: a source that was accepted but never proven must not count as proven, or mismatching a proven consumer would stop everything.
-- **`suspend_deployment` on any module has priority:** every "stop one end" becomes "stop all", at once. The wait for two proven ends is unchanged.
-
-The change stays in `owner.rs` and `owner/connections.rs`.
+- **`suspend_deployment` on any module has priority:** every stop of one or both ends becomes "stop all", at once. The wait for two proven ends is unchanged.
 
 ### What changes
 
@@ -37,8 +35,11 @@ The change stays in `owner.rs` and `owner/connections.rs`.
 | repaired sensor with a new schema; the controller waiting for it was never proven | sensor, controller | sensor |
 | new consumer that does not match a never proven controller | consumer, controller | consumer |
 | consumer of two sources, never proven; the second source reports a mismatch | second source, consumer | second source |
+| never proven producer, several new consumers that report mismatches one after another | producer and the first consumer; the others run on without it | every consumer, as it reports |
 
-In general only a pair of which one end has an accepted report and the other has none changes. The same holds in a cycle: of two modules that subscribe to each other, one accepted and one silent at the repeated `apply`, only the silent one is stopped when it mismatches; today both are.
+Only a pair of one kept, never proven end and one end that is not kept changes. Because the producer now survives, every mismatched consumer of it is stopped as it reports. Today the producer is stopped with the first one, and consumers that report later keep running without that input. So the proposal can stop a module that today keeps running, and with three or more such consumers more modules than today.
+
+The same rule holds in a cycle: of two modules that subscribe to each other, one accepted and one silent at the repeated `apply`, only the silent one is stopped when it mismatches; today both are.
 
 ### What stopping one end means
 
@@ -58,22 +59,22 @@ A stopped consumer's owned children stop with it: its SDK asks them to stop, and
 ### Today
 
 ```
-apply ─▶ same plan and no recorded error? ─▶ yes: nothing           (owner.rs:728)
+apply ─▶ same plan and no recorded error? ─▶ yes: nothing
           │ no
-          ├─▶ SSH hosts? ─▶ refused, nothing stops                  (owner.rs:476)
+          ├─▶ SSH hosts? ─▶ refused, nothing stops
           ▼
        stop ALL hosts ─▶ spawn ─▶ authenticate ─▶ prepare ─▶ check the graph ─▶ run
                                    any failure here: nothing runs
 ```
 
-So repeating the same plan after a failure restarts every host.
+So without SSH hosts, repeating the same plan after a failure restarts every host.
 
 ### To replace only the affected hosts
 
 1. The unit is a host: its components share one process and one admission, so they cannot be kept separately.
 2. Affected: the host's or a component's fingerprint differs, or the host is not running without error. Repeating the same plan then restarts only failed hosts.
-3. Deployment `resources` are in neither fingerprint. Today a change to them alone restarts everything; under B2 no host is affected, since no host is given them.
-4. A host receives the placement of all components once. If the placement of an existing namespace changes, restart everything, and **say so before stopping**.
+3. Deployment `resources` are in neither fingerprint and are given to no host. A change to them restarts no host, but the owner still adopts the new plan, so the status and the saved plan show the new paths. Today such a change restarts everything.
+4. A host receives the placement of all components once. If a namespace moves or is added, restart everything, and **say so before stopping**: a kept host does not know an added namespace (`routed: unplaced namespace`). So an added host restarts everything; allowing additions needs a test first. A removed host is stopped, and a host that read from it is affected through its bindings. The others keep the old entry, which point 6's test must cover.
 5. Kept hosts keep their session identity (plan digest, graph generation); admission and the graph check must work on a subset.
 6. A kept host must survive losing a peer. The consumer host is only checked right after the producer's exit (`reiny-cli/tests/component_process.rs`, `abnormal_exit`); this needs a test over time first.
 
@@ -93,7 +94,7 @@ SSH hosts are out of scope: a changed plan stays refused.
 
 ## Questions for nop
 
-1. At a mismatch after a repeated `apply`, stop only the end that is less established (no accepted report < accepted < inputs checked)? **Recommendation: yes.**
-2. May a controller then go on with one input missing? **Recommendation: yes**, as it did before the `apply`; where it must not, `suspend_deployment` on it and everything feeding it.
-3. For component deployments, replace only the affected hosts, after testing that a host survives losing a peer, and announce a full restart before stopping when placement changes? **Recommendation: yes.**
+1. When a running deployment is applied again and a connection does not match, may only the less established end be stopped (new, changed or not yet reported < kept running, inputs not checked < kept running, inputs checked; equal: both; both checked: everything, as today)? **Recommendation: yes.**
+2. May a controller then keep running with one sensor missing? Where it must not: `suspend_deployment` on it and on everything that feeds it. **Recommendation: yes**, as it did before the `apply`.
+3. For component deployments, may we go for replacing only the changed host processes? **Recommendation: yes.** It first needs a test that a host survives losing a peer; where everything has to restart, `apply` says so before stopping.
 4. Are component deployments planned on real robots before manifest v5 PR 4? **Recommendation: if not, do 3 after that PR.**
