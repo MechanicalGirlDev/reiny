@@ -22,8 +22,9 @@ pub struct ChildEngineConfig {
 pub trait EngineSource: Send + Sync {
     /// Remove this transport's own flags (and their values) from a launch's arguments and apply
     /// them beneath what the program already set: a value set in code wins over a flag.
-    /// Everything else stays, in order.
-    fn take_arguments(&mut self, args: &mut Vec<String>);
+    /// Everything else stays, in order. An unusable flag (one without its value, say) is an
+    /// error, and the launch then fails to open.
+    fn take_arguments(&mut self, args: &mut Vec<String>) -> Result<()>;
 
     /// Open the engine a launch runs on.
     fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>>;

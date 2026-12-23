@@ -36,9 +36,8 @@ use prost::Message;
 /// does not make a retry safe in general: with several RPC servers on one key, another may have
 /// executed it.
 ///
-/// `reiny` callers get `CallError::Busy` and never compare it. It is public for those who receive
-/// the text itself: firmware reading an `Event::Error` with `Link::error_message`, and users of
-/// `reiny_link::Host`, whose `CallError::Remote` carries it.
+/// `reiny` and `reiny_link::Host` callers get `CallError::Busy` and never compare it. It is
+/// public for firmware, which reads the text of an `Event::Error` with `Link::error_message`.
 pub const BUSY: &str = "busy";
 
 /// Version of the canonical, transitive message-schema fingerprint contract.

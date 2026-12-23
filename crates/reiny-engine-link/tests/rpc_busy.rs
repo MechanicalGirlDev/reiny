@@ -93,10 +93,7 @@ async fn a_full_queue_answers_busy_to_the_mcu() {
     }
     for v in 256..276 {
         let result = mcu.call::<Ask>("ask", &Ask { v }, WAIT).await;
-        assert!(
-            matches!(&result, Err(CallError::Remote(m)) if m == reiny_link::BUSY),
-            "{v}: {result:?}"
-        );
+        assert!(matches!(&result, Err(CallError::Busy)), "{v}: {result:?}");
     }
 }
 
@@ -130,7 +127,7 @@ async fn a_full_host_queue_answers_the_same_busy() {
     }
     drop(release);
     assert!(
-        matches!(&refusal, Some(Err(CallError::Remote(m))) if m == reiny_link::BUSY),
+        matches!(&refusal, Some(Err(CallError::Busy))),
         "{refusal:?}"
     );
 }

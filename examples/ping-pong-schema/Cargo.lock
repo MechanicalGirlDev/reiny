@@ -1999,6 +1999,7 @@ name = "reiny-build"
 version = "0.11.0"
 dependencies = [
  "anyhow",
+ "heck",
  "prost",
  "prost-build",
  "prost-types",

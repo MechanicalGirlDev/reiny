@@ -64,6 +64,10 @@ mod sdk_busy;
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 #[path = "sdk_tests/conformance.rs"]
 mod sdk_conformance;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "sdk_tests/data_path.rs"]
+mod sdk_data_path;
 mod service;
 mod shutdown;
 #[cfg(any(test, feature = "conformance"))]

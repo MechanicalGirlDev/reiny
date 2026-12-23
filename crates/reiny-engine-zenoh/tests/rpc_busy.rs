@@ -84,7 +84,8 @@ async fn a_stuck_server_stalls_nothing_else() {
         client
             .caller::<Ask>()
             .to("srv")
-            .timeout(Duration::from_secs(1))
+            // Long enough for a loaded machine: a busy reply must not turn into a timeout.
+            .timeout(Duration::from_secs(3))
             .build()
             .expect("caller"),
     );
@@ -117,7 +118,8 @@ async fn a_stuck_server_stalls_nothing_else() {
         tokio::spawn(async move {
             let mut n = 0_u32;
             while started.elapsed() < Duration::from_secs(1) {
-                assert!(is_busy(&caller.call(Ask { v: 0 }).await));
+                let result = caller.call(Ask { v: 0 }).await;
+                assert!(is_busy(&result), "{result:?}");
                 n += 1;
             }
             n

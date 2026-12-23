@@ -42,6 +42,8 @@ pub(crate) struct ModuleRuntime {
     pub(crate) child_engine_config: Option<ChildEngineConfig>,
     ports: Arc<Mutex<Ports>>,
     stop: Option<Guard>,
+    /// Every owned child's supervisor holds a receiver until the child is reaped.
+    supervision: tokio::sync::watch::Sender<()>,
 }
 
 impl Drop for ModuleRuntime {
@@ -49,7 +51,7 @@ impl Drop for ModuleRuntime {
         let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
         ports.ready = None;
         for (name, child) in &ports.children {
-            if child.kill.send(()).is_err() && !child.exited {
+            if child.kill.send(owned::Termination::Cooperative).is_err() && !child.exited {
                 tracing::warn!(
                     child = name,
                     "owned child supervisor ended before reporting process exit"

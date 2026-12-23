@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, dead_code)]
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use reiny::{ModuleContext, RuntimeOptions};
 use reiny_core::MessageType;
 use reiny_engine::{Engine, Key, Local};
 use reiny_engine_link::LinkEngine;
-use reiny_link::transport::Stream;
+use reiny_link::transport::{Stream, Udp};
 use reiny_link::{Host, HostEvent, HostLink, PortDirection, StaticPort};
 use tokio::time::timeout;
 
@@ -63,6 +64,22 @@ pub(crate) const PORTS: &[StaticPort] = &[
         response: None,
     },
     StaticPort {
+        name: "estop",
+        direction: PortDirection::Output,
+        ty: Blob::TYPE_NAME,
+        schema: Blob::SCHEMA_FINGERPRINT,
+        sources: &[],
+        response: None,
+    },
+    StaticPort {
+        name: "status",
+        direction: PortDirection::Output,
+        ty: Blob::TYPE_NAME,
+        schema: Blob::SCHEMA_FINGERPRINT,
+        sources: &[],
+        response: None,
+    },
+    StaticPort {
         name: "command",
         direction: PortDirection::Input,
         ty: Blob::TYPE_NAME,
@@ -98,6 +115,38 @@ pub(crate) async fn connect(link: HostLink) -> (Arc<Host>, Arc<LinkEngine>) {
         Host::bridge("bridge", Stream(host_end)).unwrap(),
         "lab",
     ));
+    ready(&mcu, &engine).await;
+    (mcu, engine)
+}
+
+/// [`connect`] over UDP on loopback, with the addresses of the MCU and of the host.
+pub(crate) async fn connect_udp(
+    link: HostLink,
+) -> (Arc<Host>, Arc<LinkEngine>, SocketAddr, SocketAddr) {
+    let host = Udp::bind("127.0.0.1:0").await.unwrap();
+    let mcu = Udp::bind("127.0.0.1:0").await.unwrap();
+    let (host_addr, mcu_addr) = (host.local_addr().unwrap(), mcu.local_addr().unwrap());
+    let mcu = Arc::new(Host::spawn(link, mcu.with_peer(host_addr)));
+    let engine = Arc::new(LinkEngine::spawn(
+        Host::bridge("bridge", host.with_peer(mcu_addr)).unwrap(),
+        "lab",
+    ));
+    ready(&mcu, &engine).await;
+    (mcu, engine, mcu_addr, host_addr)
+}
+
+/// Whether the MCU loses its host within `window`: by silence or by a closed stream.
+pub(crate) async fn lost_within(mcu: &Host, window: Duration) -> bool {
+    let end = tokio::time::Instant::now() + window;
+    while let Ok(event) = tokio::time::timeout_at(end, mcu.recv()).await {
+        if matches!(event, None | Some(HostEvent::Disconnected)) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn ready(mcu: &Host, engine: &LinkEngine) {
     assert!(matches!(
         timeout(WAIT, mcu.recv()).await.unwrap(),
         Some(HostEvent::Connected { .. })
@@ -110,7 +159,6 @@ pub(crate) async fn connect(link: HostLink) -> (Arc<Host>, Arc<LinkEngine>) {
     })
     .await
     .unwrap();
-    (mcu, engine)
 }
 
 pub(crate) async fn next_command(mcu: &Host, seq: u32) -> bool {

@@ -19,7 +19,9 @@ use tokio::time::timeout;
 fn link() -> HostLink {
     let mut link = HostLink::host("mcu", PORTS).unwrap();
     link.publishes::<Blob>("position").unwrap();
-    link.publishes::<Blob>("state").unwrap();
+    link.publishes_latched::<Blob>("state").unwrap();
+    link.publishes::<Blob>("estop").unwrap();
+    link.publishes::<Blob>("status").unwrap();
     link.subscribes::<Blob>("command").unwrap();
     link.rpc_server::<Blob>("serve").unwrap();
     link.rpc_client::<Blob>("ask").unwrap();
@@ -247,6 +249,61 @@ async fn waiting_data_is_bounded_and_stays_in_order() {
     let tail = &seen[seen.len() - 1000..];
     assert!(tail.windows(2).all(|w| w[0] < w[1]), "out of order");
     assert_eq!(state.recv_timeout(WAIT), Ok(77), "another type was evicted");
+}
+
+/// A flood on one endpoint does not take the only value of another, whatever the order, and a
+/// latched one can still be asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_newest_value_of_every_endpoint_survives_a_flood() {
+    for order in [["state", "estop"], ["estop", "state"]] {
+        let (mcu, engine) = Box::pin(connect(link())).await;
+        let mut stuck = stuck(&engine);
+        let (tx, others) = std_mpsc::channel();
+        let _guards: Vec<Guard> = ["state", "estop", "status"]
+            .into_iter()
+            .map(|port| {
+                let tx = tx.clone();
+                engine
+                    .subscribe(
+                        &key(port),
+                        Box::new(move |sample| {
+                            let seq = Blob::decode(sample.payload.as_slice()).unwrap().seq;
+                            let _ = tx.send((port, seq));
+                        }),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        send_positions(&mcu, 400).await; // fills the channel
+        stuck.entered.recv_timeout(WAIT).expect("callback blocked");
+        for port in order {
+            assert!(mcu.send(port, &blob(42, 8)).unwrap());
+        }
+        send_positions(&mcu, 4600).await;
+        assert!(mcu.send("status", &blob(7, 8)).unwrap());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(stuck.release.take());
+        let mut got: Vec<(&str, u32)> =
+            std::iter::from_fn(|| others.recv_timeout(Duration::from_secs(1)).ok()).collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            [("estop", 42), ("state", 42), ("status", 7)],
+            "{order:?}"
+        );
+        let mut latched = engine
+            .query(
+                &key("state"),
+                QueryParams {
+                    payload: None,
+                    attachment: None,
+                    timeout: WAIT,
+                },
+            )
+            .unwrap();
+        let sample = latched.next().await.expect("latched value lost").unwrap();
+        assert_eq!(Blob::decode(sample.payload.as_slice()).unwrap().seq, 42);
+    }
 }
 
 /// With the MCU gone and the engine not yet told (the news waits behind the data), nothing is

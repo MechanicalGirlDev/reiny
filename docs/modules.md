@@ -226,6 +226,9 @@ out:
   state: {type: robot.State, retention: last}
 ```
 
+`retention: last` is for state, not for commands: see
+[what `last` promises](#what-retention-last-and-replay-last-promise).
+
 The root supplies process hosts and assigns every full instance namespace:
 
 ```yaml
@@ -474,6 +477,21 @@ error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
 
+### What `retention: last` and `replay: last` promise
+
+With `retention: last` on the output and `replay: last` on the input, a
+subscriber that starts late gets the last value, while the publisher is still
+running. Values are not numbered, so:
+
+- the subscriber may see a value twice;
+- with `buffer: { latest: n }`, several sources, a restart of the publisher, or
+  just after joining, it can in rare cases miss a newer value or end on an older
+  one, until that source publishes again.
+
+Use it for state, not for commands. A command that is sent once (stop, start,
+mode change) belongs in an RPC whose reply the caller checks. `Ok` from a send is
+never a delivery receipt.
+
 ```yaml
 in:
   readings: { type: sensor.Reading, replay: last, buffer: { latest: 4 } }
@@ -642,8 +660,25 @@ The runtime directory must be absolute and writable. Keep the returned
 aggregates the child's verified endpoints into the host report.
 `child.kill().await` waits for reaping, not merely acknowledgement.
 Host shutdown first requests the child's cooperative stop and waits up to one
-second for exit before forcing termination. `child.wait().await` observes that
-reaped exit; explicit `kill()` remains a forced termination request.
+second for exit before forcing termination. Dropping the `OwnedChild` or the
+context does the same. `child.wait().await` observes that reaped exit. An explicit
+`child.kill().await` ends the child at once, also while that cooperative stop is
+under way.
+
+`run_with` (and so `#[reiny::main]`) requests shutdown however the main function
+ends, and waits at most 1.5 seconds for owned children before it drops the tokio
+runtime. With a runtime of your own (`ModuleContext::open`), call
+`cloudy.shutdown_now()` and await `child.wait()` before returning; otherwise the
+child is killed with the runtime. Before starting the same child again, await
+`wait()` of the old one, or two drivers can run at once for up to one second. A
+`process::exit` or a crash of the host within that grace period after a drop
+leaves the child running.
+
+Only owned children and `spawn_blocking` work are waited for. A task started with
+`tokio::spawn` is cut off when the main function ends, even if it has only just
+seen the shutdown. If such a task cleans up after shutdown (makes hardware safe,
+say), keep its `JoinHandle` and await it inside the main function, on every way
+out of it.
 
 The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 `artifact()` accepts only declared executable names from the frozen bundle.
@@ -692,7 +727,7 @@ beyond its event channel while its application (or the engine's callback thread)
 does not take them, and refuses further ones the same way. Firmware receives the
 text in `Event::Error` and compares
 `link.error_message(&frame) == reiny_link::BUSY`; a program that uses
-`reiny_link::Host` directly gets `CallError::Remote` with that text.
+`reiny_link::Host` directly gets `reiny_link::CallError::Busy`.
 
 ## CLI lifecycle
 
