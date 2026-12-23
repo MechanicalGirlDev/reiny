@@ -475,6 +475,25 @@ fn a_restart_of_a_server_connected_by_our_ack_is_noticed() {
     assert_eq!(given_up(&events), 1, "{events:?}");
 }
 
+/// A time longer than half the clock's range could be stepped over by a wrapping difference.
+#[test]
+fn a_reply_timeout_near_the_end_of_the_clock_still_ends_the_call() {
+    let mut client = client(LinkConfig {
+        reply_timeout_ms: u32::MAX,
+        timeout_ms: u32::MAX,
+        ..LinkConfig::default()
+    });
+    let mut server = server();
+    client.tick(0);
+    server.tick(0);
+    carry(&mut client, &mut server, &mut Vec::new());
+    carry(&mut server, &mut client, &mut Vec::new());
+    client.request::<Ask>("ask", &Ask { v: 1 }).unwrap();
+    assert_eq!(client.tick(1), None);
+    let event = client.tick(1 + (1 << 31));
+    assert!(matches!(event, Some(Event::Unanswered { .. })), "{event:?}");
+}
+
 /// A `Host` waits for each call itself and takes back the slot when it stops waiting. A new Hello
 /// of the peer must not free a slot that the `Host` still holds: the number would be handed out
 /// again.

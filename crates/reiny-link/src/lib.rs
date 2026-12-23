@@ -21,17 +21,20 @@
 //!
 //! loop {
 //!     link.feed(&uart_rx_bytes());                         // whatever arrived, as it arrived
-//!     while let Some(ev) = link.next() {
+//!     // `tick` reports too: `Disconnected`, and `Unanswered` for a call that is given up.
+//!     let mut ticked = link.tick(millis());
+//!     while let Some(ev) = ticked.take().or_else(|| link.next()) {
 //!         match ev {
 //!             Event::Data(f) => if let Some(cmd) = link.decode::<MotorCommand>(&f) { apply(cmd) },
 //!             Event::Request(f) => if let Some(req) = link.decode::<Calibrate>(&f) {
 //!                 link.reply::<Calibrate>("calibrate", f.seq, &calibrate(req))?;
 //!             },
 //!             Event::Connected(_) => { /* re-send latched types here */ }
+//!             Event::Disconnected => { /* stop what must not run on */ }
+//!             Event::Unanswered { .. } => { /* a request of ours; it may still have run */ }
 //!             _ => {}
 //!         }
 //!     }
-//!     link.tick(millis());
 //!     link.send("state", &MotorState { .. })?;
 //!     while let n @ 1.. = link.drain(&mut out) { uart_tx(&out[..n]); }
 //! }

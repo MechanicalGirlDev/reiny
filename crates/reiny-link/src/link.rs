@@ -49,10 +49,19 @@ pub struct LinkConfig {
     /// Not to be confused with `timeout_ms`, which watches the link: any frame from the peer
     /// restarts that one, and nothing but this call's answer stops this one.
     ///
+    /// `0` also means that a call lost in a restart of the peer that could not be noticed keeps
+    /// its slot for good: that is so for a restart within the first round trip after connecting,
+    /// and with a 0.11.0 peer up to 999 ms after it. Do not use `0` unless the application
+    /// replaces the `Link` itself when that happens. A value above `u32::MAX / 2` (24 days)
+    /// counts as that.
+    ///
     /// The time is measured from the first [`Link::tick`] after the request, so a call is never
     /// given up early.
     pub reply_timeout_ms: u32,
 }
+
+/// Times are differences of a wrapping 32-bit clock: a longer one could be stepped over.
+const MAX_REPLY_TIMEOUT_MS: u32 = u32::MAX / 2;
 
 /// The default [`LinkConfig::reply_timeout_ms`]; the same 10 s that a reiny RPC caller waits.
 const REPLY_TIMEOUT_MS: u32 = 10_000;
@@ -159,8 +168,10 @@ pub struct Frame {
     generation: u16,
 }
 
-/// What [`Link::next`] / [`Link::tick`] report.
+/// What [`Link::next`] / [`Link::tick`] report. Both report every kind: do not discard what
+/// `tick` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The peer's Hello arrived (the first one, or the peer restarted). The payload is the Hello
     /// itself (`wire::hello_parse` reads it down to the type names). Latched types should be
@@ -213,7 +224,8 @@ pub struct Stats {
 pub enum Error {
     /// The id is longer than [`ID_MAX`].
     IdTooLong,
-    /// More than `N` types were declared.
+    /// More than `N` types were declared or `N` calls are open, or every request number of the
+    /// service is taken or still held back after an abandoned call.
     TableFull,
     /// Two endpoint addresses hashed to the same value. Choose a different port name.
     HashCollision {
@@ -251,7 +263,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::IdTooLong => write!(f, "id longer than {ID_MAX} bytes"),
-            Self::TableFull => f.write_str("type table full (raise N)"),
+            Self::TableFull => f.write_str("table full (N) or no free request number"),
             Self::HashCollision { existing, new } => {
                 write!(
                     f,
@@ -739,7 +751,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
 
     /// Not shortened by a short reply timeout: late replies are no earlier for it.
     fn retirement_ms(&self) -> u32 {
-        self.config.reply_timeout_ms.max(REPLY_TIMEOUT_MS)
+        self.config
+            .reply_timeout_ms
+            .clamp(REPLY_TIMEOUT_MS, MAX_REPLY_TIMEOUT_MS)
     }
 
     /// End every open call without events (the link itself went down).
@@ -865,7 +879,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             if since_tx >= self.config.ping_interval_ms {
                 let _ = self.emit(Kind::Ping, 0, 0, 0);
             }
-            let reply_timeout = self.config.reply_timeout_ms;
+            let reply_timeout = self.config.reply_timeout_ms.min(MAX_REPLY_TIMEOUT_MS);
             for call in self.pending.iter_mut().flatten() {
                 if call.age == Age::New {
                     call.since_ms = now_ms;

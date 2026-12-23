@@ -92,14 +92,25 @@ it again without looking can execute it twice.**
 
 - The time runs from the first `tick` after the request, so a call is never
   given up early; how late depends on how often you call `tick`. It is per call;
-  `timeout_ms` is about the link.
+  `timeout_ms` is about the link. A value above `u32::MAX / 2` (24 days) counts
+  as that.
 - Keep it at 500 ms or more. The numbers of abandoned calls are shared by all
   services, so with a short time and one service that never answers, `request`
   returns `TableFull` for the healthy ones too.
 - A new session is seen by a Hello from a peer that had heard us: it had sent an
-  ack or any other frame since its Hello before. A Hello that was merely sent
-  twice releases nothing. A peer that restarts before it showed that it heard us
-  is not seen, and its calls end by the time above.
+  ack or any other frame since its Hello before. A Hello that was sent twice
+  releases nothing as long as both arrive before any other frame of that peer.
+  A start-up Hello that is delivered late or a second time (UDP reordering or
+  duplication) is taken for a restart: a live call becomes `Unanswered` although
+  the server executes it.
+- A peer that restarts before it showed that it heard us is not seen, and its
+  calls end by the time above. `0` is the exception: there is no time, and such
+  a call keeps its slot for good. That is so for a restart within the first
+  round trip after connecting, and with a 0.11.0 peer up to 999 ms after it. Do
+  not use `0` unless the application replaces the `Link` itself when that
+  happens.
+- Also when the peer restarts while our Hello is on its way to it, a call can be
+  given up although the new peer serves it, so a retry executes it twice.
 - The number of an abandoned call is not used again for at least
   `max(reply_timeout_ms, 10 000)` ms, so its late Reply is dropped. A Reply
   that is later than that can be taken for a newer call's, but only if the
