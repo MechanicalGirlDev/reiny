@@ -3,6 +3,7 @@ use crate::OwnedChild;
 use crate::bindings::PortDelegation;
 use crate::engine::READY_CHUNK;
 use crate::managed::owned::delegated_bindings;
+use crate::runtime::tests::{CHILD_CONFIG, FakeSource};
 use std::process::Stdio;
 
 mod report;
@@ -40,6 +41,14 @@ async fn spawn_fixture(
     let mut host = ModuleContext::open(options(bus, binding))
         .await
         .expect("host");
+    let (child, hold_stdin, _) = spawn_helper(&mut host, directory);
+    (host, child, hold_stdin)
+}
+
+fn spawn_helper(
+    host: &mut ModuleContext,
+    directory: &Directory,
+) -> (OwnedChild, std::io::PipeWriter, tokio::process::Command) {
     host.module.bundle_dir = Some(directory.0.clone());
     #[cfg(windows)]
     let source = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows directory"))
@@ -66,7 +75,7 @@ async fn spawn_fixture(
     let child = host
         .spawn_owned_child("driver", &mut command, &directory.0)
         .expect("spawn owned");
-    (host, child, hold_stdin)
+    (child, hold_stdin, command)
 }
 
 async fn open_child(bus: Arc<Local>, directory: &Directory) -> ModuleContext {
@@ -115,6 +124,38 @@ fn watch_ready(
         )
         .expect("readiness watch");
     (guard, rx)
+}
+
+#[tokio::test]
+async fn owned_child_receives_the_engine_source_configuration() {
+    // Given a host whose engine comes from a source that configures children.
+    let directory = Directory::new();
+    let binding = host_bindings();
+    let mut options = RuntimeOptions::new(&binding.namespace, FakeSource);
+    options.domain = DOMAIN.to_string();
+    options.module_bindings = Some(binding);
+    options.module_report_path = None;
+    let mut host = ModuleContext::open(options).await.expect("host");
+
+    // When it spawns an owned child.
+    let (mut child, _stdin, command) = spawn_helper(&mut host, &directory);
+
+    // Then the configuration is written and named on the child's command line.
+    let path = directory.0.join("driver/fake.conf");
+    let args: Vec<_> = command.as_std().get_args().collect();
+    let flag = args
+        .iter()
+        .position(|arg| *arg == "--fake-config")
+        .expect("engine configuration flag");
+    assert_eq!(args.get(flag + 1), Some(&path.as_os_str()));
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("child configuration"),
+        CHILD_CONFIG
+    );
+    timeout(PATIENCE, child.kill())
+        .await
+        .expect("reap")
+        .expect("status");
 }
 
 #[tokio::test]
@@ -322,65 +363,4 @@ async fn host_shutdown_delivers_child_stop_before_enforcing_process_reaping() {
         .await
         .expect("bounded reaping")
         .expect("reaped process");
-}
-
-#[cfg(feature = "zenoh")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listener() {
-    let mut config = zenoh::Config::default();
-    config
-        .insert_json5("listen/endpoints", r#"["tcp/127.0.0.1:37463"]"#)
-        .expect("listener");
-    config
-        .insert_json5("scouting/multicast/enabled", "false")
-        .expect("no multicast");
-    let binding = host_bindings();
-    let mut opts = RuntimeOptions::new(SENDER);
-    opts.domain = DOMAIN.into();
-    opts.module_report_path = None;
-    opts.module_bindings = Some(binding.clone());
-    opts.zenoh = crate::ZenohSource::Config(Box::new(config));
-    let host = ModuleContext::open(opts).await.expect("listening host");
-    let child_config = host
-        .module
-        .child_zenoh_config
-        .as_ref()
-        .expect("child fabric config");
-    let parsed: serde_json::Value = serde_json::from_str(child_config).expect("config JSON");
-    assert_eq!(parsed["listen"]["endpoints"], serde_json::json!([]));
-    assert_eq!(
-        parsed["connect"]["endpoints"],
-        serde_json::json!(["tcp/127.0.0.1:37463"])
-    );
-    let child_binding = delegated_bindings(&binding, "driver").expect("delegation");
-    let key = Key::module(DOMAIN, Some(&child_binding.namespace), READY_CHUNK);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let _watch = host
-        .engine
-        .watch_alive(
-            &key,
-            Box::new(move |event| {
-                let _ = tx.send(event);
-            }),
-        )
-        .expect("watch before child");
-    let mut opts = RuntimeOptions::new(&child_binding.namespace);
-    opts.domain = DOMAIN.into();
-    opts.module_report_path = None;
-    opts.module_bindings = Some(child_binding);
-    opts.zenoh = crate::ZenohSource::Config(Box::new(
-        zenoh::Config::from_json5(child_config).expect("child config"),
-    ));
-    let child = ModuleContext::open(opts)
-        .await
-        .expect("child opens without listener collision");
-    let _input = child.input::<Probe>("incoming").expect("child input");
-    let _output = child.output::<Probe>("outgoing").expect("child output");
-    child.ready().expect("child ready");
-    assert_eq!(
-        timeout(PATIENCE, rx.recv())
-            .await
-            .expect("same fabric readiness"),
-        Some(Presence::Joined(key))
-    );
 }

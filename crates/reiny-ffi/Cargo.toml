@@ -13,7 +13,7 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [features]
 default = ["zenoh"]
-zenoh = ["reiny/zenoh"]
+zenoh = ["dep:reiny-engine-zenoh"]
 bindgen = ["uniffi/cli"]
 # Opt-in exclusion only when running under Miri. Ordinary test invocations
 # always execute native subprocess targets regardless of this feature.
@@ -34,7 +34,8 @@ path = "src/bin/bindgen.rs"
 required-features = ["bindgen"]
 
 [dependencies]
-reiny = { path = "../reiny", version = "0.11.0", default-features = false }
+reiny = { path = "../reiny", version = "0.11.0" }
+reiny-engine-zenoh = { path = "../reiny-engine-zenoh", version = "0.11.0", optional = true }
 uniffi = "=0.32.2"
 tokio.workspace = true
 thiserror.workspace = true

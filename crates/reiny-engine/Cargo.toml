@@ -1,0 +1,24 @@
+[package]
+name = "reiny-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "The reiny engine contract: the trait a transport implements, its value types and the in-process Local engine"
+keywords = ["reiny", "pubsub", "transport"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+# Exposes `namespace_conformance` to the engine crates' own tests.
+conformance = []
+
+[dependencies]
+reiny-core = { path = "../reiny-core", version = "0.11.0", features = ["bindings"] }
+prost = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+
+[lints]
+workspace = true

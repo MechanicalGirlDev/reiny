@@ -102,9 +102,8 @@ fn contract(name: &str) -> EndpointContract {
 }
 
 fn options(bus: Arc<dyn Engine>, bindings: ModuleBindings) -> RuntimeOptions {
-    let mut options = RuntimeOptions::new(&bindings.namespace);
+    let mut options = RuntimeOptions::new(&bindings.namespace, bus);
     options.domain = DOMAIN.to_string();
-    options.engine = Some(bus);
     options.module_bindings = Some(bindings);
     options.module_report_path = None;
     options

@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Breaking: transports are separate engine crates
+
+`reiny` no longer depends on any transport and has no `zenoh` feature. An
+application depends on the engine crate it wants and names it. Wire format,
+keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
+
+| Before | After |
+| --- | --- |
+| `#[reiny::main]` | `#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]` |
+| `reiny::engine::{Zenoh, Routed}` | `reiny_engine_zenoh::{Zenoh, Routed}` |
+| `reiny::zenoh`, `reiny::ZenohSource` | `reiny_engine_zenoh::{zenoh, ZenohSource}` |
+| `RuntimeOptions::new(id)` | `RuntimeOptions::new(id, engine)`; `engine` is a source (`ZenohOptions`) or an `Arc` of a built engine |
+| `RuntimeOptions::from_args(id)` | `RuntimeOptions::from_args(id, engine)` |
+| `options.engine = Some(e)`, `options.with_engine(e)` | pass `e` to `new` / `from_args` |
+| `options.zenoh = source` | `RuntimeOptions::new(id, ZenohOptions { source: Some(source), ..Default::default() })` |
+| `options.zenoh_overrides` | `ZenohOptions.overrides`, set before the options are built |
+| `RuntimeOptions::{use_zenoh_file, override_zenoh, zenoh_config}` | the same methods on `ZenohOptions` |
+| `ProcessHost::run(bootstrap, registry, limits)` | `ProcessHost::run(bootstrap, registry, limits, Some(Box::new(ZenohOptions::default())))`; `None` serves `Local` only |
+| crate `reiny-iceoryx2` | crate `reiny-engine-iceoryx2` |
+| `reiny_link::LinkEngine`, feature `engine` of `reiny-link` | `reiny_engine_link::LinkEngine` |
+| `reiny = { default-features = false }` | `reiny = "..."` |
+
+- A launch without an engine no longer compiles.
+- `from_args` hands the transport flags to the source, so `extra_args` holds only
+  what is left. With a built engine they stay in `extra_args`.
+- As in 0.11, what code sets wins over the flags: set it on `ZenohOptions` before
+  `from_args`. `ZenohOptions::source` is an `Option`, and `--zenoh-config` fills it
+  only while it is `None`.
+  Assigning `zenoh_overrides` in 0.11 also dropped the flags for other keys; those
+  now still apply.
+- `TransportSettings::{Zenoh, RoutedZenoh}` are now `{Network, RoutedNetwork}`.
+  The wire text is still `zenoh` / `routed_zenoh`.
+- `reiny::engine::namespace_conformance` is now `reiny_engine::namespace_conformance`
+  (feature `conformance` of `reiny-engine`).
+- The contract (`Engine` and its values, `Local`) lives in `reiny-engine` and is
+  still re-exported as `reiny::engine`.
+
 ### Changed
 
 - The deployment owner stops restarting a module after 3 consecutive starts that

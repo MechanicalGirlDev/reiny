@@ -417,8 +417,6 @@ async fn raw_access_is_rejected_before_any_transport_declaration() {
         .expect("bound second engine");
     assert!(second.input::<Probe>("undefined").is_err());
     assert!(second.output::<Probe>("undefined").is_err());
-    #[cfg(feature = "zenoh")]
-    assert!(cloudy.session().is_none());
     {
         let declarations = bus.declarations.lock().expect("declarations");
         assert_eq!(declarations.subscriptions.len(), 0);
@@ -436,15 +434,13 @@ async fn raw_access_is_rejected_before_any_transport_declaration() {
 #[tokio::test]
 async fn managed_engine_cannot_be_reopened_standalone_or_used_by_old_builders() {
     let bus = Arc::new(Local::new());
-    let mut standalone = RuntimeOptions::new("before");
+    let mut standalone = RuntimeOptions::new("before", bus.clone());
     standalone.domain = DOMAIN.into();
     standalone.module_report_path = None;
-    standalone.engine = Some(bus.clone());
     assert!(ModuleContext::open(standalone).await.is_err());
     let managed = consumer(bus.clone()).await;
-    let mut reopening = RuntimeOptions::new("escape");
+    let mut reopening = RuntimeOptions::new("escape", bus.clone());
     reopening.domain = DOMAIN.into();
-    reopening.engine = Some(bus.clone());
     reopening.module_report_path = None;
     assert!(ModuleContext::open(reopening).await.is_err());
     assert_eq!(
@@ -455,8 +451,7 @@ async fn managed_engine_cannot_be_reopened_standalone_or_used_by_old_builders() 
         0
     );
     drop(managed);
-    let mut reopening = RuntimeOptions::new("escape");
+    let mut reopening = RuntimeOptions::new("escape", bus.clone());
     reopening.module_report_path = None;
-    reopening.engine = Some(bus.clone());
     assert!(ModuleContext::open(reopening).await.is_err());
 }

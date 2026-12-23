@@ -12,8 +12,7 @@ async fn binding_files_are_strict_and_never_downgrade_to_standalone() {
         r#"{"version":1,"namespace":"other/consumer","inputs":{},"outputs":{}}"#,
     ] {
         std::fs::write(&path, json).expect("binding fixture");
-        let mut opts = RuntimeOptions::new(RECEIVER);
-        opts.engine = Some(Arc::new(Local::new()));
+        let mut opts = RuntimeOptions::new(RECEIVER, Arc::new(Local::new()));
         opts.module_bindings_path = Some(path.clone());
         opts.module_report_path = None;
 
@@ -54,8 +53,7 @@ async fn missing_bindings_are_rejected_before_opening_the_engine() {
     let directory = Directory::new();
     let path = directory.0.join("config.json");
     std::fs::write(&path, "{").expect("config fixture");
-    let mut opts = RuntimeOptions::new("standalone");
-    opts.engine = Some(Arc::new(Local::new()));
+    let mut opts = RuntimeOptions::new("standalone", Arc::new(Local::new()));
     opts.module_report_path = None;
     opts.config_path = Some(path);
 
@@ -66,8 +64,7 @@ async fn missing_bindings_are_rejected_before_opening_the_engine() {
 #[tokio::test]
 async fn relative_binding_and_report_paths_are_rejected() {
     // Given startup paths that would depend on the process working directory.
-    let mut binding_path = RuntimeOptions::new(RECEIVER);
-    binding_path.engine = Some(Arc::new(Local::new()));
+    let mut binding_path = RuntimeOptions::new(RECEIVER, Arc::new(Local::new()));
     binding_path.module_bindings_path = Some(PathBuf::from("bindings.json"));
     binding_path.module_report_path = None;
     let mut report_path = options(Arc::new(Local::new()), bindings(RECEIVER));
@@ -87,9 +84,8 @@ fn owner_report_marker_cannot_be_cleared_for_an_unbound_engine() -> crate::Resul
             .enable_all()
             .build()?;
         let bus = Arc::new(Local::new());
-        let mut opts = RuntimeOptions::new("unbound");
+        let mut opts = RuntimeOptions::new("unbound", bus.clone());
         opts.domain = DOMAIN.into();
-        opts.engine = Some(bus.clone());
         opts.module_report_path = None;
         // When application code clears its inherited option before opening a second bus.
         let opened = runtime.block_on(ModuleContext::open(opts));

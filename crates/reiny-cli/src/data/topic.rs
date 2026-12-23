@@ -140,7 +140,7 @@ fn publish(args: &PubArgs) -> Result<()> {
         bindings.inputs.is_empty() && bindings.outputs.len() == 1,
         "topic pub requires a contract containing only its named output"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let (contract, key) = output_key(
         &bindings,
         &domain,
@@ -225,7 +225,7 @@ fn echo(args: &EchoArgs) -> Result<()> {
         bindings.inputs.len() == 1 && bindings.outputs.is_empty(),
         "topic echo requires a contract containing only its named input"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let (contract, keys) = input_keys(
         &bindings,
         &domain,
@@ -433,7 +433,7 @@ fn rate(args: &RateArgs, mode: Mode) -> Result<()> {
         bindings.inputs.len() == 1 && bindings.outputs.is_empty(),
         "topic rate requires a contract containing only its named input"
     );
-    let domain = args.bus.runtime_options("reiny-cli").domain;
+    let domain = args.bus.domain();
     let (contract, keys) = input_keys(
         &bindings,
         &domain,

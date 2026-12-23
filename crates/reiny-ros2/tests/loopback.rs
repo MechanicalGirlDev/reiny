@@ -161,9 +161,8 @@ fn context(domain_id: u16) -> Context {
 }
 
 async fn open(bus: Local, id: &str, bindings: ModuleBindings) -> ModuleContext {
-    let mut opts = RuntimeOptions::new(id);
+    let mut opts = RuntimeOptions::new(id, Arc::new(bus));
     opts.domain = "ros".to_string();
-    opts.engine = Some(Arc::new(bus));
     opts.install_tracing = false;
     opts.module_bindings = Some(bindings);
     ModuleContext::open(opts).await.expect("cloudy")

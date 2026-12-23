@@ -14,8 +14,9 @@ use clap::{Args, Subcommand};
 use reiny::ModuleContext;
 use reiny::bindings::{EndpointAddress, EndpointContract, ModuleBindings, PortKind};
 use reiny::engine::Engine;
+use reiny_engine_link::LinkEngine;
 use reiny_link::transport::Udp;
-use reiny_link::{Host, LinkEngine, PeerType};
+use reiny_link::{Host, PeerType};
 
 use crate::bus::{BusArgs, schema_fingerprint, topic_type};
 
@@ -58,7 +59,7 @@ pub(crate) fn run(args: BridgeArgs) -> Result<()> {
     rt.block_on(async move {
         let opts = args
             .bus
-            .runtime_options(&id)
+            .runtime_options(&id, args.bus.zenoh_options())
             .with_bindings(bindings.clone());
         let domain = opts.domain.clone();
         let zenoh_side = ModuleContext::open(opts)
@@ -83,7 +84,7 @@ pub(crate) fn run(args: BridgeArgs) -> Result<()> {
             }
             #[cfg(feature = "iceoryx2")]
             BridgeEngine::Iceoryx2 => (
-                Arc::new(reiny_iceoryx2::Iceoryx2::new().context("opening iceoryx2")?),
+                Arc::new(reiny_engine_iceoryx2::Iceoryx2::new().context("opening iceoryx2")?),
                 None,
             ),
         };
@@ -340,9 +341,9 @@ mod tests {
     #[tokio::test]
     async fn link_metadata_must_match_source_type_and_direction() {
         let bindings = bindings();
-        let mut options = reiny::RuntimeOptions::new("bridge");
+        let mut options =
+            reiny::RuntimeOptions::new("bridge", Arc::new(reiny::engine::Local::new()));
         options.module_bindings = Some(bindings.clone());
-        options.engine = Some(Arc::new(reiny::engine::Local::new()));
         let zenoh = ModuleContext::open(options).await.unwrap();
         let other = zenoh
             .with_engine(Arc::new(reiny::engine::Local::new()))

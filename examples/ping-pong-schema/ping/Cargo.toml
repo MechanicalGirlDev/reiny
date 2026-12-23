@@ -7,6 +7,7 @@ authors.workspace = true
 
 [dependencies]
 reiny.workspace = true
+reiny-engine-zenoh.workspace = true
 # 共有スキーマクレート。型(Ping/Pong)はここから来る。prost は不要(型を使うだけ)。
 pingpong-schema.workspace = true
 tokio.workspace = true

@@ -5,10 +5,9 @@ async fn bridged_namespace_preserves_ready_stop_and_owner_departure() {
     // Given two engines with a bridge and an exact nested-module readiness watch on the far side.
     let left = Arc::new(Local::new());
     let right = Arc::new(Local::new());
-    let mut bridge_options = RuntimeOptions::new("bridge");
+    let mut bridge_options = RuntimeOptions::new("bridge", left.clone());
     bridge_options.domain = DOMAIN.to_string();
     bridge_options.module_report_path = None;
-    bridge_options.engine = Some(left.clone());
     bridge_options.module_bindings = Some(bindings("bridge"));
     let bridge_left = ModuleContext::open(bridge_options)
         .await

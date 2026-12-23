@@ -98,9 +98,8 @@ fn output(b: &mut ModuleBindings, name: &str, contract: EndpointContract) {
 }
 
 async fn open(bus: Arc<Local>, bindings: ModuleBindings) -> ModuleContext {
-    let mut opts = RuntimeOptions::new(&bindings.namespace);
+    let mut opts = RuntimeOptions::new(&bindings.namespace, bus);
     opts.domain = DOMAIN.into();
-    opts.engine = Some(bus);
     opts.module_report_path = None;
     opts.module_bindings = Some(bindings);
     ModuleContext::open(opts).await.expect("bound context")

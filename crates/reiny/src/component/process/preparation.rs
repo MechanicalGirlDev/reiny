@@ -7,12 +7,14 @@ use tokio::io::AsyncReadExt;
 use super::protocol::{ComponentAssignment, FactoryRegistration, FailureCode, Prepare};
 use super::{ProcessError, ProcessLimits};
 use crate::component::{ComponentInstanceSpec, HostOptions};
+use crate::engine::{Engine, EngineSource};
 
 pub(super) async fn prepare(
     request: Prepare,
     required: &[FactoryRegistration],
     limits: ProcessLimits,
     host: &str,
+    source: Option<&dyn EngineSource>,
 ) -> Result<(HostOptions, Vec<ComponentInstanceSpec>), ProcessError> {
     if request.assignments.is_empty() || request.assignments.len() > limits.instances {
         return Err(ProcessError::new(FailureCode::Assignment));
@@ -30,7 +32,7 @@ pub(super) async fn prepare(
     for assignment in request.assignments {
         instances.push(instance(assignment).await?);
     }
-    let (domain, engine) = engine(request.transport, host).await?;
+    let (domain, engine) = engine(request.transport, host, source).await?;
     Ok((
         HostOptions {
             domain,
@@ -116,60 +118,24 @@ async fn instance(assignment: ComponentAssignment) -> Result<ComponentInstanceSp
 async fn engine(
     transport: super::protocol::TransportSettings,
     host: &str,
-) -> Result<(String, Arc<dyn crate::engine::Engine>), ProcessError> {
+    source: Option<&dyn EngineSource>,
+) -> Result<(String, Arc<dyn Engine>), ProcessError> {
     use super::protocol::TransportSettings;
-    let (domain, connect, listen, multicast_scouting, placement) = match transport {
-        TransportSettings::Local { domain, .. } => {
-            crate::validate_segment("domain", &domain)
-                .map_err(|_| ProcessError::new(FailureCode::Assignment))?;
-            return Ok((domain, Arc::new(crate::engine::Local::new())));
-        }
-        TransportSettings::Zenoh {
-            domain,
-            connect,
-            listen,
-            multicast_scouting,
-        } => (domain, connect, listen, multicast_scouting, None),
-        TransportSettings::RoutedZenoh {
-            domain,
-            connect,
-            listen,
-            multicast_scouting,
-            placement,
-        } => (domain, connect, listen, multicast_scouting, Some(placement)),
+    let domain = transport.domain().to_owned();
+    let local = matches!(transport, TransportSettings::Local { .. });
+    let source = if local {
+        None
+    } else {
+        Some(source.ok_or_else(|| ProcessError::new(FailureCode::ContextOpen))?)
     };
-    #[cfg(feature = "zenoh")]
-    {
-        crate::validate_segment("domain", &domain)
-            .map_err(|_| ProcessError::new(FailureCode::Assignment))?;
-        let mut config = zenoh::Config::default();
-        for (key, value) in [
-            ("connect/endpoints", serde_json::to_string(&connect)),
-            ("listen/endpoints", serde_json::to_string(&listen)),
-            (
-                "scouting/multicast/enabled",
-                serde_json::to_string(&multicast_scouting),
-            ),
-        ] {
-            config
-                .insert_json5(key, &value.map_err(ProcessError::json)?)
-                .map_err(|_| ProcessError::new(FailureCode::ContextOpen))?;
-        }
-        let engine = crate::engine::Zenoh::open(config)
+    reiny_engine::validate_segment("domain", &domain)
+        .map_err(|_| ProcessError::new(FailureCode::Assignment))?;
+    let engine = match source {
+        Some(source) => source
+            .open_hosted(&transport, host)
             .await
-            .map_err(|_| ProcessError::new(FailureCode::ContextOpen))?;
-        let engine: Arc<dyn crate::engine::Engine> = match placement {
-            Some(placement) => Arc::new(
-                crate::engine::Routed::new(host, placement, engine)
-                    .map_err(|_| ProcessError::new(FailureCode::Assignment))?,
-            ),
-            None => Arc::new(engine),
-        };
-        Ok((domain, engine))
-    }
-    #[cfg(not(feature = "zenoh"))]
-    {
-        let _ = (domain, connect, listen, multicast_scouting, placement, host);
-        std::future::ready(Err(ProcessError::new(FailureCode::ContextOpen))).await
-    }
+            .map_err(ProcessError::new)?,
+        None => Arc::new(crate::engine::Local::new()),
+    };
+    Ok((domain, engine))
 }

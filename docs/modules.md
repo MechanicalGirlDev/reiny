@@ -293,7 +293,7 @@ Map size is bounded by the host's instance limit and the protocol frame limit.
 Owned publications remain mirrored non-atomically to Local and Zenoh, including
 when all declared consumers are local. Shared native values retain their Arc
 identity on local delivery, but the mirrored network publication still encodes.
-RoutedZenoh does **not** provide zero-serialization hosted publication. A failed publish
+Routed network transport does **not** provide zero-serialization hosted publication. A failed publish
 may already have reached one transport and must not be retried as a transaction.
 Control presence, retained queries and RPC responders remain visible on both
 transports; current liveliness is never used to infer absence of remote readers.
@@ -335,8 +335,8 @@ input sources are local before constructing components.
 Local-only data, presence and RPC endpoints are deliberately **not visible to
 network bus tools or other hosts**. Owner control uses its existing private
 channel. This explicit isolation is not automatic route thinning. Local-only
-ProcessHosts work without the SDK's `zenoh` feature and never open a Zenoh
-session. Older host binaries reject the protocol's `local` variant; no fallback
+ProcessHosts need no engine crate (`ProcessHost::run(.., None)`) and never open a
+network session. Older host binaries reject the protocol's `local` variant; no fallback
 or capability negotiation is attempted.
 
 Within such a host, matching native SDK `send_shared` / `recv_shared` types can
@@ -582,7 +582,7 @@ Schema generation does not authorize publishing, subscribing or RPC. The SDK
 exposes only named data endpoints and no underlying engine/session.
 
 ```rust,ignore
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let out = cloudy.output::<Relayed>("relayed")?;
     let mut incoming = cloudy.input::<Ping>("ping")?;
@@ -717,10 +717,10 @@ report timeout and a rejected report never restart. A spawn error on the very
 first start is not retried, as before.
 
 A module given up during `apply` makes `apply` fail, which stops the whole
-deployment, as it already did for any module that does not become ready. If
-other modules are still running, this happens after the ready timeout and the
-error lists every `Failed` module with its reason. If none are, `apply` fails at
-once with the error of one of them.
+deployment, as it already did for any module that does not become ready. While
+another module is running or waiting to restart, `apply` keeps waiting, so this
+happens after the ready timeout and the error lists every `Failed` module with
+its reason. If none is, `apply` fails at once with the error of one of them.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same

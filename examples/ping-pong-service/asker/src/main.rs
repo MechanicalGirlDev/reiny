@@ -6,7 +6,7 @@ use reiny::prelude::*;
 
 use crate::shared_types::Add;
 
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let adder = cloudy.rpc_client::<Add>("adder")?;
     cloudy.ready()?;

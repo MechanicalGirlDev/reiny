@@ -9,8 +9,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use reiny::RuntimeOptions;
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::ZenohOptions;
+use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::{DeploymentClient, DeploymentPlan, ModuleObserver, PreparedDeployment};
 use serde::{Deserialize, Serialize};
 

@@ -7,7 +7,7 @@ use reiny::prelude::*;
 use crate::dependencies::ping::Ping;
 use crate::exported_types::Pong;
 
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let cfg = cloudy.config();
     tracing::info!(reply = %cfg.reply, delay_ms = cfg.delay_ms, "pong configured");

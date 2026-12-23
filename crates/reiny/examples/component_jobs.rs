@@ -1,4 +1,4 @@
-//! Run with `cargo run -p reiny --no-default-features --example component_jobs`.
+//! Run with `cargo run -p reiny --example component_jobs`.
 //! A component can keep this owner as a field and call shutdown from its stop hook.
 
 use std::num::NonZeroUsize;

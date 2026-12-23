@@ -4,7 +4,7 @@ use reiny::prelude::*;
 
 use crate::dependencies::relay::Relayed;
 
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let mut incoming = cloudy.input::<Relayed>("relayed")?;
     cloudy.ready()?;

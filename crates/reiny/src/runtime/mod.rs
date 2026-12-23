@@ -7,12 +7,11 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use tracing::Level;
 
 use crate::bindings::ModuleBindings;
-use crate::engine::Engine;
+use crate::engine::{ChildEngineConfig, EngineChoice};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::{DEFAULT_DOMAIN, ModuleContext, Result};
 
@@ -22,52 +21,13 @@ mod startup;
 /// a config — parallel CI jobs, for instance.
 pub const DOMAIN_ENV: &str = "REINY_DOMAIN";
 
-/// Where a zenoh session's configuration comes from.
-///
-/// reiny **does not wrap** zenoh's configuration schema. Wrapping it would create an obligation to
-/// track zenoh's settings, which betrays the premise that thinness is the value.
-#[cfg(feature = "zenoh")]
-pub enum ZenohSource {
-    /// `zenoh::Config::default()` (as in 0.2).
-    Default,
-    /// `zenoh::Config::from_env()`.
-    Env,
-    /// `zenoh::Config::from_file()` (JSON5 / JSON / YAML).
-    File(PathBuf),
-    /// One the caller assembled.
-    Config(Box<zenoh::Config>),
-}
-
-#[cfg(feature = "zenoh")]
-impl ZenohSource {
-    fn to_config(&self) -> Result<zenoh::Config> {
-        match self {
-            Self::Default => Ok(zenoh::Config::default()),
-            Self::Env => zenoh::Config::from_env().map_err(anyhow::Error::msg),
-            Self::File(path) => zenoh::Config::from_file(path)
-                .map_err(anyhow::Error::msg)
-                .map_err(|e| e.context(format!("loading zenoh config {}", path.display()))),
-            Self::Config(config) => Ok((**config).clone()),
-        }
-    }
-}
-
 /// The launch runtime's startup options.
 pub struct RuntimeOptions {
     /// The instance namespace. Slash-separated module paths are preserved in the key's source.
     pub id: String,
     /// The logical namespace. It becomes the key's `<domain>` segment.
     pub domain: String,
-    /// The engine to use. `None` opens zenoh (feature `zenoh`) from `zenoh` / `zenoh_overrides`.
-    /// Tests slot [`crate::engine::Local`] in here; a bridge slots in an engine of its own.
-    pub engine: Option<Arc<dyn Engine>>,
-    /// Where the zenoh session configuration comes from.
-    #[cfg(feature = "zenoh")]
-    pub zenoh: ZenohSource,
-    /// The (key, json5) pairs applied with `Config::insert_json5` after `zenoh` is assembled.
-    /// The CLI's `--connect` / `--zenoh-mode` land here.
-    #[cfg(feature = "zenoh")]
-    pub zenoh_overrides: Vec<(String, String)>,
+    engine: EngineChoice,
     /// Whether reiny installs a global `tracing_subscriber`.
     ///
     /// A launch with a subscriber of its own (a log-collecting layer, say) sets it to `false`. Left
@@ -86,7 +46,7 @@ pub struct RuntimeOptions {
     pub module_bindings_path: Option<PathBuf>,
     /// Optional absolute runtime report path, defaulting to `REINY_MODULE_REPORT`.
     pub module_report_path: Option<PathBuf>,
-    /// The arguments reiny did not interpret. Passed straight to [`ModuleContext::extra_args`](crate::ModuleContext::extra_args).
+    /// The arguments neither reiny nor the engine source interpreted. Passed straight to [`ModuleContext::extra_args`](crate::ModuleContext::extra_args).
     pub extra_args: Vec<String>,
     argument_errors: Vec<String>,
     bindings_requested: bool,
@@ -104,13 +64,6 @@ impl RuntimeOptions {
     #[must_use]
     pub fn with_bindings_file(mut self, path: PathBuf) -> Self {
         self.module_bindings_path = Some(path);
-        self
-    }
-
-    /// Reuse a caller-owned engine rather than opening a new session.
-    #[must_use]
-    pub fn with_engine(mut self, engine: Arc<dyn Engine>) -> Self {
-        self.engine = Some(engine);
         self
     }
 
@@ -144,20 +97,6 @@ impl RuntimeOptions {
         self.config_path = config_path;
     }
 
-    /// Set the Zenoh configuration source, retaining the default for an omitted file.
-    #[cfg(feature = "zenoh")]
-    pub fn use_zenoh_file(&mut self, path: Option<PathBuf>) {
-        if let Some(path) = path {
-            self.zenoh = ZenohSource::File(path);
-        }
-    }
-
-    /// Apply one Zenoh JSON5 override after the source configuration is read.
-    #[cfg(feature = "zenoh")]
-    pub fn override_zenoh(&mut self, key: &str, json5: String) {
-        self.zenoh_overrides.push((key.to_owned(), json5));
-    }
-
     fn validate_arguments(&self) -> Result<()> {
         anyhow::ensure!(
             self.argument_errors.is_empty(),
@@ -186,16 +125,19 @@ impl RuntimeOptions {
     }
 
     /// The defaults. Apart from `id`, the bare state that has looked at no `--` argument.
+    ///
+    /// The engine is not optional. An [`EngineSource`](crate::engine::EngineSource) value is
+    /// opened at launch; an `Arc` of a built engine is used as it is.
+    ///
+    /// ```compile_fail,E0061
+    /// let options = reiny::RuntimeOptions::new("launch");
+    /// ```
     #[must_use]
-    pub fn new(id: impl Into<String>) -> Self {
+    pub fn new(id: impl Into<String>, engine: impl Into<EngineChoice>) -> Self {
         Self {
             id: id.into(),
             domain: std::env::var(DOMAIN_ENV).unwrap_or_else(|_| DEFAULT_DOMAIN.to_string()),
-            engine: None,
-            #[cfg(feature = "zenoh")]
-            zenoh: ZenohSource::Default,
-            #[cfg(feature = "zenoh")]
-            zenoh_overrides: Vec::new(),
+            engine: engine.into(),
             install_tracing: true,
             log_level: Level::INFO,
             worker_threads: None,
@@ -212,21 +154,24 @@ impl RuntimeOptions {
     /// Build from the process arguments. The path `#[reiny::main]` takes.
     ///
     /// The only ones interpreted are `--id` / `--name` / `--log-level` / `--config` / `--domain` /
-    /// `--module-bindings` / `--zenoh-config` / `--connect` / `--zenoh-mode`.
+    /// `--module-bindings`. A source then takes its transport flags from the rest. A value the
+    /// program set on the source wins over the flag for it.
+    /// A built engine takes none.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
     /// strict would break every existing launch. Catching typos is the launch's argument parser's job.
-    /// In a build without zenoh, the zenoh arguments are warned about and ignored.
     #[must_use]
-    pub fn from_args(default_id: &str) -> Self {
-        Self::from_arg_list(default_id, std::env::args().skip(1))
+    pub fn from_args(default_id: &str, engine: impl Into<EngineChoice>) -> Self {
+        Self::from_arg_list(default_id, engine, std::env::args().skip(1))
     }
 
-    fn from_arg_list<I: IntoIterator<Item = String>>(default_id: &str, args: I) -> Self {
-        let mut opts = Self::new(default_id);
+    fn from_arg_list<I: IntoIterator<Item = String>>(
+        default_id: &str,
+        engine: impl Into<EngineChoice>,
+        args: I,
+    ) -> Self {
+        let mut opts = Self::new(default_id, engine);
         let mut args = args.into_iter().peekable();
-        #[cfg(feature = "zenoh")]
-        let mut connect: Vec<String> = Vec::new();
 
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -257,86 +202,20 @@ impl RuntimeOptions {
                         opts.log_level = level;
                     }
                 }
-                "--zenoh-config" | "--connect" | "--zenoh-mode" => {
-                    let value = args.next();
-                    #[cfg(feature = "zenoh")]
-                    match (arg.as_str(), value) {
-                        ("--zenoh-config", Some(v)) => {
-                            opts.zenoh = ZenohSource::File(PathBuf::from(v));
-                        }
-                        ("--connect", Some(v)) => connect.push(v),
-                        ("--zenoh-mode", Some(v)) => opts
-                            .zenoh_overrides
-                            .push(("mode".to_string(), format!("\"{v}\""))),
-                        _ => {}
-                    }
-                    #[cfg(not(feature = "zenoh"))]
-                    {
-                        let _ = value;
-                        tracing::warn!(
-                            arg,
-                            "ignored: this launch was built without the zenoh engine"
-                        );
-                    }
-                }
                 _ => opts.extra_args.push(arg),
             }
         }
 
-        #[cfg(feature = "zenoh")]
-        if !connect.is_empty() {
-            let list = connect
-                .iter()
-                .map(|e| format!("\"{e}\""))
-                .collect::<Vec<_>>()
-                .join(",");
-            opts.zenoh_overrides
-                .push(("connect/endpoints".to_string(), format!("[{list}]")));
+        if let EngineChoice::Source(source) = &mut opts.engine {
+            source.take_arguments(&mut opts.extra_args);
         }
         opts
     }
 
-    /// The zenoh configuration: the `zenoh` source with `zenoh_overrides` layered on top.
-    ///
-    /// The very path [`ModuleContext::open`] goes through just before opening a session. The door for a tool
-    /// that is not a launch but wants to be on the same fabric as one (`reiny bag` …) to avoid copying
-    /// how `--zenoh-config` / `--connect` are interpreted.
-    #[cfg(feature = "zenoh")]
-    pub fn zenoh_config(&self) -> Result<zenoh::Config> {
-        let mut config = self.zenoh.to_config()?;
-        for (key, value) in &self.zenoh_overrides {
-            config
-                .insert_json5(key, value)
-                .map_err(anyhow::Error::msg)
-                .map_err(|e| e.context(format!("applying zenoh override {key}={value}")))?;
-        }
-        Ok(config)
-    }
-
-    #[cfg(feature = "zenoh")]
-    fn child_zenoh_config(&self) -> Result<Option<String>> {
-        if self.engine.is_some() {
-            return Ok(None);
-        }
-        crate::managed::child_zenoh_config(self.zenoh_config()?).map(Some)
-    }
-
-    /// Open the default engine (zenoh) when there is no `engine`.
-    async fn take_engine(&mut self) -> Result<Arc<dyn Engine>> {
-        if let Some(engine) = self.engine.take() {
-            return Ok(engine);
-        }
-        #[cfg(feature = "zenoh")]
-        {
-            let engine = crate::engine::Zenoh::open(self.zenoh_config()?).await?;
-            Ok(Arc::new(engine))
-        }
-        #[cfg(not(feature = "zenoh"))]
-        {
-            std::future::ready(Err(anyhow::anyhow!(
-                "no engine: built without the zenoh engine, so RuntimeOptions::engine must be set"
-            )))
-            .await
+    fn child_engine_config(&self) -> Result<Option<ChildEngineConfig>> {
+        match &self.engine {
+            EngineChoice::Source(source) => source.child_config(),
+            EngineChoice::Built(_) => Ok(None),
         }
     }
 }
@@ -407,4 +286,4 @@ async fn wait_for_ctrl_c() {
 
 #[cfg(test)]
 #[allow(clippy::expect_used)] // tests may fail by panicking
-mod tests;
+pub(crate) mod tests;

@@ -103,6 +103,7 @@ impl Fixture {
                     frame: BUDGET,
                     instances: 8,
                 },
+                None,
             )?;
             Ok(())
         }));

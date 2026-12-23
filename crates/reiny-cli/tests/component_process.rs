@@ -13,7 +13,7 @@ mod semantics;
 
 use anyhow::{Context, Result, ensure};
 use fixture::{DEADLINE, Events, Fixture, Hosts, success};
-use reiny::zenoh::{self, Wait};
+use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::DeploymentClient;
 use serde_json::Value;
 use std::time::Instant;

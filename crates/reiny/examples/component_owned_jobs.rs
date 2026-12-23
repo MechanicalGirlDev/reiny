@@ -1,5 +1,5 @@
 //! Explicit job ownership through actual component startup and shutdown.
-//! Run: `cargo run -p reiny --no-default-features --example component_owned_jobs`
+//! Run: `cargo run -p reiny --example component_owned_jobs`
 
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc, time::Duration};
 

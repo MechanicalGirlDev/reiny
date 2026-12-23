@@ -4,7 +4,7 @@ use reiny::prelude::*;
 
 use crate::shared_types::{Add, Sum};
 
-#[reiny::main]
+#[reiny::main(engine = reiny_engine_zenoh::Zenoh)]
 async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
     let mut adds = cloudy.rpc_server::<Add>("adder")?;
     cloudy.ready()?;

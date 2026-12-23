@@ -85,6 +85,7 @@ pub(super) async fn serve(
                 &required,
                 resources.limits,
                 &io.writer.identity.host_id.0,
+                resources.engine_source.as_deref(),
             ))
             .await?;
         options.startup_timeout = io.guard.deadline.map_or(Duration::ZERO, |deadline| {
