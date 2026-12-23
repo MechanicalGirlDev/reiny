@@ -51,7 +51,7 @@ fn spawn_registered(
     Ok((process, pid))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn is_listed(pid: u32) -> bool {
     running().contains_key(&pid)
 }
