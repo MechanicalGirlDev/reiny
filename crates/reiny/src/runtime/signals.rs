@@ -108,7 +108,7 @@ pub(super) fn watch(shutdown: Shutdown) -> Registration {
     static SUBSCRIBED: OnceLock<()> = OnceLock::new();
     let id = watched().register(shutdown);
     SUBSCRIBED.get_or_init(|| {
-        if let Err(error) = subscribe() {
+        if let Err(error) = subscribe(spawn) {
             tracing::warn!(%error, "cannot watch for termination signals");
         }
     });
@@ -156,8 +156,11 @@ fn log_aside(log: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// What the watching thread runs.
+type Watch = Box<dyn FnOnce() + Send>;
+
 #[cfg(unix)]
-fn subscribe() -> std::io::Result<()> {
+fn subscribe(start: impl FnOnce(Watch) -> std::io::Result<()>) -> std::io::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -170,7 +173,7 @@ fn subscribe() -> std::io::Result<()> {
             signal(SignalKind::terminate())?,
         )
     };
-    spawn(move || {
+    start(Box::new(move || {
         runtime.block_on(async {
             loop {
                 tokio::select! {
@@ -180,11 +183,11 @@ fn subscribe() -> std::io::Result<()> {
                 }
             }
         });
-    })
+    }))
 }
 
 #[cfg(windows)]
-fn subscribe() -> std::io::Result<()> {
+fn subscribe(start: impl FnOnce(Watch) -> std::io::Result<()>) -> std::io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -192,16 +195,16 @@ fn subscribe() -> std::io::Result<()> {
         let _entered = runtime.enter();
         tokio::signal::windows::ctrl_c()?
     };
-    spawn(move || {
+    start(Box::new(move || {
         runtime.block_on(async {
             while interrupt.recv().await.is_some() {
                 received("Ctrl+C", 130);
             }
         });
-    })
+    }))
 }
 
-fn spawn(watch: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+fn spawn(watch: Watch) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("reiny-signals".into())
         .spawn(watch)
