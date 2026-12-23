@@ -145,6 +145,8 @@ pub(crate) async fn bridged() -> (
     let (mcu, engine) = Box::pin(connect(link)).await;
     let contract = EndpointContract {
         type_name: Blob::TYPE_NAME.into(),
+        // Every message reaches the route, however far behind it is.
+        buffer: reiny::bindings::ReceiveBuffer::Fifo,
         ..Default::default()
     };
     let bindings = |namespace: &str, source: Option<&str>, output: bool| ModuleBindings {
