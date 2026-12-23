@@ -27,6 +27,7 @@ pub enum DeploymentPhase {
 
 /// One desired module and its actual owned process.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ModuleStatus {
     /// Canonical deployment-qualified namespace.
     pub namespace: String,
