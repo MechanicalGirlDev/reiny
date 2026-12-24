@@ -16,6 +16,91 @@ use crate::contract_io as config;
 use crate::engine::{Engine, Guard, Key, Presence, QueryParams, READY_CHUNK, STOP_CHUNK};
 use crate::{ModuleContext, Result};
 
+/// Every owned child of this process that has not been reaped, for [`exit_now`].
+static RUNNING: Mutex<BTreeMap<u32, mpsc::UnboundedSender<Termination>>> =
+    Mutex::new(BTreeMap::new());
+
+fn running() -> std::sync::MutexGuard<'static, BTreeMap<u32, mpsc::UnboundedSender<Termination>>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Takes a child off [`RUNNING`] when its supervisor lets go of it: once reaped, or when the
+/// runtime drops the supervisor, which kills the child (`kill_on_drop`).
+struct Listed(u32);
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        running().remove(&self.0);
+    }
+}
+
+/// Spawn `command` and record it in [`RUNNING`], locked over the spawn so that a forced exit
+/// cannot miss the new child.
+fn spawn_registered(
+    command: &mut Command,
+    kill: &mpsc::UnboundedSender<Termination>,
+) -> Result<(Child, Listed)> {
+    let mut live = running();
+    let process = command.spawn().context("spawning owned child")?;
+    let pid = process
+        .id()
+        .ok_or_else(|| anyhow::anyhow!("spawned child has no process id"))?;
+    live.insert(pid, kill.clone());
+    Ok((process, Listed(pid)))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn is_listed(pid: u32) -> bool {
+    running().contains_key(&pid)
+}
+
+/// Kill the owned children and end the process, as [`leave`] does.
+pub(crate) fn exit_now(code: i32) -> ! {
+    // Held to the end: no child can be spawned behind this. Nothing is logged while it is held.
+    let children = running();
+    #[cfg(unix)]
+    for pid in children.keys() {
+        // Zero and negative numbers would signal whole process groups.
+        if let Ok(pid) = libc::pid_t::try_from(*pid)
+            && pid > 0
+        {
+            // SAFETY: sends a signal and touches no memory. It fails if the child is gone.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+    // Elsewhere only the supervisors can; give them a moment.
+    #[cfg(not(unix))]
+    {
+        for kill in children.values() {
+            let _ = kill.send(Termination::Forced);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    leave(code)
+}
+
+/// End this process, and only it, without exit handlers or static destructors: every forced exit
+/// goes through here. `std::process::exit` runs those while the other threads are still running,
+/// and one that never returns (a driver library's, a C++ destructor's) would keep the process,
+/// with nothing but SIGKILL left to end it. Output that is still buffered is lost.
+pub(super) fn leave(code: i32) -> ! {
+    #[cfg(unix)]
+    // SAFETY: ends the process at once; nothing of it is used afterwards.
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+        let code = u32::try_from(code).unwrap_or(1);
+        // SAFETY: the pseudo handle of this process is always valid.
+        unsafe { TerminateProcess(GetCurrentProcess(), code) };
+        // Only reached if that failed. This runs no exit handlers either.
+        std::process::abort()
+    }
+}
+
 /// How a supervisor is asked to end its child.
 #[derive(Clone, Copy)]
 pub(super) enum Termination {
@@ -289,11 +374,9 @@ impl ModuleContext {
             .kill_on_drop(true);
         self.hand_down(command);
         let (guard, ready) = self.watch_owned_child(name, &child_bindings.namespace)?;
-        let process = command.spawn().context("spawning owned child")?;
-        let pid = process
-            .id()
-            .ok_or_else(|| anyhow::anyhow!("spawned child has no process id"))?;
         let (kill, kills) = mpsc::unbounded_channel();
+        let (process, listed) = spawn_registered(command, &kill)?;
+        let pid = listed.0;
         let (process_tx, process_rx) = watch::channel(ProcessState::Running);
         ports.children.insert(
             name.to_string(),
@@ -307,7 +390,7 @@ impl ModuleContext {
         );
         drop(ports);
         self.child_monitor(name)
-            .start(&handle, process, kills, process_tx, supervised);
+            .start(&handle, (process, listed), kills, process_tx, supervised);
         Ok(OwnedChild {
             name: name.to_string(),
             pid,
@@ -399,7 +482,7 @@ impl ChildMonitor {
     fn start(
         self,
         handle: &tokio::runtime::Handle,
-        mut process: Child,
+        (mut process, listed): (Child, Listed),
         mut kills: mpsc::UnboundedReceiver<Termination>,
         process_tx: watch::Sender<ProcessState>,
         supervised: watch::Receiver<()>,
@@ -422,6 +505,8 @@ impl ChildMonitor {
                     stop_and_reap(&mut process, &mut kills, &engine, &stop_key).await
                 }
             };
+            // Reaped: its pid may be reused and must not be signalled any more.
+            drop(listed);
             if let Some(ports) = process_ports.upgrade() {
                 let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(child) = ports.children.get_mut(&name) {

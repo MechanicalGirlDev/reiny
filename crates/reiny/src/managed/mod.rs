@@ -24,6 +24,7 @@ pub use dynamic::DeclaredPublisher;
 #[cfg(unix)]
 pub(crate) mod lease;
 mod owned;
+pub(crate) use owned::exit_now;
 mod ports;
 mod report;
 pub use owned::OwnedChild;
