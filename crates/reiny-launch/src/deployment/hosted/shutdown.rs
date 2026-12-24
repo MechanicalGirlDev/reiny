@@ -37,7 +37,7 @@ impl Session {
         status.outcome = Some(outcome.clone());
         if let Some(record) = &mut self.remote {
             record.cooperative_outcome = Some(outcome);
-            super::super::remote::persist(root, record, false)?;
+            super::super::remote::persist_later(&self.writer, root, record, false)?;
         }
         let stopping = self.phase == Phase::Stopping;
         self.phase = Phase::Terminal;
@@ -248,7 +248,7 @@ impl Hosted {
             record.remote_command_exit = exit
                 .and_then(|exit| exit.code())
                 .filter(|code| verified && *code != 255);
-            super::super::remote::persist(&desired.root, record, false)?;
+            super::super::remote::persist_later(&self.writer, &desired.root, record, false)?;
         }
         if unexpected {
             self.fail(desired, deployment, name, &description)?;
@@ -332,4 +332,168 @@ fn record(deployment: &mut DeploymentStatus, name: &str, error: &str) -> Result<
         .error
         .get_or_insert_with(|| format!("{name}: {error}"));
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    use reiny_core::host_protocol as protocol;
+
+    use super::*;
+    use crate::deployment::io::held::hold;
+    use crate::deployment::state_writer::StateWriter;
+    use crate::deployment::{
+        ComponentHostStatus, ProcessLauncher, ProcessObservation, private_directory, remote,
+        remote_ownership,
+    };
+
+    const HOST: &str = "remote";
+
+    fn record() -> remote::RemoteOwnership {
+        remote::RemoteOwnership {
+            identity: protocol::SessionIdentity {
+                owner_generation: protocol::OwnerGeneration(1),
+                graph_generation: protocol::GraphGeneration(1),
+                host_id: protocol::HostId(HOST.to_owned()),
+                host_generation: protocol::HostGeneration(1),
+                graph_digest: protocol::PreparedDigest("graph".to_owned()),
+                bundle_digest: protocol::PreparedDigest("bundle".to_owned()),
+            },
+            target_digest: "target".to_owned(),
+            local_client_reaped: false,
+            cooperative_outcome: None,
+            remote_command_exit: None,
+            tree_cleanup: remote::RemoteTreeCleanup::Unknown,
+            reconciliation: None,
+        }
+    }
+
+    /// A host that is being stopped, with its remote record.
+    fn session(writer: &Arc<StateWriter>) -> Session {
+        Session {
+            writer: Arc::clone(writer),
+            listener: None,
+            channel: None,
+            identity: record().identity,
+            nonce: None,
+            assignments: Vec::new(),
+            transport: protocol::TransportSettings::Local {
+                domain: "domain".to_owned(),
+                placement: std::collections::BTreeMap::new(),
+            },
+            phase: Phase::Stopping,
+            reports: BTreeSet::new(),
+            startup_deadline: Instant::now(),
+            stop_deadline: Some(Instant::now()),
+            stop_reason: Some(StopReason::Requested),
+            stop_requested: true,
+            failure: None,
+            remote: Some(record()),
+            gate: None,
+        }
+    }
+
+    fn status(root: &Path) -> DeploymentStatus {
+        let host = ComponentHostStatus {
+            pid: None,
+            generation: 1,
+            graph_generation: 1,
+            desired_fingerprint: "bundle".to_owned(),
+            phase: HostPhase::Stopping,
+            error: None,
+            failure: None,
+            outcome: None,
+            exit: None,
+            cleanup_errors: Vec::new(),
+        };
+        DeploymentStatus {
+            version: 4,
+            root: root.to_owned(),
+            deployment: "deployment".to_owned(),
+            domain: "domain".to_owned(),
+            owner_generation: "owner".to_owned(),
+            owner_pid: std::process::id(),
+            owner_alive: true,
+            revision: 1,
+            phase: DeploymentPhase::Stopping,
+            modules: std::collections::BTreeMap::new(),
+            component_hosts: [(HOST.to_owned(), host)].into(),
+            components: std::collections::BTreeMap::new(),
+            resources: std::collections::BTreeMap::new(),
+            error: None,
+        }
+    }
+
+    /// While hosts are being stopped, the owner's loop saves in the record of a remote host
+    /// what it learns. It goes on to the next host without waiting for the disk.
+    #[test]
+    fn a_remote_host_is_stopped_while_the_disk_does_not_answer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = std::fs::canonicalize(root.path())?;
+        private_directory(&path.join(".reiny"))?;
+        remote::persist(&path, &record(), true)?;
+        let writer = Arc::new(StateWriter::new()?);
+        let prepared = PreparedDeployment {
+            root: path.clone(),
+            deployment: "deployment".to_owned(),
+            domain: "domain".to_owned(),
+            nodes: Vec::new(),
+            components: Vec::new(),
+            component_hosts: std::collections::BTreeMap::new(),
+            resources: std::collections::BTreeMap::new(),
+        };
+        let mut hosted = Hosted::new(&prepared, 1, Arc::clone(&writer))?;
+        let launcher = ProcessLauncher::new(path.join(".reiny/generations"))?;
+        let child = launcher.spawn(Command::new("true"), ProcessObservation::Hosted)?;
+        hosted.children.insert(HOST.to_owned(), child);
+        let mut session = session(&writer);
+        let held = hold(&path);
+
+        let (sender, done) = sync_channel(1);
+        let stopping = std::thread::spawn(move || {
+            let mut status = status(&prepared.root);
+            let result = session
+                .outcome(&prepared.root, &mut status, HostOutcome::Stopped {})
+                .and_then(|()| {
+                    hosted.sessions.insert(HOST.to_owned(), session);
+                    hosted.observe_exit(&prepared, &mut status, HOST)
+                });
+            sender.send(result).ok();
+        });
+
+        done.recv_timeout(Duration::from_secs(5))
+            .context("waited for the disk")??;
+        stopping
+            .join()
+            .map_err(|_| anyhow::anyhow!("stopping panicked"))?;
+        drop(held);
+        ensure!(writer.wait(Duration::from_secs(5)), "never saved");
+        let saved = remote_ownership(&path)?.remove(0);
+        assert!(saved.local_client_reaped && saved.cooperative_outcome.is_some());
+        Ok(())
+    }
+
+    /// No SSH effect may precede the reservation, so a start does wait, but not for ever.
+    #[test]
+    fn no_remote_host_is_started_while_its_reservation_cannot_be_saved() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = std::fs::canonicalize(root.path())?;
+        private_directory(&path.join(".reiny"))?;
+        let writer = StateWriter::new()?;
+        let held = hold(&path);
+        let began = Instant::now();
+
+        let reserved = remote::reserve(&writer, &path, &record());
+
+        let error = format!("{:#}", reserved.err().context("reserved")?);
+        assert!(error.contains("does not answer"), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(20));
+        drop(held);
+        ensure!(writer.wait(Duration::from_secs(5)), "never saved");
+        Ok(())
+    }
 }

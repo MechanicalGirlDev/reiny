@@ -2,7 +2,7 @@
 
 use super::applying::{STOPPED, Since};
 use super::{
-    Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, atomic_json, digest, hosted,
+    Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, digest, hosted, replace_json,
 };
 
 impl Owner<'_> {
@@ -52,7 +52,7 @@ impl Owner<'_> {
                 self.publish()?;
             }
             self.observer.configure(&self.desired)?;
-            atomic_json(&self.cache.join("prepared.json"), &self.desired)?;
+            replace_json(&self.cache.join("prepared.json"), &self.desired)?;
             if stopped {
                 anyhow::bail!(STOPPED);
             }

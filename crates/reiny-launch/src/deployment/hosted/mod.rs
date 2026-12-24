@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -10,6 +11,7 @@ use reiny_core::host_protocol::{
     StopReason, TransportSettings,
 };
 
+use super::state_writer::StateWriter;
 use super::{DeploymentPhase, DeploymentStatus, OwnedProcess, START_GRACE, STOP_GRACE};
 
 mod assignment;
@@ -61,6 +63,7 @@ struct Session {
     failure: Option<String>,
     remote: Option<super::remote::RemoteOwnership>,
     gate: Option<super::remote::Gate>,
+    writer: Arc<StateWriter>,
 }
 
 pub(super) struct Hosted {
@@ -73,11 +76,17 @@ pub(super) struct Hosted {
     digest: String,
     /// Hosts of an earlier admission that a replacement leaves running.
     kept: BTreeSet<String>,
+    writer: Arc<StateWriter>,
 }
 
 impl Hosted {
-    pub(super) fn new(prepared: &crate::PreparedDeployment, graph_generation: u64) -> Result<Self> {
+    pub(super) fn new(
+        prepared: &crate::PreparedDeployment,
+        graph_generation: u64,
+        writer: Arc<StateWriter>,
+    ) -> Result<Self> {
         Ok(Self {
+            writer,
             children: BTreeMap::new(),
             sessions: BTreeMap::new(),
             graph_generation,

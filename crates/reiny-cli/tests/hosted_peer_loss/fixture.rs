@@ -548,7 +548,13 @@ impl Drop for Deployment {
 }
 
 pub(crate) fn rss_kib(pid: u64) -> Result<u64> {
-    let status = std::fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status"))?;
+    let path = Path::new("/proc").join(pid.to_string()).join("status");
+    let status = std::fs::read_to_string(&path).with_context(|| {
+        format!(
+            "read the memory of process {pid}, which may have exited: {}",
+            path.display()
+        )
+    })?;
     status
         .lines()
         .find_map(|line| line.strip_prefix("VmRSS:"))

@@ -78,9 +78,15 @@ So without SSH hosts, repeating the same plan after a failure restarts every hos
 5. Kept hosts keep their session identity (plan digest, graph generation); admission and the graph check must work on a subset.
 6. A kept host survives losing a peer. `reiny-cli/tests/hosted_peer_loss.rs` keeps two hosts while
    the third exits, crashes, is stopped in order, goes silent, returns with the same and another
-   schema, and is removed: they keep their process, their own streams and calls go on, and neither
-   memory nor the log keeps growing. Data from the lost host stops and calls to it fail. A named
-   input drops samples of another schema without a warning.
+   schema, and is removed: they keep their process, and neither memory nor the log keeps growing.
+   Data from the lost host stops and calls to it fail. A named input drops samples of another
+   schema and warns once per source (`schema fingerprint mismatch; dropping samples from this
+   source`).
+
+   Their own streams and calls go on with `qos: default`, which the test uses. With `qos: command`
+   they can pause while a peer is silent: with `ack` of the remaining `receiver` on `command` and a
+   stopped peer (SIGSTOP), that `send`, the RPC to another remaining host and receiving in another
+   component of the same host stood still for about 5 s (one measurement; default 300 ms).
 
 SSH hosts are out of scope: a changed plan stays refused.
 

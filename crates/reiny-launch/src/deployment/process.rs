@@ -4,7 +4,7 @@ use std::process::Stdio;
 use super::lease::OwnerLease;
 use super::{
     Arc, ChildWrapper, Command, CommandWrap, Context, Duration, Instant, PathBuf, PreparedModule,
-    Result, atomic_json,
+    Result, replace_json,
 };
 
 /// Allocates one monotonic generation sequence for both process modes.
@@ -51,7 +51,7 @@ impl ProcessLauncher {
         std::fs::create_dir_all(&directory)?;
         let bindings_path = directory.join("bindings.json");
         let report_path = directory.join("report.json");
-        atomic_json(&bindings_path, &node.bindings)?;
+        replace_json(&bindings_path, &node.bindings)?;
         let stdout = File::create(directory.join("stdout.log"))?;
         let stderr = File::create(directory.join("stderr.log"))?;
         let mut command = Command::new(&node.executable);
