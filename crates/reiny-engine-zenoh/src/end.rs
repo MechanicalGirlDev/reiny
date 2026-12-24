@@ -10,7 +10,7 @@ use reiny_engine::Result;
 use zenoh::{Session, Wait};
 
 /// How long the thread of a panicked callback waits for the line about it to be written.
-const LOG_PATIENCE: Duration = Duration::from_millis(100);
+const LOG_PATIENCE: Duration = Duration::from_millis(500);
 
 /// What a callback holds to end the session it was declared on.
 #[derive(Clone)]
