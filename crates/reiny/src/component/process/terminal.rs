@@ -65,19 +65,21 @@ fn local_failure(error: HostError, phase: HostPhase) -> HostFailure {
 /// Longest diagnostic of one failure, in bytes.
 const MAX_DIAGNOSTIC_BYTES: usize = 1024;
 
-/// One bounded line: the owner retains it and prints it to a terminal.
+/// Stands for what a long diagnostic leaves out of its middle.
+const CUT: &str = " [...] ";
+
+/// One bounded line: the owner retains it and prints it to a terminal. A long one loses its
+/// middle, so that both the outermost context and the root cause stay.
 fn diagnostic(message: &str) -> String {
-    let mut line = String::new();
-    for character in message.chars() {
-        let character = if character.is_control() {
-            ' '
-        } else {
-            character
-        };
-        if line.len() + character.len_utf8() > MAX_DIAGNOSTIC_BYTES {
-            break;
-        }
-        line.push(character);
+    let mut line: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if line.len() > MAX_DIAGNOSTIC_BYTES {
+        let half = (MAX_DIAGNOSTIC_BYTES - CUT.len()) / 2;
+        let head = line.floor_char_boundary(half);
+        let tail = line.ceil_char_boundary(line.len() - half);
+        line.replace_range(head..tail, CUT);
     }
     line
 }
@@ -210,13 +212,27 @@ fn convert(outcome: LocalOutcome, primary: Option<HostFailure>, phase: HostPhase
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_DIAGNOSTIC_BYTES, diagnostic};
+    use super::{CUT, MAX_DIAGNOSTIC_BYTES, diagnostic};
 
     #[test]
     fn a_diagnostic_is_one_bounded_line() {
         assert_eq!(diagnostic("open\nthe\u{1b}bus"), "open the bus");
-        // A two byte character never straddles the limit.
-        let long = format!("a{}", "\u{e9}".repeat(MAX_DIAGNOSTIC_BYTES));
-        assert_eq!(diagnostic(&long).len(), MAX_DIAGNOSTIC_BYTES - 1);
+    }
+
+    #[test]
+    fn a_long_diagnostic_keeps_its_context_and_its_root_cause() {
+        let whole = "x".repeat(MAX_DIAGNOSTIC_BYTES);
+        assert_eq!(diagnostic(&whole), whole);
+        // Two byte characters at both edges of the cut, at either alignment.
+        let middle = "\u{e9}".repeat(MAX_DIAGNOSTIC_BYTES);
+        for shift in ["", "a"] {
+            let chain = format!("open the arm: {shift}{middle}{shift}: no such device");
+            let line = diagnostic(&chain);
+            assert!(line.len() <= MAX_DIAGNOSTIC_BYTES, "{}", line.len());
+            assert!(line.len() > MAX_DIAGNOSTIC_BYTES - 4, "{}", line.len());
+            assert!(line.starts_with("open the arm: "), "{line}");
+            assert!(line.ends_with(": no such device"), "{line}");
+            assert!(line.contains(CUT), "{line}");
+        }
     }
 }

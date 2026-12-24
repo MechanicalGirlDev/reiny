@@ -65,8 +65,19 @@ async fn explicit_congestion_control_publishes_on_both_paths() -> Result<()> {
     let pair = Pair::open().await?;
     assert!(pair.a.caps().congestion_control);
     let a = key(A);
-    for qos in [Qos::SENSOR, Qos::COMMAND] {
+    for (qos, on_the_wire) in [
+        (Qos::SENSOR, zenoh::qos::CongestionControl::Drop),
+        (Qos::COMMAND, zenoh::qos::CongestionControl::Block),
+    ] {
         let (signal, ready) = subscription_signal(&pair.left, &a)?;
+        // Past the engine: the policy a sample carries says what the sender's network was told.
+        let (wire_sender, wire) = flume::unbounded();
+        let raw_reader = pair
+            .right
+            .declare_subscriber(a.to_string())
+            .callback(move |sample| forward(&wire_sender, sample.congestion_control()))
+            .wait()
+            .map_err(anyhow::Error::msg)?;
         let (callback, local) = collector();
         let local_reader = pair.a.subscribe_delivery(&a, callback)?;
         let (callback, remote) = collector();
@@ -77,7 +88,8 @@ async fn explicit_congestion_control_publishes_on_both_paths() -> Result<()> {
         for received in [&local, &remote] {
             assert_eq!(*recv(received).await?.payload.bytes(), [7_u8]);
         }
-        drop((local_reader, remote_reader));
+        assert_eq!(recv(&wire).await?, on_the_wire);
+        drop((local_reader, remote_reader, raw_reader));
         matched(&ready, false).await?;
         drop((publisher, signal));
     }

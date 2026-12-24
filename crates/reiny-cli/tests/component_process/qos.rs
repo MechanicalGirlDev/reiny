@@ -69,9 +69,11 @@ async fn local_host(hosts: &Hosts, endpoint: &str) -> Result<()> {
         message.contains(reason),
         "owner lost the reason: {message:?}"
     );
+    // The owner's own sentence about the failure names the instance.
+    let shown = String::from_utf8_lossy(&applied.stderr);
     ensure!(
-        String::from_utf8_lossy(&applied.stderr).contains(reason),
-        "apply does not show the reason: {}",
+        shown.contains("(placement/sender): ") && shown.contains(reason),
+        "apply does not show the instance and the reason: {}",
         describe(&applied)
     );
     events.assert_no_run()?;

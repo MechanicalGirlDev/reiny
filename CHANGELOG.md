@@ -19,12 +19,16 @@ left nor those it leaves itself are found.
 ### `qos` in component hosts, and why a host failed
 
 - Component hosts with the `routed_zenoh` transport accept `qos: command` and
-  `qos: sensor` outputs; they failed in preparation before. Readers on the same
-  host are served by the unbounded Local queue, which neither blocks nor drops.
-- The reason a component host failed reaches its owner: `reiny status` and the
-  `apply` error show the component's error with its context chain, as one line of
-  at most 1 KiB, instead of only the failure category. Do not put secrets into
-  the errors of a component.
+  `qos: sensor` outputs; they failed in preparation before. The policy holds for
+  readers on other hosts; readers on the same host are served by the unbounded
+  Local queue, which does not drop. With `command`, in a component host as in any
+  module, a put can block for up to 5 s when a peer hangs: see
+  `docs/modules.md`, "App-owned endpoint contracts".
+- An error that a hook of a component returns reaches the owner: `reiny status`
+  and the `apply` error show it with its context chain, as one line of at most
+  1 KiB, instead of only the failure category. Other failures, such as a syntax
+  error in a configuration, a listen port in use or a panic, still show little
+  more than the category. Do not put secrets into the errors of a component.
 
 ### One commit per Git URL and ref
 

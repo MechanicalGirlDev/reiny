@@ -288,9 +288,11 @@ SDK ProcessHosts through private inherited bootstrap channels. The owner validat
 every compiled report and completes the Prepare/Commit barrier before sending
 Run. Identical re-apply retains live host PIDs and generations; changes require
 manual whole-graph recovery. Status retains host exits and component failures.
-A failed component carries its error with the context chain, as one line of at
-most 1 KiB; `reiny status` and the `apply` error show it, so a component must
-not put secrets into its errors.
+When a hook of a component returns an error, the owner gets it with its context
+chain, as one line of at most 1 KiB; a longer one loses its middle. `reiny
+status` and the `apply` error show it, so a component must not put secrets into
+its errors. Other failures, such as a syntax error in a configuration, a listen
+port in use or a panic, still show little more than their category.
 Cooperative stop waits for owned hosts to exit and be reaped; a dead owner's
 retained status is not a postmortem cleanup receipt.
 
@@ -487,9 +489,23 @@ Local queues sends without a bound; Link reports a full send buffer as an
 error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
-In a routed component host, a reader on the same host is served by the Local
-queue, which is unbounded: it never congests, so there `command` never blocks
-and `sensor` never drops. Readers on other hosts get the Zenoh policy.
+With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
+default `wait_before_close`) when a peer hangs, such as a suspended process or a
+host that stops reading. Zenoh then closes that link and the put returns `Ok`.
+Even a small `command` put blocks when `sensor` streams have filled the queue.
+Meanwhile the publishing task reaches nobody, not even a reader on the same
+host, and a cleanup or `stop()` that waits for that task can be lost when the
+owner kills the process. So release the motors before waiting for anything that
+publishes, or release them on a thread that does not publish, and do not rely on
+`stop()` alone. An RPC reply can block in the same way.
+
+In a routed component host one put serves both paths. Readers on other hosts get
+the Zenoh policy, so a `command` put can block as described above. Readers on
+the same host are served by the Local queue, which `qos` does not affect: it is
+unbounded, and `sensor` does not drop there. One thread delivers it, so a slow
+reader with the default `fifo` buffer stops delivery between all components of
+the host, also on unrelated streams, while the queue grows. Give such a reader
+`buffer: { latest: 1 }`. The same holds in a `transport: local` host.
 
 ### What `retention: last` and `replay: last` promise
 
