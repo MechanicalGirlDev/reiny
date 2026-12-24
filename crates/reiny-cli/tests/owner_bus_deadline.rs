@@ -737,6 +737,47 @@ fn opening_sessions_is_given_up_for_a_stop() -> Result<()> {
 }
 
 /// One line when the bus stops answering and one when it answers again, not one per query.
+/// A stop can come while the owner still ends the modules that a new plan replaces, before
+/// the sessions of that plan are asked for.
+#[test]
+fn a_stop_before_the_sessions_are_asked_for_cuts_the_opening_short() -> Result<()> {
+    let running = Running::start(YES, YES)?;
+    running.module_in(DeploymentPhase::Ready, Duration::from_secs(12))?;
+    let root = std::fs::canonicalize(running.directory.path())?;
+    let mut next: PreparedDeployment =
+        serde_json::from_slice(&std::fs::read(root.join(".reiny/prepared.json"))?)?;
+    for node in &mut next.nodes {
+        node.fingerprint = "next".into();
+    }
+    running.stub.script().open = HANG;
+    let client = running.client.clone();
+    let applying = std::thread::spawn(move || client.apply(&next));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while running.stub.script().asked_stop == 0 {
+        ensure!(Instant::now() < deadline, "nothing was replaced");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(
+        running.stub.script().opened == 1,
+        "the new sessions are asked for already"
+    );
+    let asked = Instant::now();
+    let stopped = within(Duration::from_secs(60), "stop", move || {
+        reiny_launch::stop(&root)
+    })??;
+    let took = asked.elapsed();
+    println!("TABLE stop-before-the-opening: stop {took:.1?}");
+    ensure!(took < Duration::from_secs(10), "stop took {took:?}");
+    ensure!(stopped.phase == DeploymentPhase::Stopped);
+    ensure!(
+        applying
+            .join()
+            .map_err(|_| anyhow::anyhow!("apply"))?
+            .is_err()
+    );
+    Ok(())
+}
+
 #[test]
 fn a_silent_bus_is_logged_once_per_change() -> Result<()> {
     #[derive(Clone, Default)]

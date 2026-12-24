@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,9 @@ pub(crate) struct Bounded<B: Bus> {
     late_stops: Mutex<BTreeMap<String, Vec<JoinHandle<()>>>>,
     late_open: Mutex<Option<JoinHandle<()>>>,
     silent: AtomicBool,
+    /// Watched from the first opening on, which is the owner's start: a stop asked for
+    /// before a later one, while replaced modules were ending, counts for it too.
+    stops: OnceLock<StopNotice>,
 }
 
 impl<B: Bus> Bounded<B> {
@@ -81,6 +84,7 @@ impl<B: Bus> Bounded<B> {
             late_stops: Mutex::default(),
             late_open: Mutex::default(),
             silent: AtomicBool::new(false),
+            stops: OnceLock::new(),
         }
     }
 
@@ -126,7 +130,7 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
             *lock(&self.late_open) = Some(thread);
             bail!("the bus does not answer: sessions asked for earlier are still being opened");
         }
-        let stops = StopNotice::watch(&prepared.root);
+        let stops = self.stops.get_or_init(|| StopNotice::watch(&prepared.root));
         let (bus, plan) = (Arc::clone(&self.bus), prepared.clone());
         let (thread, answers) = start(move || bus.open(&plan))?;
         let asked = Instant::now();
