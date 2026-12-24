@@ -1067,6 +1067,38 @@ needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
 again has those 2 s to call `ready()` again.
 
+The owner stops a failed module, whether it withdrew its readiness, ran into the
+30 s limit or sent a report the owner rejects, while it goes on watching the
+others and answering `reiny status`. Several are stopped side by side, each with
+its own deadline: 2 s after the answer to its stop request, or 4 s after the
+request when no answer comes. Meanwhile the module is `Stopping`, with the
+reason, and the deployment is `Degraded`. **2 s is all a module can count on:**
+when several fail together, one that needs longer to clean up is ended before it
+has finished, also where an owner that stopped them one after another happened to
+leave it more time.
+
+When one of them has `on_failure: suspend_deployment`, the healthy modules are
+asked after the faulty ones, so that a module which has to bring the robot to
+rest still has them:
+
+```
+faulty, suspend_deployment   asked at once, each with its own deadline
+faulty, other                asked at once, each with its own deadline
+healthy                      asked when every one of the first has ended, and
+                             every one of the second has ended or 2 s have passed
+                             since the suspension began
+```
+
+A module that has reported a fault itself and has not ended counts as faulty
+here. So a faulty controller keeps its driver for up to 2 s, and a faulty module
+that hangs delays the healthy ones by 2 s at most. The deployment is `Stopping`
+once the healthy modules are asked, and `Suspended` when nothing runs.
+
+An `apply` that waits for readiness fails as soon as a module is stopped for a
+fault while others go on. In a suspension, and when nothing else is left, it
+fails when the stop has ended. `reiny stop`, `apply` and Ctrl+C wait until the
+modules being stopped have ended.
+
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the
 SDK, and when the SDK cannot write the mark, which the module logs: the report

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Failed modules are stopped side by side
+
+The deployment owner no longer stops modules that have failed one after another.
+It asks each at once and gives each its own deadline, goes on watching the
+others, and answers `reiny status` meanwhile: a module being stopped is
+`Stopping` with its reason, the deployment `Degraded`. Four modules that never
+finish their cleanup are gone after 2 s instead of 8 s.
+
+**A module can count on 2 s to clean up, no more.** Where several fail together,
+one that needs longer is now ended before it has finished. Stopping one after
+another left the later ones more time, so that a cleanup of 5 s could run to its
+end in all but the first.
+
+With `on_failure: suspend_deployment`, the healthy modules are now asked after
+every faulty module that suspends the deployment has ended, and every other
+faulty one has ended or 2 s have passed: a faulty controller keeps its driver
+while it brings the robot to rest. A faulty module that hangs can delay the
+healthy ones by 2 s where they were asked at once before. See `docs/modules.md`,
+"CLI lifecycle".
+
 ### Breaking: build every module again with 0.12.0
 
 Update the SDK dependency of every module to 0.12.0 and build it again. A module
