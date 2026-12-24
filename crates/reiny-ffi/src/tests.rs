@@ -429,3 +429,33 @@ fn releasing_a_port_of_a_ready_module_requests_its_shutdown() {
     assert!(native.is_shutdown());
     assert!(!session.is_shutdown(), "another module goes on");
 }
+
+#[test]
+fn a_closed_transport_shuts_the_session_down() {
+    let engine: Arc<dyn reiny::engine::Engine> = Arc::new(reiny::engine::Local::new());
+    let bindings = prepared("foreign", "rust");
+    let session = Session::start(
+        RuntimeOptions::new("foreign", engine.clone())
+            .with_domain("test".to_owned())
+            .with_bindings_file(bindings.path().to_owned()),
+    )
+    .unwrap();
+    assert!(!session.is_shutdown());
+
+    // A callback that panics ends a `Local`.
+    let key = reiny::engine::Key::output("test", "rust", "fault", "Probe");
+    let _subscriber = engine
+        .subscribe(&key, Box::new(|_| panic!("the transport closes")))
+        .unwrap();
+    engine
+        .publisher(&key, &reiny::Qos::DEFAULT)
+        .unwrap()
+        .put(vec![0], None)
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !session.is_shutdown() {
+        assert!(std::time::Instant::now() < deadline, "no shutdown");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
