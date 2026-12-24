@@ -499,6 +499,57 @@ owner kills the process. So release the motors before waiting for anything that
 publishes, or release them on a thread that does not publish, and do not rely on
 `stop()` alone. An RPC reply can block in the same way.
 
+A shape that keeps the release out of the way: one task puts, one replies, and
+the main function only waits and releases, so it needs a multi-thread runtime or
+a thread of its own.
+
+```rust
+let control = tokio::spawn(control_loop(command)); // puts
+let server = tokio::spawn(serve(requests));        // replies
+module.shutdown().await;
+motors.release(); // first: do not join `control` or `server` before this
+```
+
+The release must not need anything the putting or replying task holds, such as a
+lock or the motor driver itself. It is no guarantee either: give the hardware a
+watchdog of its own. With the default, a put or a reply made after the release
+waits behind the stuck one, 7 to 10 s in measurements, so under the owner it may
+never finish.
+
+A module of a `process` provider can lower the 5 s. Its `zenoh_config` file is
+passed to Zenoh unchanged:
+
+```yaml
+providers:
+  local: {type: process, bin_dir: bin, zenoh_config: zenoh.json5}
+```
+
+```json5
+// zenoh.json5, next to main.yaml
+{
+  transport: {
+    link: {
+      tx: {
+        queue: {
+          congestion_control: {
+            // Microseconds. Zenoh's default is 5000000.
+            block: { wait_before_close: 500000 },
+          },
+        },
+      },
+    },
+  },
+}
+```
+
+The value counts for everything of that module that blocks: `command` puts,
+queries and replies. The price is that a link which only stalls, as on Wi-Fi, is
+closed sooner, and what is sent meanwhile is lost although `put` returns `Ok`.
+With a 100 Hz `command` beside a 500 KB/s `sensor` stream and a 6 s stall,
+nothing was lost with the default, and 212 to 310 of about 600 samples with
+500 ms. A component host cannot set it: its `zenoh_config` accepts only connect
+and listen endpoints and multicast scouting.
+
 In a routed component host one put serves both paths. Readers on other hosts get
 the Zenoh policy, so a `command` put can block as described above. Readers on
 the same host are served by the Local queue, which `qos` does not affect: it is
