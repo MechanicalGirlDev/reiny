@@ -28,7 +28,8 @@
   same things; one that failed, on a full or read-only disk, ended the owner, and
   the modules were killed without their cleanup. The log now has a thread of its
   own and drops what it cannot write.
-- A `reiny` command no longer panics when its warning cannot be written.
+- `reiny stop`, and an `apply` that is being cancelled, no longer panic when a
+  message cannot be written, which left the modules running.
 
 ### A stray `close` no longer keeps a module running after its owner is gone
 

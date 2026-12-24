@@ -163,3 +163,57 @@ fn an_owner_ends_although_its_last_line_cannot_be_written() -> Result<()> {
     }
     Ok(())
 }
+
+/// `stop` warns about a manifest it cannot read and about a lock it cannot check, and both
+/// times it goes on to stop, also when the warning cannot be written.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs /dev/full")]
+fn a_warning_that_cannot_be_written_does_not_keep_stop_from_stopping() -> Result<()> {
+    for (manifest, unreadable_lock) in [("damaged.yaml", false), ("main.yaml", true)] {
+        let deployment = Deployment::start(&["healthy"], "report")?;
+        let root = deployment.root.path();
+        std::fs::write(root.join("damaged.yaml"), "deployment: [")?;
+        if unreadable_lock {
+            let lock = root.join(".reiny/owner.lock");
+            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o000))?;
+        }
+        let healthy = deployment.pid("healthy")?;
+        let full = std::fs::File::options().write(true).open("/dev/full")?;
+
+        let stopped = Command::new(BIN)
+            .arg("stop")
+            .arg(root.join(manifest))
+            .stdout(Stdio::null())
+            .stderr(full)
+            .status()?;
+
+        assert!(stopped.success(), "{manifest}: {stopped}");
+        assert!(!alive(healthy)?, "{manifest}: the module is still running");
+    }
+    Ok(())
+}
+
+/// An owner waits for its log before it ends: its thread would else still have the line.
+#[test]
+fn the_last_line_of_an_owner_is_in_its_log_when_it_has_ended() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("owner.log");
+    let plan = root.path().join("plan.json");
+    std::fs::write(&plan, "not a plan")?;
+    // One run can be lucky.
+    for run in 0..20 {
+        let ended = Command::new(BIN)
+            .arg("__supervise")
+            .arg(&plan)
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&path)?)
+            .status()?;
+        let log = std::fs::read_to_string(&path)?;
+        assert_eq!(ended.code(), Some(1), "run {run}: {log}");
+        assert!(
+            log.contains("reading prepared deployment"),
+            "run {run}: {log:?}"
+        );
+    }
+    Ok(())
+}
