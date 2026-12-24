@@ -136,6 +136,10 @@ impl DeploymentClient {
     /// Stop all owned process trees; returns only after they have been reaped. An `apply`
     /// that is preparing the deployment is cancelled too, unless the owner's latest answer
     /// to this client was `Completed`: ending the owner of finished tasks is not a stop.
+    ///
+    /// The client does not ask again before it decides that. If the owner may have been
+    /// given new work since that answer, an `apply` prepared by someone else can go on
+    /// and start the deployment again: use [`crate::stop`], which notes every stop.
     pub fn stop(&self) -> Result<DeploymentStatus> {
         let sent = self.open(Action::Stop, Some(START_GRACE));
         // An owner that refuses the connection is gone, and a note for it would only cancel
