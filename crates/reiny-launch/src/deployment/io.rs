@@ -33,12 +33,24 @@ pub(super) fn nonce() -> Result<String> {
 }
 
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json(path, value, true)
+}
+
+/// `atomic_json` without the `fsync`, for a file that nothing reads after a crash. The owner's
+/// loop writes such files when it starts processes, and must not wait for the disk there.
+pub(super) fn replace_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json(path, value, false)
+}
+
+fn write_json(path: &Path, value: &impl Serialize, synced: bool) -> Result<()> {
     let parent = path.parent().context("state path has no parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(temporary.as_file_mut(), value)?;
-    #[cfg(test)]
-    held::wait(path);
-    temporary.as_file().sync_all()?;
+    if synced {
+        #[cfg(test)]
+        held::wait(path);
+        temporary.as_file().sync_all()?;
+    }
     temporary
         .persist(path)
         .map_err(|error| error.error)
@@ -168,7 +180,7 @@ pub(super) mod held {
         Hold(directory.to_owned())
     }
 
-    pub(in crate::deployment) fn wait(path: &Path) {
+    pub(super) fn wait(path: &Path) {
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
         while held.iter().any(|directory| path.starts_with(directory)) {
             held = RELEASED.wait(held).unwrap_or_else(PoisonError::into_inner);

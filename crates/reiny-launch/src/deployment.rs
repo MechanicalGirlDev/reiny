@@ -26,6 +26,9 @@ const TICK: Duration = Duration::from_millis(20);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const START_GRACE: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How the answer to a stop begins when everything has ended but the record of it could not
+/// be written.
+const UNSAVED: &str = "stopped, but the state could not be saved";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const STATUS_VERSION: u32 = 2;
@@ -108,12 +111,13 @@ mod lease;
 mod owner;
 mod process;
 mod remote;
+mod state_writer;
 mod status;
 mod stop_notice;
 pub use client::{DeploymentClient, StopSubscription, TerminalSubscription, last_status, stop};
 use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
-    receive, reply, write_frame,
+    receive, replace_json, reply, write_frame,
 };
 pub use owner::{serve, serve_remote};
 use process::{OwnedProcess, ProcessLauncher, ProcessObservation};

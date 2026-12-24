@@ -14,6 +14,8 @@ pub(super) const STOPPED: &str =
 const SUSPENDED: &str =
     "the deployment was suspended during this apply; nothing was started, apply again";
 const FAILED: &str = "the deployment failed during this apply; nothing was started, apply again";
+const UNWRITABLE: &str = "the deployment state cannot be saved: the disk does not answer; nothing was \
+     changed";
 
 pub(super) struct Apply {
     stream: TcpStream,
@@ -38,6 +40,11 @@ impl Apply {
 
 impl Owner<'_> {
     pub(super) fn queue_apply(&mut self, stream: TcpStream, prepared: Box<PreparedDeployment>) {
+        // Writing the recorded state again shows whether the disk answers before anything
+        // relies on it.
+        if let Some(state) = self.published.clone() {
+            self.write_state(state);
+        }
         self.applies.push_back(Apply {
             stream,
             stops: StopNotice::watch(&self.desired.root),
@@ -75,6 +82,15 @@ impl Owner<'_> {
             Some(DeploymentPhase::Suspended) if !apply.failed => return apply.refuse(SUSPENDED),
             Some(_) if !apply.failed => return apply.refuse(FAILED),
             _ => {}
+        }
+        // Adopting a plan writes files, which would hold the loop on a disk that does not
+        // answer.
+        if self.writer.behind() {
+            if self.writer.stalled() {
+                return apply.refuse(UNWRITABLE);
+            }
+            self.applies.push_front(apply);
+            return;
         }
         let verified = match apply.plan {
             Plan::Queued(prepared) => match verify(*prepared, apply.cancel.clone()) {
@@ -132,6 +148,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::sync::mpsc::{SyncSender, sync_channel};
 
     use reiny_core::host_protocol::StopReason;
@@ -236,7 +253,7 @@ mod tests {
         let prepared = empty(root.path())?;
         let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
         let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
-        let mut hosted = hosted::Hosted::new(&prepared, 1)?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1, Arc::clone(&owner.writer))?;
         hosted.stop_all(
             &prepared,
             &mut owner.status,
@@ -261,7 +278,7 @@ mod tests {
         let prepared = empty(root.path())?;
         let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
         let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
-        let mut hosted = hosted::Hosted::new(&prepared, 1)?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1, Arc::clone(&owner.writer))?;
         hosted.stop_all(
             &prepared,
             &mut owner.status,

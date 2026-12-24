@@ -2,19 +2,21 @@
 
 use std::collections::VecDeque;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use attempts::{Attempts, FAILED_START_LIMIT};
 
 use super::contracts::validate_report;
+use super::state_writer::StateWriter;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
     ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
-    STOP_GRACE, SshTarget, StopNotice, TICK, Waiter, atomic_json, authenticated, digest,
-    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
-    validate_prepared,
+    STOP_GRACE, SshTarget, StopNotice, TICK, UNSAVED, Waiter, atomic_json, authenticated, digest,
+    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote,
+    replace_json, reply, validate_prepared,
 };
 use crate::CancelToken;
 
@@ -58,6 +60,7 @@ struct Owner<'a> {
     observer: &'a dyn ModuleObserver,
     status: DeploymentStatus,
     published: Option<DeploymentStatus>,
+    writer: Arc<StateWriter>,
     control: Control,
     cache: PathBuf,
     listener: TcpListener,
@@ -146,6 +149,7 @@ impl<'a> Owner<'a> {
             observer,
             status,
             published: None,
+            writer: Arc::new(StateWriter::new()?),
             control,
             cache,
             listener,
@@ -163,7 +167,10 @@ impl<'a> Owner<'a> {
             applies: VecDeque::new(),
         };
         owner.install_desired_status();
-        owner.publish()?;
+        // Nothing runs yet, so a slow disk may take its time here.
+        owner.record()?;
+        owner.writer.wait(Duration::MAX);
+        owner.writer.failure()?;
         atomic_json(&owner.cache.join("prepared.json"), &owner.desired)?;
         atomic_json(&owner.cache.join("control.json"), &owner.control)?;
         Ok(owner)
@@ -212,17 +219,59 @@ impl<'a> Owner<'a> {
         }
     }
 
+    /// Record the state if it changed, and tell those who wait for it.
     fn publish(&mut self) -> Result<()> {
+        self.writer.failure()?;
+        if self.record()? {
+            self.writer.failure()?;
+            self.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Like `publish` on the way to a stop: it neither fails on the disk nor, beyond a moment,
+    /// waits for it.
+    fn note(&mut self) -> Result<()> {
+        if self.record()? {
+            self.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Give a changed state to the writer and say whether there was one. A disk that keeps up
+    /// has it before anyone acts on it; one that does not is not waited for again until it
+    /// has caught up.
+    fn record(&mut self) -> Result<bool> {
         if self.published.as_ref() == Some(&self.status) {
-            return Ok(());
+            return Ok(false);
         }
         self.status.revision = self
             .status
             .revision
             .checked_add(1)
             .context("state revision exhausted")?;
-        atomic_json(&self.cache.join("state.json"), &self.status)?;
+        let keeping_up = !self.writer.behind();
+        self.write_state(self.status.clone());
         self.published = Some(self.status.clone());
+        if keeping_up {
+            self.writer.wait_briefly();
+        }
+        Ok(true)
+    }
+
+    fn write_state(&self, state: DeploymentStatus) {
+        let path = self.cache.join("state.json");
+        self.writer
+            .write(path, move |path| atomic_json(path, &state));
+    }
+
+    /// Record the state the owner ends with, before anyone is told of it. A disk that does
+    /// not answer is waited for only so long.
+    fn save(&mut self) -> Result<()> {
+        self.record()?;
+        let written = self.writer.flush();
+        self.writer.failure()?;
+        ensure!(written, "the disk does not answer");
         self.notify_waiters();
         Ok(())
     }
@@ -281,9 +330,10 @@ impl Owner<'_> {
         } else {
             self.status.phase = DeploymentPhase::Stopped;
         }
-        if let Err(error) = self.publish() {
+        if let Err(error) = self.save() {
+            let error = error.context("persisting final deployment status");
             result = Err(match result {
-                Ok(()) => error.context("persisting final deployment status"),
+                Ok(()) => error,
                 Err(original) => {
                     original.context(format!("final persistence also failed: {error:#}"))
                 }
@@ -354,19 +404,20 @@ impl Owner<'_> {
                                 self.queue_apply(connection.stream, prepared);
                             }
                             Action::Stop => {
-                                let result = (|| {
-                                    self.stop_all()?;
-                                    self.remove_endpoint()?;
-                                    self.status.phase = DeploymentPhase::Stopped;
-                                    self.status.owner_alive = false;
-                                    self.publish()
-                                })();
-                                if let Err(error) = result {
+                                let ended = self.stop_all().and_then(|()| self.remove_endpoint());
+                                if let Err(error) = ended {
                                     reply(connection.stream, Err(anyhow::anyhow!("{error:#}")));
                                     return Err(error);
                                 }
-                                reply(connection.stream, Ok(self.status.clone()));
-                                return Ok(());
+                                self.status.phase = DeploymentPhase::Stopped;
+                                self.status.owner_alive = false;
+                                let saved = self.save().context(UNSAVED);
+                                let answer = match &saved {
+                                    Ok(()) => Ok(self.status.clone()),
+                                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                                };
+                                reply(connection.stream, answer);
+                                return saved;
                             }
                             action @ (Action::WaitStopped | Action::WaitTerminal) => {
                                 reply(connection.stream.try_clone()?, Ok(self.status.clone()));
@@ -571,7 +622,7 @@ impl Owner<'_> {
         // Stop with the old observer registry: removed namespaces and replaced
         // providers may no longer be reachable through the new configuration.
         self.observer.configure(prepared)?;
-        atomic_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
+        replace_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
             if let Err(error) = self.observer.configure(&self.desired) {
                 tracing::error!(%error, "could not restore the observer of the running plan");
             }
@@ -643,7 +694,7 @@ impl Owner<'_> {
                     .context("missing stopping module status")?;
                 status.phase = DeploymentPhase::Stopping;
             }
-            self.publish().context("persisting stopping state")?;
+            self.note()?;
         }
         Ok(())
     }
@@ -739,7 +790,11 @@ impl Owner<'_> {
             .graph_generation
             .checked_add(1)
             .context("graph generation exhausted")?;
-        let hosted = hosted::Hosted::new(&self.desired, self.graph_generation)?;
+        let hosted = hosted::Hosted::new(
+            &self.desired,
+            self.graph_generation,
+            Arc::clone(&self.writer),
+        )?;
         self.hosted.insert(hosted).spawn(
             &self.desired,
             &mut self.status,
@@ -771,7 +826,7 @@ impl Owner<'_> {
             .is_some_and(hosted::Hosted::has_children)
         {
             self.observe_hosted()?;
-            self.publish()?;
+            self.note()?;
             if self
                 .hosted
                 .as_ref()
@@ -831,10 +886,13 @@ impl Owner<'_> {
                 return Ok(());
             }
         }
+        // A start writes files: while the disk does not even take the state, it could hold
+        // the loop for good.
+        let disk_answers = !self.writer.behind();
         let due: Vec<_> = self
             .retries
             .iter()
-            .filter(|(_, deadline)| Instant::now() >= **deadline)
+            .filter(|(_, deadline)| disk_answers && Instant::now() >= **deadline)
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
