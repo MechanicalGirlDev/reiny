@@ -178,6 +178,7 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::{Duration, Instant};
 
     use reiny_core::host_protocol::StopReason;
 
@@ -241,6 +242,36 @@ mod tests {
         let mut reply = Vec::new();
         client.read_to_end(&mut reply)?;
         Ok(String::from_utf8_lossy(&reply).into_owned())
+    }
+
+    /// A newer state takes the place of a probe that the writer has not begun, and that
+    /// probe then answers nobody. The disk must be asked again, not taken to be fine.
+    #[test]
+    fn a_probe_that_was_replaced_unanswered_is_asked_again() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
+        verification.send(Ok(prepared))?;
+        let stop = AtomicBool::new(false);
+        owner.advance_apply(&stop);
+        let Some(Plan::Probing(_, probe)) = owner.applies.front_mut().map(|it| &mut it.plan) else {
+            anyhow::bail!("the disk was not asked");
+        };
+        // What the writer does to a replaced write: it drops it unrun.
+        *probe = sync_channel(1).1;
+        let _refused = crate::deployment::io::held::refuse(&owner.desired.root);
+
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while !owner.applies.is_empty() {
+            anyhow::ensure!(Instant::now() < deadline, "the apply is never answered");
+            owner.advance_apply(&stop);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let error = answer(&mut client)?;
+        assert!(error.contains(UNSAVABLE), "{error}");
+        Ok(())
     }
 
     #[test]

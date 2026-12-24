@@ -452,7 +452,8 @@ fn a_refused_plan_stops_nothing_while_the_disk_cannot_be_written() -> Result<()>
     plan.nodes[1].executable = served.root.path().join("missing");
     served.disk_refuses_writes();
 
-    served.refuses(&plan, "")?;
+    // Refused for what is wrong with it: the disk is not asked about a plan like this.
+    served.refuses(&plan, "missing")?;
 
     served.stops_without_a_record()
 }
