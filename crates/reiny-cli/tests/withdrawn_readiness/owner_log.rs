@@ -193,27 +193,55 @@ fn a_warning_that_cannot_be_written_does_not_keep_stop_from_stopping() -> Result
     Ok(())
 }
 
+/// Whether a thread of `pid` waits for room in a pipe that it writes to.
+fn waits_to_write(pid: u32) -> bool {
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    threads.flatten().any(|thread| {
+        std::fs::read_to_string(thread.path().join("wchan"))
+            .is_ok_and(|place| place.contains("pipe_write"))
+    })
+}
+
 /// An owner waits for its log before it ends: its thread would else still have the line.
+/// The log is a pipe that is full until the owner's thread waits for room in it, so that
+/// this depends neither on a disk nor on which thread comes first.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs dd and /proc")]
 fn the_last_line_of_an_owner_is_in_its_log_when_it_has_ended() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let path = root.path().join("owner.log");
+    let log = Log::pipe(root.path())?;
+    Log::hang(root.path())?;
+    let path = root.path().join(".reiny/owner.log");
+    let mut reader = std::fs::File::open(&path)?;
     let plan = root.path().join("plan.json");
     std::fs::write(&plan, "not a plan")?;
-    // One run can be lucky.
-    for run in 0..20 {
-        let ended = Command::new(BIN)
-            .arg("__supervise")
-            .arg(&plan)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&path)?)
-            .status()?;
-        let log = std::fs::read_to_string(&path)?;
-        assert_eq!(ended.code(), Some(1), "run {run}: {log}");
-        assert!(
-            log.contains("reading prepared deployment"),
-            "run {run}: {log:?}"
+    let mut owner = Command::new(BIN)
+        .arg("__supervise")
+        .arg(&plan)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::options().write(true).open(&path)?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while owner.try_wait()?.is_none() && !waits_to_write(owner.id()) {
+        ensure!(
+            Instant::now() < deadline,
+            "the owner neither writes nor ends"
         );
+        std::thread::sleep(Duration::from_millis(5));
     }
+    // An owner that does not wait for its log is gone by now, and its line with it.
+    std::thread::sleep(Duration::from_millis(200));
+
+    drop(log);
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut text)?;
+    let ended = owner.wait()?;
+
+    let text = String::from_utf8_lossy(&text);
+    let text = text.trim_matches('\0');
+    assert_eq!(ended.code(), Some(1), "{text}");
+    assert!(text.contains("reading prepared deployment"), "{text:?}");
     Ok(())
 }
