@@ -304,11 +304,14 @@ session and their reports.
 - A removed host is stopped. A host that read from it is affected through its
   bindings; the others keep its entry in their placement.
 - The new hosts are admitted against the reports of the running ones. If one
-  fails to start or the graph does not match, the new hosts are stopped, the
-  others keep running and `apply` fails with the reason. A kept host that fails
-  meanwhile is handled by its own `on_failure`.
-- With `on_failure: suspend_deployment`, a failing host stops everything. So does
-  a graph that does not match while any host has that policy.
+  fails to start or the graph does not match, `apply` fails with the reason. The
+  new hosts are then stopped and the others keep running, unless at least one host
+  of the new plan has `on_failure: suspend_deployment`: then everything is
+  stopped, whichever host failed and whatever its own policy says.
+- A kept host that fails meanwhile is handled by its own `on_failure`, as is every
+  host once the new ones are admitted.
+- A `stop`, a signal or a suspension that comes while the replaced hosts are
+  ending means that no new host is started.
 - A kept host is not told that a peer was replaced or lost. Its own streams and
   calls go on; data from the lost host stops and calls to it fail until it is
   back.
@@ -1187,7 +1190,8 @@ Component deployments (`component_hosts`) replace whole hosts; see
   until they have ended, up to about 4 s. A stop sent then is handled right after,
   before anything is started. Restarts and `on_failure` wait for the same time, so
   a `suspend_deployment` failure in it stops everything only after the new
-  processes have started.
+  processes have started. Component hosts that stay are watched meanwhile: there
+  such a failure stops everything and no new host is started.
 
 Before it sends its request, `reiny stop` waits for nothing on the disk but the
 owner's endpoint, so it

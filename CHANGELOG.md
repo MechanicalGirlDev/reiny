@@ -354,8 +354,9 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   host, so a failed one left nothing running; now the other hosts keep their
   processes. Changed `resources` alone restart nothing. A namespace that is added
   or moves still restarts every host, and `apply` says so first. A removed host is
-  stopped. A host failing with `on_failure: suspend_deployment` stops everything,
-  and so does a graph that does not match while any host has that policy.
+  stopped. If the replacement fails and at least one host has
+  `on_failure: suspend_deployment`, everything is stopped. A `stop` or a
+  suspension while the old hosts are ending means that no new host is started.
   `reiny_launch::restarts_every_component_host` tells which case a plan is.
 - Waiting for readiness fails at once, with the reason, when a component
   deployment is degraded after admission: no host is restarted, so it cannot

@@ -84,6 +84,10 @@ So without SSH hosts, repeating the same plan after a failure restarts every hos
 
 SSH hosts are out of scope: a changed plan stays refused.
 
+A replacement that fails stops everything if at least one host of the new plan has
+`on_failure: suspend_deployment`, whatever fails (decided 2026-12-24). Without such a host only the
+new hosts are stopped.
+
 | Option | Keeps running after a failed `apply` | Cost | Risk |
 |---|---|---|---|
 | B1: start and authenticate new hosts before stopping the old | all, for spawn and compatibility failures; nothing for later ones | small | code before the SDK starts runs twice |
