@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.12.0 - 2026-12-24
+## 0.12.0 - 2026-12-25
 
 Transports are separate crates, modules stop when their owner is gone, and a number of
 inputs that were silently accepted are now errors. **If a machine moves under reiny,
@@ -81,9 +81,6 @@ Do these in this order.
   waiting.
 - A failed `apply` no longer stops the modules that were already running.
 - A bridge route goes on after a failed publication.
-- With many modules that never get ready and ignore the stop request (20 in our runs), a
-  waiting `apply` kills the owner while it is still stopping them, and some keep running
-  (see "Known limits").
 
 ### Breaking changes
 
@@ -262,6 +259,10 @@ These were accepted before and are errors now:
 - `reiny stop` says that the deployment may still be running when its owner does not
   confirm the stop. A stop that another one overtook reports success. A stop sent to an
   owner that does not answer stays with it and is carried out when it goes on.
+- A failed or cancelled `apply` gives the owner that it started 30 s plus 5 s for every
+  module to stop them, besides the waits for the stop requests, and kills it only after
+  that. An owner that ends is noticed at once, and a stop that takes more than 5 s says on
+  stderr what it waits for. 0.11.0 did not kill a running owner.
 - `apply --prepared` reads the plan once, so a plan from a pipe is watched for a stop too.
   New in `reiny_launch`: `stop(root)`, `StopNotice`, `PreparedDeployment::from_slice`. A
   stop leaves a note in `.reiny/stop-request`: it sends its request without waiting for
@@ -508,17 +509,15 @@ modules again, so that they do not keep the old version.
   meanwhile. 0.11.0 stops them one after another too. What we saw:
   - 16 such modules: `reiny stop` waited and stopped them all, in every run. Asked before
     the 30 s limit was over, it ended them without that wait. Neither is a promise.
-  - 20 such modules: `reiny stop` could give up with exit 1 (`the deployment may still be
-    running` or `deployment has no live owner`) although modules were still running. With no
-    `apply` waiting, the owner went on and stopped them all.
-  - **New in 0.12.0:** an `apply` that still waits kills an owner that has not finished
-    stopping 30 s after the limit. With 20 modules, 3 to 7 of them then **kept running
-    without an owner** in 12 of our 14 such runs, with or without a `reiny stop`. 0.11.0
-    did not do this in 4 runs.
-
-  The same `apply` kills an owner that does not answer at all. Modules built with the SDK end
-  by themselves 2 s after their owner is gone; others stay. After such a failure check the
-  processes (`pgrep -af -- --module-bindings` on Linux), or cut the power.
+  - 20 such modules: `reiny stop` could give up after about 35 s with exit 1 (`the
+    deployment may still be running`) while modules were still running. The owner then went
+    on and stopped them all.
+- **An owner that really hangs** (Unix): `reiny stop` gives up after about 35 s with exit 1
+  and has stopped nothing, and a waiting `apply` kills the owner late (after Ctrl+C: about
+  70 s with 1 to 5 modules, 130 s with 20). To stop at once, run `kill -KILL <pid>` with the
+  `owner_pid` in `.reiny/state.json` (a plain `kill`, or ending `apply`, does not help).
+  SDK modules then stop within about 2 s; end the others by hand
+  (`pgrep -af -- --module-bindings` on Linux), or cut the power.
 - The owner of a deployment holds about 850 file descriptors for 18 modules (0.11.0 as well).
   Raise `ulimit -n` in the shell that runs `reiny apply` before you deploy about that many:
   with 1024, 20 modules failed with `Too many open files`.
