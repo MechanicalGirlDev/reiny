@@ -249,7 +249,10 @@ fn dispatch(command: Command) -> Result<()> {
             applycmd::apply_args(args)
         }
         Command::Status { path, json } => modulecmd::status(&path, json),
-        Command::Stop { path, json } => modulecmd::stop(&path, json),
+        Command::Stop { path, json } => {
+            init_tracing("info");
+            modulecmd::stop(&path, json)
+        }
         Command::Supervise { prepared } => {
             init_tracing("info");
             modulecmd::supervise(&prepared)

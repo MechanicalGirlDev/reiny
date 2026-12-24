@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -868,10 +868,400 @@ fn ctrl_c_during_a_first_apply_cleans_up_everything() -> Result<()> {
         let (code, message) = finish(apply)?;
         assert_eq!(code, Some(130), "{message}");
         assert!(!message.contains("did not stop"), "{message}");
+        // Its own stop must not read as one from elsewhere.
+        assert!(!message.contains("was stopped"), "{message}");
         assert!(deployment.client()?.is_none());
         wait_gone(silent)?;
     }
     Ok(())
+}
+
+/// The message of an `apply` that a `reiny stop` overtook.
+fn assert_cancelled_by_stop(code: Option<i32>, message: &str) {
+    assert_eq!(code, Some(130), "{message}");
+    assert!(message.contains("was stopped"), "{message}");
+    assert!(!message.contains("did not stop"), "{message}");
+    assert!(!message.contains("may still be running"), "{message}");
+}
+
+#[test]
+fn reiny_stop_while_apply_replaces_a_module_cancels_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    // The owner asks the module to stop before it ends it, which shows when it does.
+    let key = format!(
+        "reiny/v3/{name}/{name}/healthy/@stop",
+        name = deployment.name
+    );
+    let asked = deployment
+        .session
+        .declare_queryable(key)
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    deployment.describe(&[("healthy", Behaviour::Producer)])?;
+    let apply = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    ensure!(
+        asked
+            .recv_timeout(PATIENCE)
+            .map_err(anyhow::Error::msg)?
+            .is_some(),
+        "the owner did not start replacing the module"
+    );
+
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    let (code, message) = finish(apply)?;
+    assert_cancelled_by_stop(code, &message);
+    wait_gone(healthy)?;
+    assert!(deployment.client()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn reiny_stop_while_apply_waits_for_readiness_cancels_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("silent", Behaviour::Silent),
+    ])?;
+    let apply = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    let silent = wait_started(&deployment, "silent")?;
+
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    let (code, message) = finish(apply)?;
+    assert_cancelled_by_stop(code, &message);
+    wait_gone(healthy)?;
+    wait_gone(silent)?;
+    Ok(())
+}
+
+/// Declare the queryable that shows when the owner asks `healthy` to stop.
+fn asked_to_stop(
+    deployment: &Deployment,
+) -> Result<zenoh::query::Queryable<zenoh::handlers::FifoChannelHandler<zenoh::query::Query>>> {
+    let key = format!(
+        "reiny/v3/{name}/{name}/healthy/@stop",
+        name = deployment.name
+    );
+    deployment
+        .session
+        .declare_queryable(key)
+        .wait()
+        .map_err(anyhow::Error::msg)
+}
+
+#[test]
+fn reiny_stop_succeeds_while_a_foreground_and_a_replacing_apply_run() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let mut foreground = spawn(
+        &deployment,
+        &["apply", "--events", "jsonl", "--ready-timeout", READY],
+    )?;
+    let mut events = BufReader::new(foreground.0.stdout.take().context("events")?).lines();
+    loop {
+        let line = events.next().context("apply ended early")??;
+        if serde_json::from_str::<Value>(&line)?["event"] == "ready" {
+            break;
+        }
+    }
+    let asked = asked_to_stop(&deployment)?;
+    deployment.describe(&[("healthy", Behaviour::Producer)])?;
+    let replacing = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    ensure!(
+        asked
+            .recv_timeout(PATIENCE)
+            .map_err(anyhow::Error::msg)?
+            .is_some(),
+        "the owner did not start replacing the module"
+    );
+
+    let stopped = deployment.command(&["stop"]).output()?;
+
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    events.for_each(drop);
+    let (code, message) = finish(foreground)?;
+    assert_eq!(code, Some(0), "{message}");
+    let (code, message) = finish(replacing)?;
+    assert_cancelled_by_stop(code, &message);
+    Ok(())
+}
+
+#[test]
+fn reiny_stop_succeeds_while_a_first_apply_waits_for_readiness() -> Result<()> {
+    for _ in 0..5 {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        let apply = spawn(
+            &deployment,
+            &["apply", "--detach", "--ready-timeout", READY],
+        )?;
+        // Not `wait_started`: a first apply's owner may not answer yet.
+        wait_until("its PID", || Ok(deployment.written_pid("silent").is_ok()))?;
+        let silent = deployment.written_pid("silent")?;
+
+        let stopped = deployment.command(&["stop"]).output()?;
+
+        ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+        finish(apply)?;
+        wait_gone(silent)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reiny_stop_with_an_unanswering_owner_says_that_it_may_still_run() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    signal("-STOP", &owner.to_string())?;
+    let stopped = deployment.command(&["stop"]).output();
+    signal("-CONT", &owner.to_string())?;
+    let stopped = stopped?;
+
+    let message = stderr(&stopped);
+    assert!(!stopped.status.success(), "{message}");
+    assert!(message.contains("may still be running"), "{message}");
+    assert!(!message.contains("will not start"), "{message}");
+    assert!(!message.contains("no live owner"), "{message}");
+    // The request stays with the owner, which handles it once it runs again.
+    wait_gone(healthy)?;
+    wait_gone(owner)
+}
+
+#[test]
+fn reiny_stop_where_nothing_is_recorded_promises_nothing() -> Result<()> {
+    let empty = tempfile::tempdir()?;
+
+    let stopped = Command::new(BIN).arg("stop").arg(empty.path()).output()?;
+
+    let message = stderr(&stopped);
+    assert!(!stopped.status.success(), "{message}");
+    assert!(message.contains("nothing was stopped"), "{message}");
+    assert!(!message.contains("will not start"), "{message}");
+    assert!(!empty.path().join(".reiny").exists());
+    Ok(())
+}
+
+/// A file system that hangs on the note must not hold back the stop: writing to a FIFO
+/// that nobody reads blocks for ever.
+#[test]
+fn reiny_stop_does_not_wait_for_a_note_that_cannot_be_written() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    let note = deployment.root.path().join(".reiny/stop-request");
+    ensure!(Command::new("mkfifo").arg(&note).status()?.success());
+    let asked = Instant::now();
+    let stop = Running(
+        deployment
+            .command(&["stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+
+    wait_gone(healthy)?;
+    // `stop` waits 5 s for its note, after the request and not before it.
+    ensure!(
+        asked.elapsed() < Duration::from_secs(6),
+        "the stop took {:?}",
+        asked.elapsed()
+    );
+    wait_gone(owner)?;
+    let (code, message) = finish(stop)?;
+    assert_eq!(code, Some(0), "{message}");
+    assert!(message.contains("may not notice this stop"), "{message}");
+    Ok(())
+}
+
+/// The `apply` that the stop cancels must not claim more than the stop does.
+#[test]
+fn an_apply_cancelled_by_a_stop_does_not_claim_that_an_unanswering_owner_stopped() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("silent", Behaviour::Silent),
+    ])?;
+    let apply = spawn(&deployment, &["apply", "--ready-timeout", READY])?;
+    let silent = wait_started(&deployment, "silent")?;
+    signal("-STOP", &owner.to_string())?;
+    let stop = Running(
+        deployment
+            .command(&["stop"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let finished = finish(apply);
+    signal("-CONT", &owner.to_string())?;
+    let (code, message) = finished?;
+
+    assert_eq!(code, Some(130), "{message}");
+    assert!(message.contains("may still be running"), "{message}");
+    assert!(!message.contains("was stopped"), "{message}");
+    drop(stop);
+    deployment.command(&["stop"]).output()?;
+    wait_gone(healthy)?;
+    wait_gone(silent)
+}
+
+/// Delays `fsync`, as a slow disk does, in a process that preloads it.
+#[cfg(target_os = "linux")]
+const SLOW_FSYNC: &str = "
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <unistd.h>
+int fsync(int fd) {
+    int (*real)(int) = (int (*)(int))dlsym(RTLD_NEXT, \"fsync\");
+    usleep(500000);
+    return real(fd);
+}
+";
+
+/// Whoever is told that the deployment is stopped must also find it recorded.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_successful_reiny_stop_has_recorded_the_stop() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let source = deployment.root.path().join("slow.c");
+    let library = deployment.root.path().join("slow.so");
+    std::fs::write(&source, SLOW_FSYNC)?;
+    let compiled = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .arg("-ldl")
+        .status()?;
+    ensure!(compiled.success(), "compiling the slow disk");
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    // The owner inherits the slow disk from the `apply` that starts it.
+    let applied = deployment
+        .command(&["apply", "--detach", "--ready-timeout", READY])
+        .env("LD_PRELOAD", &library)
+        .output()?;
+    ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+
+    let recorded = reiny_launch::last_status(deployment.root.path())?.context("no record")?;
+    assert_eq!(recorded.phase, DeploymentPhase::Stopped);
+    Ok(())
+}
+
+/// The owner's lock explains why a stop failed; it never holds the request back.
+#[test]
+fn reiny_stop_stops_without_a_usable_owner_lock() -> Result<()> {
+    for removed in [false, true] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        let owner = deployment.status()?.owner_pid;
+        let lock = deployment.root.path().join(".reiny/owner.lock");
+        if removed {
+            std::fs::remove_file(&lock)?;
+        } else {
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400))?;
+        }
+
+        let stopped = deployment.command(&["stop"]).output()?;
+
+        ensure!(
+            stopped.status.success(),
+            "lock removed: {removed}: {}",
+            stderr(&stopped)
+        );
+        wait_gone(healthy)?;
+        wait_gone(owner)?;
+    }
+    Ok(())
+}
+
+/// Like a card that was remounted read-only, which is when a robot has to be stopped.
+#[test]
+fn reiny_stop_reaches_the_owner_when_nothing_can_be_written() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    let cache = deployment.root.path().join(".reiny");
+    let writable = std::fs::metadata(&cache)?.permissions();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500))?;
+    if std::fs::write(cache.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&cache, writable)?;
+        println!("skipped: this user writes whatever the mode says");
+        return deployment.stop_leaves_nothing(healthy);
+    }
+
+    let stopped = deployment.command(&["stop"]).output();
+    let ended = wait_gone(healthy).and_then(|()| wait_gone(owner));
+    std::fs::set_permissions(&cache, writable)?;
+
+    stopped?;
+    ended
+}
+
+/// The cleanup of an `apply` that a stop cancelled must not read as another stop to an
+/// `apply` that has begun since, as in `reiny stop; reiny apply`.
+#[test]
+fn the_cleanup_of_a_stopped_apply_does_not_cancel_the_next_one() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("silent", Behaviour::Silent)])?;
+    let arguments = ["apply", "--detach", "--ready-timeout", READY];
+    let first = spawn(&deployment, &arguments)?;
+    let started = || Ok(deployment.written_pid("silent").is_ok());
+    wait_until("the first module", started)?;
+    std::thread::sleep(Duration::from_millis(500));
+    // Held back, so that its cleanup comes late.
+    let held = first.0.id().to_string();
+    signal("-STOP", &held)?;
+    let stopped = deployment.command(&["stop"]).output();
+    let next = stopped.map_err(anyhow::Error::from).and_then(|stopped| {
+        ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+        std::fs::remove_file(deployment.pid_file("silent"))?;
+        let next = spawn(&deployment, &arguments)?;
+        wait_until("the next module", started)?;
+        Ok(next)
+    });
+    signal("-CONT", &held)?;
+    let mut next = next?;
+    let (code, message) = finish(first)?;
+    assert_cancelled_by_stop_of_another(code, &message);
+    let module = deployment.written_pid("silent")?;
+
+    // Longer than an apply takes to notice a stop.
+    std::thread::sleep(Duration::from_secs(1));
+
+    let ended = next.0.try_wait()?;
+    assert!(
+        ended.is_none() && alive(module)?,
+        "the next apply was cancelled: {ended:?}"
+    );
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    finish(next)?;
+    wait_gone(module)
+}
+
+/// Like `assert_cancelled_by_stop`, when the deployment runs again by the time it says so.
+fn assert_cancelled_by_stop_of_another(code: Option<i32>, message: &str) {
+    assert_eq!(code, Some(130), "{message}");
+    assert!(
+        message.contains("a stop was asked for") || message.contains("was stopped"),
+        "{message}"
+    );
 }
 
 /// `reiny` run inside the deployment directory, with exactly these arguments.
@@ -991,5 +1381,175 @@ fn stop_reads_the_deployment_name_as_the_loader_does() -> Result<()> {
     let stopped = reiny_in(&deployment, &["stop", "."]).output()?;
     assert!(stopped.status.success(), "{}", stderr(&stopped));
     assert!(stderr(&stopped).is_empty(), "{}", stderr(&stopped));
+    wait_gone(owner)
+}
+
+/// The note that a stop leaves for an `apply`, if one was ever left.
+fn note_of(deployment: &Deployment) -> Option<Vec<u8>> {
+    std::fs::read(deployment.root.path().join(".reiny/stop-request")).ok()
+}
+
+/// Write `sim.yaml`: the manifest of the deployment under another name.
+fn write_other_manifest(deployment: &Deployment) -> Result<()> {
+    let root = deployment.root.path();
+    let main = std::fs::read_to_string(root.join("main.yaml"))?;
+    std::fs::write(root.join("sim.yaml"), main.replace(&deployment.name, "sim"))?;
+    Ok(())
+}
+
+/// Start an `apply` of the module `healthy` that stays in its build until `go` exists.
+fn apply_held_in_its_build(deployment: &Deployment) -> Result<Running> {
+    let root = deployment.root.path();
+    let building = root.join("building");
+    let script = format!(
+        "touch '{0}'; while [ -e '{0}' ] && [ ! -e '{1}' ]; do sleep 0.05; done; cp -L /bin/sh module && printf x >> module",
+        building.display(),
+        root.join("go").display()
+    );
+    let manifest = root.join("healthy/main.yaml");
+    let mut module: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
+    module["build"] = serde_yaml::to_value(json!({
+        "type": "command", "argv": ["/bin/sh", "-c", script],
+        "outputs": { "module": "module" },
+    }))?;
+    std::fs::write(&manifest, serde_yaml::to_string(&module)?)?;
+    let apply = spawn(deployment, &["apply", "--detach", "--ready-timeout", READY])?;
+    wait_until("the builder", || Ok(building.exists()))?;
+    Ok(apply)
+}
+
+/// The refusal is decided from the record: an owner that answers nothing, as one that
+/// replaces processes, delays it no more than it delays the stop.
+#[test]
+fn a_refused_stop_asks_the_owner_nothing_and_leaves_no_note() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    write_other_manifest(&deployment)?;
+    let note = note_of(&deployment);
+    signal("-STOP", &owner.to_string())?;
+    let asked = Instant::now();
+    let refused = reiny_in(&deployment, &["stop", "sim.yaml"]).output();
+    let took = asked.elapsed();
+    signal("-CONT", &owner.to_string())?;
+    let refused = refused?;
+    let message = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{message}");
+    assert!(message.contains("nothing was stopped"), "{message}");
+    assert!(took < Duration::from_secs(20), "the refusal took {took:?}");
+    assert_eq!(note_of(&deployment), note);
+    assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
+    deployment.stop_leaves_nothing(healthy)
+}
+
+#[test]
+fn a_refused_stop_does_not_cancel_an_apply_that_is_being_prepared() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    write_other_manifest(&deployment)?;
+    let apply = apply_held_in_its_build(&deployment)?;
+    let refused = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert!(stderr(&refused).contains("nothing was stopped"));
+    // Longer than an apply takes to notice a stop.
+    std::thread::sleep(Duration::from_secs(1));
+    std::fs::write(deployment.root.path().join("go"), "")?;
+    let (code, message) = finish(apply)?;
+    assert_eq!(code, Some(0), "{message}");
+    let replaced = deployment.pid(&deployment.status()?, "healthy")?;
+    assert_ne!(replaced, healthy);
+    deployment.stop_leaves_nothing(replaced)
+}
+
+/// A deployment that ended is not one to protect: its record must not keep an `apply`
+/// that is being prepared in that directory from being cancelled.
+#[test]
+fn the_record_of_a_stopped_deployment_refuses_nothing() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    deployment.stop_leaves_nothing(healthy)?;
+    write_other_manifest(&deployment)?;
+    let apply = apply_held_in_its_build(&deployment)?;
+
+    let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+    let message = stderr(&stopped);
+    assert!(!message.contains("nothing was stopped"), "{message}");
+    assert!(message.contains("no live owner"), "{message}");
+    let mut apply = apply;
+    wait_until("the apply to end", || Ok(apply.0.try_wait()?.is_some()))?;
+    let (code, message) = finish(apply)?;
+    assert_cancelled_by_stop(code, &message);
+    Ok(())
+}
+
+#[test]
+fn the_record_of_completed_tasks_refuses_nothing() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let manifest = deployment.root.path().join("healthy/main.yaml");
+    let mut module: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
+    module["run"]["kind"] = "task".into();
+    module["run"]["args"] = serde_yaml::to_value(["-c", "exit 0"])?;
+    std::fs::write(&manifest, serde_yaml::to_string(&module)?)?;
+    let applied = deployment.apply(READY)?;
+    ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+    let root = deployment.root.path();
+    let recorded = reiny_launch::last_status(root)?.context("no record")?;
+    assert_eq!(recorded.phase, DeploymentPhase::Completed);
+    write_other_manifest(&deployment)?;
+
+    let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+    let message = stderr(&stopped);
+    assert!(stopped.status.success(), "{message}");
+    assert!(!message.contains("declares deployment"), "{message}");
+    Ok(())
+}
+
+/// An owner that crashed leaves a record that still says it runs. The refusal stays, and
+/// the command it prints says what is the case.
+#[test]
+fn after_a_crashed_owner_the_printed_command_says_that_none_is_left() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    write_other_manifest(&deployment)?;
+    signal("-KILL", &owner.to_string())?;
+    wait_gone(owner)?;
+    // This module has no SDK that would end it with its owner.
+    signal("-KILL", &healthy.to_string())?;
+    let root = std::fs::canonicalize(deployment.root.path())?;
+
+    let refused = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+    let message = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{message}");
+    let command = format!("`reiny stop {}`", root.display());
+    assert!(message.contains(&command), "{message}");
+    let followed = Command::new(BIN).arg("stop").arg(&root).output()?;
+    let message = stderr(&followed);
+    assert_eq!(followed.status.code(), Some(1), "{message}");
+    assert!(message.contains("no live owner"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn a_record_that_cannot_be_read_does_not_keep_stop_from_stopping() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    write_other_manifest(&deployment)?;
+    std::fs::write(deployment.root.path().join(".reiny/state.json"), "{")?;
+
+    let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+    let message = stderr(&stopped);
+    assert!(stopped.status.success(), "{message}");
+    assert!(
+        message.contains("warning: the record of the deployment cannot be read"),
+        "{message}"
+    );
+    wait_gone(healthy)?;
     wait_gone(owner)
 }

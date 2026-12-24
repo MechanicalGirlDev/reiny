@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use reiny_engine_zenoh::ZenohOptions;
 use reiny_engine_zenoh::zenoh::{self, Wait};
-use reiny_launch::{DeploymentClient, DeploymentPlan, ModuleObserver, PreparedDeployment};
+use reiny_launch::{
+    DeploymentClient, DeploymentPhase, DeploymentPlan, ModuleObserver, PreparedDeployment,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::KEY_ROOT;
@@ -37,14 +39,23 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
 
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
-    let client = DeploymentClient::find(&root)?.context("deployment has no live owner")?;
+    // Decided before anything is noted or sent, so that a refused stop cancels no `apply`.
+    // The record is read, not the owner asked: an owner that replaces processes answers
+    // nothing. A deployment that ended is not one to protect, and its record must not keep
+    // an `apply` that is being prepared from being cancelled.
     if path.is_file()
-        && let Some(warning) =
-            refuse_another_deployment(path, &root, || Ok(client.status()?.deployment))?
+        && let Some(record) = reiny_launch::last_status(&root).transpose()
+        && !record.as_ref().is_ok_and(|state| {
+            matches!(
+                state.phase,
+                DeploymentPhase::Stopped | DeploymentPhase::Completed
+            )
+        })
+        && let Some(warning) = refuse_another_deployment(path, &root, || Ok(record?.deployment))?
     {
         eprintln!("warning: {warning}");
     }
-    let state = client.stop()?;
+    let state = reiny_launch::stop(&root)?;
     if json {
         print_json(&state)
     } else {
@@ -54,12 +65,12 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
 }
 
 /// `stop <file>` means the deployment that file declares. Only a file that plainly
-/// names another one is refused: stopping must not get harder because a file is
-/// broken, or because the owner does not say what it runs.
+/// names another one than the record of its directory is refused: stopping must not
+/// get harder because the file or the record is broken.
 fn refuse_another_deployment(
     manifest: &Path,
     root: &Path,
-    running: impl FnOnce() -> Result<String>,
+    recorded: impl FnOnce() -> Result<String>,
 ) -> Result<Option<String>> {
     let named = match declared_deployment(manifest) {
         Ok(named) => named,
@@ -70,23 +81,22 @@ fn refuse_another_deployment(
             )));
         }
     };
-    let running = match running() {
-        Ok(running) => running,
+    let recorded = match recorded() {
+        Ok(recorded) => recorded,
         Err(error) => {
             return Ok(Some(format!(
-                "the owner does not say which deployment it runs: {error:#}; \
+                "the record of the deployment cannot be read: {error:#}; \
                  stopping it without comparing with '{named}'"
             )));
         }
     };
-    if running == named {
+    if recorded == named {
         return Ok(None);
     }
     anyhow::bail!(
-        "{} declares deployment '{named}', but the deployment running in its directory is \
-         '{}'; nothing was stopped. To stop the running one: `reiny stop {}`",
+        "{} declares deployment '{named}', but the last record of its directory is of \
+         '{recorded}'; nothing was stopped. To stop what runs there: `reiny stop {}`",
         manifest.display(),
-        running,
         reiny_launch::shell_word(&root.display().to_string())
     )
 }
