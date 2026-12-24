@@ -226,6 +226,64 @@ fn a_stop_under_load_loses_nothing() {
     assert!(output.status.success(), "{:?}", output.status);
 }
 
+/// Under a deployment the recorder is started again with the same `--out`.
+#[test]
+fn a_deployment_does_not_overwrite_an_earlier_recording() {
+    let launch = Launch::new();
+    let out = launch.path("run.mcap");
+    let report = launch.path("report.json");
+    std::fs::write(&out, "the first").expect("earlier recording");
+    std::fs::write(launch.path("run.1.mcap"), "older still").expect("earlier recording");
+    let recorder = launch.record(
+        &out,
+        &["--duration", "1"],
+        &[("REINY_MODULE_REPORT", &report)],
+    );
+    let output = recorder.wait_with_output().expect("record");
+    assert!(output.status.success(), "{output:?}");
+    let kept = |name: &str| std::fs::read(launch.path(name)).unwrap_or_default();
+    assert_eq!(kept("run.1.mcap"), b"older still");
+    assert_eq!(kept("run.2.mcap"), b"the first");
+    assert!(kept("run.mcap").starts_with(b"\x89MCAP"));
+}
+
+/// Without a deployment `--out` is written over, as before.
+#[test]
+fn a_recording_by_hand_replaces_the_file() {
+    let launch = Launch::new();
+    let out = launch.path("run.mcap");
+    std::fs::write(&out, "the first").expect("earlier recording");
+    let recorder = launch.record(&out, &["--duration", "1"], &[]);
+    let output = recorder.wait_with_output().expect("record");
+    assert!(output.status.success(), "{output:?}");
+    assert!(!launch.path("run.1.mcap").exists());
+}
+
+/// Recording through a link, onto another disk say: what is there is kept, and the link stays.
+#[cfg(unix)]
+#[test]
+fn a_deployment_keeps_the_recording_behind_a_link() {
+    let launch = Launch::new();
+    let there = launch.path("disk");
+    std::fs::create_dir(&there).expect("directory");
+    std::fs::write(there.join("real.mcap"), "the first").expect("earlier recording");
+    let out = launch.path("run.mcap");
+    std::os::unix::fs::symlink(there.join("real.mcap"), &out).expect("link");
+    let report = launch.path("report.json");
+    let recorder = launch.record(
+        &out,
+        &["--duration", "1"],
+        &[("REINY_MODULE_REPORT", &report)],
+    );
+    let output = recorder.wait_with_output().expect("record");
+    assert!(output.status.success(), "{output:?}");
+    let kept = std::fs::read(there.join("real.1.mcap")).unwrap_or_default();
+    assert_eq!(kept, b"the first");
+    assert!(out.symlink_metadata().expect("out").is_symlink());
+    let new = std::fs::read(there.join("real.mcap")).unwrap_or_default();
+    assert!(new.starts_with(b"\x89MCAP"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_file_that_could_not_be_written_is_called_incomplete() {
