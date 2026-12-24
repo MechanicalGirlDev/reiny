@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.12.0 - RELEASE-DATE
+## 0.12.0 - 2026-12-24
 
 Transports are separate crates, modules stop when their owner is gone, and a number of
 inputs that were silently accepted are now errors. **If a machine moves under reiny,

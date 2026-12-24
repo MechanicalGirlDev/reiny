@@ -2,6 +2,7 @@
 name = "reiny-core"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.90"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
