@@ -1116,7 +1116,10 @@ once the healthy modules are asked, and `Suspended` when nothing runs.
 `apply` does not wait for the stop to learn of it: a wait for readiness fails as
 soon as a module is stopped for a fault. `apply` itself then waits until the
 modules being stopped have ended before it decides what to leave behind.
-`reiny stop`, `apply` and Ctrl+C wait for them too.
+
+A `reiny stop`, a signal or Ctrl+C that comes meanwhile goes first: every module
+that is not being stopped yet is asked at once, without the order above, and each
+keeps its own deadline. None of this waits for the disk.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the
