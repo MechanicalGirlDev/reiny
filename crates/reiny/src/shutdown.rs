@@ -92,10 +92,15 @@ impl Shutdown {
         self.inner.notify.notify_waiters();
     }
 
-    /// Poll whether it has been triggered.
+    /// The transport closed under the module. Said before [`close_transport`](Self::close_transport)
+    /// lets anyone see a shutdown, so that nobody takes the end for a good one meanwhile.
+    pub(crate) fn note_transport_closed(&self) {
+        self.inner.transport_closed.store(true, Ordering::SeqCst);
+    }
+
     /// The transport closed under the module: shut down, and remember why.
     pub(crate) fn close_transport(&self) {
-        self.inner.transport_closed.store(true, Ordering::SeqCst);
+        self.note_transport_closed();
         // Before `trigger`, which would report a requested stop: the first event stands.
         self.hosted_event(HostedEvent::TransportClosed);
         self.trigger();
@@ -105,6 +110,7 @@ impl Shutdown {
         self.inner.transport_closed.load(Ordering::SeqCst)
     }
 
+    /// Poll whether it has been triggered.
     pub(crate) fn is_triggered(&self) -> bool {
         self.inner.flag.load(Ordering::SeqCst)
     }

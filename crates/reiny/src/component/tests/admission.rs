@@ -137,7 +137,9 @@ async fn a_managed_stop_request_stops_the_entire_host() {
     assert_eq!(stopped, ["app/first", "app/second"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+// On one thread: no worker runs between the last commit and the admission's check, so that the
+// check alone has to see the loss.
+#[tokio::test]
 #[expect(clippy::panic, reason = "the fault under test")]
 async fn a_transport_that_closes_during_admission_fails_the_host() {
     let (registry, mut records, _gate) = fixture(Behavior::Idle);
@@ -158,7 +160,9 @@ async fn a_transport_that_closes_during_admission_fails_the_host() {
                 .publisher(&key, &crate::Qos::DEFAULT)?
                 .put(vec![0], None)?;
             std::mem::forget(subscriber);
-            std::thread::sleep(Duration::from_secs(2));
+            // Longer than the 500 ms a module waits for its mark, which the lock held here
+            // can delay.
+            std::thread::sleep(Duration::from_secs(1));
             Ok(())
         }),
     });
@@ -173,7 +177,8 @@ async fn a_transport_that_closes_during_admission_fails_the_host() {
     )
     .expect("launch");
 
-    stage(&mut records, Stage::Run).await;
+    // Stopped as for a failed start, not as if someone had asked for it.
+    stage(&mut records, Stage::Stop(StopReason::StartupFailure)).await;
     let (primary, _) = failure(terminal(&handle).await);
 
     assert_eq!(primary.code, HostErrorCode::ReadinessLost, "{primary:?}");

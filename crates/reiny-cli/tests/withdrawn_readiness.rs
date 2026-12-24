@@ -132,6 +132,12 @@ fn own_session(mode: &str, root: &Path) {
             "own-panics" => panic_a_callback(&engine),
             "own-closes" => engine.session().close().await.expect("close"),
             "own-drops-port" => drop(output),
+            // Its own release has shut the module down before the session goes.
+            "own-drops-port-then-closes" => {
+                drop(output);
+                cloudy.shutdown().await;
+                engine.session().close().await.expect("close");
+            }
             "own-ends" => return,
             other => panic!("unknown mode {other}"),
         }
@@ -444,6 +450,7 @@ fn a_task_whose_transport_closed_has_failed() -> Result<()> {
     let lost = ["own-panics", "own-closes"];
     let done = [
         "own-drops-port",
+        "own-drops-port-then-closes",
         "own-ends",
         "own-drops-context-then-closes",
     ];
