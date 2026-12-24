@@ -1123,6 +1123,41 @@ Component deployments (`component_hosts`) are an exception: a changed `apply`
 stops every host before the owner admits the new plan. If that plan then fails,
 nothing that ran before it is still running.
 
+### Stopping during an `apply`
+
+`reiny stop` (or `DeploymentClient::stop`) wins over an `apply` in progress.
+
+- While the `apply` is still preparing, or waiting for readiness, it is cancelled
+  as by Ctrl+C: running builders are reaped and it exits 130. This covers a first
+  `apply` too, although `stop` then reports that the deployment has no live owner.
+- The cleanup of a failed or cancelled `apply` that stops its deployment uses the
+  same stop, so it cancels another `apply` that is being prepared. Ending the owner
+  of tasks that completed is not such a stop, and nor is the cleanup after the owner
+  is gone.
+- With `--prepared`, the deployment is known only once the plan has been read. A
+  stop before that is not seen, and the `apply` may start the deployment again. For
+  a file that is a short moment; in `prepare | apply` it is the whole preparation.
+- While the owner verifies the new plan, the running deployment is served as
+  usual. A `suspend_deployment` failure in that time refuses the `apply`.
+- While the owner stops the processes that the plan replaces, it answers nothing
+  until they have ended, up to about 4 s. A stop sent then is handled right after,
+  before anything is started. Restarts and `on_failure` wait for the same time, so
+  a `suspend_deployment` failure in it stops everything only after the new
+  processes have started.
+
+Before it sends its request, `reiny stop` waits for nothing on the disk but the
+owner's endpoint, so it
+also works on a file system that cannot be written. It says that the deployment may
+still be running when its owner does not confirm the stop. A stop sent to an owner
+that does not answer stays with it and is carried out when it goes on.
+
+An `apply` that began while the deployment was running starts nothing if that
+deployment has stopped or failed by the time the new plan is handed to the owner,
+for whatever reason: a signal to the owner, a `stop` of an older reiny, a
+`suspend_deployment` failure. It fails with the reason, and the next `apply` works.
+This does not concern a first `apply`, a deployment that had stopped or failed
+before the `apply` began, or one whose tasks ended normally.
+
 ### Cancelling `apply`
 
 Ctrl+C during an `apply` (or `run`) that started the deployment stops everything
