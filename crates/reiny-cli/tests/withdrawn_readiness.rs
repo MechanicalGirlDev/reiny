@@ -235,7 +235,16 @@ impl Deployment {
     fn wait_for(&self, done: impl Fn(&DeploymentStatus) -> bool) -> Result<DeploymentStatus> {
         let deadline = Instant::now() + PATIENCE;
         loop {
-            let status = self.status()?;
+            let status = match self.status() {
+                Ok(status) => status,
+                // The owner answers nothing while it stops modules, one after another, and
+                // several of them take longer than a status request waits.
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if done(&status) {
                 return Ok(status);
             }
