@@ -184,3 +184,24 @@ out:
     );
     Ok(())
 }
+
+/// Components run on the root's hosts, so a mapping on their call does nothing.
+#[test]
+fn a_provider_mapping_on_components_is_refused() -> anyhow::Result<()> {
+    let directory = fixture()?;
+    let root = ROOT.replace(
+        "branch: {source: branch}",
+        "branch: {source: branch, providers: {process: local}}",
+    );
+    assert_ne!(root, ROOT);
+    write(directory.path(), "main.yaml", &root)?;
+    let Err(error) = DeploymentPlan::load(directory.path(), false) else {
+        anyhow::bail!("accepted");
+    };
+    let error = error.to_string();
+    assert!(
+        error.contains("robot/branch") && error.contains("it uses none"),
+        "{error}"
+    );
+    Ok(())
+}
