@@ -125,7 +125,13 @@ Two built-in provider types ship today:
 
 There is no plugin mechanism for external providers. A child module may rename
 the root's provider slots through its call's `providers` map
-(`child_slot: root_slot`), but it can't define new providers.
+(`child_slot: root_slot`), but it can't define new providers. `child_slot` has to
+be a slot the called module uses, itself or through a module below it (`run`
+or `resources`); any other is an error, so a misspelling can't leave a module
+on the provider it inherits. A `component` runs on the root's `component_hosts`
+and names no slot; `resources` beside it do. `bundle` renames the executables'
+slots to `__bundle_N` and leaves the mappings as they were, so a call whose
+module uses such a slot is not checked.
 
 ## Composite modules
 
@@ -988,7 +994,7 @@ text in `Event::Error` and compares
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
 | `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
 | `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
-| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. |
+| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
 | `reiny new` / `init` / `add` | Scaffold a leaf module, or add a local schema dependency. |

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Breaking: a mistyped provider slot, and `stop` with another manifest
+
+- A `providers` mapping of a module call whose slot the called module does not use
+  is an error naming the module, the slot and the slots it has. It used to be
+  accepted, and the module ran on the provider it inherited. In a bundle, where
+  the executables' slots are renamed, a call whose module uses such a slot is not
+  checked.
+- `reiny stop <file>` stops nothing and fails when the file names another
+  `deployment` than the one running in its directory; no `apply` is cancelled by it.
+  The name is compared only while an owner runs there: after a crash or a reboot,
+  and when that cannot be told, the file stops as before. A file, lock or record
+  that cannot be read still stops, with a warning. `reiny stop` and
+  `reiny stop <directory>` are unchanged.
+
 ### `reiny stop` works while an `apply` is in progress
 
 - A `reiny stop` while a repeated `apply` was still preparing (building, verifying)
