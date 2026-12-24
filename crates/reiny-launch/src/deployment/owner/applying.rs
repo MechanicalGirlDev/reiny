@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use super::super::{reply, validate_prepared};
+use super::super::{atomic_json, reply, validate_prepared};
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopNotice, hosted};
 use crate::CancelToken;
 
@@ -14,6 +14,7 @@ pub(super) const STOPPED: &str =
 const SUSPENDED: &str =
     "the deployment was suspended during this apply; nothing was started, apply again";
 const FAILED: &str = "the deployment failed during this apply; nothing was started, apply again";
+const UNSAVABLE: &str = "the state cannot be saved, so nothing was changed";
 const UNWRITABLE: &str = "the deployment state cannot be saved: the disk does not answer; nothing was \
      changed";
 
@@ -29,6 +30,8 @@ pub(super) struct Apply {
 enum Plan {
     Queued(Box<PreparedDeployment>),
     Verifying(Receiver<Result<PreparedDeployment>>),
+    /// Verified. The disk is asked whether it takes writes before anything relies on it.
+    Probing(Box<PreparedDeployment>, Receiver<Result<()>>),
 }
 
 impl Apply {
@@ -40,11 +43,6 @@ impl Apply {
 
 impl Owner<'_> {
     pub(super) fn queue_apply(&mut self, stream: TcpStream, prepared: Box<PreparedDeployment>) {
-        // Writing the recorded state again shows whether the disk answers before anything
-        // relies on it.
-        if let Some(state) = self.published.clone() {
-            self.write_state(state);
-        }
         self.applies.push_back(Apply {
             stream,
             stops: StopNotice::watch(&self.desired.root),
@@ -92,32 +90,62 @@ impl Owner<'_> {
             self.applies.push_front(apply);
             return;
         }
-        let verified = match apply.plan {
+        let prepared = match apply.plan {
             Plan::Queued(prepared) => match verify(*prepared, apply.cancel.clone()) {
                 Ok(receiver) => {
                     apply.plan = Plan::Verifying(receiver);
-                    None
+                    return self.applies.push_front(apply);
                 }
                 // The deployment that runs is not at fault, and goes on.
                 Err(error) => return reply(apply.stream, Err(error)),
             },
             Plan::Verifying(ref receiver) => match receiver.try_recv() {
-                Ok(verified) => Some(verified),
-                Err(TryRecvError::Empty) => None,
+                Ok(Ok(prepared)) => {
+                    apply.plan = Plan::Probing(Box::new(prepared), self.probe());
+                    return self.applies.push_front(apply);
+                }
+                Ok(Err(error)) => return reply(apply.stream, Err(error)),
+                Err(TryRecvError::Empty) => return self.applies.push_front(apply),
                 Err(TryRecvError::Disconnected) => {
-                    Some(Err(anyhow::anyhow!("plan verification panicked")))
+                    return reply(
+                        apply.stream,
+                        Err(anyhow::anyhow!("plan verification panicked")),
+                    );
+                }
+            },
+            Plan::Probing(prepared, answer) => match answer.try_recv() {
+                Ok(Ok(())) => *prepared,
+                Ok(Err(error)) => return reply(apply.stream, Err(error.context(UNSAVABLE))),
+                Err(missing) => {
+                    // A newer state may have taken the place of the probe: ask again.
+                    let answer = match missing {
+                        TryRecvError::Empty => answer,
+                        TryRecvError::Disconnected => self.probe(),
+                    };
+                    apply.plan = Plan::Probing(prepared, answer);
+                    return self.applies.push_front(apply);
                 }
             },
         };
-        let Some(verified) = verified else {
-            self.applies.push_front(apply);
-            return;
-        };
         let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
-        let result = verified
-            .and_then(|prepared| self.adopt(prepared, &interrupted))
+        let result = self
+            .adopt(prepared, &interrupted)
             .map(|()| self.status.clone());
         reply(apply.stream, result);
+    }
+
+    /// Write the recorded state again. Whether that works is told to the caller alone: a
+    /// failure refuses an `apply` and leaves the owner as it was.
+    fn probe(&self) -> Receiver<Result<()>> {
+        let (sender, answer) = std::sync::mpsc::sync_channel(1);
+        let state = self.published.as_ref().unwrap_or(&self.status).clone();
+        self.writer
+            .write(self.cache.join("state.json"), move |path| {
+                // Nobody listens once the apply is refused.
+                sender.send(atomic_json(path, &state)).ok();
+                Ok(())
+            });
+        answer
     }
 }
 
