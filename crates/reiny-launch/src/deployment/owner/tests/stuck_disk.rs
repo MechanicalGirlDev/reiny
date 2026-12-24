@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 use super::failed_starts::{add_modules, one_module};
 use super::*;
-use crate::deployment::io::held::{Hold, hold};
+use crate::deployment::io::held::{Hold, Refusal, hold, refuse};
 use crate::deployment::{DeploymentClient, last_status};
 use crate::{FailurePolicy, RunSpec};
 
@@ -65,6 +65,7 @@ struct Served {
     /// `module` first.
     pids: Vec<u32>,
     held: Option<Hold>,
+    refused: Option<Refusal>,
 }
 
 impl Drop for Served {
@@ -129,12 +130,33 @@ impl Served {
             client,
             pids,
             held: None,
+            refused: None,
         })
     }
 
     /// From here on no `fsync` of the deployment's files returns.
     fn disk_stops_answering(&mut self) {
         self.held = Some(hold(&self.prepared.root));
+    }
+
+    /// From here on every `fsync` of the deployment's files fails.
+    fn disk_refuses_writes(&mut self) {
+        self.refused = Some(refuse(&self.prepared.root));
+    }
+
+    /// An `apply` of `plan` fails, saying `reason`, and nothing else changes.
+    fn refuses(&self, plan: &PreparedDeployment, reason: &str) -> Result<()> {
+        let answer = self.client.apply(plan);
+        let error = format!("{:#}", answer.err().context("applied")?);
+        // Time for the owner to go round its loop, where a failure of its own would end it.
+        std::thread::sleep(Duration::from_millis(500));
+        ensure!(
+            self.pids.iter().all(|pid| alive(*pid)),
+            "a module was stopped after: {error}"
+        );
+        assert_eq!(self.client.status()?.phase, DeploymentPhase::Ready);
+        assert!(error.contains(reason), "{error}");
+        Ok(())
     }
 
     fn die(&self) -> Result<()> {
@@ -378,4 +400,57 @@ fn a_termination_is_recorded_before_the_owner_ends_when_the_disk_is_slow() -> Re
     let recorded = last_status(&served.prepared.root)?.context("no record")?;
     assert_eq!(recorded.phase, DeploymentPhase::Stopped);
     Ok(())
+}
+
+const UNSAVABLE: &str = "the state cannot be saved, so nothing was changed";
+
+/// A failed `apply` leaves the running deployment alone, also when the disk fails it.
+#[test]
+fn an_apply_on_a_disk_that_cannot_be_written_leaves_the_modules_running() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let plan = served.prepared.clone();
+    served.disk_refuses_writes();
+
+    served.refuses(&plan, UNSAVABLE)?;
+
+    // Nothing is left of it once the disk takes writes again.
+    served.refused = None;
+    served.client.apply(&plan)?;
+    served.disk_refuses_writes();
+    served.stops_without_a_record()
+}
+
+#[test]
+fn a_changed_plan_replaces_nothing_while_the_disk_cannot_be_written() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let mut plan = served.prepared.clone();
+    plan.nodes[1].fingerprint = "changed".into();
+    served.disk_refuses_writes();
+
+    served.refuses(&plan, UNSAVABLE)?;
+
+    served.stops_without_a_record()
+}
+
+#[test]
+fn a_refused_plan_stops_nothing_while_the_disk_cannot_be_written() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let mut plan = served.prepared.clone();
+    plan.nodes[1].executable = served.root.path().join("missing");
+    served.disk_refuses_writes();
+
+    served.refuses(&plan, "")?;
+
+    served.stops_without_a_record()
+}
+
+#[test]
+fn an_apply_over_a_state_file_that_cannot_be_written_stops_nothing() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    let plan = served.prepared.clone();
+    state_cannot_be_written(&served)?;
+
+    served.refuses(&plan, UNSAVABLE)?;
+
+    served.stops_without_a_record()
 }

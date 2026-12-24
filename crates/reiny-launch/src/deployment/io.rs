@@ -79,7 +79,7 @@ fn write_json(path: &Path, value: &impl Serialize, synced: bool) -> Result<()> {
     serde_json::to_writer(temporary.as_file_mut(), value)?;
     if synced {
         #[cfg(test)]
-        held::wait(path);
+        held::wait(path)?;
         temporary.as_file().sync_all()?;
     }
     temporary
@@ -216,7 +216,7 @@ mod tests {
 }
 
 /// The `fsync` of a file below a held directory does not return, as on a disk that does
-/// not answer.
+/// not answer; below a refused one it fails, as on a full disk.
 #[cfg(test)]
 pub(super) mod held {
     use std::path::{Path, PathBuf};
@@ -224,6 +224,22 @@ pub(super) mod held {
 
     static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     static RELEASED: Condvar = Condvar::new();
+    static REFUSED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(in crate::deployment) struct Refusal(PathBuf);
+
+    impl Drop for Refusal {
+        fn drop(&mut self) {
+            let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+            refused.retain(|directory| directory != &self.0);
+        }
+    }
+
+    pub(in crate::deployment) fn refuse(directory: &Path) -> Refusal {
+        let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+        refused.push(directory.to_owned());
+        Refusal(directory.to_owned())
+    }
 
     pub(in crate::deployment) struct Hold(PathBuf);
 
@@ -241,10 +257,16 @@ pub(super) mod held {
         Hold(directory.to_owned())
     }
 
-    pub(super) fn wait(path: &Path) {
+    pub(super) fn wait(path: &Path) -> std::io::Result<()> {
+        let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+        if refused.iter().any(|directory| path.starts_with(directory)) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        drop(refused);
         let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
         while held.iter().any(|directory| path.starts_with(directory)) {
             held = RELEASED.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
+        Ok(())
     }
 }
