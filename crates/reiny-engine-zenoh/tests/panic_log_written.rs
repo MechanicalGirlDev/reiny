@@ -3,6 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::panic)] // tests may fail by panicking
 
+#[allow(dead_code)] // only the address to listen on is needed here
 mod locator;
 
 use std::io::Write;

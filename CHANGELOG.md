@@ -400,7 +400,9 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   stopped by the owner 30 s after its start at the earliest and left `failed`.
   A module older than that is restarted only if it has exited before the owner
   looks again.
-- A link is closed after a callback panic also when the log cannot be written.
+- A link is closed, and its presence withdrawn, after a callback panic also when
+  the log cannot be written or a write to it never returns. A zenoh session is
+  closed then too, and whoever delivered on its own thread gets it back.
 - A latched subscriber no longer follows queued live samples with an older
   retained value, or repeats one of them. While a live sample of a source waits to
   be received, its retained reply is held, and delivered only if that sample is
