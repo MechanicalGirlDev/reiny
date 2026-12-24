@@ -150,7 +150,7 @@ reiny bag play walk.mcap --module-bindings "$BINDINGS" \
   --map 'reiny/v3/lab/robot/@out/state/RobotState=state' --rate 0.5 --loop
 ```
 
-`bag record` holds up to 128 MiB of samples for a disk that falls behind; each
+`bag record` holds up to 256 MiB of samples for a disk that falls behind; each
 input's own buffer of 256 samples comes on top. After Ctrl+C or `--duration` it
 writes what it holds, for at most 10 s, and completes the file; if the disk has
 not done that within 15 s, it exits with an error and the file is incomplete. A

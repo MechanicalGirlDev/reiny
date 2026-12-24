@@ -40,10 +40,11 @@ pub(super) struct Limits {
     pub(super) finish: Duration,
 }
 
-/// 128 MiB is what a robot with 2 GB of memory can spare, and at 10 MB/s lasts a disk that stands
-/// still for 13 s. Each input's own buffer (256 samples) comes on top.
+/// 256 MiB holds no fewer samples than the 256 of before, up to 1 MiB each, so it loses no more
+/// than that did; an eighth of the memory of a robot with 2 GB; and at 10 MB/s lasts a disk that
+/// stands still for 26 s. Each input's own buffer (256 samples) comes on top.
 pub(super) const LIMITS: Limits = Limits {
-    bytes: 128 << 20,
+    bytes: 256 << 20,
     drain: Duration::from_secs(10),
     finish: Duration::from_secs(5),
 };
