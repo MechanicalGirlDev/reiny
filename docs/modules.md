@@ -715,6 +715,25 @@ hardware**; one more signal after 0.5 s forces the exit. A signal that asked a
 run to shut down has been answered and is not carried over: the next `run_with`
 counts from the start again.
 
+This errs on the side of stopping. A program with a Ctrl+C handler of its own that
+calls `shutdown_now()` can find one Ctrl+C stopping the next `run_with` too, as
+that handler may run first; so can a Ctrl+C that ends a foreground command which
+the program runs between two calls. On the other hand, a run that never looked at
+the shutdown (finite work, or releasing in a `Drop` at the end of the main
+function) has answered all the same, and the next one starts as usual.
+
+To look before enabling hardware, in the main function (`biased` matters: without
+it the other branch can win):
+
+```rust
+tokio::select! {
+    biased;
+    () = cloudy.shutdown() => return Ok(()),
+    () = std::future::ready(()) => {}
+}
+// Enable the hardware here.
+```
+
 Windows watches Ctrl+C only; Ctrl+Break keeps the system's default and ends the
 process.
 

@@ -148,9 +148,9 @@ fn received(name: &'static str, code: i32) {
                 );
             } else {
                 tracing::info!(
-                    "{name} received with no run_with left to ask; the program goes on, a \
-                     run_with that starts now is asked to shut down at once, and another signal \
-                     after {REPEAT_WINDOW:?} ends the program"
+                    "{name} received with no run_with left to ask; the program goes on, the next \
+                     run_with is asked to shut down at once, and another signal after \
+                     {REPEAT_WINDOW:?} ends the program"
                 );
             }
         });
