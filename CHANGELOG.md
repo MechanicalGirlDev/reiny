@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### A stray `close` no longer keeps a module running after its owner is gone
+
+On Unix a module watches the deployment owner on a descriptor of its own. That
+descriptor now has a high number (1000, or with a lower limit of open files
+the first of 500, 250, 125 and so on that it allows), so that a second `close` of a number the program had for a file of its
+own does not hit it. A program that closes or replaces the watched descriptor,
+with `closefrom` for example, keeps running. That is new for one that closes only
+the high numbers, such as `close_range(16, ..)`: 0.12.0 stopped it, and could
+still start an owned child; now `spawn_owned_child` fails and says that
+the descriptor was closed. An owned child gets the pipe on the
+same high number, which a Node wrapper hands on to the programs it starts: an SDK
+program among them now stops when the owner is gone, unless the wrapper runs
+`delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
+"When the owner is gone".
+
 ## 0.12.0 - 2026-12-25
 
 Transports are separate crates, modules stop when their owner is gone, and a number of
