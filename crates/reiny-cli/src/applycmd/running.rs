@@ -201,6 +201,16 @@ mod tests {
         Ok(())
     }
 
+    /// A component deployment lists no modules. None of them left to complete says nothing.
+    #[test]
+    fn a_stopped_component_deployment_counts_as_stopped() -> Result<()> {
+        let mut status = status("stopped", "completed")?;
+        status.modules.clear();
+
+        assert_eq!(ended("g", &status, false), Some("was stopped"));
+        Ok(())
+    }
+
     #[test]
     fn a_deployment_counts_as_running_until_it_has_ended() -> Result<()> {
         for phase in ["starting", "ready", "degraded", "stopping"] {
