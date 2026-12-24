@@ -171,12 +171,16 @@ impl Deployment {
         Ok(())
     }
 
-    pub(super) fn exit_with(&mut self, code: u8) -> Result<Option<Duration>> {
+    /// Tell the [`EXIT_WHEN_TOLD`] script to exit, and return the file it takes away.
+    pub(super) fn tell_to_exit(&self, code: u8) -> Result<std::path::PathBuf> {
+        let told = self.root.path().join("exit-code");
         std::fs::write(self.root.path().join("exit-code.tmp"), format!("{code}\n"))?;
-        std::fs::rename(
-            self.root.path().join("exit-code.tmp"),
-            self.root.path().join("exit-code"),
-        )?;
+        std::fs::rename(self.root.path().join("exit-code.tmp"), &told)?;
+        Ok(told)
+    }
+
+    pub(super) fn exit_with(&mut self, code: u8) -> Result<Option<Duration>> {
+        self.tell_to_exit(code)?;
         self.observe_exit()
     }
 }
