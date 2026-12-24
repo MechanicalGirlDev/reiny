@@ -121,6 +121,7 @@ fn own_session(mode: &str, root: &Path) {
         return;
     }
     // A program that runs its own loop: what it exits with says nothing about the reason.
+    let options = options.without_tracing();
     let runtime = tokio::runtime::Runtime::new().expect("runtime");
     runtime.block_on(async {
         let cloudy = ModuleContext::open(options).await.expect("module");
@@ -476,7 +477,28 @@ fn a_task_whose_transport_closed_has_failed() -> Result<()> {
         let module = deployment.module(&status, mode)?;
         assert_eq!(module.phase, DeploymentPhase::Completed, "{mode}");
     }
+    // Without a log subscriber the reason still has to be in the module's output, once.
+    let said = output_of_modules(&deployment.root.path().join(".reiny"))?;
+    assert_eq!(
+        said.matches("the transport closed: ").count(),
+        lost.len(),
+        "{said}"
+    );
     Ok(())
+}
+
+/// Everything the modules of a deployment wrote to their standard error.
+fn output_of_modules(directory: &Path) -> Result<String> {
+    let mut said = String::new();
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            said.push_str(&output_of_modules(&path)?);
+        } else if path.file_name().is_some_and(|name| name == "stderr.log") {
+            said.push_str(&String::from_utf8_lossy(&std::fs::read(&path)?));
+        }
+    }
+    Ok(said)
 }
 
 #[test]

@@ -325,3 +325,66 @@ async fn a_panic_on_the_querying_thread_fails_the_query() {
     };
     assert!(engine.query(&key, params).is_err());
 }
+
+/// zenoh closes a session by dropping the queryables last, against the contract: a program that
+/// closes its own session must see the responders go first like every other end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_the_program_closes_drops_the_responders_first() {
+    use std::sync::Mutex;
+    struct Note(Arc<Mutex<Vec<&'static str>>>, &'static str);
+    impl Drop for Note {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(self.1);
+        }
+    }
+    let engine = Zenoh::from_session(open(&[]).await);
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let key = Key::output("order", "a", "port", "Probe");
+    let note = Note(Arc::clone(&dropped), "subscriber");
+    let _subscriber = engine
+        .subscribe(
+            &key,
+            Box::new(move |_| {
+                let _held = &note;
+            }),
+        )
+        .expect("subscriber");
+    let note = Note(Arc::clone(&dropped), "watcher");
+    let _watcher = engine
+        .watch_alive(
+            &key,
+            Box::new(move |_| {
+                let _held = &note;
+            }),
+        )
+        .expect("watcher");
+    let note = Note(Arc::clone(&dropped), "responder");
+    let _responder = engine
+        .respond(
+            &key,
+            Box::new(move |_| {
+                let _held = &note;
+            }),
+        )
+        .expect("responder");
+    engine.session().close().await.expect("close");
+    let order = async {
+        loop {
+            let order = dropped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if order.len() == 3 {
+                return order;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    let order = tokio::time::timeout(std::time::Duration::from_secs(5), order)
+        .await
+        .expect("all callbacks dropped");
+    assert_eq!(order.first(), Some(&"responder"), "{order:?}");
+}
