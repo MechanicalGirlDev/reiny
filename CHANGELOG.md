@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### `reiny stop` with a read-only `.reiny` says that everything stopped
+
+- It reported `deployment has no live owner: removing owner endpoint ...`. It now says
+  `stopped, but the state could not be saved: ...`, as for any record that fails after
+  the modules have ended.
+
 ### A disk that does not answer no longer keeps modules running
 
 - The owner saved its state with an `fsync` on the thread that serves `stop` and

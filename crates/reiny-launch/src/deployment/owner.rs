@@ -404,14 +404,15 @@ impl Owner<'_> {
                                 self.queue_apply(connection.stream, prepared);
                             }
                             Action::Stop => {
-                                let ended = self.stop_all().and_then(|()| self.remove_endpoint());
-                                if let Err(error) = ended {
+                                if let Err(error) = self.stop_all() {
                                     reply(connection.stream, Err(anyhow::anyhow!("{error:#}")));
                                     return Err(error);
                                 }
                                 self.status.phase = DeploymentPhase::Stopped;
                                 self.status.owner_alive = false;
-                                let saved = self.save().context(UNSAVED);
+                                // Everything has ended: what fails from here on is told so.
+                                let removed = self.remove_endpoint();
+                                let saved = self.save().and(removed).context(UNSAVED);
                                 let answer = match &saved {
                                     Ok(()) => Ok(self.status.clone()),
                                     Err(error) => Err(anyhow::anyhow!("{error:#}")),
