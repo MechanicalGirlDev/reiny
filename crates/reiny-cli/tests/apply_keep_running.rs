@@ -695,6 +695,36 @@ fn ctrl_c_with_an_unanswering_owner_does_not_advise_stop() -> Result<()> {
     deployment.stop_leaves_nothing(healthy)
 }
 
+/// Every wait for an owner that does not answer ends with Ctrl+C. `apply` asks such an
+/// owner twice, 30 s each: when it begins and again with the plan.
+#[test]
+fn ctrl_c_ends_an_apply_at_once_although_the_owner_does_not_answer() -> Result<()> {
+    for asking in [Duration::from_secs(1), Duration::from_secs(33)] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        let owner = deployment.status()?.owner_pid.to_string();
+        signal("-STOP", &owner)?;
+        let apply = spawn(
+            &deployment,
+            &["apply", "--detach", "--ready-timeout", READY],
+        )?;
+        std::thread::sleep(asking);
+        let interrupted = Instant::now();
+        signal("-INT", &apply.0.id().to_string())?;
+        let finished = finish(apply);
+        let took = interrupted.elapsed();
+        signal("-CONT", &owner)?;
+        let (code, message) = finished?;
+        assert_eq!(code, Some(130), "{message}");
+        assert!(
+            took < Duration::from_secs(15),
+            "after {asking:?}, Ctrl+C took {took:?}: {message}"
+        );
+        deployment.stop_leaves_nothing(healthy)?;
+    }
+    Ok(())
+}
+
 /// `--prepared` names no deployment root, so the current directory's is not its business.
 #[test]
 fn ctrl_c_while_loading_a_prepared_plan_reports_no_other_deployment() -> Result<()> {
