@@ -5,18 +5,24 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::{Core, Counters, FIFO_CAPACITY, decodes_owned};
+use super::{Core, Counters, FIFO_CAPACITY, RawSubscriber, Subscriber, decodes_owned};
 use crate::engine::{
     BoxFuture, Callback, Caps, Delivery, Engine, Guard, Key, Local, Presence, QueryCallback,
     QueryParams, RawPublisher, RawReplies, Sample,
 };
 use crate::shutdown::Shutdown;
-use crate::{Qos, Result};
+use crate::{MessageType, Qos, Result};
 
 #[derive(Clone, PartialEq, prost::Message)]
 struct Seq {
     #[prost(uint32, tag = "1")]
     value: u32,
+}
+
+impl MessageType for Seq {
+    const TYPE_NAME: &'static str = "Seq";
+    const DESCRIPTOR: Option<crate::Descriptor> = None;
+    const SCHEMA_FINGERPRINT: u64 = 7;
 }
 
 #[derive(Clone, Default)]
@@ -229,30 +235,53 @@ impl Engine for Inline {
     }
 }
 
-/// What a module's log shows for an input it does not read: its port, and every lost sample.
-#[test]
-fn an_unread_subscription_reports_its_port_and_its_losses() {
+/// What a module's log shows for an input `declare` opened and nobody reads: its port, and every
+/// lost sample.
+fn overflow_is_reported<S>(declare: impl FnOnce(&Arc<dyn Engine>, &Key, Key) -> S) {
     let inline = Arc::new(Inline {
         bus: Local::new(),
         callback: Mutex::default(),
     });
     let engine: Arc<dyn Engine> = inline.clone();
-    let key = Key::output("d", "a", "speed", "Seq");
+    let mine = Key::input("d", "b", "speed", "Seq");
+    let source = Key::output("d", "a", "out", "Seq");
     let lines = logged(|| {
-        let subscription = core(&engine, vec![key.clone()]);
+        let subscription = declare(&engine, &mine, source.clone());
         for value in 0..300 {
-            inline.deliver(&key, value);
+            inline.deliver(&source, value);
         }
-        assert_eq!(subscription.counters.snapshot().dropped, 300 - 256);
         drop(subscription);
         // The engine lets the callback go, and with it the counters.
         inline.callback.lock().expect("callback").take();
     });
     assert_eq!(lines.len(), 2, "{lines:?}");
-    assert!(
-        lines.iter().all(|line| line.contains("port=in ")),
-        "{lines:?}"
-    );
+    let port = |line: &String| line.contains("port=speed ") && line.contains("ty=Seq ");
+    assert!(lines.iter().all(port), "{lines:?}");
     assert!(lines[0].contains(" dropped=1 total=1 "), "{lines:?}");
     assert!(lines[1].contains(" dropped=43 total=44 "), "{lines:?}");
+}
+
+#[tokio::test]
+async fn an_unread_typed_input_reports_its_port_and_its_losses() {
+    overflow_is_reported(|engine, mine, source| {
+        Subscriber::<Seq>::declare(engine, Shutdown::new(), mine, vec![source], false, None)
+            .expect("input")
+    });
+}
+
+#[tokio::test]
+async fn an_unread_raw_input_reports_its_port_and_its_losses() {
+    overflow_is_reported(|engine, mine, source| {
+        let input = Some((mine, Seq::SCHEMA_FINGERPRINT));
+        RawSubscriber::declare(
+            engine,
+            Shutdown::new(),
+            "Seq",
+            vec![source],
+            false,
+            None,
+            input,
+        )
+        .expect("input")
+    });
 }
