@@ -1,14 +1,14 @@
 //! What `bag record` holds between its inputs and the disk, and how it ends.
 
-#![allow(dead_code)] // the limits and `seen` are not used yet
-
 use std::future::Future;
-use std::sync::mpsc as std_mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use reiny::RawEnvelope;
 use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 /// A sample and the key it came on.
 pub(super) type Item = (String, RawEnvelope);
@@ -40,6 +40,8 @@ pub(super) struct Limits {
     pub(super) finish: Duration,
 }
 
+/// 128 MiB is what a robot with 2 GB of memory can spare, and at 10 MB/s lasts a disk that stands
+/// still for 13 s. Each input's own buffer (256 samples) comes on top.
 pub(super) const LIMITS: Limits = Limits {
     bytes: 128 << 20,
     drain: Duration::from_secs(10),
@@ -54,45 +56,186 @@ pub(super) struct Outcome {
     pub(super) dropped: u64,
 }
 
-/// Write what the inputs deliver into the sink until `stop` says so. `give_up` is called, with the
-/// number written, when the disk does not take the rest within the limits.
+/// What a queued sample costs beside its payload.
+const SAMPLE_OVERHEAD: usize = 256;
+/// After the stop an input is done once nothing comes for this long,
+const QUIET: Duration = Duration::from_millis(100);
+/// or once it has handed over this many more than had arrived at the stop. Not zero, because a
+/// retained value is handed over without having been counted as arrived.
+const PAST_THE_STOP: u64 = 16;
+/// How often the threads look up from waiting.
+const TICK: Duration = Duration::from_millis(20);
+
+/// A sample on its way to the disk, holding its share of the byte limit.
+struct Queued {
+    item: Item,
+    _room: OwnedSemaphorePermit,
+}
+
+/// What one input saw, for the count of what was lost.
+struct Tally {
+    /// Arrived by the time the stop was asked for.
+    arrived: u64,
+    /// Thrown away by the input's buffer by then.
+    evicted: u64,
+    /// Taken out of the input.
+    handed: u64,
+}
+
+impl Tally {
+    /// Samples that arrived and never reached the queue.
+    fn lost(&self) -> u64 {
+        self.arrived.saturating_sub(self.handed).max(self.evicted)
+    }
+}
+
+/// Move samples from one input into the queue, waiting while the queue holds `most` bytes.
+async fn feed<I: Input>(
+    mut input: I,
+    queue: std_mpsc::Sender<Queued>,
+    room: Arc<Semaphore>,
+    most: usize,
+    mut stopping: watch::Receiver<bool>,
+) -> Tally {
+    let mut handed = 0;
+    let mut at_stop: Option<(u64, u64)> = None;
+    loop {
+        if let Some((arrived, _)) = at_stop
+            && handed + input.seen().1 >= arrived + PAST_THE_STOP
+        {
+            break;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = stopping.changed(), if at_stop.is_none() => {
+                at_stop = Some(input.seen());
+                continue;
+            }
+            next = input.next() => next,
+            () = tokio::time::sleep(QUIET), if at_stop.is_some() => None,
+        };
+        let Some(item) = next else { break };
+        handed += 1;
+        // A sample larger than the whole limit takes all of it, and goes alone.
+        let cost = (item.1.payload.len() + SAMPLE_OVERHEAD).min(most);
+        let mut share =
+            Box::pin(Arc::clone(&room).acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX)));
+        let share = loop {
+            tokio::select! {
+                biased;
+                _ = stopping.changed(), if at_stop.is_none() => at_stop = Some(input.seen()),
+                share = &mut share => break share,
+            }
+        };
+        let Ok(share) = share else { break };
+        if queue.send(Queued { item, _room: share }).is_err() {
+            break; // the writer has stopped taking
+        }
+    }
+    let (arrived, evicted) = at_stop.unwrap_or_else(|| input.seen());
+    Tally {
+        arrived,
+        evicted,
+        handed,
+    }
+}
+
+/// Raises its flag when it goes, however [`run`] is left.
+struct Over(Arc<AtomicBool>);
+
+impl Drop for Over {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn wait_until(over: &AtomicBool, mut ready: impl FnMut() -> bool) -> bool {
+    while !over.load(Ordering::SeqCst) {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(TICK);
+    }
+    false
+}
+
+/// Write what the inputs deliver into the sink until `stop` says so, then what is already here.
+/// `give_up` is called, with the number written, when the disk does not take that within the
+/// limits; it is not expected to return to a working recording.
 pub(super) fn run<I: Input>(
     runtime: &Handle,
     inputs: Vec<I>,
     sink: &mut impl Sink,
     stop: impl Fn() -> bool + Send + 'static,
-    _limits: Limits,
-    _give_up: impl FnOnce(u64) + Send + 'static,
+    limits: Limits,
+    give_up: impl FnOnce(u64) + Send + 'static,
 ) -> Result<Outcome> {
-    let (sender, queued) = std_mpsc::sync_channel(256);
-    for mut input in inputs {
-        let sender = sender.clone();
-        runtime.spawn(async move {
-            while let Some(item) = input.next().await {
-                if sender.send(item).is_err() {
-                    break;
-                }
+    // Unbounded: the bound is in bytes, held by the samples themselves.
+    let (queue, queued) = std_mpsc::channel();
+    let most = limits.bytes.min(Semaphore::MAX_PERMITS);
+    let room = Arc::new(Semaphore::new(most));
+    let (stopping, stopped) = watch::channel(false);
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .map(|input| {
+            let (queue, room, stopped) = (queue.clone(), Arc::clone(&room), stopped.clone());
+            runtime.spawn(feed(input, queue, room, most, stopped))
+        })
+        .collect();
+    drop(queue);
+
+    let written = Arc::new(AtomicU64::new(0));
+    let drain_until = Arc::new(OnceLock::new());
+    let over = Arc::new(AtomicBool::new(false));
+    let _over = Over(Arc::clone(&over));
+    // A thread of its own watches for the stop: this one can be stuck in a write.
+    {
+        let (written, drain_until) = (Arc::clone(&written), Arc::clone(&drain_until));
+        std::thread::spawn(move || {
+            if !wait_until(&over, stop) {
+                return;
+            }
+            let until = Instant::now() + limits.drain;
+            let _ = drain_until.set(until);
+            let _ = stopping.send(true);
+            let last = until + limits.finish;
+            if wait_until(&over, || Instant::now() >= last) {
+                give_up(written.load(Ordering::SeqCst));
             }
         });
     }
-    drop(sender);
 
-    let mut written = 0;
-    while !stop() {
-        match queued.recv_timeout(Duration::from_millis(100)) {
-            Ok((key, sample)) => {
+    let mut taken = 0;
+    while drain_until
+        .get()
+        .is_none_or(|until| Instant::now() < *until)
+    {
+        match queued.recv_timeout(TICK) {
+            Ok(Queued {
+                item: (key, sample),
+                _room,
+            }) => {
+                taken += 1;
                 if sink.write(&key, sample)? {
-                    written += 1;
+                    written.fetch_add(1, Ordering::SeqCst);
                 }
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => {}
             Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    // What is still queued goes, and frees the room the inputs may be waiting for.
+    drop(queued);
+    let (mut lost, mut handed) = (0, 0);
+    for input in inputs {
+        let tally = runtime.block_on(input)?;
+        lost += tally.lost();
+        handed += tally.handed;
+    }
     sink.finish()?;
     Ok(Outcome {
-        written,
-        dropped: 0,
+        written: written.load(Ordering::SeqCst),
+        dropped: lost + handed - taken,
     })
 }
 

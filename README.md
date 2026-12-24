@@ -150,6 +150,17 @@ reiny bag play walk.mcap --module-bindings "$BINDINGS" \
   --map 'reiny/v3/lab/robot/@out/state/RobotState=state' --rate 0.5 --loop
 ```
 
+`bag record` holds up to 128 MiB of samples for a disk that falls behind; each
+input's own buffer of 256 samples comes on top. After Ctrl+C or `--duration` it
+writes what it holds, for at most 10 s, and completes the file; if the disk has
+not done that within 15 s, it exits with an error and the file is incomplete. A
+second Ctrl+C changes nothing.
+
+The last line is `<file> — N messages, M dropped`. `M` counts the samples that
+reached the recorder and are not in the file. A sample lost before that, at the
+sender or on the way (the default `qos` drops under congestion), is not seen, so
+`0 dropped` does not mean that everything published is in the file.
+
 Repeat `--map recorded-key=output` for every selected recorded channel and
 declared replay output. The exact recorded namespace and port are retained in
 MCAP metadata; replay never chooses an output by protobuf type. Missing,

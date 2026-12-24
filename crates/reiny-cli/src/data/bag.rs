@@ -177,9 +177,9 @@ fn record(args: &RecordArgs) -> Result<()> {
         },
     )?;
 
-    let count = outcome.written;
-    tracing::info!(messages = count, out = %out.display(), "recording finished");
-    println!("{} — {count} messages", out.display());
+    let queue::Outcome { written, dropped } = outcome;
+    tracing::info!(messages = written, dropped, out = %out.display(), "recording finished");
+    println!("{} — {written} messages, {dropped} dropped", out.display());
     Ok(())
 }
 
