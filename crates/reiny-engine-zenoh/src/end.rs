@@ -2,10 +2,15 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use reiny_engine::Result;
 use zenoh::{Session, Wait};
+
+/// How long the thread of a panicked callback waits for the line about it to be written.
+const LOG_PATIENCE: Duration = Duration::from_millis(100);
 
 /// What a callback holds to end the session it was declared on.
 #[derive(Clone)]
@@ -66,7 +71,21 @@ impl End {
             // Without the thread every call still fails; only the peers are not told.
             drop(closing);
         }
-        // Last, and caught: a log that cannot be written is one of the things that panics here.
-        let _ = catch_unwind(|| tracing::error!("zenoh: a callback panicked; closing the session"));
+        // Last, and on a thread of its own. Writing it can panic, or block for ever, and the
+        // callback's thread has to return: closing the session waits for it. Waited for briefly,
+        // so that the line is out before the module ends.
+        let subscriber = tracing::dispatcher::get_default(Clone::clone);
+        let (written, done) = sync_channel::<()>(0);
+        let line = std::thread::Builder::new()
+            .name("reiny-zenoh-log".into())
+            .spawn(move || {
+                // Dropped, ending the wait, when the line is written or its writing unwinds.
+                let _written = written;
+                tracing::dispatcher::with_default(&subscriber, || {
+                    tracing::error!("zenoh: a callback panicked; closing the session");
+                });
+            });
+        drop(line);
+        let _ = done.recv_timeout(LOG_PATIENCE);
     }
 }

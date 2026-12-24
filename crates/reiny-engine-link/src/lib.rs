@@ -336,9 +336,14 @@ fn close(events: &Weak<Host>, dead: &AtomicBool, domain: &str, state: &Mutex<Sta
     if let Some(host) = events.upgrade() {
         host.abort();
     }
-    // After the link is closed, and caught: a log that cannot be written is one of the things that
-    // panics in a callback.
+    retract(domain, state);
+    // Last, and caught: a log that cannot be written is one of the things that panics in a
+    // callback, and one that blocks must find nothing left to do on this thread.
     let _ = catch_unwind(|| tracing::error!("link: a callback panicked; closing the link"));
+}
+
+/// Tell the watchers that the peer is gone.
+fn retract(domain: &str, state: &Mutex<State>) {
     let mut st = lock(state);
     let Some(peer) = st.peer.take() else {
         return;
