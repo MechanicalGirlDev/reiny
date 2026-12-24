@@ -1,29 +1,50 @@
-use super::{
-    BTreeMap, Context, Duration, KEY_ROOT, ModuleObserver, PreparedDeployment, Result, RwLock,
-    Wait, ZenohOptions, zenoh,
-};
+use super::{BTreeMap, Context, Duration, KEY_ROOT, PreparedDeployment, Result, RwLock, Wait};
+use super::{ZenohOptions, zenoh};
 
+pub(super) mod bounded;
+
+/// The provider each namespace was opened for, with its session.
+type Sessions = BTreeMap<String, (String, zenoh::Session)>;
+
+/// The bus as it is: every call takes as long as zenoh takes. The owner uses it through
+/// [`bounded::Bounded`] only.
 pub(super) struct BusObserver {
     domain: String,
-    sessions: RwLock<BTreeMap<String, (String, zenoh::Session)>>,
+    sessions: RwLock<Sessions>,
 }
 
 impl BusObserver {
-    pub(super) fn open(prepared: &PreparedDeployment) -> Result<Self> {
-        let observer = Self {
-            domain: prepared.domain.clone(),
+    pub(super) fn new(domain: String) -> Self {
+        Self {
+            domain,
             sessions: RwLock::new(BTreeMap::new()),
-        };
-        observer.configure(prepared)?;
-        Ok(observer)
+        }
     }
 
-    fn replace_sessions(&self, prepared: &PreparedDeployment) -> Result<()> {
-        anyhow::ensure!(prepared.domain == self.domain, "deployment domain changed");
-        let previous = self
+    fn sessions(&self) -> Result<Sessions> {
+        Ok(self
             .sessions
             .read()
-            .map_err(|_| anyhow::anyhow!("observer registry poisoned"))?;
+            .map_err(|_| anyhow::anyhow!("observer registry poisoned"))?
+            .clone())
+    }
+
+    fn session(&self, namespace: &str) -> Result<zenoh::Session> {
+        self.sessions
+            .read()
+            .map_err(|_| anyhow::anyhow!("observer registry poisoned"))?
+            .get(namespace)
+            .map(|(_, session)| session.clone())
+            .with_context(|| format!("unknown managed namespace {namespace}"))
+    }
+}
+
+impl bounded::Bus for BusObserver {
+    type Plan = Sessions;
+
+    fn open(&self, prepared: &PreparedDeployment) -> Result<Sessions> {
+        anyhow::ensure!(prepared.domain == self.domain, "deployment domain changed");
+        let previous = self.sessions()?;
         let mut sessions = BTreeMap::new();
         for node in &prepared.nodes {
             let signature = serde_json::to_string(&node.provider)?;
@@ -46,27 +67,22 @@ impl BusObserver {
                 .map_err(anyhow::Error::msg)?;
             sessions.insert(node.namespace.clone(), (signature, session));
         }
-        drop(previous);
-        *self
-            .sessions
-            .write()
-            .map_err(|_| anyhow::anyhow!("observer registry poisoned"))? = sessions;
+        Ok(sessions)
+    }
+
+    fn install(&self, sessions: Sessions) -> Result<()> {
+        let unused = std::mem::replace(
+            &mut *self
+                .sessions
+                .write()
+                .map_err(|_| anyhow::anyhow!("observer registry poisoned"))?,
+            sessions,
+        );
+        // Closing a session may wait for the bus. Without a thread it is closed here.
+        if let Err(error) = std::thread::Builder::new().spawn(move || drop(unused)) {
+            tracing::warn!(%error, "closed the unused bus sessions in place");
+        }
         Ok(())
-    }
-
-    fn session(&self, namespace: &str) -> Result<zenoh::Session> {
-        self.sessions
-            .read()
-            .map_err(|_| anyhow::anyhow!("observer registry poisoned"))?
-            .get(namespace)
-            .map(|(_, session)| session.clone())
-            .with_context(|| format!("unknown managed namespace {namespace}"))
-    }
-}
-
-impl ModuleObserver for BusObserver {
-    fn configure(&self, prepared: &PreparedDeployment) -> Result<()> {
-        self.replace_sessions(prepared)
     }
 
     fn ready(&self, namespace: &str) -> Result<bool> {

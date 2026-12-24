@@ -1,0 +1,199 @@
+//! The owner is never held up by the bus. Every call on it runs on a thread of its own and is
+//! waited for only so long. A thread that is late is left behind, and its answer goes with
+//! it: what comes late is never taken for the answer to a later call.
+//!
+//! ```text
+//! owner loop ── ready / request_stop / configure ──> Bounded ── a thread per call ──> Bus
+//!     ^                                                 |
+//!     └────── answer, or after the limit "no answer" ───┘
+//! ```
+
+use std::collections::BTreeMap;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use reiny_launch::{ModuleObserver, PreparedDeployment, StopNotice};
+
+/// Stop requests for one module that may hang before no further one is sent.
+const HUNG_STOPS: usize = 8;
+/// A wait for sessions is given up for a stop only after this long: an owner that has nothing
+/// to open must not fail for the stop it is about to carry out.
+const SETTLE: Duration = Duration::from_secs(1);
+/// How often a wait for sessions looks whether a stop was asked for.
+const SLICE: Duration = Duration::from_millis(100);
+
+/// The bus as the owner uses it, each call as slow as the bus is.
+pub(crate) trait Bus: Send + Sync + 'static {
+    /// What a new plan needs, built while the old one stays in use.
+    type Plan: Send + 'static;
+    fn open(&self, prepared: &PreparedDeployment) -> Result<Self::Plan>;
+    /// Use `plan` from now on. Must not wait for the bus.
+    fn install(&self, plan: Self::Plan) -> Result<()>;
+    fn ready(&self, namespace: &str) -> Result<bool>;
+    fn request_stop(&self, namespace: &str) -> Result<()>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    /// Far above the query's own 200 ms, which a hanging bus does not keep: a loaded host
+    /// must not be taken for one.
+    pub(crate) ready: Duration,
+    /// Above the request's own 2 s, and below the owner's patience with a module.
+    pub(crate) stop: Duration,
+    /// For all sessions of a plan together.
+    pub(crate) open: Duration,
+}
+
+pub(crate) const LIMITS: Limits = Limits {
+    ready: Duration::from_secs(5),
+    stop: Duration::from_secs(3),
+    open: Duration::from_secs(30),
+};
+
+pub(crate) struct Bounded<B: Bus> {
+    /// Never dropped: closing a session may wait for the bus, and the owner ends with this.
+    bus: ManuallyDrop<Arc<B>>,
+    limits: Limits,
+    /// Set when the owner was signalled to stop.
+    stop: Arc<AtomicBool>,
+    /// The thread of a readiness query that is late. Until it ends no other is started.
+    late_ready: Mutex<Option<JoinHandle<()>>>,
+    late_stops: Mutex<BTreeMap<String, Vec<JoinHandle<()>>>>,
+    late_open: Mutex<Option<JoinHandle<()>>>,
+    silent: AtomicBool,
+}
+
+impl<B: Bus> Bounded<B> {
+    pub(crate) fn new(bus: B, limits: Limits, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            bus: ManuallyDrop::new(Arc::new(bus)),
+            limits,
+            stop,
+            late_ready: Mutex::default(),
+            late_stops: Mutex::default(),
+            late_open: Mutex::default(),
+            silent: AtomicBool::new(false),
+        }
+    }
+
+    /// Say once per change whether the bus answers the readiness queries.
+    fn heard(&self, answered: bool) {
+        if self.silent.swap(!answered, Ordering::Relaxed) == answered {
+            if answered {
+                tracing::info!("the bus answers again");
+            } else {
+                tracing::warn!("the bus does not answer: modules count as not ready until it does");
+            }
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run `call` on a thread of its own. The answer is handed over to a caller that still
+/// waits; otherwise the thread drops it.
+fn start<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+) -> Result<(JoinHandle<()>, Receiver<T>)> {
+    let (answer, answers) = sync_channel(0);
+    let thread = std::thread::Builder::new()
+        .name("reiny-bus".into())
+        .spawn(move || {
+            // Nobody waits any more: the answer is not wanted.
+            let _ = answer.send(call());
+        })
+        .context("starting a bus call")?;
+    Ok((thread, answers))
+}
+
+impl<B: Bus> ModuleObserver for Bounded<B> {
+    /// Gives up, too, when a stop is asked for meanwhile.
+    fn configure(&self, prepared: &PreparedDeployment) -> Result<()> {
+        let earlier = lock(&self.late_open).take();
+        if let Some(thread) = earlier
+            && !thread.is_finished()
+        {
+            *lock(&self.late_open) = Some(thread);
+            bail!("the bus does not answer: sessions asked for earlier are still being opened");
+        }
+        let stops = StopNotice::watch(&prepared.root);
+        let (bus, plan) = (Arc::clone(&self.bus), prepared.clone());
+        let (thread, answers) = start(move || bus.open(&plan))?;
+        let asked = Instant::now();
+        let given_up = loop {
+            match answers.recv_timeout(SLICE) {
+                Ok(plan) => return self.bus.install(plan?),
+                Err(RecvTimeoutError::Disconnected) => bail!("opening the bus sessions panicked"),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if asked.elapsed() >= SETTLE && (self.stop.load(Ordering::Acquire) || stops.arrived()) {
+                break "a stop was asked for";
+            }
+            if asked.elapsed() >= self.limits.open {
+                break "the bus does not answer";
+            }
+        };
+        *lock(&self.late_open) = Some(thread);
+        bail!("{given_up} while its sessions were being opened")
+    }
+
+    /// `false` while the bus does not answer: a module that was `Ready` is `Degraded`, one
+    /// that is starting runs into its start deadline.
+    fn ready(&self, namespace: &str) -> Result<bool> {
+        let late = lock(&self.late_ready).take();
+        if let Some(thread) = late
+            && !thread.is_finished()
+        {
+            *lock(&self.late_ready) = Some(thread);
+            return Ok(false);
+        }
+        let (bus, name) = (Arc::clone(&self.bus), namespace.to_owned());
+        let (thread, answers) = start(move || bus.ready(&name))?;
+        match answers.recv_timeout(self.limits.ready) {
+            Ok(answer) => {
+                self.heard(true);
+                answer
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                *lock(&self.late_ready) = Some(thread);
+                self.heard(false);
+                Ok(false)
+            }
+            Err(RecvTimeoutError::Disconnected) => bail!("the readiness query panicked"),
+        }
+    }
+
+    fn request_stop(&self, namespace: &str) -> Result<()> {
+        // Every request has a thread of its own: one that hangs for an earlier process of
+        // this module must not keep this one from being sent.
+        {
+            let mut late = lock(&self.late_stops);
+            let hung = late.entry(namespace.to_owned()).or_default();
+            hung.retain(|thread| !thread.is_finished());
+            ensure!(
+                hung.len() < HUNG_STOPS,
+                "the bus does not answer; no further stop request is sent"
+            );
+        }
+        let (bus, name) = (Arc::clone(&self.bus), namespace.to_owned());
+        let (thread, answers) = start(move || bus.request_stop(&name))?;
+        match answers.recv_timeout(self.limits.stop) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Timeout) => {
+                lock(&self.late_stops)
+                    .entry(namespace.to_owned())
+                    .or_default()
+                    .push(thread);
+                bail!("the bus does not answer")
+            }
+            Err(RecvTimeoutError::Disconnected) => bail!("the stop request panicked"),
+        }
+    }
+}
