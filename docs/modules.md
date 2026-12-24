@@ -1192,12 +1192,19 @@ or does not answer holds back neither a stop nor failure handling.
   ended, and `.reiny/state.json` still shows an earlier state.
 - While something is unwritten, no module is restarted and an `apply` waits. After
   10 s without progress it is refused.
+- An `apply` writes the state once more before it changes anything. If that fails,
+  the `apply` is refused with `the state cannot be saved, so nothing was changed`
+  and the deployment goes on as before.
+- Where the owner runs inside a longer-lived process and ends while the disk still
+  holds a write, the deployment's lock is kept until that write has returned: it
+  would otherwise land on the state of a new owner.
 - A start does not sync what it writes (a module's bindings, the plan that was
   taken over). The one exception is the reservation of a remote host, which must be
   on disk before SSH is run: the owner waits up to 10 s for it and otherwise does
-  not start the host.
-- Not covered: a file system on which creating a directory or a log file blocks
-  still holds a start.
+  not start the host. A `reiny stop` that arrives meanwhile waits that long too.
+- Not covered: the bindings and the plan are still written, without the sync, on
+  the owner's loop. A file system on which such a `write`, or creating a directory
+  or a log file, blocks still holds a start or an `apply`.
 
 ### Cancelling `apply`
 

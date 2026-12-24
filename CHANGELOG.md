@@ -13,6 +13,8 @@
   10 s for the disk. A write that fails with an error is reported the same way.
 - While the state is unwritten, no module is restarted and an `apply` waits; after
   10 s without progress it is refused.
+- An `apply` on a disk that takes no writes is refused and leaves the running
+  deployment as it is.
 - Starting a module and taking over a plan no longer `fsync` the bindings and the
   cached plan. The records of SSH placements are saved off the owner's loop.
 
