@@ -1,5 +1,6 @@
 use super::{BTreeMap, Context, Duration, KEY_ROOT, PreparedDeployment, Result, RwLock, Wait};
 use super::{ZenohOptions, zenoh};
+use reiny_engine_zenoh::zenoh::query::ConsolidationMode;
 
 pub(super) mod bounded;
 
@@ -107,6 +108,8 @@ impl bounded::Bus for BusObserver {
             .session(namespace)?
             .get(&key)
             .payload(Vec::<u8>::new())
+            // The default holds an answer back until every holder of the key is done.
+            .consolidation(ConsolidationMode::None)
             .timeout(Duration::from_secs(2))
             .wait()
             .map_err(anyhow::Error::msg)?;
@@ -117,6 +120,90 @@ impl bounded::Bus for BusObserver {
         reply
             .result()
             .map_err(|error| anyhow::anyhow!("managed stop rejected: {error:?}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use anyhow::ensure;
+    use reiny_launch::ModuleObserver;
+
+    use super::bounded::{Bounded, Bus, LIMITS};
+    use super::*;
+
+    fn failed<E: std::fmt::Display>(error: E) -> anyhow::Error {
+        anyhow::anyhow!("{error}")
+    }
+
+    /// The whole way the owner asks, over a real session: `Ok` only when a module has
+    /// answered, and at once, also while an earlier request on the session gets none.
+    #[test]
+    fn a_stop_request_is_ok_only_when_the_module_answered() -> Result<()> {
+        let mut config = zenoh::Config::default();
+        config
+            .insert_json5("scouting/multicast/enabled", "false")
+            .map_err(failed)?;
+        config
+            .insert_json5("listen/endpoints", "[]")
+            .map_err(failed)?;
+        let session = zenoh::open(config).wait().map_err(failed)?;
+        // What a module would be: the queries arrive here and are answered by hand.
+        let module = session
+            .declare_queryable(format!("{KEY_ROOT}/test/node/@stop"))
+            .wait()
+            .map_err(failed)?;
+        let bus = BusObserver::new("test".into());
+        bus.install(BTreeMap::from([(
+            "node".into(),
+            (String::new(), session.clone()),
+        )]))?;
+        let observer = Arc::new(Bounded::new(bus, LIMITS, Arc::default()));
+        let ask = || {
+            let observer = Arc::clone(&observer);
+            std::thread::spawn(move || observer.request_stop("node"))
+        };
+        let joined = |asked: std::thread::JoinHandle<Result<()>>| {
+            asked
+                .join()
+                .map_err(|_| anyhow::anyhow!("the request panicked"))
+        };
+
+        ensure!(observer.request_stop("other").is_err(), "an unknown module");
+
+        let unanswered = ask();
+        let held = module.recv().map_err(failed)?;
+        let start = Instant::now();
+        let answered = ask();
+        let query = module.recv().map_err(failed)?;
+        query
+            .reply(query.key_expr().clone(), Vec::<u8>::new())
+            .wait()
+            .map_err(failed)?;
+        joined(answered)??;
+        ensure!(
+            start.elapsed() < Duration::from_millis(500),
+            "the answer waited"
+        );
+        ensure!(!unanswered.is_finished(), "the earlier request ended first");
+        ensure!(joined(unanswered)?.is_err(), "a time limit");
+        drop(held);
+
+        let refused = ask();
+        let query = module.recv().map_err(failed)?;
+        query.reply_err("busy").wait().map_err(failed)?;
+        drop(query);
+        ensure!(joined(refused)?.is_err(), "a refusal");
+
+        let dropped = ask();
+        drop(module.recv().map_err(failed)?);
+        ensure!(joined(dropped)?.is_err(), "a query that was dropped");
+
+        drop(module);
+        ensure!(observer.request_stop("node").is_err(), "nobody to answer");
         Ok(())
     }
 }

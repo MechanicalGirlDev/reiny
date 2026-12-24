@@ -35,6 +35,7 @@ enum Act {
     Slow(Duration),
     /// Not until the test releases this one call.
     Hang,
+    Panic,
 }
 
 struct Script {
@@ -81,6 +82,7 @@ impl Stub {
                 self.script().held.push(release);
                 released.recv().unwrap_or(false)
             }
+            Act::Panic => panic!("the stub panics"),
         }
     }
 
@@ -566,6 +568,74 @@ fn hung_stop_requests_are_bounded_per_module() -> Result<()> {
     stub.release(true);
     ensure!(request_stop(&observer)?.is_err());
     ensure!(stub.script().asked_stop == 9);
+    Ok(())
+}
+
+#[test]
+fn an_answer_is_handed_on_while_other_calls_hang() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plan = prepared(directory.path())?;
+    let stub = Stub::new(HANG, HANG);
+    stub.script().open = HANG;
+    let observer = bounded(&stub, LIMITS);
+    // One call of each kind waits for the bus.
+    let (asking, stopping, opening) = (
+        Arc::clone(&observer),
+        Arc::clone(&observer),
+        Arc::clone(&observer),
+    );
+    let waiting = [
+        std::thread::spawn(move || drop(asking.ready("node"))),
+        std::thread::spawn(move || drop(stopping.request_stop("node"))),
+        std::thread::spawn(move || drop(opening.configure(&plan))),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while stub.script().held.len() < waiting.len() {
+        ensure!(Instant::now() < deadline, "the calls did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stub.script().stop = YES;
+    let asked = Instant::now();
+    request_stop(&observer)??;
+    let took = asked.elapsed();
+    println!("TABLE answered-while-others-hang: {took:.1?}");
+    ensure!(
+        took < Duration::from_millis(500),
+        "the answer waited {took:?}"
+    );
+    ensure!(
+        waiting.iter().all(|call| !call.is_finished()),
+        "the answer came after another call"
+    );
+    for _ in &waiting {
+        stub.release(true);
+    }
+    for call in waiting {
+        call.join()
+            .map_err(|_| anyhow::anyhow!("a call panicked"))?;
+    }
+    Ok(())
+}
+
+/// The owner gives a module that has answered longer to end, so `Ok` must mean that it has.
+#[test]
+fn no_answer_is_never_ok() -> Result<()> {
+    let stub = Stub::new(YES, Act::Say(false));
+    let observer = bounded(&stub, SHORT);
+    ensure!(request_stop(&observer)?.is_err(), "the bus's own error");
+    stub.script().stop = Act::Panic;
+    ensure!(request_stop(&observer)?.is_err(), "a call that panicked");
+    stub.script().stop = HANG;
+    for _ in 0..8 {
+        ensure!(request_stop(&observer)?.is_err(), "a call over its limit");
+    }
+    let asked = stub.script().asked_stop;
+    stub.script().stop = YES;
+    ensure!(
+        request_stop(&observer)?.is_err(),
+        "a request that was not sent"
+    );
+    ensure!(stub.script().asked_stop == asked);
     Ok(())
 }
 

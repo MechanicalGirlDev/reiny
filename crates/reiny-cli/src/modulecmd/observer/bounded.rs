@@ -35,6 +35,8 @@ pub(crate) trait Bus: Send + Sync + 'static {
     /// Use `plan` from now on. Must not wait for the bus.
     fn install(&self, plan: Self::Plan) -> Result<()>;
     fn ready(&self, namespace: &str) -> Result<bool>;
+    /// `Ok` only when the module has answered: the owner gives such a module longer to end.
+    /// No answer, however it came about, is an `Err`.
     fn request_stop(&self, namespace: &str) -> Result<()>;
 }
 
