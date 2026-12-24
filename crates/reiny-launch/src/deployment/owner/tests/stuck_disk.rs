@@ -325,6 +325,18 @@ fn a_stop_that_cannot_be_recorded_says_that_everything_stopped() -> Result<()> {
     served.stops_without_a_record()
 }
 
+/// A `.reiny` that takes no changes keeps the endpoint file, too. A directory in its place
+/// cannot be removed either, and the client has read it already.
+#[test]
+fn a_stop_that_cannot_remove_the_endpoint_says_that_everything_stopped() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    let endpoint = served.prepared.root.join(".reiny/control.json");
+    std::fs::remove_file(&endpoint)?;
+    std::fs::create_dir(&endpoint)?;
+
+    served.stops_without_a_record()
+}
+
 /// While nothing is being stopped, a state that cannot be written still ends the deployment.
 #[test]
 fn a_state_that_cannot_be_written_ends_the_deployment() -> Result<()> {
