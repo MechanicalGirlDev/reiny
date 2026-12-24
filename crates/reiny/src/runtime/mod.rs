@@ -283,12 +283,15 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 ///   it does not cut off what the program still does, and only a later one exits. A program that
 ///   goes on for long after `run_with` therefore takes two key presses to stop.
 ///
-/// A signal that no `run_with` could answer (it came between two calls, or while one whose main
-/// function had ended was still being torn down) is kept: the next `run_with` is asked to shut
-/// down at once, its main function running with shutdown already requested, and one more signal
-/// after 0.5 s forces the exit. So does a `run_with` that starts while another is being stopped
-/// by a signal. Once a run has answered a signal by ending, a `run_with` that starts while no
-/// other is running counts from the start again.
+/// A signal is carried over to the next `run_with` when no run could still be asked as it came:
+/// none was running (it came between two calls), or all of them had already been asked to shut
+/// down (being torn down, or stopped by the program itself or by the owner). The next `run_with`
+/// then **calls `user` with shutdown already requested: look before enabling hardware.** One more
+/// signal after 0.5 s forces the exit.
+///
+/// A signal that asked a run to shut down has been answered and is not carried over: the next
+/// `run_with` that starts while no other is running counts from the start again. One that starts
+/// while another is being stopped by a signal is asked to shut down at once, too.
 ///
 /// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
 /// children are asked to stop.
