@@ -284,10 +284,8 @@ fn stop_and_reap(
     mut owner: Option<&mut Owner>,
     control: &Control,
 ) -> Result<()> {
-    let limit = owner
-        .as_ref()
-        .map_or(STOP_DEADLINE, |owner| owner.stop_limit());
-    let deadline = control.cancelled_at().unwrap_or_else(Instant::now) + limit;
+    // The start of the time that the owner has to end in.
+    let asked = control.cancelled_at().unwrap_or_else(Instant::now);
     let _announced = owner.as_ref().map(|owner| owner.announce_slow_stop());
     if let Some(client) = running
         && let Err(error) = client.stop()
@@ -296,10 +294,12 @@ fn stop_and_reap(
     {
         result = Err(error.context("stopping deployment"));
     }
-    if let Some(owner) = &mut owner
-        && let Err(error) = owner.reap(deadline.saturating_duration_since(Instant::now()))
-    {
-        result = Err(error.context("reaping deployment owner"));
+    if let Some(owner) = &mut owner {
+        // Only now that the stop is sent: the limit is read from a disk, which may hang.
+        let deadline = asked + owner.stop_limit();
+        if let Err(error) = owner.reap(deadline.saturating_duration_since(Instant::now())) {
+            result = Err(error.context("reaping deployment owner"));
+        }
     }
     result
 }
@@ -624,19 +624,29 @@ impl Owner {
     fn announce_slow_stop(&self) -> mpsc::Sender<()> {
         let (waiting, ended) = mpsc::channel();
         let announced = Arc::clone(&self.announced);
-        let limit = self.stop_limit().as_secs();
-        std::thread::spawn(move || {
+        let notice = std::thread::Builder::new().spawn(move || {
             if ended.recv_timeout(STOP_NOTICE) == Err(RecvTimeoutError::Timeout)
                 && !announced.swap(true, Ordering::Relaxed)
             {
-                let pid = std::process::id();
+                // Elsewhere the owner is in a job that ends with this process.
+                let kill = if cfg!(unix) {
+                    format!(
+                        " `kill {}` ends this command and leaves the owner to finish the stop.",
+                        std::process::id()
+                    )
+                } else {
+                    String::new()
+                };
                 eprintln!(
-                    "waiting for the deployment owner to stop its modules (at most {limit} s). \
-                     Ctrl+C does not shorten this; `kill {pid}` ends this command and \
-                     leaves the owner to finish the stop."
+                    "waiting for the deployment owner to stop its modules. \
+                     Ctrl+C does not shorten this.{kill}"
                 );
             }
         });
+        // Without a thread there is no notice; the stop goes on all the same.
+        if let Err(error) = notice {
+            tracing::debug!(%error, "no notice of a slow stop");
+        }
         waiting
     }
 
