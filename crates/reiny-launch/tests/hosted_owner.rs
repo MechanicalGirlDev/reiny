@@ -131,6 +131,21 @@ fn main() -> Result<()> {
         harness.stop()?;
         println!("post-activation suspend policy stops the whole owned graph: passed");
     }
+    {
+        let mut harness = support::Harness::start(Fault::Healthy, false)?;
+        harness.client.wait_ready(support::DEADLINE)?;
+        harness.state_cannot_be_written()?;
+        let error = harness
+            .stop()
+            .err()
+            .context("the owner saved its state after all")?;
+        // A write that fails while the hosts end does not cut the stop short.
+        assert!(
+            format!("{error:#}").starts_with("stopped, but the state could not be saved"),
+            "{error:#}"
+        );
+        println!("a stop that cannot be recorded ends every host: passed");
+    }
     verification::a_failure_is_handled_meanwhile()?;
     verification::a_stop_cancels_it()?;
     graph_schema_abort()

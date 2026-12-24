@@ -6,6 +6,9 @@
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "withdrawn_readiness/owner_log.rs"]
+mod owner_log;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -69,6 +72,7 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
     cloudy.ready()?;
     if mode == "child" || mode == "healthy" {
         cloudy.shutdown().await;
+        std::fs::write(root.join(format!("{mode}.cleaned")), "")?;
         return Ok(());
     }
     while !root.join("fail").exists() {
@@ -102,10 +106,15 @@ struct Deployment {
     name: String,
     /// The router every module and the owner connect to.
     _router: zenoh::Session,
+    /// Set where the test holds the owner's log.
+    log: Option<owner_log::Log>,
 }
 
 impl Drop for Deployment {
     fn drop(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.drain();
+        }
         if let Ok(Some(client)) = DeploymentClient::find(self.root.path())
             && let Err(error) = client.stop()
         {
@@ -117,6 +126,15 @@ impl Drop for Deployment {
 impl Deployment {
     /// Apply one module per mode and return once all of them are ready.
     fn start(modes: &[&str], on_failure: &str) -> Result<Self> {
+        Self::start_after(modes, on_failure, |_| Ok(None))
+    }
+
+    /// `start`, with `before` run on the directory before it is applied.
+    fn start_after(
+        modes: &[&str],
+        on_failure: &str,
+        before: impl FnOnce(&Path) -> Result<Option<owner_log::Log>>,
+    ) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let name = format!(
             "withdrawn-{}",
@@ -190,6 +208,7 @@ impl Deployment {
                 "modules": Value::Object(modules),
             }))?,
         )?;
+        let log = before(root.path())?;
         let applied = Command::new(BIN)
             .args(["apply", "--detach", "--ready-timeout", "60"])
             .arg(root.path())
@@ -199,6 +218,7 @@ impl Deployment {
             root,
             name,
             _router: router,
+            log,
         };
         ensure!(
             applied.status.success(),
