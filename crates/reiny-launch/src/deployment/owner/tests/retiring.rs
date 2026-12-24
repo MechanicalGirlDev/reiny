@@ -166,6 +166,13 @@ fn answer(requests: &Requests, name: &str) {
     requests.borrow_mut().retain(|(it, _)| it != name);
 }
 
+/// `name` answers its stop request. Heard at the next pass.
+fn acknowledge(requests: &Requests, name: &str) {
+    for (_, answered) in requests.borrow().iter().filter(|(it, _)| it == name) {
+        let _ = answered.send(());
+    }
+}
+
 fn stop_failed(deployment: &mut Deployment, name: &str) -> Result<()> {
     let namespace = deployment.sibling(name);
     deployment.owner.stop_failed(&namespace, "broken")
@@ -284,6 +291,10 @@ fn healthy_modules_are_asked_after_one_grace_whoever_else_is_left() -> Result<()
     assert_eq!(deployment.owner.status.phase, DeploymentPhase::Degraded);
     answer(&requests, "controller");
     deployment.owner.advance(asked_at)?;
+    acknowledge(&requests, "a-logger");
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_millis(200))?;
     deployment.owner.advance(asked_at + STOP_GRACE)?;
     assert!(running_still(&deployment, "a-logger"));
     assert_eq!(asked(&requests), ["a-logger", "module"]);
@@ -423,6 +434,7 @@ fn the_healthy_wait_one_grace_for_a_faulty_module_that_does_not_suspend() -> Res
     let (mut deployment, _observer) = monitored(&[])?;
     let requests = hold_requests(&mut deployment);
     stop_failed(&mut deployment, "a-controller")?;
+    acknowledge(&requests, "a-controller");
     let (before, after) = suspend_by_exit(&mut deployment)?;
     assert_eq!(asked(&requests), ["a-controller"]);
     deployment
@@ -431,8 +443,6 @@ fn the_healthy_wait_one_grace_for_a_faulty_module_that_does_not_suspend() -> Res
     assert_eq!(asked(&requests), ["a-controller"]);
     deployment.owner.advance(after + STOP_GRACE)?;
     assert_eq!(asked(&requests), ["a-controller", "driver"]);
-    // Its request has not returned: it is still running.
-    assert!(running_still(&deployment, "a-controller"));
     deployment.settle()
 }
 
@@ -446,6 +456,9 @@ fn a_module_that_reported_a_fault_is_asked_with_the_faulty_ones() -> Result<()> 
     let controller = status(&deployment, "a-controller");
     assert_eq!(controller.phase, DeploymentPhase::Stopping);
     assert_eq!(controller.error.as_deref(), Some(WITHDREW));
+    // It may have closed what would answer, and is waited for all the same.
+    deployment.owner.advance(after + Duration::from_secs(1))?;
+    assert_eq!(asked(&requests), ["a-controller"]);
     deployment.owner.advance(after + STOP_GRACE)?;
     assert_eq!(asked(&requests), ["a-controller", "driver"]);
     deployment.settle()
@@ -477,6 +490,7 @@ fn a_fault_found_while_waiting_does_not_start_the_grace_again() -> Result<()> {
         .owner
         .advance(found + Duration::from_millis(500))?;
     stop_failed(&mut deployment, "a-logger")?;
+    acknowledge(&requests, "a-logger");
     deployment
         .owner
         .advance(found + Duration::from_millis(2500))?;
@@ -537,4 +551,72 @@ fn a_wait_for_ready_fails_at_once_whatever_else_stays() -> Result<()> {
         deployment.settle()?;
     }
     Ok(())
+}
+
+/// `a-logger` fails in the same pass as a suspending module; the time it was asked.
+fn suspend_beside_a_faulty_logger(deployment: &mut Deployment) -> Result<Instant> {
+    stop_failed(deployment, "a-logger")?;
+    let asked_at = Instant::now();
+    deployment.owner.suspend("module", "broken");
+    Ok(asked_at)
+}
+
+/// A frozen module says nothing, and has nothing to do with the robot the others stop.
+#[test]
+fn the_healthy_do_not_wait_for_a_faulty_module_that_does_not_answer() -> Result<()> {
+    let (mut deployment, _observer) = running(&["a-logger", "driver"], &[])?;
+    let requests = hold_requests(&mut deployment);
+    let asked_at = suspend_beside_a_faulty_logger(&mut deployment)?;
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_millis(200))?;
+    assert_eq!(asked(&requests), ["a-logger"]);
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_millis(300))?;
+    assert_eq!(asked(&requests), ["a-logger", "driver", "module"]);
+    assert!(running_still(&deployment, "a-logger"));
+    deployment.settle()
+}
+
+#[test]
+fn a_faulty_module_whose_request_fails_is_not_waited_for() -> Result<()> {
+    let (mut deployment, _observer) = running(&["a-logger", "driver"], &[])?;
+    let requests = hold_requests(&mut deployment);
+    let asked_at = suspend_beside_a_faulty_logger(&mut deployment)?;
+    // Over, and nothing was said.
+    answer(&requests, "a-logger");
+    deployment.owner.advance(asked_at)?;
+    assert_eq!(asked(&requests), ["driver", "module"]);
+    deployment.settle()
+}
+
+/// A pass held up for longer than the wait for an answer still hears one that has come.
+#[test]
+fn an_answer_heard_late_counts() -> Result<()> {
+    let (mut deployment, _observer) = running(&["a-logger", "driver"], &[])?;
+    let requests = hold_requests(&mut deployment);
+    let asked_at = suspend_beside_a_faulty_logger(&mut deployment)?;
+    acknowledge(&requests, "a-logger");
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_millis(400))?;
+    assert_eq!(asked(&requests), ["a-logger"]);
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_millis(2400))?;
+    assert_eq!(asked(&requests), ["a-logger", "driver", "module"]);
+    deployment.settle()
+}
+
+#[test]
+fn an_observer_that_returns_from_the_request_has_answered_it() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let asked_at = suspend_beside_a_faulty_logger(&mut deployment)?;
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_millis(400))?;
+    let driver = deployment.sibling("driver");
+    assert!(observer.asked(&driver).is_none());
+    deployment.settle()
 }
