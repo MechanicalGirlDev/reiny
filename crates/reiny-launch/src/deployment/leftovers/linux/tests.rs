@@ -159,8 +159,32 @@ fn one_that_is_ending_by_itself_is_left_to_finish() {
     let leftovers = deployment.sweep();
     assert_eq!(leftovers.failure(), None);
     assert!(leftovers.stopped.is_empty(), "{:?}", leftovers.stopped);
+    one_line(&leftovers.ended, "(module m) ended by itself");
     assert_eq!(process.signal(), None);
     assert_eq!(std::fs::read_to_string(marker).unwrap(), "itself\n");
+}
+
+/// The stop of a live owner looks once more; a disk that does not answer must not hold it.
+#[test]
+fn the_end_of_an_owner_gives_up_on_a_log_that_cannot_be_written() {
+    let deployment = Deployment::new();
+    let mut process = Process::sleeping(Some(&deployment.token));
+    deployment.record(&process);
+    let cache = deployment.root.path().join("cache");
+    create_private_directory(&cache).unwrap();
+    let pipe = Command::new("mkfifo").arg(cache.join("owner.log")).status();
+    assert!(pipe.unwrap().success());
+    let records = super::super::OwnerRecords {
+        cache,
+        token: deployment.token.clone(),
+        directories: vec![deployment.owner.clone()],
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || drop(sender.send(records.finish())));
+    let leftovers = receiver.recv_timeout(Duration::from_secs(40)).unwrap();
+    let failure = leftovers.failure().unwrap();
+    assert!(failure.contains("did not finish"), "{failure}");
+    assert_eq!(process.signal(), Some(libc::SIGTERM));
 }
 
 #[test]

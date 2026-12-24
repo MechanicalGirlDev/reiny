@@ -4,8 +4,9 @@
 //! See `docs/design/owner-gone.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs::TryLockError;
 
-use anyhow::Context as _;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -89,25 +90,29 @@ pub(super) fn sweep(directories: &[PathBuf], search: bool, leftovers: &mut Lefto
             return;
         }
     };
-    let ours = |key: &(u32, u64), recorded: &Recorded| {
-        alive(key.0, key.1)
-            && key.0 != std::process::id()
-            && recorded
-                .record
-                .as_ref()
-                .is_none_or(|record| record.boot_id == boot)
-    };
+    let found: Vec<_> = records
+        .processes
+        .iter()
+        .filter(|(key, recorded)| runs(**key, recorded, &boot))
+        .collect();
     // Modules that the pipe reached are ending by themselves: let them finish.
     within(STOP_GRACE, || {
-        !records
-            .processes
+        !found
             .iter()
-            .any(|(key, recorded)| ours(key, recorded))
+            .any(|(key, recorded)| runs(**key, recorded, &boot))
     });
     let mut proven = Vec::new();
     let mut settled = BTreeSet::new();
-    for (key, recorded) in &records.processes {
-        if !ours(key, recorded) {
+    for (key, recorded) in found {
+        let ended = || {
+            let module = module_of(recorded);
+            format!(
+                "left process pid {} (module {module}) ended by itself",
+                key.0
+            )
+        };
+        if !runs(*key, recorded, &boot) {
+            leftovers.ended.push(ended());
             continue;
         }
         settled.insert(key.0);
@@ -121,7 +126,7 @@ pub(super) fn sweep(directories: &[PathBuf], search: bool, leftovers: &mut Lefto
         };
         match prove(record) {
             Ok(Some(process)) => proven.push(process),
-            Ok(None) => {}
+            Ok(None) => leftovers.ended.push(ended()),
             Err(reason) => leftovers
                 .undecided
                 .push(unsure(record.pid, &record.module, &reason)),
@@ -138,6 +143,49 @@ pub(super) fn sweep(directories: &[PathBuf], search: bool, leftovers: &mut Lefto
     }
     if leftovers.undecided.is_empty() {
         remove(&records);
+    }
+}
+
+/// Whether the very process of a record still runs.
+fn runs(key: (u32, u64), recorded: &Recorded, boot: &str) -> bool {
+    alive(key.0, key.1)
+        && key.0 != std::process::id()
+        && recorded
+            .record
+            .as_ref()
+            .is_none_or(|record| record.boot_id == boot)
+}
+
+fn module_of(recorded: &Recorded) -> &str {
+    recorded
+        .record
+        .as_ref()
+        .map_or("?", |record| record.module.as_str())
+}
+
+/// Name what still runs of `directories` without touching it: an owner of their deployment
+/// holds its lock, so they may be that owner's.
+fn name_only(directories: &[PathBuf], leftovers: &mut Leftovers) {
+    let records = read(directories, leftovers);
+    let boot = match boot_id() {
+        Ok(boot) => boot,
+        Err(error) => {
+            leftovers
+                .undecided
+                .push(format!("cannot look for left processes: {error}"));
+            return;
+        }
+    };
+    for (key, recorded) in &records.processes {
+        if runs(*key, recorded, &boot) {
+            leftovers.undecided.push(format!(
+                "pid {} (module {}) was not touched: an owner of this deployment is running, or \
+                 another command is at work on it. Stop it where it runs, then run this command \
+                 again.",
+                key.0,
+                module_of(recorded)
+            ));
+        }
     }
 }
 
@@ -445,32 +493,61 @@ pub(super) fn stop_root(root: &Path) -> anyhow::Result<Option<Leftovers>> {
     if !records.try_exists()? {
         return Ok(None);
     }
-    let _root = lock_file(&cache.join("owner.lock"))
-        .context("an owner holds this deployment but does not answer; nothing was touched")?;
+    let _root = match lock_file(&cache.join("owner.lock")) {
+        Ok(lock) => lock,
+        Err(error) if held(&error) => return Ok(None),
+        Err(error) => {
+            return Err(error.context("the owner lock cannot be taken; nothing was looked for"));
+        }
+    };
     let shared = shared_directory();
     let mut leftovers = Leftovers::default();
-    let mut recorded = false;
     for identity in owners_below(&records, &mut leftovers) {
         let Some(name) = identity.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
         let mut owners = owners_below(&identity, &mut leftovers);
-        // Only with the deployment's lock can the records it shares with other roots be
-        // of dead owners. It may be running elsewhere; this root's owners are dead anyway.
-        // A shared directory that cannot be used must not keep this root from stopping.
+        // The lock directory holds the records of every root: only those of owners that
+        // this directory knows are its own.
+        let tokens: BTreeSet<_> = owners
+            .iter()
+            .filter_map(|owner| owner.file_name().map(OsStr::to_owned))
+            .collect();
         let lock = private_directory(&shared)
             .and_then(|()| lock_file(&shared.join(format!("{name}.lock"))));
-        if lock.is_ok() {
-            owners.extend(owners_below(
-                &shared.join(format!("{name}.records")),
-                &mut leftovers,
-            ));
+        match &lock {
+            Ok(_) => owners.extend(
+                owners_below(&shared.join(format!("{name}.records")), &mut leftovers)
+                    .into_iter()
+                    .filter(|owner| {
+                        owner
+                            .file_name()
+                            .is_some_and(|token| tokens.contains(token))
+                    }),
+            ),
+            // A running owner elsewhere: a copied directory carries the records of one.
+            Err(error) if held(error) => {
+                name_only(&owners, &mut leftovers);
+                continue;
+            }
+            // A shared directory that cannot be used must not keep this root from stopping.
+            Err(error) => tracing::warn!(%error, "the lock directory cannot be used"),
         }
-        recorded |= !owners.is_empty();
         sweep(&owners, true, &mut leftovers);
     }
     log(&cache, &leftovers);
-    Ok((recorded || !leftovers.undecided.is_empty()).then_some(leftovers))
+    let found = !(leftovers.stopped.is_empty()
+        && leftovers.ended.is_empty()
+        && leftovers.undecided.is_empty());
+    Ok(found.then_some(leftovers))
+}
+
+/// Whether `lock_file` failed because somebody holds the lock.
+fn held(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<TryLockError>(),
+        Some(TryLockError::WouldBlock)
+    )
 }
 
 /// Keep what was done in the deployment's log, whoever did it.
@@ -481,6 +558,9 @@ pub(super) fn log(cache: &Path, leftovers: &Leftovers) {
     for line in &leftovers.undecided {
         tracing::warn!("{line}");
     }
+    for line in &leftovers.ended {
+        tracing::info!("{line}");
+    }
     let written = OpenOptions::new()
         .create(true)
         .append(true)
@@ -489,6 +569,7 @@ pub(super) fn log(cache: &Path, leftovers: &Leftovers) {
             leftovers
                 .stopped
                 .iter()
+                .chain(&leftovers.ended)
                 .chain(&leftovers.undecided)
                 .try_for_each(|line| writeln!(file, "reiny: {line}"))
         });

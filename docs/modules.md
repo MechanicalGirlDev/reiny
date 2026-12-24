@@ -1011,7 +1011,7 @@ text in `Event::Error` and compares
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
 | `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
 | `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
-| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
+| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. Without a running owner it stops what a dead one left ([below](#reiny-stop-without-a-running-owner), Linux). A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
 | `reiny new` / `init` / `add` | Scaffold a leaf module, or add a local schema dependency. |
@@ -1165,7 +1165,8 @@ nothing that ran before it is still running.
 
 - While the `apply` is still preparing, or waiting for readiness, it is cancelled
   as by Ctrl+C: running builders are reaped and it exits 130. This covers a first
-  `apply` too, although `stop` then reports that the deployment has no live owner.
+  `apply` too, although `stop` then reports that the deployment has no live owner,
+  unless a dead owner had left processes for it to stop.
 - The cleanup of a failed or cancelled `apply` that stops its deployment uses the
   same stop, so it cancels another `apply` that is being prepared. Ending the owner
   of tasks that completed is not such a stop, and nor is the cleanup after the owner
@@ -1317,6 +1318,31 @@ Python).
 
 A changed `apply` or a restart that replaces a module does not end what the old
 instance detached; a later `reiny stop`, or the next owner after this one, does.
+
+##### `reiny stop` without a running owner
+
+It always notes the stop, so that an `apply` in preparation is cancelled, and then
+stops what the records **of this directory** name, whichever file or directory it
+was given: names are compared only with a running owner. The lock directory adds
+the copies of the same owners' records, never those of an owner that started from
+another directory. While an owner of the same deployment (name and domain) runs,
+nothing of it is touched: a copied directory carries the records of one.
+
+| What it finds | Exit | What it says |
+|---|---|---|
+| nothing on record still runs | 1 | `deployment has no live owner` |
+| processes, all gone at the end | 0 | one `reiny: left process pid … (module …)` line each (`stopped by SIGTERM`, `needed SIGKILL` or `ended by itself`), then the dead owner's last state with everything stopped; a warning instead if that cannot be read |
+| something it cannot decide | 1 | `processes left by an earlier owner could not be decided:` and a line each, after stopping what is certain |
+| the look does not finish | 1 | `… did not finish within 20 s …` |
+
+The same 20 seconds bound the look of an `apply` before it starts an owner, and
+the last one of a live owner that stops. A process in an uninterruptible wait on a
+disk that does not answer can keep `reiny` itself from exiting; no limit inside it
+changes that.
+
+While another command looks (an `apply` before it starts anything, a second
+`stop`), `stop` touches nothing and says that the deployment may still be running.
+The `apply` is cancelled all the same; run `reiny stop` again.
 
 **What cannot be found** — check by hand if you use any of these:
 

@@ -80,6 +80,17 @@ covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 - **Writing** never delays or stops a start: the SDK writes on a thread of its own,
   without `fsync` (a record only matters during the boot that made it), and a
   failure is a warning. A process removes what it wrote when it ends normally.
+- **`stop` without an owner takes only this directory's.** The lock directory
+  holds the records of every root of a deployment; of those, only the owners that
+  have a record directory under this root count. Nothing is signalled while the
+  deployment's lock there is held: a copied directory carries the records of a
+  running owner. An `apply` takes over every dead owner of the deployment.
+- **The exit status says whether something was stopped.** With nothing on record
+  still running it fails as before (`deployment has no live owner`); 0 means that
+  what was found is gone, by a signal or by itself.
+- **The whole look has 20 s**, on a thread of its own, for `stop`, for `apply`
+  and for a live owner's stop. A disk or a process that does not answer then
+  fails the command and names that.
 - **A live owner** removes a record when it reaps the process. When it stops, it
   also stops the processes that recorded themselves and are still there.
 - **The CLI sweeps before it starts an owner**, so that a refusal reaches the

@@ -83,9 +83,14 @@ This changes what 0.12.0 does, described above. On Linux, processes that a dead 
 owner and SDK processes write, and stopped before a new owner starts anything:
 `SIGTERM`, then `SIGKILL` two seconds later. What cannot be told apart is not
 touched: `apply` then starts nothing, and `reiny stop` fails after stopping the
-rest, both naming the process ID and the command. `reiny stop` also works without
-a live owner. A detached daemon built on the SDK is now stopped with its
-deployment. See `docs/modules.md`, "When the owner is gone".
+rest, both naming the process ID and the command. A detached daemon built on the
+SDK is now stopped with its deployment.
+
+`reiny stop` also works without a live owner: it stops what the records of its
+directory name, and exits 0 once that is gone. With nothing to stop it fails with
+`deployment has no live owner`, as before. A look for left processes that does not
+finish within 20 seconds is given up with a failure. See `docs/modules.md`, "When
+the owner is gone".
 
 The SDK now watches the owner's pipe on a high descriptor number (1000, or just
 below a lower limit of open files), so that a second `close` of a number the

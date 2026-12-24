@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+use anyhow::Context as _;
 use anyhow::Result;
 
 use crate::prepared::PreparedDeployment;
@@ -11,11 +13,51 @@ use crate::prepared::PreparedDeployment;
 #[cfg(target_os = "linux")]
 mod linux;
 
+/// How long one look may take. The waits of a sweep add up to 11 s: what takes longer is a
+/// disk or a process that does not answer.
+#[cfg(target_os = "linux")]
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Run `look` on a thread of its own and give up on it after `LIMIT`, so that nothing holds a
+/// command or an owner for good. The thread keeps what it holds, locks included, until it
+/// returns or the process ends.
+#[cfg(target_os = "linux")]
+fn bounded<T: Send + 'static>(look: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("reiny-leftovers".into())
+        .spawn(move || {
+            if sender.send(look()).is_err() {
+                tracing::debug!("nobody waited for the look for left processes");
+            }
+        })
+        .context("starting to look for left processes")?;
+    receiver.recv_timeout(LIMIT).map_err(|_| {
+        anyhow::anyhow!(
+            "the look for processes left by an earlier owner did not finish within {} s: a disk \
+             or a process does not answer. Some may still be running: check with `ps` and run \
+             the command again.",
+            LIMIT.as_secs()
+        )
+    })
+}
+
+/// `bounded` where what went wrong is part of the answer.
+#[cfg(target_os = "linux")]
+fn bounded_look(look: impl FnOnce() -> Leftovers + Send + 'static) -> Leftovers {
+    bounded(look).unwrap_or_else(|error| Leftovers {
+        undecided: vec![format!("{error:#}")],
+        ..Leftovers::default()
+    })
+}
+
 /// What a look for processes left by an earlier owner did, and what it could not decide.
 #[derive(Debug, Default)]
 pub struct Leftovers {
     /// One line per process that was stopped, with how it was told to be ours.
     pub stopped: Vec<String>,
+    /// One line per process that was found running and ended by itself during the look.
+    pub ended: Vec<String>,
     /// One line per process or record that was not touched, with what to do about it.
     pub undecided: Vec<String>,
 }
@@ -55,19 +97,8 @@ pub(super) fn shared_directory() -> PathBuf {
 pub fn clear_leftovers(prepared: &PreparedDeployment) -> Result<Leftovers> {
     #[cfg(target_os = "linux")]
     {
-        let root = std::fs::canonicalize(&prepared.root)?;
-        let cache = root.join(".reiny");
-        super::private_directory(&cache)?;
-        let shared = shared_directory();
-        super::private_directory(&shared)?;
-        let identity = identity(prepared)?;
-        let Ok(_root) = super::lock_file(&cache.join("owner.lock")) else {
-            return Ok(Leftovers::default());
-        };
-        let Ok(_shared) = super::lock_file(&shared.join(format!("{identity}.lock"))) else {
-            return Ok(Leftovers::default());
-        };
-        Ok(take_over(&cache, &shared, &identity))
+        let (root, identity) = (prepared.root.clone(), identity(prepared)?);
+        bounded(move || clear(&root, &identity))?
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -77,26 +108,46 @@ pub fn clear_leftovers(prepared: &PreparedDeployment) -> Result<Leftovers> {
 }
 
 /// Stop what the dead owners of this root left behind, when there is no owner to ask.
-/// `None` when nothing is on record.
+/// `None` when nothing of them was found running, and while an owner holds the root.
 ///
 /// # Errors
-/// An owner holds the root, or the records cannot be opened.
+/// The records cannot be opened, or the look did not finish in time.
 pub fn stop_leftovers(root: &Path) -> Result<Option<Leftovers>> {
     #[cfg(target_os = "linux")]
     {
-        linux::stop_root(root)
+        let root = root.to_owned();
+        bounded(move || linux::stop_root(&root))?
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // While an owner holds the root, or may, nothing of it is left behind.
+        if !matches!(super::root_is_owned(root), Ok(false)) {
+            return Ok(None);
+        }
         Ok(cannot_look(root).then(|| Leftovers {
-            stopped: Vec::new(),
             undecided: vec![
                 "reiny cannot look for processes left by an owner on this platform; check for \
                  them by hand"
                     .into(),
             ],
+            ..Leftovers::default()
         }))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn clear(root: &Path, identity: &str) -> Result<Leftovers> {
+    let cache = std::fs::canonicalize(root)?.join(".reiny");
+    super::private_directory(&cache)?;
+    let shared = shared_directory();
+    super::private_directory(&shared)?;
+    let Ok(_root) = super::lock_file(&cache.join("owner.lock")) else {
+        return Ok(Leftovers::default());
+    };
+    let Ok(_shared) = super::lock_file(&shared.join(format!("{identity}.lock"))) else {
+        return Ok(Leftovers::default());
+    };
+    Ok(sweep_dead_owners(&cache, &shared, identity))
 }
 
 /// Say that nobody can look, if the last owner of `root` did not end cleanly. On Windows the
@@ -120,6 +171,12 @@ fn cannot_look(root: &Path) -> bool {
 /// Stop what earlier owners of the deployment left. The caller holds both owner locks.
 #[cfg(target_os = "linux")]
 pub(super) fn take_over(cache: &Path, shared: &Path, identity: &str) -> Leftovers {
+    let (cache, shared, identity) = (cache.to_owned(), shared.to_owned(), identity.to_owned());
+    bounded_look(move || sweep_dead_owners(&cache, &shared, &identity))
+}
+
+#[cfg(target_os = "linux")]
+fn sweep_dead_owners(cache: &Path, shared: &Path, identity: &str) -> Leftovers {
     let mut leftovers = Leftovers::default();
     let mut owners = linux::owners_below(&cache.join("records").join(identity), &mut leftovers);
     owners.extend(linux::owners_below(
@@ -214,10 +271,13 @@ impl OwnerRecords {
     /// At the end of a live owner: stop the processes that recorded themselves and are still
     /// there, such as a daemon that left the module's process group.
     pub(super) fn finish(&self) -> Leftovers {
-        let mut leftovers = Leftovers::default();
-        linux::sweep(&self.directories, false, &mut leftovers);
-        linux::log(&self.cache, &leftovers);
-        leftovers
+        let (cache, directories) = (self.cache.clone(), self.directories.clone());
+        bounded_look(move || {
+            let mut leftovers = Leftovers::default();
+            linux::sweep(&directories, false, &mut leftovers);
+            linux::log(&cache, &leftovers);
+            leftovers
+        })
     }
 }
 
