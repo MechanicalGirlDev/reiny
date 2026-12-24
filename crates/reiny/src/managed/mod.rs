@@ -258,20 +258,18 @@ impl Loss {
 
     /// `marked` is dropped once the reason can be read, which ends the wait in [`act`](Self::act).
     fn report(&self, marked: mpsc::SyncSender<()>) {
-        let ports = self.ports.upgrade();
-        // Held while the mark is written: `ready` removes a mark as it publishes.
-        let mut held = ports
-            .as_deref()
-            .map(|ports| ports.lock().unwrap_or_else(PoisonError::into_inner));
+        // Withdrawn as after any fault, so that a deployment owner sees one. The lock is let go
+        // before anything is written: a disk that hangs must not keep a program from releasing
+        // its ports. A `ready` that held it has published, and a later one is refused, so none
+        // removes the mark.
+        let withdrawn = self.ports.upgrade().map(|ports| {
+            let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
+            (ports.admission.take(), ports.ready.take())
+        });
         let failed = self
             .mark
             .as_deref()
             .and_then(|mark| std::fs::write(mark, TRANSPORT_CLOSED_MARK).err());
-        // Withdrawn as after any fault, so that a deployment owner sees one.
-        let withdrawn = held
-            .as_mut()
-            .map(|ports| (ports.admission.take(), ports.ready.take()));
-        drop(held);
         drop(withdrawn);
         let said = format!(
             "{TRANSPORT_CLOSED}: the engine dropped the responder of `@stop`, so this module can \

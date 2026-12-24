@@ -150,3 +150,62 @@ async fn the_mark_is_there_when_the_shutdown_can_first_be_seen() {
     holder.join().expect("holder");
     std::mem::forget(subscriber);
 }
+
+/// A disk that hangs must not keep a program from releasing its ports and reaching its cleanup.
+#[cfg(unix)]
+#[tokio::test]
+#[expect(clippy::panic, reason = "the fault under test")]
+async fn a_mark_that_cannot_be_written_yet_does_not_hold_the_ports() {
+    let directory = tempfile::tempdir().expect("directory");
+    let report = directory.path().join("report.json");
+    let bus = Local::new();
+    let mut bindings = bindings(SENDER);
+    bindings.outputs.insert(
+        "outgoing".to_owned(),
+        OutputBinding {
+            contract: contract("test.Probe"),
+        },
+    );
+    let mut options = options(Arc::new(bus.clone()), bindings);
+    options.module_report_path = Some(report.clone());
+    let cloudy = ModuleContext::open(options).await.expect("module");
+    let output = cloudy.output::<Probe>("outgoing").expect("output");
+    cloudy.ready().expect("ready");
+    let shutdown = cloudy.shutdown_handle();
+    // Opening a FIFO to write it blocks until someone reads: a write that hangs.
+    let mark = super::super::report::withdrawal_mark(&report);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&mark)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+
+    let key = Key::output(DOMAIN, SENDER, "fault", "Probe");
+    let subscriber = bus
+        .subscribe(&key, Box::new(|_| panic!("the transport closes")))
+        .expect("subscriber");
+    bus.publisher(&key, &crate::Qos::DEFAULT)
+        .expect("publisher")
+        .put(vec![0], None)
+        .expect("put");
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !shutdown.is_triggered() {
+        assert!(std::time::Instant::now() < deadline, "no shutdown");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let (done, released) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(output);
+        drop(cloudy);
+        let _ = done.send(());
+    });
+    let released = released.recv_timeout(Duration::from_secs(2));
+    // Lets the writer go on, so that no thread stays behind.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&mark);
+    assert!(released.is_ok(), "the ports were not released");
+    std::mem::forget(subscriber);
+}
