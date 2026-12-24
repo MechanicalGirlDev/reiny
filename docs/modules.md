@@ -847,6 +847,11 @@ needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
 again has those 2 s to call `ready()` again.
 
+The modules that the owner finds at the same moment to be stopped, for this or for
+the 30 s limit, are stopped together with one grace, as `reiny stop` does; with
+`suspend_deployment` the healthy ones too. A module that fails while others are
+being stopped follows after them.
+
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the
 SDK, and when the SDK cannot write the mark, which the module logs: the report

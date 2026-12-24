@@ -166,6 +166,10 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   the motors first, before any cleanup that takes long. A module that sets itself
   up again has 2 s to call `ready()` again. This needs a module built with the
   0.12.0 SDK (see "build every module again" above).
+- Modules that have to be stopped at the same moment, after a fault or at the 30 s
+  limit, are stopped together with one grace, not one after another. Four that fail
+  together and ignore the request took 8 s to stop and now take 4 s at most, which
+  `reiny status` and `reiny stop` wait for.
 - A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
   failed publication. The message is dropped, the route stays, and a warning with
   the number of failures so far appears at most every 5 s. Failures not yet
