@@ -34,32 +34,88 @@ impl Deployment {
     fn start_with(script: &str, configure: impl FnOnce(&mut RunSpec)) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let prepared = one_module(root.path(), script, configure)?;
-        Self::own(root, prepared)
+        Self::own(root, prepared, &NoProcesses)
     }
 
     /// Start `module` running `script` and one more module per `(name, script)`.
     pub(super) fn start_beside(script: &str, others: &[(&str, &str)]) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let mut prepared = one_module(root.path(), script, |_| {})?;
-        for (name, script) in others {
-            let mut node = prepared.nodes[0].clone();
-            node.namespace = format!("{}/{name}", prepared.deployment);
-            node.bindings.namespace.clone_from(&node.namespace);
-            node.bindings.endpoint_namespace.clone_from(&node.namespace);
-            node.run.args = vec!["-c".into(), (*script).into()];
-            prepared.nodes.push(node);
-        }
-        Self::own(root, prepared)
+        add_modules(&mut prepared, others);
+        Self::own(root, prepared, &NoProcesses)
     }
 
-    fn own(root: TempDir, prepared: PreparedDeployment) -> Result<Self> {
+    pub(super) fn observed(
+        script: &str,
+        observer: &'static dyn ModuleObserver,
+        configure: impl FnOnce(&mut RunSpec),
+    ) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let prepared = one_module(root.path(), script, configure)?;
+        Self::own(root, prepared, observer)
+    }
+
+    /// Make the running process as old as if it had been started `by` earlier.
+    pub(super) fn age(&mut self, by: Duration) -> Result<()> {
+        let name = self.name.clone();
+        self.age_of(&name, by)
+    }
+
+    pub(super) fn age_of(&mut self, name: &str, by: Duration) -> Result<()> {
+        self.owner
+            .children
+            .get_mut(name)
+            .context("no running process")?
+            .age(by)
+    }
+
+    /// The namespace of the module `name` started beside `module`.
+    pub(super) fn sibling(&self, name: &str) -> String {
+        self.name.replace("/module", &format!("/{name}"))
+    }
+
+    /// Like [`Self::start_beside`] with an observer of the test's own.
+    pub(super) fn observed_beside(
+        script: &str,
+        observer: &'static dyn ModuleObserver,
+        others: &[(&str, &str)],
+    ) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let mut prepared = one_module(root.path(), script, |_| {})?;
+        add_modules(&mut prepared, others);
+        Self::own(root, prepared, observer)
+    }
+
+    /// Deliver every module's readiness report and let the owner accept them.
+    pub(super) fn accept_reports(&mut self) -> Result<()> {
+        for node in &self.owner.desired.nodes {
+            let report = ModuleReport {
+                version: MODULE_REPORT_VERSION,
+                fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
+                namespace: node.bindings.namespace.clone(),
+                endpoint_namespace: node.bindings.endpoint_namespace.clone(),
+                inputs: BTreeMap::new(),
+                outputs: BTreeMap::new(),
+            };
+            let generation = self.owner.status.modules[&node.namespace].generation;
+            let directory = self.owner.launcher.directory(generation);
+            atomic_json(&directory.join("report.json"), &report)?;
+        }
+        self.owner.observe()
+    }
+
+    fn own(
+        root: TempDir,
+        prepared: PreparedDeployment,
+        observer: &'static dyn ModuleObserver,
+    ) -> Result<Self> {
         let name = prepared.nodes[0].namespace.clone();
-        let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
+        let mut owner = Owner::new(prepared, observer, BTreeMap::new())?;
         owner.reconcile()?;
         Ok(Self { root, owner, name })
     }
 
-    fn module(&self) -> &crate::ModuleStatus {
+    pub(super) fn module(&self) -> &crate::ModuleStatus {
         &self.owner.status.modules[&self.name]
     }
 
@@ -88,7 +144,7 @@ impl Deployment {
     }
 
     /// Start the scheduled retry. A start that fails at once schedules the next one here.
-    fn retry_now(&mut self) -> Result<Option<Duration>> {
+    pub(super) fn retry_now(&mut self) -> Result<Option<Duration>> {
         let due = self.owner.retries.get_mut(&self.name).context("no retry")?;
         *due = Instant::now();
         let observed = Instant::now();
@@ -185,6 +241,18 @@ pub(super) fn one_module(
         component_hosts: BTreeMap::new(),
         resources: BTreeMap::new(),
     })
+}
+
+/// One more module per `(name, script)`, otherwise like the first one.
+fn add_modules(prepared: &mut PreparedDeployment, others: &[(&str, &str)]) {
+    for (name, script) in others {
+        let mut node = prepared.nodes[0].clone();
+        node.namespace = format!("{}/{name}", prepared.deployment);
+        node.bindings.namespace.clone_from(&node.namespace);
+        node.bindings.endpoint_namespace.clone_from(&node.namespace);
+        node.run.args = vec!["-c".into(), (*script).into()];
+        prepared.nodes.push(node);
+    }
 }
 
 #[track_caller]
@@ -374,4 +442,36 @@ fn apply_retries_a_given_up_module_with_a_fresh_count() -> Result<()> {
     deployment.owner.apply(unchanged)?;
     assert_eq!(deployment.module().generation, 4);
     assert_gives_up_after_three_starts(&mut deployment, applied)
+}
+
+/// A module may be started by a wrapper that runs what follows its `--` (`uv run -- python
+/// main.py`). The launcher's flags reach the module only because they are appended at the end.
+#[test]
+fn a_module_behind_a_wrapper_gets_the_launcher_flags() -> Result<()> {
+    const WRAPPER: &str = r#"while [ "$1" != -- ]; do shift; done; shift; exec "$@""#;
+    const MODULE: &str = r#"printf '%s\n' "$@" > seen.tmp; mv seen.tmp seen; exec sleep 60"#;
+    let deployment = Deployment::start_with(STAY_UP, |run| {
+        run.args = [
+            "-c", WRAPPER, "wrapper", "run", "--", "/bin/sh", "-c", MODULE, "module",
+        ]
+        .map(String::from)
+        .to_vec();
+    })?;
+    let seen = deployment.root.path().join("seen");
+    let deadline = Instant::now() + EXIT_PATIENCE;
+    while !seen.exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "the wrapped module did not start"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let seen = std::fs::read_to_string(seen)?;
+    for flag in ["--name", "--domain", "--module-bindings"] {
+        ensure!(
+            seen.lines().any(|line| line == flag),
+            "the wrapped module did not get {flag}, only: {seen:?}"
+        );
+    }
+    Ok(())
 }

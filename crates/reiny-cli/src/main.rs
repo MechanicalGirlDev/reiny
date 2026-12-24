@@ -182,6 +182,12 @@ fn main() -> std::process::ExitCode {
 fn run() -> Result<()> {
     let arguments: Vec<String> = std::env::args().collect();
     if let Some(path) = positional_module(&arguments) {
+        // The shorthand takes no options; dropping one would start something else
+        // than was asked for.
+        let used = if arguments[1] == "--config" { 3 } else { 2 };
+        if let Some(extra) = arguments.get(used) {
+            anyhow::bail!("unexpected argument '{extra}'; use `reiny run` to pass options");
+        }
         init_tracing("info");
         return applycmd::apply_path(&path, false, None, 30.0);
     }
@@ -243,7 +249,10 @@ fn dispatch(command: Command) -> Result<()> {
             applycmd::apply_args(args)
         }
         Command::Status { path, json } => modulecmd::status(&path, json),
-        Command::Stop { path, json } => modulecmd::stop(&path, json),
+        Command::Stop { path, json } => {
+            init_tracing("info");
+            modulecmd::stop(&path, json)
+        }
         Command::Supervise { prepared } => {
             init_tracing("info");
             modulecmd::supervise(&prepared)

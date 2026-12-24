@@ -167,6 +167,16 @@ pub fn seal(buf: &mut [u8], header: Header, payload_len: usize) -> Result<usize,
     Ok(raw_len)
 }
 
+/// Whether a frame as [`encode`] wrote it is what keeps the link working: a Hello, a Ping, a Reply
+/// or an Error. No decoding: no header byte before the kind is zero, so the kind sits one byte
+/// further on than in the raw frame, and a Hello's kind, which is zero, is the code byte 4.
+#[cfg(any(feature = "std", test))]
+pub(crate) fn is_urgent(encoded: &[u8]) -> bool {
+    matches!(encoded, [4, ..])
+        || matches!(encoded, [code, _, _, _, kind, ..] if *code > 4
+            && [Kind::Ping, Kind::Reply, Kind::Error].iter().any(|k| *kind == *k as u8))
+}
+
 /// Split a raw frame (already COBS-decoded) into its header and payload. A CRC mismatch, a frame
 /// that is too short, or an unknown kind are all `Err`.
 pub fn parse(frame: &[u8]) -> Result<(Header, &[u8]), WireError> {
@@ -1128,5 +1138,26 @@ mod tests {
         let n = hello_write(&mut buf, false, false, "l", core::iter::empty()).unwrap();
         buf[1] = 1;
         assert!(hello_parse(&buf[..n]).is_err());
+    }
+
+    #[test]
+    fn what_keeps_the_link_working_is_told_apart_from_the_rest() {
+        let kinds = [
+            (Kind::Hello, true),
+            (Kind::Ping, true),
+            (Kind::Reply, true),
+            (Kind::Error, true),
+            (Kind::Data, false),
+            (Kind::Request, false),
+        ];
+        for (kind, urgent) in kinds {
+            for (hash, seq) in [(0, 0), (u32::MAX, 7)] {
+                let (mut raw, mut out) = ([0; 32], [0; 40]);
+                raw[HEADER..HEADER + 3].copy_from_slice(&[1, 0, 2]);
+                let n = seal(&mut raw, Header { kind, hash, seq }, 3).unwrap();
+                let n = encode(&raw[..n], &mut out).unwrap();
+                assert_eq!(is_urgent(&out[..n]), urgent, "{kind:?} {hash} {seq}");
+            }
+        }
     }
 }

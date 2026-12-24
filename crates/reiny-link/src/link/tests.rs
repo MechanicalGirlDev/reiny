@@ -683,6 +683,7 @@ fn config_drives_the_ping_and_timeout_deadlines() {
     let config = LinkConfig {
         ping_interval_ms: 50,
         timeout_ms: 120,
+        ..LinkConfig::default()
     };
     let mut a = link("a").with_config(config);
     let mut b = link("b").with_config(config);
@@ -1324,4 +1325,192 @@ fn mismatched_response_metadata_rejects_the_entire_peer_contract() {
     assert!(caller.next().is_none());
     assert!(!caller.is_connected());
     assert_eq!(caller.peer_types().count(), 0);
+}
+
+/// A driver that reads before its next tick must be able to say when it received: a frame must not
+/// be taken to have arrived at the previous tick.
+#[test]
+fn a_frame_fed_after_a_pause_counts_as_received_now() {
+    let (mut a, mut b) = (link("host"), link("mcu"));
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    b.tick(1000);
+    a.set_clock(2900);
+    while pump(&mut a, &mut b) {}
+    assert!(a.next().is_none());
+    assert_eq!(a.tick(3500), None, "heard 600 ms ago");
+}
+
+/// On a host whose application fills the send buffer, a reply neither is refused for lack of room
+/// nor waits behind the queued data.
+#[test]
+fn answers_go_ahead_of_queued_data_and_have_room_left() {
+    let (mut a, mut b) = (link("caller"), link("server"));
+    b.publishes::<Pos>("position").unwrap();
+    a.subscribes::<Pos>("position").unwrap();
+    a.rpc_client::<Add>("addition").unwrap();
+    b.rpc_server::<Add>("addition").unwrap();
+    b.prioritize();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    let seq = a.request("addition", &Add { a: 1, b: 2 }).unwrap();
+    while pump(&mut a, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Request(_))));
+    let mut queued = 0;
+    while b.send("position", &Pos { x: 1 }) == Ok(true) {
+        queued += 1;
+    }
+    assert!(queued > 10, "{queued}");
+    b.reply::<Add>("addition", seq, &Sum { s: 3 }).unwrap();
+    let mut first = [0; L::MAX_ENCODED];
+    b.drain_frame(&mut first).unwrap();
+    while a.feed(&first) == 0 {}
+    assert!(matches!(a.next(), Some(Event::Reply(_))), "data went first");
+}
+
+/// Among themselves the urgent frames keep their order: a reply must not reach a peer before the
+/// `HelloAck` that makes it listen.
+#[test]
+fn urgent_frames_stay_behind_the_hello_queued_before_them() {
+    let mut b = link("server");
+    b.rpc_server::<Add>("addition").unwrap();
+    b.prioritize();
+    let mut a = link("caller");
+    a.rpc_client::<Add>("addition").unwrap();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    let first = a.request("addition", &Add { a: 1, b: 2 }).unwrap();
+    while pump(&mut a, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Request(_))));
+    // Queued and not drained: a second HelloAck, then the reply.
+    let mut c = link("caller");
+    c.rpc_client::<Add>("addition").unwrap();
+    c.tick(0);
+    c.tick(1000);
+    while pump(&mut c, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Connected(_))));
+    b.reply::<Add>("addition", first, &Sum { s: 3 }).unwrap();
+    let mut frame = [0; L::MAX_ENCODED];
+    let n = b.drain_frame(&mut frame).unwrap();
+    let len = wire::decode_in_place(&mut frame[..n - 1]).unwrap();
+    assert_eq!(
+        wire::parse(&frame[..len]).unwrap().0.kind,
+        wire::Kind::Hello
+    );
+}
+
+/// The `HelloAck` goes ahead of the queued data, so that data must not follow it: a peer that has
+/// restarted would take what was sent to its previous run.
+#[test]
+fn a_restarted_peer_gets_nothing_that_was_queued_for_its_previous_run() {
+    let (mut a, mut b) = (link("sender"), link("receiver"));
+    a.publishes::<Pos>("position").unwrap();
+    b.subscribes::<Pos>("position").unwrap();
+    a.prioritize();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    assert_eq!(a.send("position", &Pos { x: 1 }), Ok(true));
+    let mut b = link("receiver");
+    b.subscribes::<Pos>("position").unwrap();
+    b.tick(1000);
+    // One direction only: what `a` holds is still queued when the new Hello reaches it.
+    let mut hello = [0; L::MAX_ENCODED];
+    let n = b.drain(&mut hello);
+    assert_eq!(a.feed(&hello[..n]), n);
+    assert!(matches!(a.next(), Some(Event::Connected(_))));
+    while pump(&mut a, &mut b) {}
+    assert!(matches!(b.next(), Some(Event::Connected(_))));
+    assert!(b.next().is_none(), "the old data arrived");
+}
+
+/// A peer that came up after we had said our Hello never acknowledges one, so nothing marks that it
+/// had heard us. Its restart must still be taken as one.
+#[test]
+fn a_peer_that_missed_our_hello_gets_nothing_of_its_previous_run_either() {
+    let (mut a, mut b) = (link("sender"), link("receiver"));
+    a.publishes::<Pos>("position").unwrap();
+    b.subscribes::<Pos>("position").unwrap();
+    a.prioritize();
+    a.tick(0);
+    let mut frame = [0; L::MAX_ENCODED];
+    assert!(a.drain(&mut frame) > 0, "our Hello, which nobody reads");
+    for restart in [false, true] {
+        if restart {
+            assert_eq!(a.send("position", &Pos { x: 1 }), Ok(true));
+            b = link("receiver");
+            b.subscribes::<Pos>("position").unwrap();
+        }
+        b.tick(1000);
+        let n = b.drain(&mut frame);
+        assert_eq!(a.feed(&frame[..n]), n);
+        assert!(matches!(a.next(), Some(Event::Connected(_))));
+        while pump(&mut a, &mut b) {}
+        assert!(matches!(b.next(), Some(Event::Connected(_))));
+        assert!(b.next().is_none(), "the old data arrived");
+    }
+}
+
+/// The room kept for answers is never so large that a frame which fits an empty buffer is refused.
+#[test]
+fn a_frame_that_only_just_fits_is_taken_by_an_empty_buffer() {
+    let (mut a, mut b) = (link("sender"), link("receiver"));
+    a.publishes::<Pos>("position").unwrap();
+    b.subscribes::<Pos>("position").unwrap();
+    a.prioritize();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    let hash = wire::endpoint_hash("sender", "position");
+    // More than fifteen sixteenths of the 1024 bytes.
+    assert_eq!(a.send_raw(hash, &[1; 980]), Ok(true));
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn what_a_second_hello_discards_is_logged() {
+    use std::sync::{Arc, Mutex};
+
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // With only one subscriber in the process, `tracing` caches that nobody wants an event when a
+    // test on another thread reaches it first. A second one makes it ask every time.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let written = Arc::<Mutex<Vec<u8>>>::default();
+    let into = written.clone();
+    let log = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || Log(into.clone()))
+        .finish();
+    tracing::subscriber::with_default(log, || {
+        let (mut a, mut b) = (link("sender"), link("receiver"));
+        a.publishes::<Pos>("position").unwrap();
+        b.subscribes::<Pos>("position").unwrap();
+        a.prioritize();
+        connect(&mut a, &mut b);
+        settle(&mut a, &mut b);
+        assert_eq!(a.send("position", &Pos { x: 1 }), Ok(true));
+        assert_eq!(a.send("position", &Pos { x: 2 }), Ok(true));
+        let mut b = link("receiver");
+        b.subscribes::<Pos>("position").unwrap();
+        b.tick(1000);
+        let mut hello = [0; L::MAX_ENCODED];
+        let n = b.drain(&mut hello);
+        assert_eq!(a.feed(&hello[..n]), n);
+        assert!(matches!(a.next(), Some(Event::Connected(_))));
+    });
+    let log = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("discarded") && log.contains("frames=2"),
+        "{log:?}"
+    );
 }

@@ -117,7 +117,14 @@ impl Session {
             );
         if !expected_cancellation {
             self.failure.get_or_insert_with(|| {
-                format!("host failure {:?} in {:?}", failure.code, failure.phase)
+                let instance = failure
+                    .instance
+                    .as_ref()
+                    .map_or_else(String::new, |namespace| format!(" ({namespace})"));
+                format!(
+                    "host failure {:?} in {:?}{instance}: {}",
+                    failure.code, failure.phase, failure.message
+                )
             });
         }
         let status = deployment

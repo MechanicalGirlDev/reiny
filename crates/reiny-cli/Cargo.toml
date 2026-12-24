@@ -67,5 +67,9 @@ zenoh = { workspace = true, features = ["unstable"] }
 prost-types = { workspace = true }
 tempfile = "3"
 
+[[test]]
+name = "owner_lease"
+harness = false
+
 [lints]
 workspace = true

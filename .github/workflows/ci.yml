@@ -52,9 +52,8 @@ jobs:
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # e2e (reiny-engine-zenoh/tests/e2e.rs) and bag e2e (reiny-cli/tests/bag_e2e.rs) run real zenoh
-      # on fixed loopback ports with multicast off,
-      # so they are deterministic even on a network-isolated runner.
+      # The live-zenoh tests run over loopback with multicast off and no fixed port,
+      # so they stay deterministic on a network-isolated runner.
       - name: test
         run: cargo test --workspace
 

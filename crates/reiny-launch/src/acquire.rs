@@ -14,6 +14,39 @@ use crate::file_lock::FileLock;
 use crate::progress::CancelToken;
 use crate::runner::{self, Stream};
 
+/// What `git rev-parse --local-env-vars` lists: variables that point Git at the
+/// caller's repository, as a hook's `GIT_DIR` does. `GIT_CONFIG_PARAMETERS` and
+/// `GIT_CONFIG_COUNT` stay, as Git keeps them for its own submodules: they carry
+/// configuration such as credentials and URL rewrites.
+const REPOSITORY_VARIABLES: [&str; 13] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+fn disagreement(
+    update: &str,
+    (url, reference): &(String, String),
+    (first, first_commit): (&str, &str),
+    (second, second_commit): (&str, &str),
+) -> anyhow::Error {
+    anyhow::anyhow!(
+        "lock.yaml holds two commits for '{url}' at ref '{reference}': {first} uses \
+         {first_commit} and {second} uses {second_commit}; run `{update}` to move \
+         both to one commit"
+    )
+}
+
 /// A Git repository and an exact reference containing a module.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +82,25 @@ struct Lock {
     modules: BTreeMap<String, Record>,
 }
 
+/// The command that moves the pins of the deployment declared in `manifest`, as a
+/// shell reads it: without a path, `reiny update` reads `main.yaml`.
+fn update_command(manifest: Option<&Path>) -> String {
+    let Some(manifest) = manifest else {
+        return "reiny update".to_owned();
+    };
+    let path = manifest.display().to_string();
+    let plain = |c: char| {
+        c.is_alphanumeric() || "/._-+".contains(c) || (cfg!(windows) && "\\:?".contains(c))
+    };
+    if path.chars().all(plain) {
+        format!("reiny update {path}")
+    } else if cfg!(windows) {
+        format!("reiny update \"{path}\"")
+    } else {
+        format!("reiny update '{}'", path.replace('\'', r"'\''"))
+    }
+}
+
 /// A transaction holding the root lock until resolution is finished or dropped.
 pub(crate) struct SourceResolver {
     root: PathBuf,
@@ -56,9 +108,17 @@ pub(crate) struct SourceResolver {
     update: bool,
     lock: Option<FileLock>,
     records: BTreeMap<String, Record>,
-    resolved: BTreeMap<(String, String), String>,
+    /// The lock as it was loaded. Pins are looked up here, since resolving an instance
+    /// replaces its record, which may be the only one for another URL and ref.
+    loaded: BTreeMap<String, Record>,
+    /// The commit of each URL and ref in this load, and the instance that chose it.
+    resolved: BTreeMap<(String, String), (String, String)>,
+    /// First segment of the namespaces this transaction has resolved.
+    deployment: String,
     failed: bool,
     cancel: CancelToken,
+    /// The selected runtime manifest, for the command that errors suggest.
+    pub(crate) manifest: Option<PathBuf>,
 }
 
 impl SourceResolver {
@@ -92,8 +152,11 @@ impl SourceResolver {
         };
         let lock_path = root.join("lock.yaml");
         let records = if lock_path.exists() {
-            let parsed: Lock = serde_yaml::from_slice(&fs::read(&lock_path)?)
-                .context("parse Git module lockfile")?;
+            let text = fs::read(&lock_path)?;
+            // As for manifests: a typed map would keep the last of two equal keys.
+            let parsed: Lock = serde_yaml::from_slice::<serde_yaml::Value>(&text)
+                .and_then(|_| serde_yaml::from_slice(&text))
+                .with_context(|| format!("parse Git module lockfile {}", lock_path.display()))?;
             ensure!(
                 parsed.version == 1,
                 "unsupported Git lock version {}",
@@ -113,10 +176,13 @@ impl SourceResolver {
             cache,
             update,
             lock: Some(lock),
+            loaded: records.clone(),
             records,
             resolved: BTreeMap::new(),
+            deployment: String::new(),
             failed: false,
             cancel: cancel.clone(),
+            manifest: None,
         })
     }
 
@@ -178,50 +244,43 @@ impl SourceResolver {
         let previous = self.records.get(namespace).filter(|record| {
             record.url == url && record.reference == source.reference && record.path == source.path
         });
-        let pinned = if self.update {
-            None
-        } else {
-            previous.map(|record| record.commit.clone())
+        let own = previous.map(|record| record.commit.clone());
+        let deployment = namespace.split('/').next().unwrap_or(namespace);
+        deployment.clone_into(&mut self.deployment);
+        let key = (url.clone(), source.reference.clone());
+        // One URL and ref mean one commit for every instance of the deployment.
+        // Looked up even when another instance has chosen already, so that a lock with
+        // two commits is refused whatever order the instance names sort in.
+        let held = match &own {
+            _ if self.update => None,
+            Some(own) => Some((namespace.to_owned(), own.clone())),
+            None => self.pin_of(&key)?,
+        };
+        let pinned = match (self.resolved.get(&key), held) {
+            (Some((other, chosen)), Some((holder, commit))) if *chosen != commit => {
+                return Err(disagreement(
+                    &update_command(self.manifest.as_deref()),
+                    &key,
+                    (other, chosen),
+                    (&holder, &commit),
+                ));
+            }
+            (Some((_, chosen)), _) => Some(chosen.clone()),
+            (None, held) => held.map(|(_, commit)| commit),
         };
         let repo = self.cache.join("repos").join(hash(url.as_bytes()));
-        fs::create_dir_all(repo.parent().context("repository cache parent")?)?;
-        if !repo.exists() {
-            fs::create_dir(&repo)?;
-            if let Err(error) = self.git(&repo, &["init", "--bare", "--template="]) {
-                fs::remove_dir_all(&repo)?;
-                return Err(error);
-            }
+        let mut acquired = self.acquire(&repo, &url, &source.reference, pinned.as_deref());
+        if acquired.is_err() && self.cancel.check().is_ok() && self.is_damaged(&repo) {
+            acquired = self.rebuild(&repo, &url, &source.reference, pinned.as_deref());
         }
-        let commit = if let Some(commit) = pinned {
-            validate_commit(&commit)?;
-            if self
-                .git(&repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])
-                .is_err()
-            {
-                // Never fetch the mutable ref as a substitute for a missing pin.
-                self.git(&repo, &["fetch", "--no-tags", "--", &url, &commit])?;
-                self.git(&repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])?;
-            }
-            commit
-        } else if let Some(commit) = self.resolved.get(&(url.clone(), source.reference.clone())) {
-            commit.clone()
-        } else {
-            self.git(
-                &repo,
-                &["fetch", "--no-tags", "--", &url, &source.reference],
-            )?;
-            let commit = self.git(&repo, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"])?;
-            let commit = commit.trim().to_owned();
-            validate_commit(&commit)?;
-            self.resolved
-                .insert((url.clone(), source.reference.clone()), commit.clone());
-            commit
-        };
-        let checkout = materialize(&self.cache, &repo, &url, &commit, &self.cancel)?;
+        let (commit, checkout) = acquired?;
+        self.resolved
+            .entry(key)
+            .or_insert_with(|| (namespace.to_owned(), commit.clone()));
         let module = checkout
             .join(&source.path)
             .canonicalize()
-            .context("Git module path does not exist")?;
+            .with_context(|| self.missing_path(source, &url, &commit))?;
         ensure!(
             module.starts_with(&checkout),
             "Git module path escapes its checkout"
@@ -239,6 +298,145 @@ impl SourceResolver {
         Ok(module)
     }
 
+    /// Why the module is not in the checkout of `commit`. A pin from the lock may be
+    /// older than the path, which only moving the pin helps.
+    fn missing_path(&self, source: &GitSource, url: &str, commit: &str) -> String {
+        let message = format!(
+            "Git module path '{}' does not exist at commit {commit} of '{url}'",
+            source.path.display()
+        );
+        let locked = !self.update
+            && self.deployment_records().any(|(_, record)| {
+                record.url == url && record.reference == source.reference && record.commit == commit
+            });
+        if !locked {
+            return message;
+        }
+        format!(
+            "{message}, which lock.yaml pins for ref '{}'; if the path was added later, \
+             run `{}` (it moves every Git pin of the deployment)",
+            source.reference,
+            update_command(self.manifest.as_deref())
+        )
+    }
+
+    /// Loaded records of this deployment, including those of modules it no longer has.
+    fn deployment_records(&self) -> impl Iterator<Item = (&String, &Record)> {
+        self.loaded
+            .iter()
+            .filter(|(namespace, _)| namespace.split('/').next() == Some(self.deployment.as_str()))
+    }
+
+    /// The commit the lock already holds for this URL and ref, for an instance that
+    /// has no record of its own.
+    fn pin_of(&self, key: &(String, String)) -> Result<Option<(String, String)>> {
+        let mut records = self
+            .deployment_records()
+            .filter(|(_, record)| record.url == key.0 && record.reference == key.1);
+        let Some((first, pin)) = records.next() else {
+            return Ok(None);
+        };
+        if let Some((other, record)) = records.find(|(_, record)| record.commit != pin.commit) {
+            return Err(disagreement(
+                &update_command(self.manifest.as_deref()),
+                key,
+                (first, &pin.commit),
+                (other, &record.commit),
+            ));
+        }
+        Ok(Some((first.clone(), pin.commit.clone())))
+    }
+
+    /// The pinned (or newly fetched) commit of `url`, and its checkout.
+    fn acquire(
+        &mut self,
+        repo: &Path,
+        url: &str,
+        reference: &str,
+        pinned: Option<&str>,
+    ) -> Result<(String, PathBuf)> {
+        if !repo.exists() {
+            self.initialize(repo)?;
+        }
+        // Naming the repository keeps Git from using one further up when this one is broken.
+        let git_dir = format!("--git-dir={}", git_path(repo)?);
+        let commit = if let Some(commit) = pinned {
+            validate_commit(commit)?;
+            let object = format!("{commit}^{{commit}}");
+            let exists = [git_dir.as_str(), "cat-file", "-e", &object];
+            if self.git(&self.cache, &exists).is_err() {
+                // Never fetch the mutable ref as a substitute for a missing pin.
+                self.git(
+                    &self.cache,
+                    &[&git_dir, "fetch", "--no-tags", "--", url, commit],
+                )?;
+                self.git(&self.cache, &exists)?;
+            }
+            commit.to_owned()
+        } else {
+            self.git(
+                &self.cache,
+                &[&git_dir, "fetch", "--no-tags", "--", url, reference],
+            )?;
+            let commit = self.git(
+                &self.cache,
+                &[&git_dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+            )?;
+            let commit = commit.trim().to_owned();
+            validate_commit(&commit)?;
+            commit
+        };
+        let checkout = materialize(&self.cache, repo, url, &commit, &self.cancel)?;
+        Ok((commit, checkout))
+    }
+
+    /// Initialise beside the final place and rename, so that an interrupted run
+    /// leaves no half-made repository there.
+    fn initialize(&self, repo: &Path) -> Result<()> {
+        let parent = repo.parent().context("repository cache parent")?;
+        fs::create_dir_all(parent)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".repo-")
+            .tempdir_in(parent)?;
+        let stage = git_path(staging.path())?;
+        self.git(parent, &["init", "--bare", "--template=", "--", &stage])?;
+        fs::rename(staging.path(), repo)?;
+        Ok(())
+    }
+
+    fn is_damaged(&self, repo: &Path) -> bool {
+        repo.exists()
+            && git_path(repo).is_ok_and(|repo| {
+                self.git(&self.cache, &[&format!("--git-dir={repo}"), "fsck"])
+                    .is_err()
+            })
+            && self.cancel.check().is_ok()
+    }
+
+    /// Acquire into a new repository. The old one comes back if that fails too, so an
+    /// unreachable remote never costs the cache.
+    fn rebuild(
+        &mut self,
+        repo: &Path,
+        url: &str,
+        reference: &str,
+        pinned: Option<&str>,
+    ) -> Result<(String, PathBuf)> {
+        let aside = tempfile::Builder::new()
+            .prefix(".damaged-")
+            .tempdir_in(repo.parent().context("repository cache parent")?)?;
+        let old = aside.path().join("repo");
+        fs::rename(repo, &old)?;
+        let acquired = self.acquire(repo, url, reference, pinned);
+        if acquired.is_err() {
+            if repo.exists() {
+                fs::remove_dir_all(repo)?;
+            }
+            fs::rename(&old, repo)?;
+        }
+        acquired
+    }
+
     /// Atomically publish all successful pins to `root/lock.yaml`.
     ///
     /// # Errors
@@ -253,6 +451,18 @@ impl SourceResolver {
             !self.failed,
             "cannot write lockfile after failed Git resolution"
         );
+        if self.update {
+            // A removed module's record must not keep the old commit, or the next
+            // instance of the same URL and ref would find two.
+            for (namespace, record) in &mut self.records {
+                let key = (record.url.clone(), record.reference.clone());
+                if namespace.split('/').next() == Some(self.deployment.as_str())
+                    && let Some((_, commit)) = self.resolved.get(&key)
+                {
+                    record.commit.clone_from(commit);
+                }
+            }
+        }
         if self.records.is_empty() {
             self.lock.take();
             return Ok(());
@@ -284,7 +494,20 @@ fn materialize(
     let checkout = cache
         .join("checkouts")
         .join(hash(format!("{url}\0{commit}").as_bytes()));
-    if !checkout.exists() {
+    let usable = checkout.exists()
+        && git(
+            cache,
+            &[
+                &format!("--git-dir={}", git_path(&checkout.join(".git"))?),
+                "rev-parse",
+                "--verify",
+                "HEAD",
+            ],
+            cancel,
+        )
+        .is_ok();
+    cancel.check()?;
+    if !usable {
         fs::create_dir_all(checkout.parent().context("checkout cache parent")?)?;
         let staging = tempfile::Builder::new()
             .prefix(".checkout-")
@@ -307,10 +530,21 @@ fn materialize(
             )?;
             git(
                 staging.path(),
-                &["checkout", "--detach", "--force", commit, "--"],
+                &[
+                    &format!("--git-dir={}", git_path(&staging.path().join(".git"))?),
+                    &format!("--work-tree={stage_arg}"),
+                    "checkout",
+                    "--detach",
+                    "--force",
+                    commit,
+                    "--",
+                ],
                 cancel,
             )?;
             cancel.check()?;
+            if checkout.exists() {
+                fs::remove_dir_all(&checkout)?;
+            }
             fs::rename(staging.path(), &checkout)?;
             Ok::<(), anyhow::Error>(())
         })();
@@ -419,6 +653,9 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+    for name in REPOSITORY_VARIABLES {
+        command.env_remove(name);
+    }
     let mut stdout = String::new();
     let mut stderr = String::new();
     let status = runner::run(command, cancel, |stream, text| {
@@ -435,9 +672,48 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
     if !status.success() {
         bail!(
             "Git {} failed: {}",
-            args.first().copied().unwrap_or_default(),
+            args.iter()
+                .find(|arg| !arg.starts_with('-'))
+                .copied()
+                .unwrap_or_default(),
             stderr.trim()
         );
     }
     Ok(stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_update_command_survives_a_shell() {
+        assert_eq!(
+            update_command(Some(Path::new("/srv/robot/sim.yaml"))),
+            "reiny update /srv/robot/sim.yaml"
+        );
+        assert_eq!(
+            update_command(Some(Path::new("/srv/nop's robot/sim.yaml"))),
+            r"reiny update '/srv/nop'\''s robot/sim.yaml'"
+        );
+    }
+
+    #[test]
+    fn only_a_broken_repository_counts_as_damaged() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let resolver = SourceResolver::open(directory.path(), false)?;
+        let repo = resolver.cache.join("repos/one");
+        assert!(!resolver.is_damaged(&repo), "there is nothing to rebuild");
+        resolver.initialize(&repo)?;
+        assert!(!resolver.is_damaged(&repo), "a sound repository");
+        fs::write(repo.join("HEAD"), "")?;
+        assert!(resolver.is_damaged(&repo));
+        resolver.cancel.cancel();
+        assert!(
+            !resolver.is_damaged(&repo),
+            "a cancelled check says nothing about the repository"
+        );
+        Ok(())
+    }
 }

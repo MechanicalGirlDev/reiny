@@ -35,7 +35,54 @@ pub struct LinkConfig {
     pub ping_interval_ms: u32,
     /// Go `Disconnected` after this long without receiving anything. Two to three times
     /// `ping_interval_ms` is a reasonable choice.
+    /// About the link as a whole; how long one call waits is `reply_timeout_ms`.
     pub timeout_ms: u32,
+    /// How long one [`Link::request`] waits for its Reply or Error. When it passes, only that
+    /// call is given up: its slot is freed and [`Event::Unanswered`] is reported; the link stays
+    /// up. **The server may have executed the request, or may still execute it**, so sending it
+    /// again without looking can execute it twice. `0` means never.
+    ///
+    /// Keep it at 500 ms or more: the numbers of abandoned calls are shared by all services, so
+    /// with a short time and one service that never answers, `request` returns
+    /// [`Error::TableFull`] for the healthy ones too.
+    ///
+    /// Not to be confused with `timeout_ms`, which watches the link: any frame from the peer
+    /// restarts that one, and nothing but this call's answer stops this one.
+    ///
+    /// `0` also means that a call lost in a restart of the peer that could not be noticed keeps
+    /// its slot for good: that is so for a restart within the first round trip after connecting,
+    /// and with a 0.11.0 peer up to 999 ms after it. Do not use `0` unless the application
+    /// replaces the `Link` itself when that happens. A value above `u32::MAX / 2` (24 days)
+    /// counts as that.
+    ///
+    /// The time is measured from the first [`Link::tick`] after the request, so a call is never
+    /// given up early.
+    pub reply_timeout_ms: u32,
+}
+
+/// Times are differences of a wrapping 32-bit clock: a longer one could be stepped over.
+const MAX_REPLY_TIMEOUT_MS: u32 = u32::MAX / 2;
+
+/// The default [`LinkConfig::reply_timeout_ms`]; the same 10 s that a reiny RPC caller waits.
+const REPLY_TIMEOUT_MS: u32 = 10_000;
+
+/// A request of ours that holds a slot.
+#[derive(Clone, Copy)]
+struct Call {
+    hash: u32,
+    /// Valid for [`Age::Waiting`].
+    since_ms: u32,
+    seq: u8,
+    age: Age,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Age {
+    /// Sent since the last `tick`, so not yet stamped.
+    New,
+    Waiting,
+    /// Given up; its [`Event::Unanswered`] is still to be reported.
+    Unanswered,
 }
 
 impl Default for LinkConfig {
@@ -43,6 +90,7 @@ impl Default for LinkConfig {
         Self {
             ping_interval_ms: 1000,
             timeout_ms: 3000,
+            reply_timeout_ms: REPLY_TIMEOUT_MS,
         }
     }
 }
@@ -120,8 +168,10 @@ pub struct Frame {
     generation: u16,
 }
 
-/// What [`Link::next`] / [`Link::tick`] report.
+/// What [`Link::next`] / [`Link::tick`] report. Both report every kind: do not discard what
+/// `tick` returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Event {
     /// The peer's Hello arrived (the first one, or the peer restarted). The payload is the Hello
     /// itself (`wire::hello_parse` reads it down to the type names). Latched types should be
@@ -137,6 +187,19 @@ pub enum Event {
     Reply(Frame),
     /// An error response to our own [`Link::request`] (see [`Link::error_message`]).
     Error(Frame),
+    /// Our request `seq` is given up: its [`LinkConfig::reply_timeout_ms`] passed, or the peer
+    /// started a new session. The slot is free again and a later Reply is dropped.
+    ///
+    /// **The server may have executed the request, or may still execute it.** Sending it again
+    /// without looking can execute it twice.
+    ///
+    /// [`Event::Disconnected`] ends every open call without reporting them one by one.
+    Unanswered {
+        /// As in the Reply's [`Frame::hash`].
+        hash: u32,
+        /// What [`Link::request`] returned.
+        seq: u8,
+    },
 }
 
 /// How much was thrown away. For debugging.
@@ -161,7 +224,8 @@ pub struct Stats {
 pub enum Error {
     /// The id is longer than [`ID_MAX`].
     IdTooLong,
-    /// More than `N` types were declared.
+    /// More than `N` types were declared or `N` calls are open, or every request number of the
+    /// service is taken or still held back after an abandoned call.
     TableFull,
     /// Two endpoint addresses hashed to the same value. Choose a different port name.
     HashCollision {
@@ -199,7 +263,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::IdTooLong => write!(f, "id longer than {ID_MAX} bytes"),
-            Self::TableFull => f.write_str("type table full (raise N)"),
+            Self::TableFull => f.write_str("table full (N) or no free request number"),
             Self::HashCollision { existing, new } => {
                 write!(
                     f,
@@ -241,7 +305,11 @@ pub struct Link<B, const N: usize, const FRAME: usize = 256> {
     remote: [Option<RemoteType>; N],
     peer_hello: [u8; FRAME],
     peer_hello_len: usize,
-    pending: [Option<(u32, u8)>; N],
+    pending: [Option<Call>; N],
+    /// One bit per sequence number that a call left without an answer, in two generations: a
+    /// number is not handed out again while its bit is in either. See [`Link::retire`].
+    retired: [[u32; 8]; 2],
+    retired_since_ms: u32,
     tx: B,
     tx_len: usize,
     rx: B,
@@ -261,8 +329,16 @@ pub struct Link<B, const N: usize, const FRAME: usize = 256> {
     bridge: bool,
     /// The peer declared itself a bridge.
     peer_bridge: bool,
+    /// The peer has sent something that it only sends once it has heard us, an ack or any other
+    /// frame, since its last Hello that asked for one.
+    peer_heard_us: bool,
+    /// Open calls are not given up here: whoever made them waits for each and cancels it.
+    calls_kept_by_caller: bool,
     data_seq: u8,
     req_seq: u8,
+    /// What keeps the link working goes ahead of queued data, see [`Link::prioritize`].
+    #[cfg(any(feature = "std", test))]
+    urgent_first: bool,
     now_ms: u32,
     last_rx_ms: u32,
     last_tx_ms: u32,
@@ -342,6 +418,8 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             peer_hello: [0; FRAME],
             peer_hello_len: 0,
             pending: [None; N],
+            retired: [[0; 8]; 2],
+            retired_since_ms: 0,
             tx,
             tx_len: 0,
             rx,
@@ -355,8 +433,12 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             connected: false,
             bridge: false,
             peer_bridge: false,
+            peer_heard_us: false,
+            calls_kept_by_caller: false,
             data_seq: 0,
             req_seq: 0,
+            #[cfg(any(feature = "std", test))]
+            urgent_first: false,
             now_ms: 0,
             last_rx_ms: 0,
             last_tx_ms: 0,
@@ -637,10 +719,65 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         if let Some(slot) = self
             .pending
             .iter_mut()
-            .find(|slot| **slot == Some((hash, seq)))
+            .find(|slot| slot.is_some_and(|c| c.hash == hash && c.seq == seq))
         {
             *slot = None;
         }
+    }
+
+    /// For [`crate::Host`]: it waits for each call itself and takes the slot back when it stops
+    /// waiting, so this link must not free one, by time or for a new session of the peer.
+    /// Freed under it, the number would be handed out again while the old call still waits.
+    #[cfg(feature = "std")]
+    pub(crate) fn keep_calls_for_caller(&mut self) {
+        self.calls_kept_by_caller = true;
+    }
+
+    fn is_pending(&self, hash: u32, seq: u8) -> bool {
+        self.pending
+            .iter()
+            .flatten()
+            .any(|c| c.hash == hash && c.seq == seq)
+    }
+
+    /// Keep `seq` away from new calls: its Reply may still come, and nothing on the wire would
+    /// tell it from the Reply to a newer call with the same number.
+    ///
+    /// The bit is set in the young generation, which [`Link::tick`] ages once per
+    /// [`Link::retirement_ms`], so it outlives at least one whole period and at most two.
+    fn retire(&mut self, seq: u8) {
+        self.retired[0][usize::from(seq / 32)] |= 1 << (seq % 32);
+    }
+
+    fn is_retired(&self, seq: u8) -> bool {
+        let word = usize::from(seq / 32);
+        (self.retired[0][word] | self.retired[1][word]) & (1 << (seq % 32)) != 0
+    }
+
+    /// Not shortened by a short reply timeout: late replies are no earlier for it.
+    fn retirement_ms(&self) -> u32 {
+        self.config
+            .reply_timeout_ms
+            .clamp(REPLY_TIMEOUT_MS, MAX_REPLY_TIMEOUT_MS)
+    }
+
+    /// End every open call without events (the link itself went down).
+    fn drop_calls(&mut self) {
+        for index in 0..N {
+            if let Some(call) = self.pending[index].take() {
+                self.retire(call.seq);
+            }
+        }
+    }
+
+    fn take_unanswered(&mut self) -> Option<Event> {
+        let slot = self
+            .pending
+            .iter_mut()
+            .find(|slot| slot.is_some_and(|c| c.age == Age::Unanswered))?;
+        let Call { hash, seq, .. } = slot.take()?;
+        self.retire(seq);
+        Some(Event::Unanswered { hash, seq })
     }
 
     // -----------------------------------------------------------------------
@@ -733,25 +870,63 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             self.ensure_started();
             return None;
         }
+        if now_ms.wrapping_sub(self.retired_since_ms) >= self.retirement_ms() {
+            self.retired = [[0; 8], self.retired[0]];
+            self.retired_since_ms = now_ms;
+        }
         let since_rx = now_ms.wrapping_sub(self.last_rx_ms);
         let since_tx = now_ms.wrapping_sub(self.last_tx_ms);
         if self.connected {
             if since_rx > self.config.timeout_ms {
-                self.connected = false;
-                self.peer = None;
-                self.peer_bridge = false;
-                self.remote = [None; N];
-                self.peer_hello_len = 0;
-                self.pending = [None; N];
+                self.disconnect();
                 return Some(Event::Disconnected);
             }
             if since_tx >= self.config.ping_interval_ms {
                 let _ = self.emit(Kind::Ping, 0, 0, 0);
             }
+            let reply_timeout = self.config.reply_timeout_ms.min(MAX_REPLY_TIMEOUT_MS);
+            for call in self.pending.iter_mut().flatten() {
+                if call.age == Age::New {
+                    call.since_ms = now_ms;
+                    call.age = Age::Waiting;
+                } else if call.age == Age::Waiting
+                    && reply_timeout != 0
+                    && !self.calls_kept_by_caller
+                    && now_ms.wrapping_sub(call.since_ms) >= reply_timeout
+                {
+                    call.age = Age::Unanswered;
+                }
+            }
+            return self.take_unanswered();
         } else if since_tx >= self.config.ping_interval_ms {
             let _ = self.queue_hello(false);
         }
         None
+    }
+
+    /// Say what time it is without deciding anything, so that what is fed next counts as received
+    /// now and not at the last tick.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn set_clock(&mut self, now_ms: u32) {
+        self.now_ms = now_ms;
+    }
+
+    /// For a driver whose application can keep the send buffer full: from here on Hello, Ping,
+    /// Reply and Error are queued ahead of the other frames, and Data leaves a sixteenth of the
+    /// buffer to the rest. The driver must drain whole frames ([`Link::drain_frame`]).
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn prioritize(&mut self) {
+        self.urgent_first = true;
+    }
+
+    /// Forget the peer: nothing is sent to it until its next Hello.
+    pub(crate) fn disconnect(&mut self) {
+        self.connected = false;
+        self.peer = None;
+        self.peer_bridge = false;
+        self.remote = [None; N];
+        self.peer_hello_len = 0;
+        self.drop_calls();
     }
 
     /// Take the next event out of the receive buffer, or `None` if there is none.
@@ -768,6 +943,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
     pub fn next(&mut self) -> Option<Event> {
         self.ensure_started();
         self.rx_compact();
+        // Before the receive buffer: what `Connected` abandoned is reported right after it.
+        if let Some(event) = self.take_unanswered() {
+            return Some(event);
+        }
         loop {
             let end = self.rx.as_ref()[..self.rx_len]
                 .iter()
@@ -817,6 +996,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
 
     /// Handle a decoded frame according to its kind. `Some` if it goes back to the caller.
     fn dispatch(&mut self, frame: Frame) -> Option<Event> {
+        if frame.kind != Kind::Hello {
+            self.peer_heard_us = true;
+        }
         match frame.kind {
             Kind::Hello => self.on_hello(frame),
             Kind::Ping => None,
@@ -861,7 +1043,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
                 }
             }
             Kind::Reply | Kind::Error => {
-                if !self.connected || !self.pending.contains(&Some((frame.hash, frame.seq))) {
+                if !self.connected || !self.is_pending(frame.hash, frame.seq) {
                     self.stats.dropped_unwanted = self.stats.dropped_unwanted.wrapping_add(1);
                     return None;
                 }
@@ -891,12 +1073,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
                 self.stats.remote_overflow = self.stats.remote_overflow.wrapping_add(1);
             }
             let connected = self.connected;
-            self.connected = false;
-            self.peer = None;
-            self.peer_bridge = false;
-            self.remote = [None; N];
-            self.peer_hello_len = 0;
-            self.pending = [None; N];
+            self.disconnect();
             return connected.then_some(Event::Disconnected);
         };
         let was_connected = self.connected;
@@ -906,8 +1083,30 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         self.peer_bridge = bridge;
         self.remote = remote;
         self.connected = true;
+        // A Hello that asks for an ack, from a peer that had heard us: it has started over, and
+        // what we had asked of it is lost. Without the second condition a Hello that the peer
+        // sent twice before it heard us would give up calls that it goes on to serve.
+        let started_over = !ack && was_connected && self.peer_heard_us;
+        self.peer_heard_us = ack;
+        if started_over && !self.calls_kept_by_caller {
+            for call in self.pending.iter_mut().flatten() {
+                call.age = Age::Unanswered;
+            }
+        }
         if !ack {
+            // The peer starts over. What is queued was meant for its previous run: it would drop
+            // that if it arrived before the HelloAck, which here goes ahead of it. Not only when
+            // `started_over`: a peer that never heard a Hello of ours restarts unnoticed by that,
+            // and a Hello sent twice costs only what was queued in between.
+            #[cfg(any(feature = "std", test))]
+            if self.urgent_first && was_connected {
+                self.discard_queued();
+            }
             let _ = self.queue_hello(true);
+        } else if !was_connected {
+            // The peer has answered our Hello and may send nothing for a while. Say at once
+            // that we heard it, so that it can tell a restart of ours from a repeated Hello.
+            let _ = self.emit(Kind::Ping, 0, 0, 0);
         }
         (!ack || !was_connected).then_some(Event::Connected(frame))
     }
@@ -1037,6 +1236,52 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         }
         let len = self.copy_payload(payload)?;
         self.emit_data(hash, len)
+    }
+
+    /// Drop what is queued and not sent yet, when a session of the peer ends: it must not reach
+    /// the next one. Only for a driver that drains whole frames.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn discard_queued(&mut self) {
+        // What the caller was told was accepted. Hello, Ping and answers belong to the session.
+        #[cfg(feature = "std")]
+        {
+            let queued = &self.tx.as_ref()[..self.tx_len];
+            let frames = queued
+                .split_inclusive(|&b| b == DELIMITER)
+                .filter(|frame| !wire::is_urgent(frame))
+                .count();
+            if frames > 0 {
+                tracing::warn!(
+                    frames,
+                    bytes = queued.len(),
+                    "link: data and requests not sent yet are discarded, the peer's session ended"
+                );
+            }
+        }
+        self.tx_len = 0;
+    }
+
+    /// The fingerprint the peer declares for `name` at an endpoint: with [`flags::SUB`], for what
+    /// it takes from the output `hash`; with [`flags::SERVE`], for the server `hash`.
+    #[cfg(any(feature = "std", test))]
+    pub(crate) fn peer_schema(&self, hash: u32, flag: u8, name: &str) -> Option<u64> {
+        if !self.connected {
+            return None;
+        }
+        self.hello()?
+            .entries()
+            .find(|e| {
+                e.name == name
+                    && e.flags & flag != 0
+                    && if flag == flags::SUB {
+                        e.sources
+                            .iter()
+                            .any(|s| wire::endpoint_hash(s.namespace, s.port) == hash)
+                    } else {
+                        e.hash == hash
+                    }
+            })
+            .map(|e| e.schema)
     }
 
     /// Send the request type `S` and return the correlation id (`seq`). The response comes back as
@@ -1174,11 +1419,23 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             .ok_or(Error::TableFull)?;
         let seq = (0..=u8::MAX)
             .map(|offset| self.req_seq.wrapping_add(offset))
-            .find(|seq| !self.pending.contains(&Some((hash, *seq))))
+            .find(|&seq| {
+                !self.is_retired(seq)
+                    && !self
+                        .pending
+                        .iter()
+                        .flatten()
+                        .any(|c| c.hash == hash && c.seq == seq)
+            })
             .ok_or(Error::TableFull)?;
         self.emit(Kind::Request, hash, seq, len)?;
         self.req_seq = seq.wrapping_add(1);
-        self.pending[free] = Some((hash, seq));
+        self.pending[free] = Some(Call {
+            hash,
+            since_ms: 0,
+            seq,
+            age: Age::New,
+        });
         Ok(seq)
     }
 
@@ -1220,7 +1477,15 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
         )
         .map_err(|_| Error::TooLarge)?;
         let tx = self.tx.as_mut();
-        if tx.len() - self.tx_len < wire::encoded_max(raw_len) {
+        let needed = wire::encoded_max(raw_len);
+        #[cfg(any(feature = "std", test))]
+        let needed = if self.urgent_first && kind == Kind::Data {
+            // Never so much that a frame that fits an empty buffer would be refused by it.
+            needed + (tx.len() / 16).min(tx.len().saturating_sub(needed))
+        } else {
+            needed
+        };
+        if tx.len() - self.tx_len < needed {
             self.stats.tx_full = self.stats.tx_full.wrapping_add(1);
             return Err(Error::Full);
         }
@@ -1228,7 +1493,27 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             .map_err(|_| Error::Full)?;
         self.tx_len += n;
         self.last_tx_ms = self.now_ms;
+        #[cfg(any(feature = "std", test))]
+        if self.urgent_first && !matches!(kind, Kind::Data | Kind::Request) {
+            self.move_ahead(n);
+        }
         Ok(())
+    }
+
+    /// Move the frame of `n` bytes at the end of the send buffer behind the urgent frames at its
+    /// head, ahead of everything else.
+    #[cfg(any(feature = "std", test))]
+    fn move_ahead(&mut self, n: usize) {
+        let tx = &mut self.tx.as_mut()[..self.tx_len];
+        let last = tx.len() - n;
+        let mut at = 0;
+        while at < last && wire::is_urgent(&tx[at..]) {
+            at += tx[at..]
+                .iter()
+                .position(|&b| b == DELIMITER)
+                .map_or(last - at, |end| end + 1);
+        }
+        tx[at..].rotate_right(n);
     }
 
     fn hello_payload(&mut self, ack: bool) -> Result<usize, Error> {

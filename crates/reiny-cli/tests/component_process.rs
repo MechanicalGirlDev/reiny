@@ -6,6 +6,8 @@ mod fixture;
 mod local;
 #[path = "component_process/owner_control.rs"]
 mod owner_control;
+#[path = "component_process/qos.rs"]
+mod qos;
 #[path = "component_process/remote.rs"]
 mod remote;
 #[path = "component_process/semantics.rs"]
@@ -281,6 +283,7 @@ async fn hosted_cli_placement_delivery_rejection_and_process_cleanup() -> Result
         .to_string();
     normal_delivery(&hosts, &endpoint).await?;
     local::delivery_and_rejection(&hosts, &endpoint).await?;
+    qos::output_policies(&hosts, &endpoint).await?;
     abnormal_exit(&hosts, &endpoint).await?;
     rejection(&hosts, &endpoint).await?;
     semantics::admission(&hosts, &endpoint).await?;

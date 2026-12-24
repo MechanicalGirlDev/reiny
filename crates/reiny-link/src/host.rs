@@ -1,12 +1,14 @@
 //! [`Host`] — the driver that runs a [`Link`] over a [`Transport`] on tokio.
 //!
 //! `Link` is sans-I/O, so on the host side this is what supplies the I/O and the clock: receive →
-//! `feed` → `next`, a send request → `drain` / `drain_frame` → `transport.send`, and a `tick` every
-//! 100 ms. Callers `send` / `call` by type and take what arrives out of `recv`.
+//! `feed` → `next`, a send request → `drain_frame` → `transport.exchange`, and a `tick` every
+//! 100 ms. Reading does not wait for writing: the line may carry less than the application sends.
+//! Callers `send` / `call` by type and take what arrives out of `recv`.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -16,8 +18,15 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::link::{Error, Event, Link};
-use crate::transport::Transport;
-use crate::wire;
+use crate::transport::{Moved, Transport};
+use crate::wire::{self, flags};
+
+mod backlog;
+use backlog::Backlog;
+
+/// Events between the driver and [`Host::recv`]: what a consumer that is only a little behind
+/// absorbs before anything waits in the [`Backlog`] (or can be dropped there).
+const CHANNEL: usize = 256;
 
 /// The `Link` used on a host: heap buffers, up to 64 types, 4 KiB frames.
 pub type HostLink = Link<Vec<u8>, 64, 4096>;
@@ -51,7 +60,11 @@ pub struct PeerType {
 /// What [`Host::recv`] reports. Reply / Error are consumed internally by [`Host::call`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
-    /// The peer's Hello (the first one, or the peer restarting). Re-send latched types here.
+    /// The peer's Hello. Re-send latched types here.
+    ///
+    /// The first one, or the peer restarting. A further one can also come without a restart, when
+    /// the peer says Hello twice: what was accepted for sending before it and has not gone out
+    /// may then be lost, and a warning is logged.
     Connected {
         /// The peer's id.
         id: String,
@@ -127,6 +140,10 @@ pub enum CallError {
     NoPeerService,
     /// No response arrived before the deadline.
     Timeout,
+    /// The receiving side did not keep up and refused the request: the request queue of a server
+    /// is full. An answer of exactly [`BUSY`](crate::BUSY) reads as this. Sending it again is not
+    /// safe in general: with several servers, another may have executed it.
+    Busy,
     /// The peer answered with `reply_err`.
     Remote(String),
     /// The response does not decode as `Response`.
@@ -142,6 +159,7 @@ impl fmt::Display for CallError {
         match self {
             Self::NoPeerService => f.write_str("peer does not serve this request type"),
             Self::Timeout => f.write_str("timed out waiting for a reply"),
+            Self::Busy => f.write_str("the request queue of the server is full"),
             Self::Remote(m) => write!(f, "peer replied with error: {m}"),
             Self::Decode(e) => write!(f, "undecodable reply: {e}"),
             Self::Link(e) => write!(f, "link: {e}"),
@@ -178,6 +196,38 @@ impl Drop for CallReservation {
         }
     }
 }
+
+/// A request that is queued and not answered yet. Dropping it gives the correlation id back.
+///
+/// Internal to `reiny-engine-link`: may change in any release.
+#[doc(hidden)]
+#[must_use = "dropping it gives up on the reply"]
+pub struct PendingReply {
+    rx: oneshot::Receiver<Result<Vec<u8>, String>>,
+    _reservation: CallReservation,
+}
+
+impl PendingReply {
+    /// Wait for the response. Returns the response fingerprint and prost bytes, unchecked.
+    pub async fn wait(self, timeout: Duration) -> Result<(u64, Vec<u8>), CallError> {
+        let Self { rx, _reservation } = self;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(Ok(bytes))) => {
+                let schema = bytes
+                    .get(..8)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u64::from_le_bytes)
+                    .ok_or(CallError::Link(Error::SchemaMismatch))?;
+                Ok((schema, bytes[8..].to_vec()))
+            }
+            Ok(Ok(Err(message))) if message == crate::BUSY => Err(CallError::Busy),
+            Ok(Ok(Err(message))) => Err(CallError::Remote(message)),
+            Ok(Err(_)) => Err(CallError::Closed),
+            Err(_) => Err(CallError::Timeout),
+        }
+    }
+}
+
 type Peer = Arc<Mutex<Option<(String, Vec<PeerType>)>>>;
 
 /// The host side of one link. Dropping it stops the driver too.
@@ -187,7 +237,9 @@ type Peer = Arc<Mutex<Option<(String, Vec<PeerType>)>>>;
 pub struct Host {
     link: Arc<Mutex<HostLink>>,
     wake: Arc<Notify>,
-    events: tokio::sync::Mutex<mpsc::Receiver<HostEvent>>,
+    events: tokio::sync::Mutex<mpsc::Receiver<(u64, HostEvent)>>,
+    /// Counts the peer's sessions. The driver changes it while it holds the link.
+    session: Arc<AtomicU64>,
     pending: Pending,
     peer: Peer,
     task: JoinHandle<io::Result<()>>,
@@ -205,10 +257,13 @@ impl Host {
     }
 
     /// Start running `link` over `transport`.
-    pub fn spawn<T: Transport + 'static>(link: HostLink, transport: T) -> Self {
+    pub fn spawn<T: Transport + 'static>(mut link: HostLink, transport: T) -> Self {
+        link.keep_calls_for_caller();
+        link.prioritize();
         let link = Arc::new(Mutex::new(link));
         let wake = Arc::new(Notify::new());
-        let (tx, events) = mpsc::channel(256);
+        let (tx, events) = mpsc::channel(CHANNEL);
+        let session: Arc<AtomicU64> = Arc::default();
         let pending: Pending = Arc::default();
         let peer: Peer = Arc::default();
         let task = tokio::spawn(drive(
@@ -218,11 +273,13 @@ impl Host {
             tx,
             Arc::clone(&pending),
             Arc::clone(&peer),
+            Arc::clone(&session),
         ));
         Self {
             link,
             wake,
             events: tokio::sync::Mutex::new(events),
+            session,
             pending,
             peer,
             task,
@@ -231,11 +288,48 @@ impl Host {
 
     /// The next event, or `None` once the driver has stopped. Cancel-safe (no event pulled from the
     /// channel is ever held across an await point).
+    ///
+    /// The driver does not wait for this to be called: it keeps sending, pinging and reading, so
+    /// sends and [`Host::call`] work however far behind the consumer is. Nor do sends hold reading
+    /// up (with a transport of your own, see [`Transport::exchange`]): what is sent faster than the
+    /// line carries waits in the send buffer, and is refused with [`Error::Full`] once that is
+    /// full. Replies and pings go ahead of the data waiting there.
+    ///
+    /// Up to 256 + 1024 data events wait; beyond that the oldest one of the endpoint with the most
+    /// waiting is dropped and a warning logged, so the newest value of every endpoint arrives.
+    /// Requests beyond 64 more are answered with the error [`BUSY`](crate::BUSY).
+    ///
+    /// A [`HostEvent::Connected`] or [`HostEvent::Disconnected`] ends the peer's session: requests
+    /// of an ended one that still wait are not handed out.
     pub async fn recv(&self) -> Option<HostEvent> {
-        self.events.lock().await.recv().await
+        self.recv_in_session().await.map(|(_, event)| event)
+    }
+
+    /// [`Host::recv`] with the number of the peer's session at the time the event moved into the
+    /// channel. Only for a [`HostEvent::Request`] is that the session it arrived in, which is what
+    /// [`Host::reply_raw_in_session`] wants.
+    ///
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
+    pub async fn recv_in_session(&self) -> Option<(u64, HostEvent)> {
+        let mut events = self.events.lock().await;
+        loop {
+            let (session, event) = events.recv().await?;
+            if !matches!(event, HostEvent::Request { .. })
+                || session == self.session.load(Ordering::Acquire)
+            {
+                return Some((session, event));
+            }
+            tracing::warn!("link: a request of the peer's ended session is discarded");
+        }
     }
 
     /// Send the type `T`. `Ok(false)` if the peer does not subscribe to it.
+    ///
+    /// `Ok(true)` means queued behind what was accepted before: a stop command has no priority.
+    /// [`Error::Full`] means not sent. Do not ignore it: a call made right after can still get
+    /// through, and the peer would then act on the old value. Keep what you send below what the
+    /// line carries, and have an emergency stop that does not depend on the link.
     pub fn send<T: MessageType + Message>(&self, name: &str, msg: &T) -> Result<bool, Error> {
         let sent = lock(&self.link).send(name, msg)?;
         self.wake.notify_one();
@@ -252,7 +346,36 @@ impl Host {
         Ok(sent)
     }
 
+    /// [`Host::send_raw`] for a payload already encoded as `name` with the fingerprint `schema`,
+    /// checked against the peer's current Hello while the frame is queued. `Ok(false)` if the peer
+    /// does not subscribe to `name` from this endpoint, [`Error::SchemaMismatch`] if it does with
+    /// another fingerprint (`None` matches none).
+    ///
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
+    pub fn send_raw_as(
+        &self,
+        hash: u32,
+        name: &str,
+        schema: Option<u64>,
+        payload: &[u8],
+    ) -> Result<bool, Error> {
+        let sent = {
+            let mut link = lock(&self.link);
+            match link.peer_schema(hash, flags::SUB, name) {
+                None => return Ok(false),
+                Some(expected) if schema != Some(expected) => return Err(Error::SchemaMismatch),
+                Some(_) => link.send_raw(hash, payload)?,
+            }
+        };
+        self.wake.notify_one();
+        Ok(sent)
+    }
+
     /// Send the request type `S` and wait for the response.
+    ///
+    /// The request waits behind what was accepted for sending before it. A call that times out
+    /// may still be executed, later.
     pub async fn call<S: Service>(
         &self,
         name: &str,
@@ -279,14 +402,51 @@ impl Host {
         payload: Vec<u8>,
         timeout: Duration,
     ) -> Result<(u64, Vec<u8>), CallError> {
+        self.start_call_raw(hash, &payload)?.wait(timeout).await
+    }
+
+    /// Queue a request now and wait for its response later: the first half of
+    /// [`Host::call_raw`].
+    fn start_call_raw(&self, hash: u32, payload: &[u8]) -> Result<PendingReply, CallError> {
+        self.queue_call(lock(&self.link), hash, payload)
+    }
+
+    /// Queue a request already encoded as `name` with the fingerprint `schema`, checked like
+    /// [`Host::send_raw_as`] against the server's current declaration, and wait for its response
+    /// later.
+    ///
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
+    pub fn start_call_raw_as(
+        &self,
+        hash: u32,
+        name: &str,
+        schema: Option<u64>,
+        payload: &[u8],
+    ) -> Result<PendingReply, CallError> {
+        let link = lock(&self.link);
+        match link.peer_schema(hash, flags::SERVE, name) {
+            None => Err(CallError::NoPeerService),
+            Some(expected) if schema != Some(expected) => {
+                Err(CallError::Link(Error::SchemaMismatch))
+            }
+            Some(_) => self.queue_call(link, hash, payload),
+        }
+    }
+
+    fn queue_call(
+        &self,
+        mut link: MutexGuard<'_, HostLink>,
+        hash: u32,
+        payload: &[u8],
+    ) -> Result<PendingReply, CallError> {
         let (tx, rx) = oneshot::channel();
         let token = Arc::new(());
         let seq = {
             // Queuing the request and registering it in `pending` happen under the same lock — if
             // the driver got to send it and take the reply in between, the reply would arrive
             // before the registration and be thrown away.
-            let mut link = lock(&self.link);
-            let seq = link.request_raw(hash, &payload).map_err(|e| match e {
+            let seq = link.request_raw(hash, payload).map_err(|e| match e {
                 Error::NoPeerService => CallError::NoPeerService,
                 e => CallError::Link(e),
             })?;
@@ -298,9 +458,10 @@ impl Host {
                 },
             );
             debug_assert!(previous.is_none(), "Link reserved a live correlation id");
+            drop(link);
             seq
         };
-        let _reservation = CallReservation {
+        let reservation = CallReservation {
             link: Arc::clone(&self.link),
             pending: Arc::clone(&self.pending),
             hash,
@@ -308,22 +469,63 @@ impl Host {
             token,
         };
         self.wake.notify_one();
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(bytes))) => {
-                let schema = bytes
-                    .get(..8)
-                    .and_then(|b| b.try_into().ok())
-                    .map(u64::from_le_bytes)
-                    .ok_or(CallError::Link(Error::SchemaMismatch))?;
-                Ok((schema, bytes[8..].to_vec()))
+        Ok(PendingReply {
+            rx,
+            _reservation: reservation,
+        })
+    }
+
+    /// [`Host::reply_raw`] for a request that [`Host::recv_in_session`] gave with `session`.
+    /// `Ok(false)` if that session is over: the reply is thrown away, because the peer's new
+    /// session may use the same `seq` for another request.
+    ///
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
+    pub fn reply_raw_in_session(
+        &self,
+        session: u64,
+        seq: u8,
+        hash: u32,
+        schema: u64,
+        payload: &[u8],
+    ) -> Result<bool, Error> {
+        {
+            let mut link = lock(&self.link);
+            if session != self.session.load(Ordering::Acquire) {
+                return Ok(false);
             }
-            Ok(Ok(Err(message))) => Err(CallError::Remote(message)),
-            Ok(Err(_)) => Err(CallError::Closed),
-            Err(_) => Err(CallError::Timeout),
+            link.reply_raw(seq, hash, schema, payload)?;
         }
+        self.wake.notify_one();
+        Ok(true)
+    }
+
+    /// The error form of [`Host::reply_raw_in_session`].
+    ///
+    /// Internal to `reiny-engine-link`: may change in any release.
+    #[doc(hidden)]
+    pub fn reply_err_raw_in_session(
+        &self,
+        session: u64,
+        seq: u8,
+        hash: u32,
+        message: &str,
+    ) -> Result<bool, Error> {
+        {
+            let mut link = lock(&self.link);
+            if session != self.session.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            link.reply_err_raw(seq, hash, message)?;
+        }
+        self.wake.notify_one();
+        Ok(true)
     }
 
     /// Answer a [`HostEvent::Request`].
+    ///
+    /// This and the other `reply` methods cannot tell whether the peer has restarted since the
+    /// request.
     pub fn reply<S: Service>(&self, name: &str, seq: u8, resp: &S::Response) -> Result<(), Error> {
         lock(&self.link).reply::<S>(name, seq, resp)?;
         self.wake.notify_one();
@@ -376,7 +578,8 @@ impl Host {
         &self.link
     }
 
-    /// Stop the driver. Dropping the `Host` does the same.
+    /// Stop the driver: the transport is closed and the link disconnected. Dropping the `Host` does
+    /// the same.
     pub fn abort(&self) {
         self.task.abort();
     }
@@ -399,94 +602,195 @@ fn now_ms(start: Instant) -> u32 {
 
 /// The driver itself. Returns on transport EOF / error, or when the `Host` is dropped (the event
 /// receiver disappears).
+///
+/// It never waits for the consumer of the events: what does not fit the channel waits in the
+/// [`Backlog`].
 async fn drive<T: Transport>(
     link: Arc<Mutex<HostLink>>,
     mut transport: T,
     wake: Arc<Notify>,
-    events: mpsc::Sender<HostEvent>,
+    events: mpsc::Sender<(u64, HostEvent)>,
     pending: Pending,
     peer: Peer,
+    session: Arc<AtomicU64>,
+) -> io::Result<()> {
+    // Also when the task is aborted or panics.
+    let _down = LinkDown {
+        link: Arc::clone(&link),
+        peer: Arc::clone(&peer),
+        session: Arc::clone(&session),
+    };
+    let mut backlog = Backlog::new(session);
+    let result = exchange(
+        &link,
+        &mut transport,
+        &wake,
+        &events,
+        &pending,
+        &peer,
+        &mut backlog,
+    )
+    .await;
+    // Nothing can be sent any more: from here on a send says so and a new call is refused.
+    {
+        let mut l = lock(&link);
+        l.disconnect();
+        backlog.end_session();
+    }
+    // What was received before the end is still delivered.
+    while let Some(event) = backlog.pop() {
+        if events.send((backlog.session(), event)).await.is_err() {
+            break;
+        }
+    }
+    result
+}
+
+/// Dropped with the driver: nothing is sent any more, and the link says so.
+struct LinkDown {
+    link: Arc<Mutex<HostLink>>,
+    peer: Peer,
+    session: Arc<AtomicU64>,
+}
+
+impl Drop for LinkDown {
+    fn drop(&mut self) {
+        let mut link = lock(&self.link);
+        link.disconnect();
+        self.session.fetch_add(1, Ordering::Release);
+        *lock(&self.peer) = None;
+    }
+}
+
+async fn exchange<T: Transport>(
+    link: &Mutex<HostLink>,
+    transport: &mut T,
+    wake: &Notify,
+    events: &mpsc::Sender<(u64, HostEvent)>,
+    pending: &Pending,
+    peer: &Peer,
+    backlog: &mut Backlog,
 ) -> io::Result<()> {
     let start = Instant::now();
     let mut rx = vec![0u8; 16 * 1024];
+    // One frame at a time: what goes next is chosen when the line is ready for it.
     let mut tx = vec![0u8; HostLink::MAX_ENCODED];
+    let (mut len, mut sent) = (0, 0);
+    let mut receive_first = false;
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let out = {
-            let mut l = lock(&link);
-            let mut out = Vec::new();
-            if let Some(ev) = l.tick(now_ms(start)) {
-                out.extend(convert(&l, ev, &pending, &peer));
-            }
-            collect(&mut l, &mut out, &pending, &peer);
-            out
-        };
-        for ev in out {
-            if events.send(ev).await.is_err() {
-                return Ok(()); // the Host was dropped
-            }
+        tick(link, now_ms(start), events, pending, peer, backlog);
+        if sent == len {
+            len = lock(link).drain_frame(&mut tx).unwrap_or(0);
+            sent = 0;
         }
-        flush::<T>(&link, &mut transport, &mut tx).await?;
-
-        tokio::select! {
-            r = transport.recv(&mut rx) => {
-                let n = r?;
-                if n == 0 && !T::DATAGRAM {
-                    return Ok(()); // EOF
-                }
-                let out = {
-                    let mut l = lock(&link);
-                    let mut out = Vec::new();
-                    let mut rest = &rx[..n];
-                    while !rest.is_empty() {
-                        let accepted = l.feed(rest);
-                        rest = &rest[accepted..];
-                        collect(&mut l, &mut out, &pending, &peer);
-                        if accepted == 0 {
-                            break; // next() did not free anything: the frame is longer than the buffer
+        receive_first = !receive_first;
+        let moved = {
+            let io = transport.exchange(&tx[sent..len], &mut rx, receive_first);
+            tokio::pin!(io);
+            // `io` is left pending only while there is nothing to write: a write under way may not
+            // be given up.
+            loop {
+                tokio::select! {
+                    moved = &mut io => break Some(moved?),
+                    permit = events.reserve(), if !backlog.is_empty() => {
+                        let Ok(permit) = permit else {
+                            return Ok(()); // the Host was dropped
+                        };
+                        if let Some(event) = backlog.pop() {
+                            permit.send((backlog.session(), event));
                         }
                     }
-                    out
-                };
-                for ev in out {
-                    if events.send(ev).await.is_err() {
-                        return Ok(());
+                    () = wake.notified(), if sent == len => break None,
+                    _ = ticker.tick() => {
+                        if sent == len {
+                            break None; // the next round ticks, and sends what that queues
+                        }
+                        tick(link, now_ms(start), events, pending, peer, backlog);
                     }
                 }
             }
-            () = wake.notified() => {}
-            _ = ticker.tick() => {}
-        }
-    }
-}
-
-/// Push the send buffer out to the transport until it is empty.
-async fn flush<T: Transport>(
-    link: &Mutex<HostLink>,
-    transport: &mut T,
-    buf: &mut [u8],
-) -> io::Result<()> {
-    loop {
-        let n = {
-            let mut l = lock(link);
-            if T::DATAGRAM {
-                l.drain_frame(buf)
-            } else {
-                Some(l.drain(buf)).filter(|&n| n > 0)
-            }
         };
-        match n {
-            Some(n) => transport.send(&buf[..n]).await?,
-            None => return Ok(()),
+        match moved {
+            Some(Moved::Sent(n)) => sent += n,
+            Some(Moved::Received(0)) if !T::DATAGRAM => return Ok(()), // EOF
+            Some(Moved::Received(n)) => {
+                let mut l = lock(link);
+                l.set_clock(now_ms(start));
+                let mut rest = &rx[..n];
+                while !rest.is_empty() {
+                    let accepted = l.feed(rest);
+                    rest = &rest[accepted..];
+                    collect(&mut l, events, pending, peer, backlog);
+                    if accepted == 0 {
+                        break; // next() did not free anything: the frame is longer than the buffer
+                    }
+                }
+            }
+            None => {}
         }
     }
 }
 
-fn collect(l: &mut HostLink, out: &mut Vec<HostEvent>, pending: &Pending, peer: &Peer) {
+/// Advance the link's clock and take out what it has to report.
+fn tick(
+    link: &Mutex<HostLink>,
+    now_ms: u32,
+    events: &mpsc::Sender<(u64, HostEvent)>,
+    pending: &Pending,
+    peer: &Peer,
+    backlog: &mut Backlog,
+) {
+    let mut l = lock(link);
+    if let Some(ev) = l.tick(now_ms)
+        && let Some(ev) = convert(&l, ev, pending, peer)
+    {
+        offer(&mut l, ev, events, backlog);
+    }
+    collect(&mut l, events, pending, peer, backlog);
+    drop(l);
+    backlog.report();
+}
+
+/// Queue an event and move what fits into the channel.
+fn offer(
+    l: &mut HostLink,
+    event: HostEvent,
+    events: &mpsc::Sender<(u64, HostEvent)>,
+    backlog: &mut Backlog,
+) {
+    // What was queued for a session that has ended does not go to the next one. A peer that says
+    // Hello again while connected: the `Link` has seen to it.
+    if matches!(event, HostEvent::Disconnected) {
+        l.discard_queued();
+    }
+    if let Some((hash, seq)) = backlog.push(event) {
+        // A full send buffer leaves the peer to its own timeout; the refusal is counted anyway.
+        let _ = l.reply_err_raw(seq, hash, crate::BUSY);
+    }
+    while !backlog.is_empty() {
+        let Ok(permit) = events.try_reserve() else {
+            break;
+        };
+        if let Some(event) = backlog.pop() {
+            permit.send((backlog.session(), event));
+        }
+    }
+}
+
+fn collect(
+    l: &mut HostLink,
+    events: &mpsc::Sender<(u64, HostEvent)>,
+    pending: &Pending,
+    peer: &Peer,
+    backlog: &mut Backlog,
+) {
     while let Some(ev) = l.next() {
-        out.extend(convert(l, ev, pending, peer));
+        if let Some(ev) = convert(l, ev, pending, peer) {
+            offer(l, ev, events, backlog);
+        }
     }
 }
 
@@ -516,6 +820,8 @@ fn convert(l: &HostLink, ev: Event, pending: &Pending, peer: &Peer) -> Option<Ho
             *lock(peer) = Some((id.clone(), types.clone()));
             Some(HostEvent::Connected { id, types })
         }
+        // Cannot happen: `spawn` keeps every call for its caller.
+        Event::Unanswered { .. } => None,
         Event::Disconnected => {
             *lock(peer) = None;
             lock(pending).clear();
@@ -646,19 +952,105 @@ mod tests {
         assert_eq!(ev.decode::<A>(), None);
     }
 
+    const PEER_PORTS: &[StaticPort] = &[StaticPort {
+        name: "command",
+        direction: reiny_core::PortDirection::Input,
+        ty: A::TYPE_NAME,
+        schema: A::SCHEMA_FINGERPRINT,
+        sources: &[reiny_core::StaticEndpointAddress {
+            namespace: "bridge",
+            port: "command",
+        }],
+        response: None,
+    }];
+
+    const NEW_PEER_PORTS: &[StaticPort] = &[StaticPort {
+        name: "command",
+        direction: reiny_core::PortDirection::Input,
+        ty: B::TYPE_NAME,
+        schema: B::SCHEMA_FINGERPRINT,
+        sources: &[reiny_core::StaticEndpointAddress {
+            namespace: "bridge",
+            port: "command",
+        }],
+        response: None,
+    }];
+
+    /// A peer that has just started, so its first bytes are a Hello that asks for an ack.
+    fn booted<T: MessageType>(ports: &'static [StaticPort]) -> HostLink {
+        let mut peer = HostLink::host("mcu", ports).unwrap();
+        peer.subscribes::<T>("command").unwrap();
+        peer
+    }
+
+    /// What the driver does with the bytes of `peer`.
+    fn exchange_with(bridge: &mut HostLink, peer: &mut HostLink, backlog: &mut Backlog) {
+        let (events, _rx) = mpsc::channel(CHANNEL);
+        let mut bytes = vec![0; 4096];
+        let n = peer.drain(&mut bytes);
+        bridge.feed(&bytes[..n]);
+        collect(
+            bridge,
+            &events,
+            &Pending::default(),
+            &Peer::default(),
+            backlog,
+        );
+    }
+
+    /// The kinds of the frames the link would send.
+    fn queued(link: &mut HostLink) -> Vec<wire::Kind> {
+        let mut bytes = vec![0; 16 * 1024];
+        let n = link.drain(&mut bytes);
+        bytes[..n]
+            .split_mut(|&b| b == wire::DELIMITER)
+            .filter(|frame| !frame.is_empty())
+            .map(|frame| {
+                let len = wire::decode_in_place(frame).unwrap();
+                wire::parse(&frame[..len]).unwrap().0.kind
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_new_session_takes_nothing_queued_for_the_old_one() {
+        use wire::Kind;
+        let hash = wire::endpoint_hash("bridge", "command");
+        let mut backlog = Backlog::default();
+        let mut bridge = HostLink::host("bridge", &[]).unwrap().into_bridge();
+        bridge.prioritize(); // as `Host::spawn` does
+        exchange_with(&mut bridge, &mut booted::<A>(PEER_PORTS), &mut backlog);
+        let _ = queued(&mut bridge);
+
+        // The same firmware restarts.
+        assert!(bridge.send_raw(hash, b"data").unwrap());
+        bridge
+            .reply_raw(0, hash, A::SCHEMA_FINGERPRINT, b"reply")
+            .unwrap();
+        bridge.reply_err_raw(1, hash, "error").unwrap();
+        exchange_with(&mut bridge, &mut booted::<A>(PEER_PORTS), &mut backlog);
+        assert_eq!(queued(&mut bridge), [Kind::Hello]);
+
+        // Another firmware: the link goes down first, and nothing queued before that is sent.
+        assert!(bridge.send_raw(hash, b"data").unwrap());
+        exchange_with(&mut bridge, &mut booted::<B>(NEW_PEER_PORTS), &mut backlog);
+        assert_eq!(queued(&mut bridge), []);
+    }
+
     /// Every `CallError` says which of the failures it is; `Timeout` and `NoPeerService` in
     /// particular are what callers branch on, and both are reported by different code paths.
     #[test]
     fn call_errors_describe_themselves() {
         assert!(CallError::Timeout.to_string().contains("timed out"));
+        assert!(CallError::Busy.to_string().contains("queue"));
         assert!(
             CallError::NoPeerService
                 .to_string()
                 .contains("does not serve")
         );
         assert_eq!(
-            CallError::Remote("busy".into()).to_string(),
-            "peer replied with error: busy"
+            CallError::Remote("refused".into()).to_string(),
+            "peer replied with error: refused"
         );
         assert!(CallError::Closed.to_string().contains("stopped"));
         assert!(

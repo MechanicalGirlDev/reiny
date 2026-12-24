@@ -1,6 +1,6 @@
 use super::{
-    BTreeMap, Component, Context, ModuleManifest, Path, Result, bundle_nodes, copy_tree, ensure,
-    finalize_bundle, instance_path, source_origins, write_manifests,
+    BTreeMap, BTreeSet, Component, Context, ModuleManifest, Path, Result, bundle_nodes, copy_tree,
+    ensure, finalize_bundle, instance_path, source_origins, write_manifests,
 };
 
 /// Bundle a deployment and its launcher without flattening its invocation tree.
@@ -60,6 +60,7 @@ pub(crate) fn bundle_with_control(
         manifests.insert(namespace.to_owned(), manifest);
     }
     let origins = source_origins(&plan)?;
+    let mut left_out = BTreeSet::new();
     for (index, origin) in origins.iter().enumerate() {
         control.check()?;
         copy_tree(
@@ -67,6 +68,7 @@ pub(crate) fn bundle_with_control(
             &out.join("sources").join(index.to_string()),
             &out,
             false,
+            &mut left_out,
         )?;
     }
 
@@ -84,10 +86,14 @@ pub(crate) fn bundle_with_control(
         }
         let destination = out.join(instance_path(namespace, &plan.deployment)?);
         if namespace == plan.deployment {
-            copy_tree(source, &out, &out, true)?;
+            copy_tree(source, &out, &out, true, &mut left_out)?;
         } else {
-            copy_tree(source, &destination, &out, true)?;
+            copy_tree(source, &destination, &out, true, &mut left_out)?;
         }
+    }
+    // A target directory may hold run-time files too, so say what is missing.
+    for directory in &left_out {
+        eprintln!("left out of the bundle: {}", directory.display());
     }
     control.check()?;
     let providers = bundle_nodes(
