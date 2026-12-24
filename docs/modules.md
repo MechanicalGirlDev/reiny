@@ -639,9 +639,10 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
 - `ready()` publishes `@ready`, which is separate from the `@launch` presence
   token. `apply` waits for it.
 - A `@stop` request makes the module begin to stop at once, and is acknowledged on
-  the side. Dropping the `ModuleContext` waits at most 100 ms for that reply. The
-  ack means "stop requested", not "process exited", and it can still be lost when
-  the process exits first.
+  the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
+  keep the context until the cleanup is done: release the motors first, then drop
+  the context. The ack means "stop requested", not "process exited", and it can
+  still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
   applications use their own YAML-generated named port tables.
@@ -674,6 +675,48 @@ second for exit before forcing termination. Dropping the `OwnedChild` or the
 context does the same. `child.wait().await` observes that reaped exit. An explicit
 `child.kill().await` ends the child at once, also while that cooperative stop is
 under way.
+
+A first Ctrl+C or SIGTERM asks a `run_with` process to shut down. Another signal
+within 0.5 s of that first one is not counted. A later one, of either kind, exits
+the process at once (130 or 143): its owned children are killed and nothing else
+is cleaned up, so hardware is left as it is. After several quick presses, press
+once more after 0.5 s to force the exit. Only signals count; a stop from the
+deployment owner does not.
+
+A forced exit kills the owned children themselves, not what they started: a shell
+script that runs its program without `exec` leaves that program behind, and on
+Windows an owned child itself can remain. Nothing else runs, neither destructors
+nor exit handlers, and output that is still buffered (the rest of a line, C
+stdio) is lost. The owner sees a failed process, so under `restart: on_failure` or
+`always` it starts the module again although the cleanup was skipped: make
+hardware safe when a module starts, too.
+
+The 0.5 s are for parents that pass signals on: GNU `timeout` signals both the
+module and its process group, and a wrapper script may forward what the module
+also got from the terminal. A parent that takes longer than 0.5 s to pass a
+signal on still forces the exit, and the cleanup is skipped. So does a
+supervisor that sends SIGINT and then SIGTERM a second later: let it signal once
+and wait for as long as the cleanup takes. The owner runs each module in its own
+process group, so a terminal's Ctrl+C does not reach the modules of an `apply`
+or `run` (what the CLI does with it is described under 'Cancelling apply').
+
+The same holds once every `run_with` in the process has returned: the first
+signal ends nothing, so that it does not cut off what the program still does, and
+is only logged; one more than 0.5 s later ends the program. A program that goes on
+for long after `run_with` therefore takes two key presses to stop, and a
+supervisor that sends SIGTERM once has to follow it with SIGKILL.
+
+A signal is carried over to the next `run_with` when no run could still be asked
+as it came: none was running (it came between two calls), or all of them had
+already been asked to shut down (being torn down, or stopped by the program
+itself or by the owner). The next `run_with` then calls the main function with
+shutdown already requested, so **the main function has to look before it enables
+hardware**; one more signal after 0.5 s forces the exit. A signal that asked a
+run to shut down has been answered and is not carried over: the next `run_with`
+counts from the start again.
+
+Windows watches Ctrl+C only; Ctrl+Break keeps the system's default and ends the
+process.
 
 `run_with` (and so `#[reiny::main]`) requests shutdown however the main function
 ends, and waits at most 1.5 seconds for owned children before it drops the tokio

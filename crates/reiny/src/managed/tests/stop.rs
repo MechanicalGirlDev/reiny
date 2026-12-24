@@ -3,6 +3,7 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock, mpsc};
+use std::thread::ThreadId;
 use std::time::Instant;
 
 use super::*;
@@ -326,4 +327,158 @@ async fn a_module_that_was_not_stopped_ends_without_waiting() {
         quickest = quickest.min(end(module.context).await);
     }
     assert!(quickest < STOP_ANSWER_PATIENCE, "{quickest:?}");
+}
+
+// The rules of `StopAnswers` itself, without an engine around it.
+
+/// A query whose reply returns only once the test drops the sender.
+struct Held {
+    key: Key,
+    release: mpsc::Receiver<()>,
+    replied: Arc<AtomicBool>,
+}
+
+impl RawQuery for Held {
+    fn key(&self) -> &Key {
+        &self.key
+    }
+
+    fn payload(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn attachment(&self) -> Option<&[u8]> {
+        None
+    }
+
+    fn reply(self: Box<Self>, _: &Key, _: Vec<u8>, _: Option<Vec<u8>>) -> crate::Result<()> {
+        self.replied.store(true, Ordering::SeqCst);
+        let _released = self.release.recv();
+        Ok(())
+    }
+
+    fn reply_err(self: Box<Self>, _: Vec<u8>) -> crate::Result<()> {
+        Ok(())
+    }
+}
+
+/// Which thread triggered the shutdown.
+#[derive(Default)]
+struct TriggeredBy(OnceLock<ThreadId>);
+
+impl StopHook for TriggeredBy {
+    fn mark_stop(&self) {
+        let _ = self.0.set(std::thread::current().id());
+    }
+}
+
+/// Call [`StopAnswers::stop`] on a thread of the test's own, with a reply that blocks: whether
+/// it was triggered by that very thread, and whether the reply was entered.
+fn stop_with_a_blocked_reply(
+    answers: &StopAnswers,
+    thread: std::thread::Builder,
+) -> (bool, Arc<AtomicBool>, mpsc::Sender<()>) {
+    let shutdown = Shutdown::new();
+    let triggered = Arc::new(TriggeredBy::default());
+    shutdown.attach_step_gate(triggered.clone());
+    let (held, release) = mpsc::channel();
+    let replied = Arc::new(AtomicBool::new(false));
+    let key = Key::module(DOMAIN, Some(RECEIVER), "@stop");
+    let query = Held {
+        key: key.clone(),
+        release,
+        replied: Arc::clone(&replied),
+    };
+    let (returned, stopped) = mpsc::channel();
+    let answers = answers.clone();
+    std::thread::spawn(move || {
+        answers.stop(thread, &shutdown, Box::new(query), key);
+        let _ = returned.send(std::thread::current().id());
+    });
+    let caller = stopped
+        .recv_timeout(PATIENCE)
+        .expect("the stop returns although the reply blocks");
+    (triggered.0.get() == Some(&caller), replied, held)
+}
+
+/// An answer that is still on its way until the sender is dropped.
+fn listed(answers: &StopAnswers) -> mpsc::Sender<()> {
+    let (sending, sent) = mpsc::channel();
+    answers.pending().push(sent);
+    sending
+}
+
+#[test]
+fn the_caller_triggers_the_shutdown_and_does_not_reply_itself() {
+    let (by_the_caller, _, _held) =
+        stop_with_a_blocked_reply(&StopAnswers::default(), std::thread::Builder::new());
+    assert!(by_the_caller);
+}
+
+#[test]
+fn a_stop_is_heeded_when_no_thread_can_be_started() {
+    let answers = StopAnswers::default();
+    // No system has a stack this large to give.
+    let impossible = std::thread::Builder::new().stack_size(usize::MAX / 4);
+
+    let (by_the_caller, replied, _held) = stop_with_a_blocked_reply(&answers, impossible);
+
+    assert!(by_the_caller);
+    assert!(!replied.load(Ordering::SeqCst), "a thread was started");
+    // Nothing is on its way, so the end of the module has nothing to wait for.
+    let (ended, end) = mpsc::channel();
+    std::thread::spawn(move || {
+        answers.wait(PATIENCE * 10);
+        let _ = ended.send(());
+    });
+    end.recv_timeout(PATIENCE).expect("nothing to wait for");
+}
+
+#[test]
+fn every_answer_is_waited_for() {
+    let answers = StopAnswers::default();
+    drop(listed(&answers));
+    let _on_its_way = listed(&answers);
+    drop(listed(&answers));
+    let patience = Duration::from_millis(50);
+
+    let started = Instant::now();
+    answers.wait(patience);
+
+    assert!(started.elapsed() >= patience);
+}
+
+#[test]
+fn the_patience_is_for_all_answers_together() {
+    let answers = StopAnswers::default();
+    let _on_their_way: Vec<_> = (0..100).map(|_| listed(&answers)).collect();
+    let patience = Duration::from_millis(50);
+
+    let started = Instant::now();
+    answers.wait(patience);
+    let took = started.elapsed();
+
+    assert!(took >= patience, "{took:?}");
+    // One patience each would be a hundred times as long.
+    assert!(took < patience * 50, "{took:?}");
+}
+
+#[test]
+fn another_stop_is_not_held_up_by_the_wait() {
+    let answers = StopAnswers::default();
+    let on_its_way = listed(&answers);
+    let waiter = std::thread::spawn({
+        let answers = answers.clone();
+        move || answers.wait(PATIENCE * 10)
+    });
+
+    // The wait has taken the list and left the lock free.
+    let deadline = Instant::now() + PATIENCE;
+    while !answers.0.try_lock().is_ok_and(|pending| pending.is_empty()) {
+        assert!(Instant::now() < deadline, "the lock is held while waiting");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    drop(on_its_way);
+    waiter.join().expect("waiter");
 }
