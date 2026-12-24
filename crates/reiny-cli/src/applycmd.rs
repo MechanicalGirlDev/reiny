@@ -3,6 +3,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -25,6 +28,12 @@ use crate::modulecmd::{OwnerReady, Rendezvous};
 use crate::preparecmd::{self, BuildOptions, Protocol};
 
 const STOP_DEADLINE: Duration = Duration::from_secs(30);
+/// Added to `STOP_DEADLINE` for every module. An owner whose modules miss their start
+/// deadline stops them one after another and answers nobody until it has: for each, up to
+/// 2 s for the stop request, 2 s of grace, then the kill.
+const STOP_PER_MODULE: Duration = Duration::from_secs(5);
+/// A stop that takes longer than this says what it is waiting for.
+const STOP_NOTICE: Duration = Duration::from_secs(5);
 
 pub(crate) fn apply_path(
     path: &Path,
@@ -275,7 +284,11 @@ fn stop_and_reap(
     mut owner: Option<&mut Owner>,
     control: &Control,
 ) -> Result<()> {
-    let deadline = control.cancelled_at().unwrap_or_else(Instant::now) + STOP_DEADLINE;
+    let limit = owner
+        .as_ref()
+        .map_or(STOP_DEADLINE, |owner| owner.stop_limit());
+    let deadline = control.cancelled_at().unwrap_or_else(Instant::now) + limit;
+    let _announced = owner.as_ref().map(|owner| owner.announce_slow_stop());
     if let Some(client) = running
         && let Err(error) = client.stop()
         && owner.is_none()
@@ -306,7 +319,10 @@ fn observe_ready(
     // Register before Ready is exposed: another authenticated client may
     // immediately stop the owner and remove its listening endpoint.
     let stop_started = || match owner {
-        Some(_) => client.stop().map(|_| ()),
+        Some(owner) => {
+            let _announced = owner.announce_slow_stop();
+            client.stop().map(|_| ())
+        }
         None => Ok(()),
     };
     let terminal = if detach {
@@ -470,6 +486,15 @@ struct Owner {
     lease: Option<std::net::TcpStream>,
     prepared_path: PathBuf,
     reaped: bool,
+    root: PathBuf,
+    /// Modules of the plan the owner was started with.
+    modules: usize,
+    /// `STOP_DEADLINE`, shorter in tests.
+    stop_base: Duration,
+    /// The owner may have started modules, so `Drop` gives it time to stop them.
+    accepted: bool,
+    /// The wait for a slow stop has been announced.
+    announced: Arc<AtomicBool>,
 }
 
 impl Owner {
@@ -536,6 +561,11 @@ impl Owner {
             lease: None,
             prepared_path: file.path().to_owned(),
             reaped: false,
+            root: prepared.root.clone(),
+            modules: prepared.nodes.len(),
+            stop_base: STOP_DEADLINE,
+            accepted: false,
+            announced: Arc::default(),
         };
         let pid = owner.child.id().context("owner process has no PID")?;
         let stream = owner.runtime.block_on(async {
@@ -567,12 +597,47 @@ impl Owner {
                 exited = owner.child.inner_mut().inner_mut().wait() => Err(anyhow::anyhow!("owner exited before bootstrap: {}", exited?)),
             }
         }).with_context(|| format!("owner log: {}", prepared.root.join(".reiny/owner.log").display()))?;
+        owner.accepted = true;
         if retain_lease {
             owner.lease = Some(stream);
         }
         file.close()?;
         owner.prepared_path.clear();
         Ok(owner)
+    }
+
+    /// How long this owner may take to stop its deployment before it is killed. One that
+    /// ends is noticed at once, however long this is.
+    fn stop_limit(&self) -> Duration {
+        // A later `apply` may have given the owner more modules.
+        let now = reiny_launch::last_status(&self.root)
+            .ok()
+            .flatten()
+            .map_or(0, |status| status.modules.len());
+        let modules = u32::try_from(self.modules.max(now)).unwrap_or(u32::MAX);
+        self.stop_base
+            .saturating_add(STOP_PER_MODULE.saturating_mul(modules))
+    }
+
+    /// Say on stderr, once, what a stop is waiting for if it takes long. The wait ends
+    /// when the returned sender is dropped.
+    fn announce_slow_stop(&self) -> mpsc::Sender<()> {
+        let (waiting, ended) = mpsc::channel();
+        let announced = Arc::clone(&self.announced);
+        let limit = self.stop_limit().as_secs();
+        std::thread::spawn(move || {
+            if ended.recv_timeout(STOP_NOTICE) == Err(RecvTimeoutError::Timeout)
+                && !announced.swap(true, Ordering::Relaxed)
+            {
+                let pid = std::process::id();
+                eprintln!(
+                    "waiting for the deployment owner to stop its modules (at most {limit} s). \
+                     Ctrl+C does not shorten this; `kill {pid}` ends this command and \
+                     leaves the owner to finish the stop."
+                );
+            }
+        });
+        waiting
     }
 
     fn detach(&mut self) {
@@ -643,9 +708,13 @@ fn prevent_stdio_inheritance() -> Result<()> {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        self.lease.take();
+        let limit = if self.accepted && !self.reaped {
+            self.stop_limit()
+        } else {
+            Duration::ZERO
+        };
         if !self.reaped
-            && let Err(error) = self.terminate()
+            && let Err(error) = self.reap(limit)
         {
             eprintln!("owner cleanup: {error:#}");
         }
@@ -667,4 +736,126 @@ fn nonce() -> Result<String> {
         write!(&mut token, "{byte:02x}")?;
     }
     Ok(token)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// An owner that needs a second to stop, and leaves `finished` if it was given it.
+    fn owner(root: &Path, modules: usize) -> Result<Owner> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .args(["-c", "sleep 1 && touch finished"])
+            .current_dir(root);
+        let mut command = CommandWrap::from(command);
+        command.wrap(process_wrap::tokio::ProcessGroup::leader());
+        let child = {
+            let _entered = runtime.enter();
+            command.spawn()?
+        };
+        Ok(Owner {
+            child,
+            runtime,
+            lease: None,
+            prepared_path: PathBuf::new(),
+            reaped: false,
+            root: root.to_owned(),
+            modules,
+            stop_base: Duration::from_millis(100),
+            accepted: true,
+            announced: Arc::default(),
+        })
+    }
+
+    fn finished(root: &Path) -> bool {
+        root.join("finished").exists()
+    }
+
+    #[test]
+    fn a_waiting_apply_gives_the_owner_time_for_every_module() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = owner(root.path(), 1)?;
+
+        stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default())?;
+
+        assert!(finished(root.path()), "the owner was killed at its work");
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_an_accepted_owner_gives_it_the_same_time() -> Result<()> {
+        let root = tempfile::tempdir()?;
+
+        drop(owner(root.path(), 1)?);
+
+        assert!(finished(root.path()), "the owner was killed at its work");
+        Ok(())
+    }
+
+    #[test]
+    fn an_owner_without_modules_yet_is_killed_at_once_by_drop() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = owner(root.path(), 1)?;
+        owner.accepted = false;
+
+        drop(owner);
+
+        assert!(!finished(root.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn an_owner_that_overstays_its_limit_is_killed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = owner(root.path(), 0)?;
+
+        stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default())?;
+
+        assert!(!finished(root.path()));
+        Ok(())
+    }
+
+    /// A later `apply` can have given the owner more modules than the one waiting for it knows.
+    #[test]
+    fn the_modules_the_owner_has_now_count() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let module = serde_json::json!({
+            "namespace": "d/a", "desired_fingerprint": "", "actual_fingerprint": null,
+            "pid": null, "generation": 1, "phase": "stopped", "error": null, "report": null,
+        });
+        std::fs::create_dir(root.path().join(".reiny"))?;
+        std::fs::write(
+            root.path().join(".reiny/state.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 3, "root": root.path(), "deployment": "d", "domain": "d",
+                "owner_generation": "g", "owner_pid": 1, "owner_alive": true, "revision": 1,
+                "phase": "stopping", "modules": { "d/a": module, "d/b": module },
+                "resources": {}, "error": null,
+            }))?,
+        )?;
+        let mut owner = owner(root.path(), 0)?;
+
+        stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default())?;
+
+        assert!(finished(root.path()), "the owner was killed at its work");
+        Ok(())
+    }
+
+    /// However long the limit is, it is not waited out for an owner that is gone.
+    #[test]
+    fn an_owner_that_has_ended_is_noticed_at_once() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = owner(root.path(), 1000)?;
+        owner.child.start_kill()?;
+        let asked = Instant::now();
+
+        stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default())?;
+
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
 }
