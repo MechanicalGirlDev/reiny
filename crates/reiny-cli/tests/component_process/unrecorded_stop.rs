@@ -1,6 +1,7 @@
 //! A foreground `apply` of a component deployment fails if its stop cannot be recorded.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -31,6 +32,20 @@ pub(super) async fn foreground(hosts: &Hosts, endpoint: &str) -> Result<()> {
     .await
     .context("the apply never said that it was ready")??;
     let rest = tokio::spawn(async move { while let Ok(Some(_)) = printed.next_line().await {} });
+    // The owner answers before a slow disk has its record, and a write that is still on
+    // its way would take the place of the directory.
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let told = fixture.status().await?;
+            let recorded = reiny_launch::last_status(fixture.path())?.context("no record")?;
+            if told["revision"] == recorded.revision {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("the record never caught up")??;
     let record = fixture.path().join(".reiny/state.json");
     std::fs::remove_file(&record)?;
     std::fs::create_dir(&record)?;
