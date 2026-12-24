@@ -11,9 +11,10 @@
   checked.
 - `reiny stop <file>` stops nothing and fails when the file names another
   `deployment` than the last record of its directory; no `apply` is cancelled by it.
-  A record that says stopped or completed is not compared. `reiny stop` and
-  `reiny stop <directory>` are unchanged, and a file that cannot be read or names
-  no deployment, or a record that cannot be read, still stops, with a warning.
+  A record that says stopped or completed is not compared, and a first `apply` has
+  no record yet, so any file cancels it. `reiny stop` and `reiny stop <directory>`
+  are unchanged, and a file that cannot be read or names no deployment, or a record
+  that cannot be read, still stops, with a warning.
 
 ### `reiny stop` works while an `apply` is in progress
 
