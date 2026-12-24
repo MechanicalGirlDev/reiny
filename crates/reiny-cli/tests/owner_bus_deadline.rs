@@ -778,6 +778,23 @@ fn a_stop_before_the_sessions_are_asked_for_cuts_the_opening_short() -> Result<(
     Ok(())
 }
 
+/// An `Err` from `ready` ends the whole deployment, which a bus call that cannot be made
+/// must not.
+#[test]
+fn without_a_thread_there_is_no_answer() -> Result<()> {
+    let observer = Bounded::new(Stub::new(YES, YES), LIMITS, Arc::default());
+    ensure!(observer.ready("node")?, "with a thread");
+    observer.no_threads.store(true, Ordering::Relaxed);
+    ensure!(!observer.ready("node")?, "ready without a thread");
+    ensure!(
+        observer.request_stop("node").is_err(),
+        "a stop is not answered"
+    );
+    observer.no_threads.store(false, Ordering::Relaxed);
+    ensure!(observer.ready("node")?, "with a thread again");
+    Ok(())
+}
+
 #[test]
 fn a_silent_bus_is_logged_once_per_change() -> Result<()> {
     #[derive(Clone, Default)]

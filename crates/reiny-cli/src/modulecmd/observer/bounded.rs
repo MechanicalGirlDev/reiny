@@ -72,6 +72,9 @@ pub(crate) struct Bounded<B: Bus> {
     /// Watched from the first opening on, which is the owner's start: a stop asked for
     /// before a later one, while replaced modules were ending, counts for it too.
     stops: OnceLock<StopNotice>,
+    /// Set by a test: no thread can be started.
+    #[cfg(test)]
+    pub(crate) no_threads: AtomicBool,
 }
 
 impl<B: Bus> Bounded<B> {
@@ -85,6 +88,8 @@ impl<B: Bus> Bounded<B> {
             late_open: Mutex::default(),
             silent: AtomicBool::new(false),
             stops: OnceLock::new(),
+            #[cfg(test)]
+            no_threads: AtomicBool::new(false),
         }
     }
 
@@ -120,6 +125,22 @@ fn start<T: Send + 'static>(
     Ok((thread, answers))
 }
 
+impl<B: Bus> Bounded<B> {
+    /// [`start`], which a test can make fail.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "the switch of the tests is a field")
+    )]
+    fn call<T: Send + 'static>(
+        &self,
+        call: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<(JoinHandle<()>, Receiver<T>)> {
+        #[cfg(test)]
+        ensure!(!self.no_threads.load(Ordering::Relaxed), "no threads");
+        start(call)
+    }
+}
+
 impl<B: Bus> ModuleObserver for Bounded<B> {
     /// Gives up, too, when a stop is asked for meanwhile.
     fn configure(&self, prepared: &PreparedDeployment) -> Result<()> {
@@ -132,7 +153,7 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
         }
         let stops = self.stops.get_or_init(|| StopNotice::watch(&prepared.root));
         let (bus, plan) = (Arc::clone(&self.bus), prepared.clone());
-        let (thread, answers) = start(move || bus.open(&plan))?;
+        let (thread, answers) = self.call(move || bus.open(&plan))?;
         let asked = Instant::now();
         let given_up = loop {
             match answers.recv_timeout(SLICE) {
@@ -162,7 +183,16 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
             return Ok(false);
         }
         let (bus, name) = (Arc::clone(&self.bus), namespace.to_owned());
-        let (thread, answers) = start(move || bus.ready(&name))?;
+        let (thread, answers) = match self.call(move || bus.ready(&name)) {
+            Ok(started) => started,
+            // No answer either: an `Err` here would end the whole deployment.
+            Err(error) => {
+                if !self.silent.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%error, "the bus cannot be asked: modules count as not ready");
+                }
+                return Ok(false);
+            }
+        };
         match answers.recv_timeout(self.limits.ready) {
             Ok(answer) => {
                 self.heard(true);
@@ -190,7 +220,7 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
             );
         }
         let (bus, name) = (Arc::clone(&self.bus), namespace.to_owned());
-        let (thread, answers) = start(move || bus.request_stop(&name))?;
+        let (thread, answers) = self.call(move || bus.request_stop(&name))?;
         match answers.recv_timeout(self.limits.stop) {
             Ok(answer) => answer,
             Err(RecvTimeoutError::Timeout) => {
