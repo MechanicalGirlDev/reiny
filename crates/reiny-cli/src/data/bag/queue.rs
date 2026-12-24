@@ -545,6 +545,30 @@ mod tests {
         assert_eq!(outcome.written + outcome.dropped, 1_000);
     }
 
+    /// What is queued when the drain time is over has to make room, or an input that waits for it
+    /// never ends.
+    #[test]
+    fn an_input_waiting_for_room_does_not_outlast_the_drain_time() {
+        let disk = Disk {
+            per_write: Duration::from_millis(10),
+            ..Disk::default()
+        };
+        let limits = Limits {
+            bytes: 4 * (100 + SAMPLE_OVERHEAD),
+            drain: Duration::from_millis(100),
+            ..ROOMY
+        };
+        let (done, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(record(vec![input(1_000)], disk, limits));
+        });
+        let outcome = ended
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the recording ends");
+        assert!(outcome.dropped > 0, "{outcome:?}");
+        assert_eq!(outcome.written + outcome.dropped, 1_000);
+    }
+
     #[test]
     fn a_disk_that_hangs_does_not_keep_the_stop_from_working() {
         let (release, gate) = mpsc::channel::<()>();
