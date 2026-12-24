@@ -11,6 +11,20 @@
 - `reiny-build` builds with `default-features = false`, with and without the
   `descriptors` feature.
 
+### Modules stop when their deployment owner is gone
+
+On Unix, a module built on the SDK now requests shutdown when the owner process
+is killed or crashes, and exits two seconds later if it has not; only the module's
+own process is ended. `ModuleContext::open` fails if the owner is gone already.
+Such modules used to keep running with no owner. A stopped or slow owner and network faults
+change nothing. Modules without the SDK, with an older SDK, or behind a wrapper
+that closes inherited descriptors keep running as before. See
+`docs/modules.md`, "When the owner is gone".
+
+**Before updating to 0.12.0, run `reiny stop` on every deployment.** This release
+does not look for processes left without an owner: neither those an older reiny
+left nor those it leaves itself are found.
+
 ### One commit per Git URL and ref
 
 - All instances of a deployment with the same `git` URL and `ref` use the same
@@ -152,8 +166,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   error as a full RPC server queue.
 - A restart or disconnection of the peer ends its session: its requests that have
   not been delivered yet are dropped, replies to requests of an earlier session
-  are not sent, and nothing still queued for it goes to the next one (after a
-  restart with the same contract, only replies are discarded). A request already
+  are not sent, and nothing still queued for it goes to the next one (a call
+  whose request was still queued ends with its timeout). A request already
   delivered to a responder, such as one waiting in the queue of an SDK server, can
   still be executed.
 - `LinkEngine` checks publications and requests against what the peer declares
@@ -166,11 +180,39 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   table full) is an engine error instead of `NoReply`, and a reply that cannot be
   queued is reported to the caller as an error instead of nothing. If even that
   error does not fit the send buffer, it is logged and the caller times out.
-- `reiny-link` adds `Host::start_call_raw`, `PendingReply`,
-  `Host::send_raw_as`, `Host::start_call_raw_as`, `Host::recv_in_session`,
-  `Host::reply_raw_in_session` and `Host::reply_err_raw_in_session`, and logs
-  through `tracing` with the `std` feature. `Host::reply` and the other replies
-  without a session cannot tell that the peer has restarted.
+- `reiny-link` logs through `tracing` with the `std` feature. What it adds for
+  `reiny-engine-link` (`PendingReply`, `Host::send_raw_as`,
+  `start_call_raw_as`, `recv_in_session`, `reply_raw_in_session`,
+  `reply_err_raw_in_session`) is internal: hidden from the documentation, and it
+  may change. `Host::reply` and the other replies cannot tell that the peer has
+  restarted.
+- A `reiny-link` `Host` reads while it writes. An application that sent more than
+  the line carries could keep it from receiving, pinging and ticking, until it
+  took a live peer for gone and lost what was queued meanwhile, although `send`
+  had returned `Ok`. A firmware loop on `Link` was not affected. Now the excess
+  waits in the send buffer and is refused with `Full` once that is full. Hello,
+  Ping and replies go ahead of what waits there, so a reply can overtake data
+  sent before it, and data leaves a sixteenth of the buffer to them. What was
+  accepted can be up to about 1.4 s old when it leaves at 115200 baud and 16 s at
+  9600, plus what the serial driver of the system buffers. The one frame being
+  written when a session of the peer ends still goes out.
+- `Stream` no longer flushes a serial port: `flush` waits until the line has
+  carried everything and blocks the thread meanwhile. `Stream<T>` requires
+  `T: 'static` (see the breaking changes). A `Transport` of your own is looked at
+  between two `send`s and reads nothing while one is under way; its `recv` must
+  be cancel safe and return what has arrived at its first poll. A `recv` that
+  yields or sleeps first receives nothing while the application keeps sending,
+  the peer is then taken for gone, and what is not sent yet is discarded.
+- Over a link a stop command has no priority: it waits behind the data already
+  accepted, measured on a pseudo-terminal at about 3 to 4 s at 115200 baud and
+  37 s at 9600. Keep the rate of commands below what the line carries. `Full` means not
+  sent: do not ignore it, a request sent right after refused data can still get
+  through and run with the old target. A call that timed out may still be
+  executed. Have an emergency stop that does not depend on the link.
+- A second `HostEvent::Connected` can come without a restart of the peer, when it
+  says Hello twice. What was accepted before it and has not gone out is then
+  discarded, with a warning in the log: it may have been meant for a previous
+  run.
 - `run_with` requests shutdown when the main function returns, fails or panics, and
   then waits at most 1.5 seconds for owned children. Before, a main that failed
   could leave the process running with no signal handling, and an owned child was
@@ -229,6 +271,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Fixed
 
+- A `LinkEngine` presence watcher that panics no longer keeps the watchers after
+  it from being told, so they hear `Left` when that panic closes the link.
 - A latched subscriber no longer follows queued live samples with an older
   retained value, or repeats one of them. While a live sample of a source waits to
   be received, its retained reply is held, and delivered only if that sample is
@@ -251,8 +295,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   while running the old one.
 - SIGTERM and SIGHUP sent to the deployment owner killed it and left every module
   running. They now stop the deployment as SIGINT does (Unix). A SIGHUP ignored
-  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still leave the
-  modules running.
+  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still kill only
+  the owner; see "When the owner is gone" above.
 - A task that reported and ended between two observations of the owner had its
   report ignored, which failed a deployment with a connection to that task. Such
   a task with an invalid report now fails; it used to be `Completed`.
@@ -268,6 +312,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Breaking Rust API
 
+- `reiny_link::transport::Stream<T>` is a `Transport` only for `T: 'static`.
 - `reiny::CallError` and `reiny_link::CallError` add `Busy`: an exhaustive
   `match` needs the new arm. A handler that answers exactly `busy` reads as
   `Busy` too, no longer as `Remote`.
@@ -297,6 +342,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `reiny-launch` exposes preparation progress/cancellation types and
   `PreparedDeployment` file verification APIs. The CLI adds versioned
   `prepare`, `apply --prepared`, and `capabilities --json` contracts.
+
+### A stopping module no longer exits under its answer to `@stop`
+
+A module could end before its acknowledgement had been sent. The shutdown is still
+triggered first and at once, the reply now runs on a thread of its own, and dropping
+the `ModuleContext` (after your cleanup, if you hold it that long) waits at most 100 ms
+for it. Without a `@stop` there is no wait. A forced exit does not run destructors and
+so does not wait either. Delivery is still not guaranteed: zenoh 1.10.1 flushes what is
+queued when a session closes, but drops the batch it is writing at that moment.
 
 ## 0.11.0 - 2026-10-14
 

@@ -74,20 +74,38 @@ impl ModuleContext {
     /// the runtime. Before starting the same child again, await `wait()` of the old one, or two
     /// drivers can run at once for up to one second. A `process::exit` or a crash within that grace
     /// period after a drop leaves the child running.
+    ///
+    /// In a module that a deployment owner started (Unix), shutdown is also requested when the
+    /// owner process is gone, and **this process exits two seconds later** if it is still there,
+    /// without running destructors or `atexit` handlers. Only the process itself ends, unlike
+    /// with `reiny stop`, which kills the module's whole process group: owned children built
+    /// on the SDK notice by themselves, other owned children and ordinary subprocesses remain.
+    /// `open` fails if the owner is gone already.
     pub async fn open(opts: RuntimeOptions) -> Result<Self> {
+        let shutdown = Shutdown::new();
+        // Before the engine opens, which can take long: the owner may be gone by then.
+        #[cfg(unix)]
+        crate::managed::lease::watch(&shutdown);
         let inputs = opts.resolve().await?;
         tracing::info!(id = %inputs.id, domain = %inputs.domain, "reiny launch up");
         let mut cloudy = ModuleContext::new(
             inputs.engine,
             inputs.id,
             inputs.domain,
-            Shutdown::new(),
+            shutdown,
             inputs.config,
             inputs.extra_args,
         )
         .await?;
         cloudy.configure_module(Some(inputs.bindings), inputs.report_path)?;
         cloudy.module.child_engine_config = inputs.child_engine_config;
+        // The owner may have died before or while the engine opened: the program must not go
+        // on and enable its hardware.
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !crate::managed::lease::owner_is_gone(),
+            "the deployment owner of this module is gone"
+        );
         Ok(cloudy)
     }
 }

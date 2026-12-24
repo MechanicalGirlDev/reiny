@@ -7,6 +7,8 @@ repository.workspace = true
 homepage.workspace = true
 description = "UniFFI and C bindings for reiny's multilingual pub/sub API"
 readme = "README.md"
+keywords = ["reiny", "ffi", "bindings", "pubsub"]
+categories = ["development-tools::ffi", "network-programming"]
 
 [lib]
 crate-type = ["lib", "cdylib", "staticlib"]
