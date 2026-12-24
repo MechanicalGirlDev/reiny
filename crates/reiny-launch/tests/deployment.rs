@@ -449,6 +449,18 @@ fn wait_phase(client: &DeploymentClient, phase: DeploymentPhase) -> Result<Deplo
     Ok(status)
 }
 
+/// The deployment is `Degraded` from when a module is being stopped; wait until it is gone.
+fn wait_stopped(
+    client: &DeploymentClient,
+    mut status: DeploymentStatus,
+    namespace: &str,
+) -> Result<DeploymentStatus> {
+    while status.modules[namespace].phase == DeploymentPhase::Stopping {
+        status = client.wait_for_revision(status.revision, DEADLINE)?;
+    }
+    Ok(status)
+}
+
 #[test]
 fn duplicate_apply_keeps_actual_pid_and_generation() -> Result<()> {
     // Given an actually running, contract-ready fixture.
@@ -994,7 +1006,7 @@ fn rpc_response_fingerprints_and_effective_contracts_are_verified() -> Result<()
             } else {
                 DeploymentPhase::Failed
             };
-            let status = wait_phase(&client, phase)?;
+            let status = wait_stopped(&client, wait_phase(&client, phase)?, &namespace)?;
             assert!(client.wait_ready(Duration::ZERO).is_err());
             assert_eq!(
                 status.modules[&namespace].phase,

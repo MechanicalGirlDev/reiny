@@ -55,6 +55,16 @@ impl Deployment {
         Self::own(root, prepared, observer)
     }
 
+    /// Let what the owner is stopping run out of its time.
+    pub(super) fn settle(&mut self) -> Result<()> {
+        let mut now = Instant::now();
+        while self.owner.retiring.busy() {
+            now += 2 * STOP_GRACE;
+            self.owner.advance(now)?;
+        }
+        Ok(())
+    }
+
     /// Make the running process as old as if it had been started `by` earlier.
     pub(super) fn age(&mut self, by: Duration) -> Result<()> {
         let name = self.name.clone();
@@ -171,12 +181,18 @@ impl Deployment {
         Ok(())
     }
 
-    pub(super) fn exit_with(&mut self, code: u8) -> Result<Option<Duration>> {
+    /// Tell the script of [`EXIT_WHEN_TOLD`] to end with `code`.
+    pub(super) fn tell_to_exit(&self, code: u8) -> Result<()> {
         std::fs::write(self.root.path().join("exit-code.tmp"), format!("{code}\n"))?;
         std::fs::rename(
             self.root.path().join("exit-code.tmp"),
             self.root.path().join("exit-code"),
         )?;
+        Ok(())
+    }
+
+    pub(super) fn exit_with(&mut self, code: u8) -> Result<Option<Duration>> {
+        self.tell_to_exit(code)?;
         self.observe_exit()
     }
 }

@@ -39,7 +39,11 @@ fn compiled_report_must_preserve_exact_ports_sources_and_rpc_type_names() -> Res
 
         let client = harness.start(prepared)?;
 
-        let status = wait_phase(&client, DeploymentPhase::Degraded)?;
+        // The deployment is `Degraded` from when the module is being stopped.
+        let mut status = wait_phase(&client, DeploymentPhase::Degraded)?;
+        while status.modules[&namespace].phase == DeploymentPhase::Stopping {
+            status = client.wait_for_revision(status.revision, DEADLINE)?;
+        }
         assert!(client.wait_ready(Duration::ZERO).is_err());
         assert_eq!(status.modules[&namespace].phase, DeploymentPhase::Failed);
         assert_eq!(status.modules[&namespace].report, None);

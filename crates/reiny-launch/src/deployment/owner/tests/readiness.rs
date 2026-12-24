@@ -145,6 +145,7 @@ fn a_process_never_ready_is_still_stopped_at_the_deadline() -> Result<()> {
     deployment.accept_report()?;
     deployment.age(PAST_DEADLINE)?;
     deployment.owner.observe()?;
+    deployment.settle()?;
     assert_eq!(deployment.module().phase, DeploymentPhase::Failed);
     assert_eq!(
         deployment.module().error.as_deref(),
@@ -194,6 +195,7 @@ fn a_wrong_report_while_degraded_still_stops_the_process() -> Result<()> {
     let directory = deployment.owner.launcher.directory(generation);
     std::fs::write(directory.join("report.json"), "{}")?;
     deployment.owner.observe()?;
+    deployment.settle()?;
     assert_eq!(deployment.module().phase, DeploymentPhase::Failed);
     assert_eq!(deployment.module().pid, None);
     Ok(())
@@ -276,6 +278,7 @@ fn a_module_that_withdrew_and_stays_is_stopped_after_the_grace_of_a_stop() -> Re
     assert_eq!(deployment.module().pid, pid);
     deployment.age(STOP_GRACE)?;
     deployment.owner.observe()?;
+    deployment.settle()?;
     assert_stopped_for_withdrawing(&deployment);
     assert!(deployment.owner.retries.is_empty());
     Ok(())
@@ -290,6 +293,7 @@ fn a_withdrawal_before_the_start_deadline_has_the_same_grace() -> Result<()> {
     assert_eq!(deployment.module().pid, pid);
     deployment.age(STOP_GRACE)?;
     deployment.owner.observe()?;
+    deployment.settle()?;
     assert_stopped_for_withdrawing(&deployment);
     assert!(deployment.owner.retries.is_empty());
     Ok(())
@@ -303,6 +307,7 @@ fn a_withdrawal_before_the_start_deadline_suspends_a_suspend_deployment() -> Res
     withdraw(&mut deployment, switch)?;
     deployment.age(STOP_GRACE)?;
     deployment.owner.observe()?;
+    deployment.settle()?;
     assert_eq!(deployment.owner.status.phase, DeploymentPhase::Suspended);
     assert_stopped_for_withdrawing(&deployment);
     Ok(())
@@ -355,6 +360,7 @@ fn a_withdrawal_suspends_a_suspend_deployment() -> Result<()> {
     withdraw(&mut deployment, switch)?;
     deployment.age(STOP_GRACE)?;
     deployment.owner.observe()?;
+    deployment.settle()?;
     assert_eq!(deployment.owner.status.phase, DeploymentPhase::Suspended);
     assert_stopped_for_withdrawing(&deployment);
     Ok(())
@@ -500,6 +506,9 @@ fn a_lost_module_is_not_given_as_the_reason_another_one_is_stopping() -> Result<
     let switch: &'static Switch = Box::leak(Box::default());
     let mut deployment = Deployment::observed_beside(STAY_UP, switch, &[("camera", STAY_UP)])?;
     let camera = deployment.sibling("camera");
+    let node = deployment.owner.desired.nodes.iter_mut();
+    let node = node.into_iter().find(|node| node.namespace == camera);
+    node.context("no camera")?.run.on_failure = FailurePolicy::SuspendDeployment;
     // Only `module` reports; `camera` runs into its deadline.
     switch.0.store(true, Ordering::SeqCst);
     deployment.accept_report()?;
@@ -514,8 +523,14 @@ fn a_lost_module_is_not_given_as_the_reason_another_one_is_stopping() -> Result<
     });
     deployment.age_of(&camera, PAST_DEADLINE)?;
     deployment.owner.observe()?;
+    // Only a part is being stopped: the wait goes on.
+    assert_eq!(deployment.owner.waiters.len(), 1);
+    deployment.settle()?;
+    // Told once nothing runs any more, with what suspended the deployment.
+    deployment.owner.publish()?;
     let mut reply = String::new();
     std::io::Read::read_to_string(&mut client, &mut reply)?;
-    assert!(reply.contains("deployment Stopping: not ready"), "{reply}");
+    let reason = format!("deployment Suspended: {camera}: application readiness report timed out");
+    assert!(reply.contains(&reason), "{reply}");
     deployment.owner.stop_all()
 }
