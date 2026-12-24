@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,7 +31,8 @@ const SLICE: Duration = Duration::from_millis(100);
 pub(crate) trait Bus: Send + Sync + 'static {
     /// What a new plan needs, built while the old one stays in use.
     type Plan: Send + 'static;
-    fn open(&self, prepared: &PreparedDeployment) -> Result<Self::Plan>;
+    /// Calls `opened` after each session.
+    fn open(&self, prepared: &PreparedDeployment, opened: &dyn Fn()) -> Result<Self::Plan>;
     /// Use `plan` from now on. Must not wait for the bus.
     fn install(&self, plan: Self::Plan) -> Result<()>;
     fn ready(&self, namespace: &str) -> Result<bool>;
@@ -48,7 +49,7 @@ pub(crate) struct Limits {
     pub(crate) ready: Duration,
     /// Above the request's own 2 s, and below the owner's patience with a module.
     pub(crate) stop: Duration,
-    /// For all sessions of a plan together.
+    /// For each session of a plan.
     pub(crate) open: Duration,
 }
 
@@ -153,8 +154,16 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
         }
         let stops = self.stops.get_or_init(|| StopNotice::watch(&prepared.root));
         let (bus, plan) = (Arc::clone(&self.bus), prepared.clone());
-        let (thread, answers) = self.call(move || bus.open(&plan))?;
+        let (report, reports) = channel();
+        let (thread, answers) = self.call(move || {
+            bus.open(&plan, &|| {
+                // Nobody waits any more: nothing to tell.
+                let _ = report.send(());
+            })
+        })?;
         let asked = Instant::now();
+        // Since the last session was opened.
+        let mut since = asked;
         let given_up = loop {
             match answers.recv_timeout(SLICE) {
                 Ok(plan) => return self.bus.install(plan?),
@@ -164,7 +173,10 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
             if asked.elapsed() >= SETTLE && (self.stop.load(Ordering::Acquire) || stops.arrived()) {
                 break "a stop was asked for";
             }
-            if asked.elapsed() >= self.limits.open {
+            if reports.try_iter().count() > 0 {
+                since = Instant::now();
+            }
+            if since.elapsed() >= self.limits.open {
                 break "the bus does not answer";
             }
         };

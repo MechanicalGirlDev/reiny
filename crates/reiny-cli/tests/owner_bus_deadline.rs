@@ -44,6 +44,8 @@ struct Script {
     stop: Act,
     opened: usize,
     installed: usize,
+    /// How many sessions an opening has, each taking `open`.
+    sessions: usize,
     asked_ready: usize,
     asked_stop: usize,
     held: Vec<Sender<bool>>,
@@ -60,6 +62,7 @@ impl Stub {
             stop,
             opened: 0,
             installed: 0,
+            sessions: 1,
             asked_ready: 0,
             asked_stop: 0,
             held: Vec::new(),
@@ -97,13 +100,16 @@ impl Stub {
 impl Bus for Stub {
     type Plan = ();
 
-    fn open(&self, _: &PreparedDeployment) -> Result<()> {
-        let act = {
+    fn open(&self, _: &PreparedDeployment, opened: &dyn Fn()) -> Result<()> {
+        let (act, sessions) = {
             let mut script = self.script();
             script.opened += 1;
-            script.open
+            (script.open, script.sessions)
         };
-        self.act(act);
+        for _ in 0..sessions {
+            self.act(act);
+            opened();
+        }
         Ok(())
     }
 
@@ -1027,5 +1033,21 @@ fn the_lease_of_one_module_ends_without_that_of_another() -> Result<()> {
     );
     ensure!(after["b"] == before["b"] && alive(after["b"]));
     ensure!(after["a"] != before["a"] && alive(after["a"]));
+    Ok(())
+}
+
+/// The limit is for each session: several slow ones are not a hanging bus.
+#[test]
+fn each_session_has_the_whole_time_to_open() -> Result<()> {
+    let stub = Stub::new(YES, YES);
+    {
+        let mut script = stub.script();
+        script.open = Act::Slow(Duration::from_millis(150));
+        script.sessions = 4;
+    }
+    let directory = tempfile::tempdir()?;
+    let plan = prepared(directory.path())?;
+    configure(&bounded(&stub, SHORT), &plan)??;
+    ensure!(stub.script().installed == 1);
     Ok(())
 }

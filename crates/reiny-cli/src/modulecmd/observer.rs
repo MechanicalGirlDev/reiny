@@ -43,7 +43,7 @@ impl BusObserver {
 impl bounded::Bus for BusObserver {
     type Plan = Sessions;
 
-    fn open(&self, prepared: &PreparedDeployment) -> Result<Sessions> {
+    fn open(&self, prepared: &PreparedDeployment, opened: &dyn Fn()) -> Result<Sessions> {
         anyhow::ensure!(prepared.domain == self.domain, "deployment domain changed");
         let previous = self.sessions()?;
         let mut sessions = BTreeMap::new();
@@ -67,6 +67,7 @@ impl bounded::Bus for BusObserver {
                 .wait()
                 .map_err(anyhow::Error::msg)?;
             sessions.insert(node.namespace.clone(), (signature, session));
+            opened();
         }
         Ok(sessions)
     }
@@ -206,16 +207,21 @@ mod tests {
         let bus = BusObserver::new(prepared.domain.clone());
         let id = |bus: &BusObserver| Ok::<_, anyhow::Error>(bus.session(&namespace)?.zid());
 
-        bus.install(bus.open(&prepared)?)?;
+        bus.install(bus.open(&prepared, &|| ())?)?;
         let first = id(&bus)?;
-        bus.install(bus.open(&prepared)?)?;
+        bus.install(bus.open(&prepared, &|| ())?)?;
         ensure!(id(&bus)? == first, "opened again for nothing");
         ensure!(
-            BusObserver::new("other".into()).open(&prepared).is_err(),
+            BusObserver::new("other".into())
+                .open(&prepared, &|| ())
+                .is_err(),
             "another domain"
         );
         prepared.nodes[0].provider.zenoh_config = Some(root.join("absent.json5"));
-        ensure!(bus.open(&prepared).is_err(), "the changed configuration");
+        ensure!(
+            bus.open(&prepared, &|| ()).is_err(),
+            "the changed configuration"
+        );
         Ok(())
     }
 
