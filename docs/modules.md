@@ -1083,7 +1083,8 @@ nothing that ran before it is still running.
   a `suspend_deployment` failure in it stops everything only after the new
   processes have started.
 
-`reiny stop` sends its request before anything else that touches the disk, so it
+Before it sends its request, `reiny stop` waits for nothing on the disk but the
+owner's endpoint, so it
 also works on a file system that cannot be written. It says that the deployment may
 still be running when its owner does not confirm the stop. A stop sent to an owner
 that does not answer stays with it and is carried out when it goes on.
