@@ -10,6 +10,8 @@ mod failed_starts;
 #[cfg(target_os = "linux")]
 mod lease;
 #[cfg(unix)]
+mod readiness;
+#[cfg(unix)]
 mod rejected_apply;
 #[cfg(unix)]
 mod task_report;

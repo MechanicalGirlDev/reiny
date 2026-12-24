@@ -870,6 +870,56 @@ resets both, even when nothing changed, and so does a new owner.
 report timeout and a rejected report never restart. A spawn error on the very
 first start is not retried, as before.
 
+A process has 30 s from its start to become ready for the first time, and is
+stopped and `Failed` if it does not. The limit ends there. What a later loss of
+readiness means depends on who took the readiness away.
+
+A lost connection or a stalled process (network, `SIGSTOP`, load) leaves the
+process running: the module and the deployment are `Degraded`, their `error` says
+since when the owner has seen it, and both return to `Ready` when readiness does.
+This is no failure, so neither `restart` nor `on_failure`, `suspend_deployment`
+included, acts on it, and **a module that hangs keeps running**. What ends it is
+its own exit, a rejected report, a connection that does not match, `reiny stop`,
+an `apply` that changes or removes it, or another module's failure under
+`suspend_deployment`. An unchanged `apply` keeps it as it is.
+
+The same holds for a wrapper (a shell script or a launcher that starts the module
+as a child) that lives on when the SDK process inside it dies without withdrawing
+anything, as when the OOM killer takes it: the module stays `Degraded` for as long
+as the wrapper runs, and `suspend_deployment` does not act. Let the wrapper `exec`
+the module, or end when the module does.
+
+The SDK also withdraws readiness itself, after a fault or at the end of a module:
+when the context or a port handle is dropped (the main function returns, fails or
+panics, or a task that holds a port panics), and when an owned child is lost or
+ends. Before it does, it leaves a mark beside the module report
+(`report.json.withdrawn`). What follows depends on whether the process ends by
+itself within the 2 s a stop allows:
+
+- It does: its exit is judged like any other, and it is started again only as its
+  `restart` setting says.
+- It does not: the owner stops it and it is `Failed`, whatever it would have
+  returned, and `on_failure: suspend_deployment` acts. `restart` does not start it
+  again.
+
+This holds right after the start too, once the module has been ready; before that
+only the 30 s limit applies. **So release the motors first, before any cleanup
+that takes long:** a module that needs more than 2 s after a fault, or a task that
+needs more than 2 s to return after it dropped its context, ends up `Failed`
+without a restart. A module that drops its context or a port to set itself up
+again has those 2 s to call `ready()` again.
+
+Without a mark a loss counts as a lost connection. This is so for a module built
+with an SDK older than 0.12.0, for a process that publishes its report without the
+SDK, and when the SDK cannot write the mark, which the module logs: the report
+directory has become read-only or has been deleted. Build every module again with
+0.12.0. An older `reiny` ignores the mark. Component hosts report over their own
+protocol and are not concerned.
+
+While a module is `Degraded`, `apply` waits for `Ready` and fails at the ready
+timeout, listing the module; a foreground `apply` that was already following keeps
+running. A host whose owned child loses readiness shuts itself down.
+
 A module given up during `apply` makes `apply` fail. While another module is
 running or waiting to restart, `apply` keeps waiting, so this happens after the
 ready timeout and the error lists every `Failed` module with its reason. If none

@@ -311,6 +311,58 @@ async fn process_exit_with_a_stale_child_token_withdraws_host_readiness() {
 }
 
 #[tokio::test]
+async fn a_child_that_ends_marks_the_hosts_withdrawal() {
+    let directory = Directory::new();
+    let bus = Arc::new(Local::new());
+    let (mut host, mut process, _stdin) =
+        spawn_fixture(bus.clone(), &directory, host_bindings()).await;
+    host.module.report_path = Some(directory.0.join("host-report.json"));
+    let child = open_child(bus.clone(), &directory).await;
+    let _incoming = child.input::<Probe>("incoming").expect("input");
+    let _outgoing = child.output::<Probe>("outgoing").expect("output");
+    announce_child_ready(&bus, &child).await;
+    timeout(PATIENCE, process.wait_ready())
+        .await
+        .expect("bounded readiness")
+        .expect("report");
+    host.ready().expect("host ready");
+    let mark = directory.0.join("host-report.json.withdrawn");
+    assert!(!mark.exists());
+
+    let _status = timeout(PATIENCE, process.kill())
+        .await
+        .expect("kill reaps")
+        .expect("exit status");
+
+    assert!(mark.exists());
+}
+
+#[tokio::test]
+async fn a_child_that_loses_readiness_marks_the_hosts_withdrawal() {
+    let directory = Directory::new();
+    let bus = Arc::new(Local::new());
+    let (mut host, mut process, _stdin) =
+        spawn_fixture(bus.clone(), &directory, host_bindings()).await;
+    host.module.report_path = Some(directory.0.join("host-report.json"));
+    let child = open_child(bus.clone(), &directory).await;
+    let _incoming = child.input::<Probe>("incoming").expect("input");
+    let _outgoing = child.output::<Probe>("outgoing").expect("output");
+    announce_child_ready(&bus, &child).await;
+    timeout(PATIENCE, process.wait_ready())
+        .await
+        .expect("bounded readiness")
+        .expect("report");
+    host.ready().expect("host ready");
+
+    drop(child);
+    timeout(PATIENCE, host.shutdown())
+        .await
+        .expect("host failed");
+
+    assert!(directory.0.join("host-report.json.withdrawn").exists());
+}
+
+#[tokio::test]
 async fn a_ready_child_cannot_substitute_a_report_from_another_namespace() {
     let directory = Directory::new();
     let bus = Arc::new(Local::new());
