@@ -990,6 +990,7 @@ async fn a_stop_while_a_first_apply_builds_starts_nothing() -> Result<()> {
 #[derive(Clone, Copy)]
 enum Ends {
     OwnerTerminated,
+    OwnerKilled,
     Suspended,
     TaskCompleted,
 }
@@ -1050,7 +1051,7 @@ async fn apply_overtaken_by(ends: Ends) -> Result<()> {
     let describe = |gate: Option<String>| -> Result<()> {
         fixture.manifest(gate, runtime)?;
         match ends {
-            Ends::OwnerTerminated => Ok(()),
+            Ends::OwnerTerminated | Ends::OwnerKilled => Ok(()),
             Ends::Suspended => set_run(&fixture, "on_failure", "suspend_deployment"),
             Ends::TaskCompleted => set_run(&fixture, "kind", "task"),
         }
@@ -1073,6 +1074,15 @@ async fn apply_overtaken_by(ends: Ends) -> Result<()> {
             closed(app).await?;
             let endpoint = fixture.root.path().join(".reiny/control.json");
             wait_for("the owner to exit", || Ok(!endpoint.exists())).await?;
+        }
+        Ends::OwnerKilled => {
+            kill("-KILL", status.owner_pid)?;
+            // The fixture's module has no SDK to notice it, and ends with its socket.
+            drop(app);
+            wait_for("the owner to be gone", || {
+                Ok(reiny_launch::DeploymentClient::find(fixture.root.path())?.is_none())
+            })
+            .await?;
         }
         Ends::Suspended => {
             let module = status.modules.values().next().context("module")?;
@@ -1128,6 +1138,12 @@ async fn apply_overtaken_by(ends: Ends) -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn an_apply_starts_nothing_once_the_owner_was_terminated() -> Result<()> {
     apply_overtaken_by(Ends::OwnerTerminated).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_apply_starts_nothing_once_the_owner_has_crashed() -> Result<()> {
+    apply_overtaken_by(Ends::OwnerKilled).await
 }
 
 #[cfg(unix)]

@@ -13,12 +13,13 @@ pub(super) const STOPPED: &str =
     "the deployment was stopped during this apply; nothing was started";
 const SUSPENDED: &str =
     "the deployment was suspended during this apply; nothing was started, apply again";
+const FAILED: &str = "the deployment failed during this apply; nothing was started, apply again";
 
 pub(super) struct Apply {
     stream: TcpStream,
     stops: StopNotice,
-    /// Whether the deployment was already suspended when the request arrived.
-    suspended: bool,
+    /// Whether the deployment had already failed when the request arrived.
+    failed: bool,
     cancel: CancelToken,
     plan: Plan,
 }
@@ -40,7 +41,7 @@ impl Owner<'_> {
         self.applies.push_back(Apply {
             stream,
             stops: StopNotice::watch(&self.desired.root),
-            suspended: self.suspended(),
+            failed: self.failure().is_some(),
             cancel: CancelToken::default(),
             plan: Plan::Queued(prepared),
         });
@@ -52,22 +53,28 @@ impl Owner<'_> {
         }
     }
 
-    fn suspended(&self) -> bool {
-        self.status.phase == DeploymentPhase::Suspended
-            || self.hosted.as_ref().is_some_and(hosted::Hosted::suspending)
+    /// How the deployment as a whole has failed, or is about to: `Suspended` or `Failed`.
+    fn failure(&self) -> Option<DeploymentPhase> {
+        let stopping_to = self.hosted.as_ref().and_then(hosted::Hosted::stopping_to);
+        stopping_to
+            .into_iter()
+            .chain([self.status.phase])
+            .find(|phase| matches!(phase, DeploymentPhase::Suspended | DeploymentPhase::Failed))
     }
 
     /// Take the oldest `apply` one step further.
     pub(super) fn advance_apply(&mut self, stop: &AtomicBool) {
-        let suspended = self.suspended();
+        let failure = self.failure();
         let Some(mut apply) = self.applies.pop_front() else {
             return;
         };
         if stop.load(Ordering::Acquire) || apply.stops.arrived() {
             return apply.refuse(STOPPED);
         }
-        if suspended && !apply.suspended {
-            return apply.refuse(SUSPENDED);
+        match failure {
+            Some(DeploymentPhase::Suspended) if !apply.failed => return apply.refuse(SUSPENDED),
+            Some(_) if !apply.failed => return apply.refuse(FAILED),
+            _ => {}
         }
         let verified = match apply.plan {
             Plan::Queued(prepared) => match verify(*prepared, apply.cancel.clone()) {
@@ -177,7 +184,7 @@ mod tests {
         owner.applies.push_back(Apply {
             stream: listener.accept()?.0,
             stops: StopNotice::watch(&owner.desired.root),
-            suspended: false,
+            failed: false,
             cancel,
             plan: Plan::Verifying(receiver),
         });

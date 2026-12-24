@@ -12,9 +12,9 @@ use super::{
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
     ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
-    STOP_GRACE, STOP_REQUEST_WAIT, SshTarget, StopNotice, TICK, Waiter, atomic_json, authenticated,
-    digest, disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote,
-    reply, validate_prepared,
+    STOP_GRACE, SshTarget, StopNotice, TICK, Waiter, atomic_json, authenticated, digest,
+    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
+    validate_prepared,
 };
 use crate::CancelToken;
 
@@ -78,8 +78,6 @@ struct Owner<'a> {
     launcher: ProcessLauncher,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
-    /// When to show `Stopped` if the request behind a stop note has not come.
-    stop_due: Option<Instant>,
 }
 
 impl Drop for Owner<'_> {
@@ -163,7 +161,6 @@ impl<'a> Owner<'a> {
             waiters: Vec::new(),
             launcher,
             applies: VecDeque::new(),
-            stop_due: None,
         };
         owner.install_desired_status();
         owner.publish()?;
@@ -245,7 +242,7 @@ impl Owner<'_> {
                 return Ok(());
             }
             if stops.arrived() {
-                self.expect_stop();
+                self.status.phase = DeploymentPhase::Stopped;
             } else {
                 self.reconcile()?;
             }
@@ -357,15 +354,17 @@ impl Owner<'_> {
                                 self.queue_apply(connection.stream, prepared);
                             }
                             Action::Stop => {
-                                let result = self.stop_all().and_then(|()| self.remove_endpoint());
+                                let result = (|| {
+                                    self.stop_all()?;
+                                    self.remove_endpoint()?;
+                                    self.status.phase = DeploymentPhase::Stopped;
+                                    self.status.owner_alive = false;
+                                    self.publish()
+                                })();
                                 if let Err(error) = result {
                                     reply(connection.stream, Err(anyhow::anyhow!("{error:#}")));
                                     return Err(error);
                                 }
-                                self.status.phase = DeploymentPhase::Stopped;
-                                self.status.owner_alive = false;
-                                // Answered before `serve` publishes it: a foreground `apply`
-                                // ends its owner on that news.
                                 reply(connection.stream, Ok(self.status.clone()));
                                 return Ok(());
                             }
@@ -398,26 +397,10 @@ impl Owner<'_> {
             }
             // After the requests, so that a stop among them wins.
             self.advance_apply(stop);
-            self.settle_stop();
             self.notify_waiters();
             std::thread::park_timeout(TICK);
         }
         Ok(())
-    }
-
-    /// The processes are stopped because of a stop note, ahead of the request that goes
-    /// with it. `Stopped` waits for that request, so that it is answered first.
-    fn expect_stop(&mut self) {
-        self.status.phase = DeploymentPhase::Stopping;
-        self.stop_due = Some(Instant::now() + STOP_REQUEST_WAIT);
-    }
-
-    /// Show `Stopped` if the request has not come.
-    fn settle_stop(&mut self) {
-        if self.stop_due.is_some_and(|due| Instant::now() >= due) {
-            self.stop_due = None;
-            self.status.phase = DeploymentPhase::Stopped;
-        }
     }
 
     fn notify_waiters(&mut self) {
@@ -566,10 +549,10 @@ impl Owner<'_> {
         // Stopping what the plan replaces takes a while, in which a stop may arrive.
         if interrupted() {
             self.stop_all()?;
-            self.expect_stop();
+            self.status.phase = DeploymentPhase::Stopped;
+            self.publish()?;
             anyhow::bail!(applying::STOPPED);
         }
-        self.stop_due = None;
         self.desired = prepared;
         self.install_desired_status();
         self.keep_proven_modules();

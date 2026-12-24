@@ -128,38 +128,6 @@ fn a_stop_that_another_stop_overtook_succeeds() -> Result<()> {
     harness.join_owner()
 }
 
-/// A foreground apply ends its owner as soon as it sees `Stopped`, so a stop that the
-/// owner has yet to answer must not be overtaken by that news.
-#[test]
-fn an_interrupted_replacement_shows_stopped_only_after_the_stop() -> Result<()> {
-    let mut harness = Harness::new()?;
-    let (prepared, client, namespace) = stubborn(&mut harness)?;
-    let mut changed = prepared;
-    changed.nodes[0].fingerprint = "changed".into();
-    let terminal = client.watch_terminal()?;
-    let applier = client.clone();
-    let apply = std::thread::spawn(move || applier.apply(&changed));
-    stop_was_requested(&harness.observer, &namespace)?;
-    let stopper = client.clone();
-    let stop = std::thread::spawn(move || stopper.stop());
-
-    let seen = terminal.wait()?;
-
-    assert!(
-        !seen.owner_alive,
-        "Stopped was shown before the stop was handled"
-    );
-    stop.join()
-        .map_err(|_| anyhow::anyhow!("stop panicked"))??;
-    assert!(
-        apply
-            .join()
-            .map_err(|_| anyhow::anyhow!("apply panicked"))?
-            .is_err()
-    );
-    harness.join_owner()
-}
-
 /// A note with no request behind it, from a CLI that died in between, still ends in
 /// `Stopped`.
 #[test]

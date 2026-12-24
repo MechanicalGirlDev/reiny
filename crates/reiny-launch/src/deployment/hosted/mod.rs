@@ -90,12 +90,12 @@ impl Hosted {
         !self.children.is_empty()
     }
 
-    /// Whether a `suspend_deployment` failure is stopping the hosts.
-    pub(super) fn suspending(&self) -> bool {
-        matches!(
-            self.admission,
-            Admission::Aborting(DeploymentPhase::Suspended)
-        )
+    /// The phase that the hosts are being stopped to reach.
+    pub(super) fn stopping_to(&self) -> Option<DeploymentPhase> {
+        match self.admission {
+            Admission::Aborting(phase) => Some(phase),
+            _ => None,
+        }
     }
 
     pub(super) fn matches(&self, digest: &str) -> bool {

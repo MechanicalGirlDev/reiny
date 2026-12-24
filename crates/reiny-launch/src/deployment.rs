@@ -23,8 +23,6 @@ use crate::modules::{FailurePolicy, RestartPolicy, RunKind};
 use crate::prepared::{PreparedDeployment, PreparedModule};
 
 const TICK: Duration = Duration::from_millis(20);
-/// How long the owner waits for the `stop` request behind a stop note it has acted on.
-const STOP_REQUEST_WAIT: Duration = Duration::from_secs(1);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const START_GRACE: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
