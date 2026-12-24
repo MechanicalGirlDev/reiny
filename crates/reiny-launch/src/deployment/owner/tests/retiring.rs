@@ -48,9 +48,18 @@ impl ModuleObserver for Recorded {
 
 /// `module` and `others`, all `Ready`; those in `suspending` suspend the deployment.
 fn running(others: &[&str], suspending: &[&str]) -> Result<(Deployment, &'static Recorded)> {
+    running_with(STAY_UP, others, suspending)
+}
+
+/// The same with `module` running `script`.
+fn running_with(
+    script: &str,
+    others: &[&str],
+    suspending: &[&str],
+) -> Result<(Deployment, &'static Recorded)> {
     let observer: &'static Recorded = Box::leak(Box::default());
     let others: Vec<_> = others.iter().map(|name| (*name, STAY_UP)).collect();
-    let mut deployment = Deployment::observed_beside(STAY_UP, observer, &others)?;
+    let mut deployment = Deployment::observed_beside(script, observer, &others)?;
     for name in suspending {
         let namespace = deployment.sibling(name);
         let node = deployment.owner.desired.nodes.iter_mut();
@@ -264,7 +273,7 @@ fn a_module_that_exits_while_stopped_fails_for_the_same_reason() -> Result<()> {
 }
 
 #[test]
-fn healthy_modules_are_asked_when_the_suspending_one_is_gone_whoever_else_is_left() -> Result<()> {
+fn healthy_modules_are_asked_after_one_grace_whoever_else_is_left() -> Result<()> {
     let (mut deployment, _observer) = running(&["a-logger", "controller"], &["controller"])?;
     let requests = hold_requests(&mut deployment);
     stop_failed(&mut deployment, "a-logger")?;
@@ -376,5 +385,155 @@ fn a_pass_that_fails_after_the_decision_leaves_nothing_running() -> Result<()> {
         Some(WITHDREW)
     );
     assert_eq!(status(&deployment, "camera").phase, DeploymentPhase::Failed);
+    Ok(())
+}
+
+/// `name` reports a fault itself: its mark, and no readiness. It is not stopped yet.
+fn report_fault(deployment: &mut Deployment, observer: &Recorded, name: &str) -> Result<()> {
+    let namespace = deployment.sibling(name);
+    let generation = deployment.owner.status.modules[&namespace].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    std::fs::write(directory.join("report.json.withdrawn"), "")?;
+    let mut unready = observer
+        .unready
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    unready.insert(namespace);
+    drop(unready);
+    deployment.owner.observe()
+}
+
+/// `module` suspends the deployment and exits, beside `a-controller` and `driver`; the
+/// times around the pass that found it.
+fn suspend_by_exit(deployment: &mut Deployment) -> Result<(Instant, Instant)> {
+    let before = Instant::now();
+    deployment.exit_with(7)?;
+    Ok((before, Instant::now()))
+}
+
+fn monitored(suspending: &[&str]) -> Result<(Deployment, &'static Recorded)> {
+    let others = ["a-controller", "driver"];
+    let (mut deployment, observer) = running_with(EXIT_WHEN_TOLD, &others, suspending)?;
+    deployment.owner.desired.nodes[0].run.on_failure = FailurePolicy::SuspendDeployment;
+    Ok((deployment, observer))
+}
+
+#[test]
+fn the_healthy_wait_one_grace_for_a_faulty_module_that_does_not_suspend() -> Result<()> {
+    let (mut deployment, _observer) = monitored(&[])?;
+    let requests = hold_requests(&mut deployment);
+    stop_failed(&mut deployment, "a-controller")?;
+    let (before, after) = suspend_by_exit(&mut deployment)?;
+    assert_eq!(asked(&requests), ["a-controller"]);
+    deployment
+        .owner
+        .advance(before + Duration::from_millis(1999))?;
+    assert_eq!(asked(&requests), ["a-controller"]);
+    deployment.owner.advance(after + STOP_GRACE)?;
+    assert_eq!(asked(&requests), ["a-controller", "driver"]);
+    // Its request has not returned: it is still running.
+    assert!(running_still(&deployment, "a-controller"));
+    deployment.settle()
+}
+
+#[test]
+fn a_module_that_reported_a_fault_is_asked_with_the_faulty_ones() -> Result<()> {
+    let (mut deployment, observer) = monitored(&[])?;
+    report_fault(&mut deployment, observer, "a-controller")?;
+    let requests = hold_requests(&mut deployment);
+    let (_, after) = suspend_by_exit(&mut deployment)?;
+    assert_eq!(asked(&requests), ["a-controller"]);
+    let controller = status(&deployment, "a-controller");
+    assert_eq!(controller.phase, DeploymentPhase::Stopping);
+    assert_eq!(controller.error.as_deref(), Some(WITHDREW));
+    deployment.owner.advance(after + STOP_GRACE)?;
+    assert_eq!(asked(&requests), ["a-controller", "driver"]);
+    deployment.settle()
+}
+
+#[test]
+fn a_suspending_module_that_reported_a_fault_is_waited_for_to_its_end() -> Result<()> {
+    let (mut deployment, observer) = monitored(&["a-controller"])?;
+    report_fault(&mut deployment, observer, "a-controller")?;
+    let requests = hold_requests(&mut deployment);
+    let (_, after) = suspend_by_exit(&mut deployment)?;
+    deployment.owner.advance(after + STOP_GRACE)?;
+    assert_eq!(asked(&requests), ["a-controller"]);
+    deployment.owner.advance(after + Duration::from_secs(4))?;
+    assert_eq!(asked(&requests), ["a-controller", "driver"]);
+    deployment.settle()
+}
+
+#[test]
+fn a_fault_found_while_waiting_does_not_start_the_grace_again() -> Result<()> {
+    let (mut deployment, _observer) = running(&["a-logger", "driver"], &["module"])?;
+    let requests = hold_requests(&mut deployment);
+    stop_failed(&mut deployment, "module")?;
+    let found = Instant::now();
+    deployment.owner.advance(found)?;
+    answer(&requests, "module");
+    // Heard half a second later: `module` ends half a second after the grace.
+    deployment
+        .owner
+        .advance(found + Duration::from_millis(500))?;
+    stop_failed(&mut deployment, "a-logger")?;
+    deployment
+        .owner
+        .advance(found + Duration::from_millis(2500))?;
+    assert_eq!(asked(&requests), ["a-logger", "driver"]);
+    assert!(running_still(&deployment, "a-logger"));
+    deployment.settle()
+}
+
+/// A wait for `Ready` as `apply` registers it, and the end the test reads the answer from.
+fn wait_for_ready(deployment: &mut Deployment) -> Result<std::net::TcpStream> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(IO_TIMEOUT))?;
+    deployment.owner.waiters.push(Waiter {
+        stream: listener.accept()?.0,
+        action: Action::WaitReady { timeout_ms: 0 },
+        deadline: Some(Instant::now()),
+    });
+    Ok(client)
+}
+
+fn answer_of(mut client: std::net::TcpStream) -> Result<String> {
+    let mut reply = String::new();
+    std::io::Read::read_to_string(&mut client, &mut reply)?;
+    Ok(reply)
+}
+
+#[test]
+fn a_wait_for_ready_fails_at_once_while_the_deployment_goes_on() -> Result<()> {
+    let (mut deployment, _observer) = running(&["camera"], &[])?;
+    let _requests = hold_requests(&mut deployment);
+    stop_failed(&mut deployment, "camera")?;
+    let client = wait_for_ready(&mut deployment)?;
+    deployment.owner.notify_waiters();
+    assert!(running_still(&deployment, "camera"));
+    let reason = format!(
+        "deployment Degraded: {}: broken",
+        deployment.sibling("camera")
+    );
+    let reply = answer_of(client)?;
+    assert!(reply.contains(&reason), "{reply}");
+    deployment.settle()
+}
+
+#[test]
+fn a_wait_for_ready_ends_with_the_stop_when_nothing_else_stays() -> Result<()> {
+    let (mut deployment, _observer) = running(&[], &[])?;
+    let _requests = hold_requests(&mut deployment);
+    stop_failed(&mut deployment, "module")?;
+    // Its deadline has passed, and the answer is still held for the end of the stop.
+    let client = wait_for_ready(&mut deployment)?;
+    deployment.owner.notify_waiters();
+    assert_eq!(deployment.owner.waiters.len(), 1);
+    deployment.settle()?;
+    deployment.owner.observe()?;
+    deployment.owner.publish()?;
+    let reply = answer_of(client)?;
+    assert!(reply.contains("deployment Failed: broken"), "{reply}");
     Ok(())
 }
