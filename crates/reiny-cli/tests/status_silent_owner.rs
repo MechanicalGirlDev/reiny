@@ -184,6 +184,47 @@ fn a_silent_owner_is_said_to_be_silent_within_seconds() -> Result<()> {
     Ok(())
 }
 
+/// An owner drops the questions that it has not read a moment before it lets go of its root,
+/// however long they have waited by then.
+#[test]
+fn an_owner_that_ends_after_a_long_wait_is_waited_out() -> Result<()> {
+    let mut owner = owner()?;
+    owner.child.kill()?;
+    owner.child.wait()?;
+    // The test is that owner: it holds the root and takes one question.
+    let lock = std::fs::File::open(owner.root.join(".reiny/owner.lock"))?;
+    lock.lock()?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    std::fs::write(
+        owner.root.join(".reiny/control.json"),
+        format!(
+            "{{\"version\":1,\"address\":\"{}\",\"token\":\"t\",\"owner_generation\":\"g\"}}",
+            listener.local_addr()?
+        ),
+    )?;
+    let ending = std::thread::spawn(move || -> std::io::Result<()> {
+        let (question, _) = listener.accept()?;
+        std::thread::sleep(Duration::from_secs(7));
+        drop(listener);
+        drop(question);
+        std::thread::sleep(Duration::from_secs(1));
+        drop(lock);
+        Ok(())
+    });
+    let (output, took) = status(&owner.root)?;
+    println!("TABLE status of an owner that ends after 8 s: {took:.1?}");
+    ending
+        .join()
+        .map_err(|_| anyhow::anyhow!("the ending owner"))??;
+    ensure!(output.status.success(), "{}", errors(&output));
+    ensure!(
+        !errors(&output).contains("a deployment owner is running"),
+        "{}",
+        errors(&output)
+    );
+    Ok(())
+}
+
 #[test]
 fn an_owner_that_has_ended_is_not_waited_for() -> Result<()> {
     let mut owner = owner()?;

@@ -42,11 +42,18 @@ fn observe(root: &Path) -> Result<(DeploymentStatus, bool)> {
     let (silent, owned) = loop {
         let silent = match DeploymentClient::endpoint(root)? {
             Some(client) => {
+                let asked = Instant::now();
                 let _notice = notice_of_a_slow_answer();
                 match client.status_within(STATUS_WAIT) {
                     Ok(state) => return Ok((state, false)),
                     Err(error) => {
                         tracing::debug!(%error, "no answer from the deployment owner");
+                        // An owner that ends cuts the questions that it has not read, however
+                        // long they have waited, a moment before it lets go of its root: look
+                        // again, from now.
+                        if !timed_out(&error) && asked.elapsed() >= STATUS_REACH {
+                            return observe(root);
+                        }
                         timed_out(&error).then_some(client)
                     }
                 }
