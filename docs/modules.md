@@ -639,9 +639,10 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
 - `ready()` publishes `@ready`, which is separate from the `@launch` presence
   token. `apply` waits for it.
 - A `@stop` request makes the module begin to stop at once, and is acknowledged on
-  the side. Dropping the `ModuleContext` waits at most 100 ms for that reply. The
-  ack means "stop requested", not "process exited", and it can still be lost when
-  the process exits first.
+  the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
+  keep the context until the cleanup is done: release the motors first, then drop
+  the context. The ack means "stop requested", not "process exited", and it can
+  still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
   applications use their own YAML-generated named port tables.

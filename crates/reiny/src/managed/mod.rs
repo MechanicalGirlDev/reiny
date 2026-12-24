@@ -66,7 +66,7 @@ impl Drop for ModuleRuntime {
         }
         drop(ports);
         // Last: the module is no longer ready and its children have been told to stop.
-        self.stop_answers.wait();
+        self.stop_answers.wait(STOP_ANSWER_PATIENCE);
     }
 }
 
@@ -178,32 +178,38 @@ struct StopAnswers(Arc<Mutex<Vec<mpsc::Receiver<()>>>>);
 
 impl StopAnswers {
     /// Trigger the shutdown, then answer on a thread of its own: a reply may block (a congested
-    /// link) or panic.
-    fn stop(&self, shutdown: &Shutdown, query: Box<dyn RawQuery>, key: Key) {
+    /// link) or panic. The shutdown comes first and on the calling thread, so that a `@stop` is
+    /// heeded even when no `thread` can be started.
+    fn stop(
+        &self,
+        thread: std::thread::Builder,
+        shutdown: &Shutdown,
+        query: Box<dyn RawQuery>,
+        key: Key,
+    ) {
         let (sending, sent) = mpsc::channel::<()>();
         // Listed before the trigger, as the end of the module may follow at once.
         self.pending().push(sent);
         shutdown.trigger();
-        let thread = std::thread::Builder::new()
-            .name("reiny-stop-ack".into())
-            .spawn(move || {
-                // Dropped, ending the wait, when the reply returns or unwinds.
-                let _sending = sending;
-                if let Err(error) = query.reply(&key, b"ack".to_vec(), None) {
-                    tracing::warn!(%key, %error, "stop acknowledgement failed");
-                }
-            });
+        let thread = thread.spawn(move || {
+            // Dropped, ending the wait, when the reply returns or unwinds.
+            let _sending = sending;
+            if let Err(error) = query.reply(&key, b"ack".to_vec(), None) {
+                tracing::warn!(%key, %error, "stop acknowledgement failed");
+            }
+        });
         if let Err(error) = thread {
             tracing::warn!(%error, "stop acknowledgement failed");
         }
     }
 
-    /// Wait until the replies have returned, [`STOP_ANSWER_PATIENCE`] at the most. Without a
+    /// Wait until the replies have returned, `patience` at the most for all of them. Without a
     /// `@stop` there is nothing to wait for. A reply that returned is in the engine's hands, not
     /// necessarily on the wire.
-    fn wait(&self) {
+    fn wait(&self, patience: Duration) {
+        // Taken out first: a `@stop` must not wait for this lock while the replies are waited for.
         let pending = std::mem::take(&mut *self.pending());
-        let deadline = Instant::now() + STOP_ANSWER_PATIENCE;
+        let deadline = Instant::now() + patience;
         for sent in pending {
             let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         }
@@ -250,7 +256,10 @@ impl ModuleContext {
         let answers = self.module.stop_answers.clone();
         self.module.stop = Some(self.engine.respond(
             &key,
-            Box::new(move |query| answers.stop(&shutdown, query, reply_key.clone())),
+            Box::new(move |query| {
+                let thread = std::thread::Builder::new().name("reiny-stop-ack".into());
+                answers.stop(thread, &shutdown, query, reply_key.clone());
+            }),
         )?);
         Ok(())
     }
