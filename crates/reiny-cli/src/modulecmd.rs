@@ -69,6 +69,15 @@ fn compare_with_record(manifest: &Path, root: &Path) -> Result<()> {
     let Some(record) = reiny_launch::last_status(root).transpose() else {
         return Ok(());
     };
+    // A new owner takes the lock before it writes its record: until then the record is
+    // still that of the owner before it, whose process is gone.
+    if cfg!(target_os = "linux")
+        && record
+            .as_ref()
+            .is_ok_and(|state| !Path::new(&format!("/proc/{}", state.owner_pid)).exists())
+    {
+        return Ok(());
+    }
     if record.as_ref().is_ok_and(|state| {
         matches!(
             state.phase,

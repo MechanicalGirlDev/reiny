@@ -1636,6 +1636,30 @@ fn a_stopped_record_is_not_compared_while_its_owner_still_holds_the_lock() -> Re
     wait_gone(owner)
 }
 
+/// A new owner holds the lock before it has written its record. A record whose process
+/// is gone is not that of whoever holds the lock.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_record_of_a_process_that_is_gone_is_not_compared() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    write_other_manifest(&deployment)?;
+    let mut gone = Command::new("true").spawn()?;
+    let pid = gone.id();
+    gone.wait()?;
+    let state = deployment.root.path().join(".reiny/state.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&state)?)?;
+    record["owner_pid"] = pid.into();
+    std::fs::write(&state, serde_json::to_vec(&record)?)?;
+
+    let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    wait_gone(healthy)?;
+    wait_gone(owner)
+}
+
 /// In doubt it stops: with the lock gone, or not readable, no name is compared.
 #[test]
 fn stop_with_another_manifest_stops_when_the_owner_lock_says_nothing() -> Result<()> {
