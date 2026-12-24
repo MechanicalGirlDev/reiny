@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -147,6 +148,14 @@ pub(crate) fn wait(what: &str, mut done: impl FnMut() -> Result<bool>) -> Result
     Ok(())
 }
 
+/// A loopback address of one `Net`'s own; Linux routes all of 127.0.0.0/8 to loopback.
+fn private_loopback() -> Ipv4Addr {
+    static NEXT: AtomicU8 = AtomicU8::new(1);
+    let [.., high, low] = std::process::id().to_be_bytes();
+    // The second octet stays clear of 127.0.0.0/16, where other programs listen.
+    Ipv4Addr::new(127, high | 0x80, low, NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 /// What all deployments of one test share: one bus, one set of host addresses and one binary.
 pub(crate) struct Net {
     pub(crate) events: Events,
@@ -169,10 +178,13 @@ impl Net {
             .context("scratch name")?
             .to_string_lossy()
             .into_owned();
-        // Held together so that the three addresses differ.
+        // Held together so that the three ports differ. The hosts listen on them only later,
+        // and on every start again, so they come from an address that nothing else binds: a
+        // port released on 127.0.0.1 can be handed to any `:0` bind before a host takes it.
+        let address = private_loopback();
         let reserved: Vec<_> = HOSTS
             .iter()
-            .map(|_| TcpListener::bind("127.0.0.1:0"))
+            .map(|_| TcpListener::bind((address, 0)))
             .collect::<std::io::Result<_>>()?;
         let listen = HOSTS
             .iter()
