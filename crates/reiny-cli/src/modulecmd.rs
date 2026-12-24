@@ -1,18 +1,20 @@
 //! The CLI's engine adapter and authenticated deployment owner bootstrap.
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Read, Write};
+use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use reiny_engine_zenoh::ZenohOptions;
 use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::{
-    DeploymentClient, DeploymentPhase, DeploymentPlan, ModuleObserver, PreparedDeployment,
+    DeploymentClient, DeploymentPhase, DeploymentPlan, DeploymentStatus, ModuleObserver,
+    PreparedDeployment,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,12 +25,112 @@ mod planning;
 use observer::BusObserver;
 pub(crate) use planning::plan;
 
+/// How long `status` waits for an owner that it has asked. As long as `stop` does: an owner
+/// that stops modules one after another answers nobody until it has.
+const STATUS_WAIT: Duration = Duration::from_secs(30);
+/// After this `status` says on stderr that it is still waiting.
+const STATUS_NOTICE: Duration = Duration::from_secs(5);
+/// How long `status` tries to reach an owner that holds its root: it takes the root before it
+/// says how to reach it, and gives it up after it has taken that back.
+const STATUS_REACH: Duration = Duration::from_secs(5);
+
+/// The owner's answer or, without one, the last record. What that record is worth is said on
+/// stderr unless no owner holds the root.
+fn observe(root: &Path) -> Result<DeploymentStatus> {
+    let began = Instant::now();
+    // The owner that took the question and left it unanswered, and whether one holds the root.
+    let (silent, owned) = loop {
+        let silent = match DeploymentClient::endpoint(root)? {
+            Some(client) => {
+                let _notice = notice_of_a_slow_answer();
+                match client.status_within(STATUS_WAIT) {
+                    Ok(state) => return Ok(state),
+                    Err(error) => {
+                        tracing::debug!(%error, "no answer from the deployment owner");
+                        timed_out(&error).then_some(client)
+                    }
+                }
+            }
+            None => None,
+        };
+        let owned = reiny_launch::root_is_owned(root);
+        if silent.is_some() || !matches!(owned, Ok(true)) || began.elapsed() >= STATUS_REACH {
+            break (silent, owned);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let record = reiny_launch::last_status(root)?;
+    match &owned {
+        Ok(false) => {}
+        Ok(true) => {
+            // The process ID, if the record is that of the silent owner.
+            let pid = silent
+                .as_ref()
+                .zip(record.as_ref())
+                .filter(|(owner, record)| owner.owner_generation() == record.owner_generation)
+                .map(|(_, record)| record.owner_pid);
+            let (what, why) = if silent.is_some() {
+                let pid = pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
+                (
+                    format!(
+                        "the deployment owner{pid} is running but did not answer within {} s.",
+                        STATUS_WAIT.as_secs()
+                    ),
+                    "It may be busy starting or stopping modules, or hung.",
+                )
+            } else {
+                (
+                    format!(
+                        "a deployment owner is running but could not be asked within {} s.",
+                        STATUS_REACH.as_secs()
+                    ),
+                    "It may be starting or ending.",
+                )
+            };
+            let shown = match (&record, pid) {
+                (Some(_), Some(_)) => "The status below is its last record and may be out of date.",
+                (Some(_), None) => {
+                    "The status below is the last record, which may be that of an earlier owner."
+                }
+                (None, _) => "No status has been recorded yet.",
+            };
+            eprintln!("reiny status: {what}\n{why}\n{shown}");
+        }
+        Err(error) => {
+            eprintln!("reiny status: cannot tell whether the deployment owner runs: {error:#}");
+        }
+    }
+    record.context("deployment has no recorded state")
+}
+
+/// Say that the answer is still awaited, unless the returned sender is dropped before.
+fn notice_of_a_slow_answer() -> mpsc::Sender<()> {
+    let (waiting, answered) = mpsc::channel();
+    let notice = std::thread::Builder::new().spawn(move || {
+        if answered.recv_timeout(STATUS_NOTICE) == Err(RecvTimeoutError::Timeout) {
+            eprintln!(
+                "reiny status: the deployment owner has not answered for {} s; waiting up to {} s.",
+                STATUS_NOTICE.as_secs(),
+                STATUS_WAIT.as_secs()
+            );
+        }
+    });
+    if let Err(error) = notice {
+        tracing::debug!(%error, "no notice of a slow answer");
+    }
+    waiting
+}
+
+/// The request was taken and not answered, as opposed to nothing listening.
+fn timed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
+
 pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
-    let state = match DeploymentClient::find(&root)? {
-        Some(client) => client.status()?,
-        None => reiny_launch::last_status(&root)?.context("deployment has no recorded state")?,
-    };
+    let state = observe(&root)?;
     if json {
         print_json(&state)
     } else {
