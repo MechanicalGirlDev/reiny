@@ -16,6 +16,8 @@
     clippy::many_single_char_names
 )]
 
+mod queue;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -113,7 +115,7 @@ fn record(args: &RecordArgs) -> Result<()> {
         schemas.insert(key.clone(), (fqn, set));
     }
     let (runtime, cloudy) = args.bus.context(session, bindings.clone())?;
-    let subscriber = record_subscriber(&runtime, &cloudy, &bindings, &domain, &fingerprints)?;
+    let inputs = record_inputs(&cloudy, &bindings, &domain, &fingerprints)?;
     let out = args
         .out
         .clone()
@@ -127,15 +129,16 @@ fn record(args: &RecordArgs) -> Result<()> {
         mcap::WriteOptions::new().compression(Some(mcap::Compression::Zstd)),
     )
     .map_err(anyhow::Error::msg)?;
-    let mut state = RecordChannels {
-        writer,
-        channels: BTreeMap::new(),
-        schemas,
-        fingerprints,
+    let mut sink = McapSink {
+        state: RecordChannels {
+            writer,
+            channels: BTreeMap::new(),
+            schemas,
+            fingerprints,
+        },
+        contracts,
+        filter: Filter::new(&args.types, &args.from, &args.exclude_types),
     };
-
-    let filter = Filter::new(&args.types, &args.from, &args.exclude_types);
-    let mut count: u64 = 0;
 
     // Leave on Ctrl+C or --duration.
     let stop = Arc::new(AtomicBool::new(false));
@@ -157,39 +160,83 @@ fn record(args: &RecordArgs) -> Result<()> {
         .map(|s| Instant::now() + Duration::from_secs_f64(s));
 
     tracing::info!(out = %out.display(), domain = %domain, "recording; Ctrl+C to stop");
-    while !stop.load(Ordering::SeqCst) {
-        if let Some(d) = deadline
-            && Instant::now() >= d
-        {
-            break;
-        }
-        match subscriber.recv_timeout(Duration::from_millis(100)) {
-            Ok((key, sample)) => {
-                let log = now_unix_nanos();
-                let pubt = sample.timestamp.unwrap_or(log);
-                let latched = contracts[&key].replay == Replay::Last;
-                if write_sample(
-                    &mut state,
-                    &key,
-                    &sample.payload,
-                    sample.schema,
-                    log,
-                    pubt,
-                    latched,
-                    &filter,
-                )? {
-                    count += 1;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => break, // the channel is disconnected.
-        }
-    }
+    let shown = out.display().to_string();
+    let outcome = queue::run(
+        runtime.handle(),
+        inputs,
+        &mut sink,
+        move || stop.load(Ordering::SeqCst) || deadline.is_some_and(|at| Instant::now() >= at),
+        queue::LIMITS,
+        move |written| {
+            tracing::error!(
+                out = %shown,
+                written,
+                "the disk did not take the rest in time; the file is incomplete"
+            );
+            std::process::exit(1);
+        },
+    )?;
 
-    state.writer.finish().map_err(anyhow::Error::msg)?;
+    let count = outcome.written;
     tracing::info!(messages = count, out = %out.display(), "recording finished");
     println!("{} — {count} messages", out.display());
     Ok(())
+}
+
+/// The recording's file.
+struct McapSink {
+    state: RecordChannels<std::io::BufWriter<std::fs::File>>,
+    contracts: BTreeMap<String, reiny::bindings::EndpointContract>,
+    filter: Filter,
+}
+
+impl queue::Sink for McapSink {
+    fn write(&mut self, key: &str, sample: reiny::RawEnvelope) -> Result<bool> {
+        let log = now_unix_nanos();
+        let pubt = sample.timestamp.unwrap_or(log);
+        let latched = self.contracts[key].replay == Replay::Last;
+        write_sample(
+            &mut self.state,
+            key,
+            &sample.payload,
+            sample.schema,
+            log,
+            pubt,
+            latched,
+            &self.filter,
+        )
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.state.writer.finish().map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+}
+
+/// A declared input of the recording.
+struct RecorderInput {
+    subscriber: reiny::RawSubscriber,
+    domain: String,
+    contract: reiny::bindings::EndpointContract,
+}
+
+impl queue::Input for RecorderInput {
+    async fn next(&mut self) -> Option<queue::Item> {
+        let sample = self.subscriber.recv().await?;
+        let key = format!(
+            "{KEY_ROOT}/{}/{}/@out/{}/{}",
+            self.domain,
+            sample.source,
+            sample.source_port,
+            crate::bus::topic_type(&self.contract)
+        );
+        Some((key, sample))
+    }
+
+    fn seen(&self) -> (u64, u64) {
+        let stats = self.subscriber.stats();
+        (stats.received, stats.dropped)
+    }
 }
 
 /// This is transport tooling, not a compiled application port: registration and schema
@@ -568,15 +615,13 @@ fn record_contracts(
     Ok(contracts)
 }
 
-fn record_subscriber(
-    runtime: &tokio::runtime::Runtime,
+fn record_inputs(
     cloudy: &reiny::ModuleContext,
     bindings: &reiny::bindings::ModuleBindings,
     domain: &str,
     fingerprints: &BTreeMap<String, u64>,
-) -> Result<std::sync::mpsc::Receiver<(String, reiny::RawEnvelope)>> {
-    let (sender, subscriber) = std::sync::mpsc::sync_channel(256);
-    let mut receivers = Vec::new();
+) -> Result<Vec<RecorderInput>> {
+    let mut inputs = Vec::new();
     for (name, port) in &bindings.inputs {
         let (_, keys) = input_keys(bindings, domain, name, PortKind::Stream, None)?;
         let expected = fingerprints[&keys[0]];
@@ -584,28 +629,14 @@ fn record_subscriber(
             keys.iter().all(|key| fingerprints[key] == expected),
             "declared input sources disagree on schema fingerprint"
         );
-        let input = cloudy.raw_input(name, &port.contract.type_name, expected)?;
-        receivers.push((port.contract.clone(), input));
-    }
-    cloudy.ready()?;
-    for (contract, mut input) in receivers {
-        let sender = sender.clone();
-        let domain = domain.to_owned();
-        runtime.spawn(async move {
-            while let Some(sample) = input.recv().await {
-                let key = format!(
-                    "{KEY_ROOT}/{domain}/{}/@out/{}/{}",
-                    sample.source,
-                    sample.source_port,
-                    crate::bus::topic_type(&contract)
-                );
-                if sender.send((key, sample)).is_err() {
-                    break;
-                }
-            }
+        inputs.push(RecorderInput {
+            subscriber: cloudy.raw_input(name, &port.contract.type_name, expected)?,
+            domain: domain.to_owned(),
+            contract: port.contract.clone(),
         });
     }
-    Ok(subscriber)
+    cloudy.ready()?;
+    Ok(inputs)
 }
 
 /// Write one sample into the MCAP, creating the channel (and its schema, if any) the first time a key
