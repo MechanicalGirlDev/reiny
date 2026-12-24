@@ -1,7 +1,7 @@
 use super::{
     BTreeMap, BTreeSet, Context, DeploymentPlan, ModuleManifest, Path, PathBuf, PreparedDeployment,
     ProviderKind, ProviderSpec, Result, bundle_config, collect_libs, copy_config_tree,
-    copy_executable, copy_file, ensure, instance_path, relative_path, relocate,
+    copy_executable, copy_file, ensure, instance_path, relative_path, relocate, wrapped_native,
 };
 
 pub(super) fn bundle_nodes(
@@ -48,28 +48,35 @@ pub(super) fn bundle_nodes(
             .executable
             .parent()
             .context("executable has no directory")?;
+        // Bundling a bundle: wrap its native file again instead of the old wrapper.
+        let wrapped = wrapped_native(&node.executable);
         for entry in std::fs::read_dir(executable_dir)? {
             let entry = entry?;
+            if wrapped
+                .as_ref()
+                .is_some_and(|native| entry.path() == *native)
+            {
+                continue;
+            }
             if entry.path().is_dir() {
                 copy_config_tree(&entry.path(), &destination.join(entry.file_name()))?;
             } else if entry.path().is_file() {
                 if entry.path() == node.executable {
-                    copy_executable(&entry.path(), &destination.join(entry.file_name()))?;
+                    let source = wrapped.clone().unwrap_or_else(|| entry.path());
+                    copy_executable(&source, &destination.join(entry.file_name()))?;
                 } else {
                     copy_file(&entry.path(), &destination.join(entry.file_name()))?;
                 }
             }
         }
-        let mut libs = Vec::new();
-        collect_libs(&node.executable, include_system, &mut libs)?;
-        for lib in libs {
-            copy_file(
-                &lib,
-                &destination.join(lib.file_name().context("library has no name")?),
-            )?;
-        }
+        copy_libs(
+            &node.executable,
+            wrapped.as_deref(),
+            include_system,
+            &destination,
+        )?;
         write_bundle_files(&destination)?;
-        let mut slot = format!("__bundle_{index}");
+        let mut slot = format!("{}{index}", reiny_launch::BUNDLE_SLOT_PREFIX);
         while slots.contains(&slot) {
             slot.push('_');
         }
@@ -102,6 +109,32 @@ pub(super) fn bundle_nodes(
         }
     }
     Ok(providers)
+}
+
+/// Add the libraries `executable` needs to `destination`. A wrapped bundle already
+/// carries its own beside the native file, where the copy of its directory took them
+/// from, so only the system ones can be missing.
+fn copy_libs(
+    executable: &Path,
+    wrapped: Option<&Path>,
+    include_system: bool,
+    destination: &Path,
+) -> Result<()> {
+    let mut libs = Vec::new();
+    match wrapped {
+        None => collect_libs(executable, None, include_system, &mut libs)?,
+        Some(native) if include_system => {
+            collect_libs(native, native.parent(), true, &mut libs)?;
+        }
+        Some(_) => {}
+    }
+    for lib in libs {
+        copy_file(
+            &lib,
+            &destination.join(lib.file_name().context("library has no name")?),
+        )?;
+    }
+    Ok(())
 }
 
 /// Retain the exact runtime inventory when this distribution is prepared again.

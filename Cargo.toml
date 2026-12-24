@@ -105,7 +105,7 @@ toml = "1"
 ctrlc = "3"
 
 # Zenoh pub/sub
-zenoh = { version = "1.0", default-features = false, features = ["transport_tcp", "transport_udp"] }
+zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp", "transport_udp"] }
 
 # Bag format (`reiny bag`). The default zstd / lz4 features are also needed to read other tools' bags.
 mcap = "0.26"
@@ -114,3 +114,8 @@ mcap = "0.26"
 syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
+
+# The launcher hashes every binary it starts. Unoptimised, that takes most of the time of the
+# deployment tests, whose debug binaries have hundreds of megabytes.
+[profile.dev.package.sha2]
+opt-level = 3

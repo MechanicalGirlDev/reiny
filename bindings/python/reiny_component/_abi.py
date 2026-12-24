@@ -21,6 +21,7 @@ class Status(IntEnum):
     UNSUPPORTED = -14
     ALREADY_COMPLETED = -15
     FAILURE = -16
+    BUSY = -17
 
 
 class Phase(IntEnum):
@@ -58,6 +59,10 @@ class RemoteError(ReinyError):
     pass
 
 
+class BusyError(ReinyError):
+    pass
+
+
 class NoReplyError(ReinyError):
     pass
 
@@ -75,6 +80,7 @@ _ERRORS = {
     Status.CLOSED: ClosedError,
     Status.REMOTE_ERROR: RemoteError,
     Status.NO_REPLY: NoReplyError,
+    Status.BUSY: BusyError,
     Status.SCHEMA_ERROR: SchemaError,
     Status.ALREADY_COMPLETED: AlreadyCompletedError,
 }

@@ -5,21 +5,30 @@
 //! already (tests, a bridge), [`ModuleContext::open`] is the async entry point.
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use tracing::Level;
+use tracing::level_filters::LevelFilter;
 
 use crate::bindings::ModuleBindings;
 use crate::engine::{ChildEngineConfig, EngineChoice};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::{DEFAULT_DOMAIN, ModuleContext, Result};
 
+mod signals;
 mod startup;
+pub(crate) use startup::parse_config;
 
 /// The environment variable key for giving the domain. The way to split systems apart without editing
 /// a config — parallel CI jobs, for instance.
 pub const DOMAIN_ENV: &str = "REINY_DOMAIN";
+
+/// Stands in `extra_args`, while a source reads them, where a flag of reiny's was. No process
+/// argument can hold a NUL.
+const TAKEN: &str = "--\0";
 
 /// The launch runtime's startup options.
 pub struct RuntimeOptions {
@@ -36,6 +45,8 @@ pub struct RuntimeOptions {
     pub install_tracing: bool,
     /// The log level, when `install_tracing` is true.
     pub log_level: Level,
+    /// `--log-level off`, which [`Level`] cannot say.
+    log_off: bool,
     /// tokio's worker thread count (unset = tokio's default, the CPU count).
     pub worker_threads: Option<usize>,
     /// `--config <path>`. The raw material for [`ModuleContext::config_table`](crate::ModuleContext::config_table).
@@ -140,6 +151,7 @@ impl RuntimeOptions {
             engine: engine.into(),
             install_tracing: true,
             log_level: Level::INFO,
+            log_off: false,
             worker_threads: None,
             config_path: None,
             module_bindings: None,
@@ -157,6 +169,11 @@ impl RuntimeOptions {
     /// `--module-bindings`. A source then takes its transport flags from the rest. A value the
     /// program set on the source wins over the flag for it.
     /// A built engine takes none.
+    /// One of these flags, or of the source's, without its value is an error, as is an
+    /// unreadable `--log-level`: the launch then fails to open.
+    /// reiny's flags and the source's are read everywhere, also behind a `--`: the launcher
+    /// appends its flags behind a module's own arguments, which may hold a wrapper's `--`.
+    /// `--log-level off` turns reiny's logging off.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
     /// strict would break every existing launch. Catching typos is the launch's argument parser's job.
@@ -174,6 +191,14 @@ impl RuntimeOptions {
         let mut args = args.into_iter().peekable();
 
         while let Some(arg) = args.next() {
+            // A flag of reiny's leaves a gap, so that a flag of the source in front of it does
+            // not take what stood behind it as its value.
+            if matches!(
+                arg.as_str(),
+                "--id" | "--name" | "--domain" | "--config" | "--module-bindings" | "--log-level"
+            ) {
+                opts.extra_args.push(TAKEN.to_owned());
+            }
             match arg.as_str() {
                 // The launcher passes an instance id (numbered, e.g. pong-2). `--name` means the same.
                 "--id" | "--name" | "--domain" | "--config" | "--module-bindings" => {
@@ -195,21 +220,38 @@ impl RuntimeOptions {
                         None => opts.argument_errors.push(format!("{arg} requires a value")),
                     }
                 }
-                "--log-level" => {
-                    if let Some(v) = args.next()
-                        && let Ok(level) = Level::from_str(&v)
-                    {
-                        opts.log_level = level;
-                    }
-                }
+                "--log-level" => match args.next_if(|value| !value.starts_with("--")) {
+                    Some(value) if value.eq_ignore_ascii_case("off") => opts.log_off = true,
+                    Some(value) => match Level::from_str(&value) {
+                        Ok(level) => {
+                            opts.log_level = level;
+                            opts.log_off = false;
+                        }
+                        Err(_) => opts
+                            .argument_errors
+                            .push(format!("invalid --log-level value '{value}'")),
+                    },
+                    None => opts.argument_errors.push(format!("{arg} requires a value")),
+                },
                 _ => opts.extra_args.push(arg),
             }
         }
 
-        if let EngineChoice::Source(source) = &mut opts.engine {
-            source.take_arguments(&mut opts.extra_args);
+        if let EngineChoice::Source(source) = &mut opts.engine
+            && let Err(error) = source.take_arguments(&mut opts.extra_args)
+        {
+            opts.argument_errors.push(error.to_string());
         }
+        opts.extra_args.retain(|arg| arg != TAKEN);
         opts
+    }
+
+    fn max_level(&self) -> LevelFilter {
+        if self.log_off {
+            LevelFilter::OFF
+        } else {
+            self.log_level.into()
+        }
     }
 
     fn child_engine_config(&self) -> Result<Option<ChildEngineConfig>> {
@@ -220,8 +262,69 @@ impl RuntimeOptions {
     }
 }
 
+/// How long [`run_with`] waits for owned children after the user's main has ended: their one
+/// second of cooperative stop, then time to kill and reap the ones that did not exit.
+const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
+
 /// Build a tokio runtime, set up the engine and shutdown (Ctrl+C / SIGTERM), and run the caller's
 /// `async fn main(cloudy)`.
+///
+/// Ctrl+C and SIGTERM are subscribed before `user` is called, and stay so for the life of the
+/// process:
+///
+/// - The first one asks for shutdown.
+/// - One within 0.5 s of the first is not counted, so that a parent that passes signals on (GNU
+///   `timeout`, a wrapper script) does not turn one key press into two.
+/// - **A later one, of either kind, exits the process at once** with 130 (Ctrl+C) or 143
+///   (SIGTERM). The owned children themselves are killed (not what they started; on Windows
+///   they can remain) and nothing else is cleaned up: no destructor and no exit handler runs,
+///   and output that is still buffered is lost.
+/// - The same holds once every `run_with` has returned: the first signal ends nothing, so that
+///   it does not cut off what the program still does, and only a later one exits. A program that
+///   goes on for long after `run_with` therefore takes two key presses to stop.
+///
+/// A signal is carried over to the next `run_with` when no run could still be asked as it came:
+/// none was running (it came between two calls), or all of them had already been asked to shut
+/// down (being torn down, or stopped by the program itself or by the owner). The next `run_with`
+/// then **calls `user` with shutdown already requested: look before enabling hardware.** One more
+/// signal after 0.5 s forces the exit.
+///
+/// A signal that asked a run to shut down has been answered and is not carried over: the next
+/// `run_with` that starts while no other is running counts from the start again. One that starts
+/// while another is being stopped by a signal is asked to shut down at once, too.
+///
+/// This errs on the side of stopping. A program with a Ctrl+C handler of its own that calls
+/// [`ModuleContext::shutdown_now`] can find one Ctrl+C stopping the next `run_with` too: the
+/// handler may run first, and then there is nobody left to ask. So can a Ctrl+C that ends a
+/// foreground command which the program runs between two calls. On the other hand, a run that
+/// never looked at the shutdown (finite work, or releasing in a `Drop` at the end of `user`) has
+/// answered all the same, and the next one starts as usual.
+///
+/// To look before enabling hardware:
+///
+/// ```no_run
+/// # fn demo(options: reiny::RuntimeOptions) -> reiny::Result<()> {
+/// reiny::run_with(options, |cloudy| async move {
+///     if cloudy.is_shutdown() { return Ok(()); }
+///     // Enable the hardware here.
+///     cloudy.shutdown().await;
+///     // Make it safe again here.
+///     Ok(())
+/// })
+/// # }
+/// ```
+///
+/// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
+/// children are asked to stop.
+///
+/// Only two things are waited for before the runtime is dropped: owned children, for at most 1.5
+/// seconds, and `spawn_blocking` work, without a bound. A task started with `tokio::spawn` is not:
+/// it is cut off when `user` ends, even if it has only just seen the shutdown. If such a task
+/// cleans up after shutdown (makes hardware safe, say), keep its `JoinHandle` and await it inside
+/// `user`, on every way out of it.
+///
+/// A module of a deployment also shuts down when the deployment owner is gone, and is ended two
+/// seconds later; see [`ModuleContext::open`].
 pub fn run_with<F, Fut>(opts: RuntimeOptions, user: F) -> Result<()>
 where
     F: FnOnce(ModuleContext) -> Fut,
@@ -229,7 +332,7 @@ where
 {
     if opts.install_tracing {
         let _ = tracing_subscriber::fmt()
-            .with_max_level(opts.log_level)
+            .with_max_level(opts.max_level())
             .try_init();
     }
 
@@ -239,49 +342,29 @@ where
     }
     let rt = builder.enable_all().build()?;
 
-    rt.block_on(async move {
-        let cloudy = ModuleContext::open(opts).await?;
-        let shutdown = cloudy.shutdown_handle();
-        tokio::spawn(async move {
-            wait_for_signal().await;
-            shutdown.trigger();
-        });
-        user(cloudy).await
-    })
-}
+    let cloudy = rt.block_on(ModuleContext::open(opts))?;
+    let shutdown = cloudy.shutdown_handle();
+    let supervision = cloudy.supervision();
+    // The watch itself outlives this registration.
+    let registration = signals::watch(shutdown.clone());
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async { user(cloudy).await })
+    }));
 
-/// Wait for a termination signal. On unix it watches SIGTERM too (what launchers, containers and
-/// systemd use). Where signals cannot be subscribed to it waits forever — "cannot wait" must never
-#[cfg(unix)]
-async fn wait_for_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut term = signal(SignalKind::terminate()).ok();
-    match term.as_mut() {
-        Some(term) => {
-            tokio::select! {
-                r = tokio::signal::ctrl_c() => {
-                    if r.is_err() { return std::future::pending().await; }
-                    tracing::info!("Ctrl+C received; shutting down");
-                }
-                _ = term.recv() => tracing::info!("SIGTERM received; shutting down"),
-            }
+    shutdown.trigger();
+    rt.block_on(async {
+        if tokio::time::timeout(CHILD_STOP_BOUND, supervision.closed())
+            .await
+            .is_err()
+        {
+            tracing::warn!("owned children were not reaped in time");
         }
-        None => wait_for_ctrl_c().await,
-    }
-}
-
-#[cfg(not(unix))]
-async fn wait_for_signal() {
-    wait_for_ctrl_c().await;
-}
-
-async fn wait_for_ctrl_c() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        // If no handler can be installed, choose "the signal never comes" over "exit right now".
-        return std::future::pending().await;
-    }
-    tracing::info!("Ctrl+C received; shutting down");
+    });
+    // In this order: until the runtime is gone, blocking work may still be cleaning up, and the
+    // first signal must not end the process under it.
+    drop(rt);
+    drop(registration);
+    outcome.unwrap_or_else(|panic| resume_unwind(panic))
 }
 
 #[cfg(test)]

@@ -125,7 +125,13 @@ Two built-in provider types ship today:
 
 There is no plugin mechanism for external providers. A child module may rename
 the root's provider slots through its call's `providers` map
-(`child_slot: root_slot`), but it can't define new providers.
+(`child_slot: root_slot`), but it can't define new providers. `child_slot` has to
+be a slot the called module uses, itself or through a module below it (`run`
+or `resources`); any other is an error, so a misspelling can't leave a module
+on the provider it inherits. A `component` runs on the root's `component_hosts`
+and names no slot; `resources` beside it do. `bundle` renames the executables'
+slots to `__bundle_N` and leaves the mappings as they were, so a call whose
+module uses such a slot is not checked.
 
 ## Composite modules
 
@@ -163,7 +169,15 @@ modules:
 - A Git source is `{ git: <url>, ref: <branch|tag|commit>, path: <subdir> }`.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
-  `reiny update` moves it. Fetching a module never runs a build, and Reiny
+  `reiny update` moves it. All instances of a deployment that name the same
+  `git` URL and `ref` use one commit: a new or renamed instance, and one whose
+  `path` alone changed, takes the pin the lock already has (so a `path` newer
+  than that commit needs `reiny update`). `reiny update` moves every one of
+  them together (it
+  always updates the whole deployment), and a lock that already holds two
+  commits for them is an error until `reiny update`. URLs are compared as
+  resolved, so a trailing slash, a `.git` suffix or SSH instead of HTTPS make
+  a different URL with its own pin. Fetching a module never runs a build, and Reiny
   never falls back to a newer ref or an older executable when a fetch or build
   fails.
 - `in.<port>.from` names either a sibling's output (`relay.relayed`) or an
@@ -225,6 +239,9 @@ component:
 out:
   state: {type: robot.State, retention: last}
 ```
+
+`retention: last` is for state, not for commands: see
+[what `last` promises](#what-retention-last-and-replay-last-promise).
 
 The root supplies process hosts and assigns every full instance namespace:
 
@@ -303,6 +320,11 @@ SDK ProcessHosts through private inherited bootstrap channels. The owner validat
 every compiled report and completes the Prepare/Commit barrier before sending
 Run. Identical re-apply retains live host PIDs and generations; see below for changed
 and failed hosts. Status retains host exits and component failures.
+When a hook of a component returns an error, the owner gets it with its context
+chain, as one line of at most 1 KiB; a longer one loses its middle. `reiny
+status` and the `apply` error show it, so a component must not put secrets into
+its errors. Other failures, such as a syntax error in a configuration, a listen
+port in use or a panic, still show little more than their category.
 Cooperative stop waits for owned hosts to exit and be reaped; a dead owner's
 retained status is not a postmortem cleanup receipt.
 
@@ -500,6 +522,102 @@ error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
 
+With Zenoh, an input with the default `fifo` that the module does not read, or
+reads more slowly than it is filled, can keep `reiny stop` from reaching the
+module. Once 256 samples wait, the thread that received the next one waits for the
+reader, and the stop request arrives on those same threads. The module is then
+killed without cleanup, although `reiny stop` reports success. This needs neither
+a hung peer nor a broken network. Read every input until the process ends, also
+during a slow startup and during cleanup, or give the input
+`buffer: { latest: 1 }`, which keeps only the newest sample and drops the others.
+
+With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
+default `wait_before_close`) when a peer hangs, such as a suspended process or a
+host that stops reading. Zenoh then closes that link and the put returns `Ok`.
+Even a small `command` put blocks when `sensor` streams have filled the queue.
+Meanwhile the publishing task reaches nobody, not even a reader on the same
+host, and a cleanup or `stop()` that waits for that task can be lost when the
+owner kills the process. So release the motors before waiting for anything that
+publishes, or release them on a thread that does not publish, and do not rely on
+`stop()` alone. An RPC reply can block in the same way.
+
+A shape that keeps the release out of the way: one task puts, one replies, and
+the main function only waits and releases. Neither task may run on the thread of
+the main function: use the multi-thread runtime or give them threads of their own.
+
+```rust
+let control = tokio::spawn(control_loop(command)); // puts
+let server = tokio::spawn(serve(requests));        // replies
+module.shutdown().await;
+motors.release(); // first: do not join `control` or `server` before this
+```
+
+This shape helps only if the stop arrives: every input must be read as described
+above, in all of these tasks.
+
+The release must not need anything the putting or replying task holds, such as a
+lock or the motor driver itself. It is no guarantee either: give the hardware a
+watchdog of its own. With the default, a put or a reply made after the release
+waits behind the stuck one, 7 to 10 s in measurements, so under the owner it may
+never finish.
+
+A module of a `process` provider can lower the 5 s. Its `zenoh_config` file is
+passed to Zenoh unchanged:
+
+```yaml
+providers:
+  local: {type: process, bin_dir: bin, zenoh_config: zenoh.json5}
+```
+
+```json5
+// zenoh.json5, next to main.yaml
+{
+  transport: {
+    link: {
+      tx: {
+        queue: {
+          congestion_control: {
+            // Microseconds. Zenoh's default is 5000000.
+            block: { wait_before_close: 500000 },
+          },
+        },
+      },
+    },
+  },
+}
+```
+
+The value counts for everything of that module that blocks: `command` puts,
+queries and replies. The price is that a link which only stalls, as on Wi-Fi, is
+closed sooner, and what is sent meanwhile is lost although `put` returns `Ok`.
+With a 100 Hz `command` beside a 500 KB/s `sensor` stream and a 6 s stall,
+nothing was lost with the default, and 212 to 310 of about 600 samples with
+500 ms. A component host cannot set it: its `zenoh_config` accepts only connect
+and listen endpoints and multicast scouting.
+
+In a routed component host one put serves both paths. Readers on other hosts get
+the Zenoh policy, so a `command` put can block as described above. Readers on
+the same host are served by the Local queue, which `qos` does not affect: it is
+unbounded, and `sensor` does not drop there. One thread delivers it, so a slow
+reader with the default `fifo` buffer stops delivery between all components of
+the host, also on unrelated streams, while the queue grows. Give such a reader
+`buffer: { latest: 1 }`. The same holds in a `transport: local` host.
+
+### What `retention: last` and `replay: last` promise
+
+With `retention: last` on the output and `replay: last` on the input, a
+subscriber that starts late gets the last value, while the publisher is still
+running. Values are not numbered, so:
+
+- the subscriber may see a value twice;
+- with `buffer: { latest: n }`, several sources, a restart of the publisher, or
+  just after joining, it can in rare cases miss a newer value or end on an older
+  one, until that source publishes again.
+
+Use it for state, not for commands. A command that is sent once (stop, start,
+mode change) belongs in an RPC whose reply the caller checks. `Ok` from a send is
+never a delivery receipt.
+
 ```yaml
 in:
   readings: { type: sensor.Reading, replay: last, buffer: { latest: 4 } }
@@ -638,8 +756,11 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
   transport type in one executable are rejected.
 - `ready()` publishes `@ready`, which is separate from the `@launch` presence
   token. `apply` waits for it.
-- A `@stop` request is acknowledged on receipt. The ack means "stop
-  requested", not "process exited".
+- A `@stop` request makes the module begin to stop at once, and is acknowledged on
+  the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
+  keep the context until the cleanup is done: release the motors first, then drop
+  the context. The ack means "stop requested", not "process exited", and it can
+  still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
   applications use their own YAML-generated named port tables.
@@ -652,6 +773,11 @@ use only named `input`, `output`, `rpc_client`, and `rpc_server` for communicati
 There are no type-only publish/subscribe/RPC APIs or engine/session escape hatches.
 Do not substitute a schema catalog for an executable definition and explicit
 composition wiring.
+
+**Releasing a port after `ready()` requests the shutdown of the module**: dropping
+it in Rust, `reiny_release`, `dispose()` or the destructor of the C++ wrapper,
+and in Python, Kotlin, Swift or Ruby merely letting go of the last reference to a
+publisher or subscriber, so keep every port for as long as the module runs.
 
 ### Named RPC and owned processes
 
@@ -668,8 +794,171 @@ The runtime directory must be absolute and writable. Keep the returned
 aggregates the child's verified endpoints into the host report.
 `child.kill().await` waits for reaping, not merely acknowledgement.
 Host shutdown first requests the child's cooperative stop and waits up to one
-second for exit before forcing termination. `child.wait().await` observes that
-reaped exit; explicit `kill()` remains a forced termination request.
+second for exit before forcing termination. Dropping the `OwnedChild` or the
+context does the same. `child.wait().await` observes that reaped exit. An explicit
+`child.kill().await` ends the child at once, also while that cooperative stop is
+under way.
+
+A first Ctrl+C or SIGTERM asks a `run_with` process to shut down. Another signal
+within 0.5 s of that first one is not counted. A later one, of either kind, exits
+the process at once (130 or 143): its owned children are killed and nothing else
+is cleaned up, so hardware is left as it is. After several quick presses, press
+once more after 0.5 s to force the exit. Only signals count; a stop from the
+deployment owner does not.
+
+A forced exit kills the owned children themselves, not what they started: a shell
+script that runs its program without `exec` leaves that program behind, and on
+Windows an owned child itself can remain. Nothing else runs, neither destructors
+nor exit handlers, and output that is still buffered (the rest of a line, C
+stdio) is lost. The owner sees a failed process, so under `restart: on_failure` or
+`always` it starts the module again although the cleanup was skipped: make
+hardware safe when a module starts, too.
+
+The 0.5 s are for parents that pass signals on: GNU `timeout` signals both the
+module and its process group, and a wrapper script may forward what the module
+also got from the terminal. A parent that takes longer than 0.5 s to pass a
+signal on still forces the exit, and the cleanup is skipped. So does a
+supervisor that sends SIGINT and then SIGTERM a second later: let it signal once
+and wait for as long as the cleanup takes. The owner runs each module in its own
+process group, so a terminal's Ctrl+C does not reach the modules of an `apply`
+or `run` (what the CLI does with it is described under 'Cancelling apply').
+
+The same holds once every `run_with` in the process has returned: the first
+signal ends nothing, so that it does not cut off what the program still does, and
+is only logged; one more than 0.5 s later ends the program. A program that goes on
+for long after `run_with` therefore takes two key presses to stop, and a
+supervisor that sends SIGTERM once has to follow it with SIGKILL.
+
+A signal is carried over to the next `run_with` when no run could still be asked
+as it came: none was running (it came between two calls), or all of them had
+already been asked to shut down (being torn down, or stopped by the program
+itself or by the owner). The next `run_with` then calls the main function with
+shutdown already requested, so **the main function has to look before it enables
+hardware**; one more signal after 0.5 s forces the exit. A signal that asked a
+run to shut down has been answered and is not carried over: the next `run_with`
+counts from the start again.
+
+This errs on the side of stopping. A program with a Ctrl+C handler of its own that
+calls `shutdown_now()` can find one Ctrl+C stopping the next `run_with` too, as
+that handler may run first; so can a Ctrl+C that ends a foreground command which
+the program runs between two calls. On the other hand, a run that never looked at
+the shutdown (finite work, or releasing in a `Drop` at the end of the main
+function) has answered all the same, and the next one starts as usual.
+
+To look before enabling hardware, in the main function:
+
+```rust
+if cloudy.is_shutdown() { return Ok(()); }
+// Enable the hardware here.
+```
+
+Windows watches Ctrl+C only; Ctrl+Break keeps the system's default and ends the
+process.
+
+`run_with` (and so `#[reiny::main]`) requests shutdown however the main function
+ends, and waits at most 1.5 seconds for owned children before it drops the tokio
+runtime. With a runtime of your own (`ModuleContext::open`), call
+`cloudy.shutdown_now()` and await `child.wait()` before returning; otherwise the
+child is killed with the runtime. Before starting the same child again, await
+`wait()` of the old one, or two drivers can run at once for up to one second. A
+`process::exit` or a crash of the host within that grace period after a drop
+leaves the child running.
+
+A module of a deployment has **two seconds to make its hardware safe** when the
+deployment stops it, and the same two seconds when the owner process is gone (see
+[when the owner is gone](#when-the-owner-is-gone)). It is asked to stop first and
+killed if it is still there after that. **Being asked runs no code by itself**:
+the cleanup belongs on the path that the module takes once it has noticed. In
+Rust, `cloudy.shutdown().await` returns and `recv()` returns `None`. In the
+bindings the module has to ask.
+
+### A binding module has to ask whether it is stopping
+
+This applies to Python, Node, C, C++, C#, Kotlin, Swift and Ruby. `receive`
+returns nothing both when its timeout passes and once a stop was requested, so
+**a loop that only receives again never learns of the stop**. It is killed with
+nothing released, and `reiny stop` reports success all the same.
+
+Ask `is_shutdown()` in the condition of the loop. It is true once a stop was
+requested:
+
+```python
+#!/usr/bin/env python3
+"""A module that releases its motor when it is told to stop."""
+
+import signal
+import sys
+
+from reiny_ffi import Session
+
+SCHEMA = 42  # The schema fingerprint that both ends of the port use.
+
+
+class Motor:  # Stands for your driver.
+    def enable(self):
+        print("motor enabled", file=sys.stderr, flush=True)
+
+    def drive(self, payload):
+        pass
+
+    def release(self):
+        print("motor released", file=sys.stderr, flush=True)
+
+
+terminated = False
+
+
+def on_sigterm(signum, frame):
+    global terminated
+    terminated = True
+
+
+signal.signal(signal.SIGTERM, on_sigterm)
+# reiny starts a module with `--name value` pairs.
+arguments = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+session = Session.open(
+    arguments["--name"],
+    arguments["--domain"],
+    arguments.get("--zenoh-config"),
+    arguments["--module-bindings"],
+)
+# The input `command` of type `Command`, as main.yaml declares it.
+commands = session.subscriber("command", "Command", SCHEMA)
+motor = Motor()
+try:
+    session.ready()
+    motor.enable()
+    while not terminated and not session.is_shutdown():
+        message = commands.receive(100)  # milliseconds
+        if message is not None:
+            motor.drive(message.payload)
+finally:
+    motor.release()
+```
+
+- A stop from the deployment (`reiny stop`, Ctrl+C on `apply`, the loss of the
+  owner) wakes a blocked `receive` at once, whatever its timeout, and it keeps
+  returning nothing even while messages arrive. The release has to be finished two
+  seconds after the request.
+- **A signal does not interrupt `receive`**: the call goes on until a message or
+  its timeout. Keep the timeout short if you handle signals.
+- **`SIGTERM` alone ends such a module without any cleanup**, `finally` included,
+  unless the program handles it as above. systemd, containers and `kill` send it.
+  `SIGKILL` cannot be handled.
+- `reiny stop` exits with success also when it had to kill the module. Whether the
+  release ran shows in the module's own output (`stderr.log` below the module's
+  directory in `.reiny/generations/`), not in the exit code.
+- A module that only sends asks in the same way.
+- The query is `is_shutdown()` in Python, Ruby and C++, `isShutdown()` in Node,
+  Kotlin and Swift, `IsShutdown()` in C# and `reiny_session_is_shutdown` in C.
+- In Node the calls are synchronous, so a signal handler runs only while the loop
+  yields to the event loop (`await new Promise(setImmediate)`).
+
+Only owned children and `spawn_blocking` work are waited for. A task started with
+`tokio::spawn` is cut off when the main function ends, even if it has only just
+seen the shutdown. If such a task cleans up after shutdown (makes hardware safe,
+say), keep its `JoinHandle` and await it inside the main function, on every way
+out of it.
 
 The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 `artifact()` accepts only declared executable names from the frozen bundle.
@@ -677,6 +966,48 @@ The owner supplies `REINY_BUNDLE_DIR` and, when applicable, `REINY_CONFIG_DIR`.
 neither API searches a development directory. See
 [`owned-child`](../examples/owned-child/README.md) for an actual delegated
 publication and RPC server with a wired verification task.
+
+### A server that does not keep up
+
+A server holds 256 requests that its code has not received. A further request is
+answered at once with the error `busy`, and never reaches the handler; the
+engine's delivery thread does not wait, so subscriptions, `@ready` and `@stop`
+of the module keep arriving. A caller tells the cases apart as follows:
+
+| Outcome | Rust (`reiny::CallError`) | C ABI | Python |
+| --- | --- | --- | --- |
+| queue full, on the server or in a link host | `Busy` | `REINY_EXEC_BUSY` | `BusyError` |
+| error from the handler | `Remote(message)` | `REINY_EXEC_REMOTE_ERROR` | `RemoteError` |
+| no server, or the request was dropped | `NoReply` | `REINY_EXEC_NO_REPLY` | `NoReplyError` |
+| no answer in time | `Timeout` | `REINY_EXEC_TIMEOUT` | `DeadlineError` |
+
+`reiny service call` prints `the request queue of the server is full`
+and exits with status 1, like every other failed call.
+
+The wire carries one error text for it, so a handler that answers exactly `busy`
+reads as `Busy` too, also in the C ABI bindings. Do that only for a request you
+did not carry out.
+
+- **A request whose caller has already timed out stays in the queue and can
+  still be executed.** Do not assume that a timed-out command was not run.
+- **Sending a refused request again is not safe in general.** With two servers
+  for one call, the refusal of the full one can arrive although the other has
+  executed the request. Retry, after a delay, only what may run twice or what
+  has a single server.
+- A tight retry loop is answered at round-trip speed and spends the server's
+  delivery thread on refusals.
+- A server that moves something should check the age of a command: put its time
+  or a deadline into the request, and look at it before acting.
+- iceoryx2 allows 4 requests in flight per client and at most 16 clients per
+  request type, so its callers meet `Timeout` or a port limit before a queue of
+  256 fills.
+
+Over a link there is a second queue: a `reiny-link` host keeps 64 requests
+beyond its event channel while its application (or the engine's callback thread)
+does not take them, and refuses further ones the same way. Firmware receives the
+text in `Event::Error` and compares
+`link.error_message(&frame) == reiny_link::BUSY`; a program that uses
+`reiny_link::Host` directly gets `reiny_link::CallError::Busy`.
 
 ## CLI lifecycle
 
@@ -689,7 +1020,7 @@ publication and RPC server with a wired verification task.
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
 | `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
 | `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
-| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. |
+| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
 | `reiny new` / `init` / `add` | Scaffold a leaf module, or add a local schema dependency. |
@@ -742,6 +1073,56 @@ resets both, even when nothing changed, and so does a new owner.
 report timeout and a rejected report never restart. A spawn error on the very
 first start is not retried, as before.
 
+A process has 30 s from its start to become ready for the first time, and is
+stopped and `Failed` if it does not. The limit ends there. What a later loss of
+readiness means depends on who took the readiness away.
+
+A lost connection or a stalled process (network, `SIGSTOP`, load) leaves the
+process running: the module and the deployment are `Degraded`, their `error` says
+since when the owner has seen it, and both return to `Ready` when readiness does.
+This is no failure, so neither `restart` nor `on_failure`, `suspend_deployment`
+included, acts on it, and **a module that hangs keeps running**. What ends it is
+its own exit, a rejected report, a connection that does not match, `reiny stop`,
+an `apply` that changes or removes it, or another module's failure under
+`suspend_deployment`. An unchanged `apply` keeps it as it is.
+
+The same holds for a wrapper (a shell script or a launcher that starts the module
+as a child) that lives on when the SDK process inside it dies without withdrawing
+anything, as when the OOM killer takes it: the module stays `Degraded` for as long
+as the wrapper runs, and `suspend_deployment` does not act. Let the wrapper `exec`
+the module, or end when the module does.
+
+The SDK also withdraws readiness itself, after a fault or at the end of a module:
+when the context or a port handle is dropped (the main function returns, fails or
+panics, or a task that holds a port panics), and when an owned child is lost or
+ends. Before it does, it leaves a mark beside the module report
+(`report.json.withdrawn`). What follows depends on whether the process ends by
+itself within the 2 s a stop allows:
+
+- It does: its exit is judged like any other, and it is started again only as its
+  `restart` setting says.
+- It does not: the owner stops it and it is `Failed`, whatever it would have
+  returned, and `on_failure: suspend_deployment` acts. `restart` does not start it
+  again.
+
+This holds right after the start too, once the module has been ready; before that
+only the 30 s limit applies. **So release the motors first, before any cleanup
+that takes long:** a module that needs more than 2 s after a fault, or a task that
+needs more than 2 s to return after it dropped its context, ends up `Failed`
+without a restart. A module that drops its context or a port to set itself up
+again has those 2 s to call `ready()` again.
+
+Without a mark a loss counts as a lost connection. This is so for a module built
+with an SDK older than 0.12.0, for a process that publishes its report without the
+SDK, and when the SDK cannot write the mark, which the module logs: the report
+directory has become read-only or has been deleted. Build every module again with
+0.12.0. An older `reiny` ignores the mark. Component hosts report over their own
+protocol and are not concerned.
+
+While a module is `Degraded`, `apply` waits for `Ready` and fails at the ready
+timeout, listing the module; a foreground `apply` that was already following keeps
+running. A host whose owned child loses readiness shuts itself down.
+
 A module given up during `apply` makes `apply` fail. While another module is
 running or waiting to restart, `apply` keeps waiting, so this happens after the
 ready timeout and the error lists every `Failed` module with its reason. If none
@@ -786,6 +1167,41 @@ carry data:
 Component deployments (`component_hosts`) replace whole hosts; see
 [Repeating `apply` on a component deployment](#repeating-apply-on-a-component-deployment).
 
+### Stopping during an `apply`
+
+`reiny stop` (or `DeploymentClient::stop`) wins over an `apply` in progress.
+
+- While the `apply` is still preparing, or waiting for readiness, it is cancelled
+  as by Ctrl+C: running builders are reaped and it exits 130. This covers a first
+  `apply` too, although `stop` then reports that the deployment has no live owner.
+- The cleanup of a failed or cancelled `apply` that stops its deployment uses the
+  same stop, so it cancels another `apply` that is being prepared. Ending the owner
+  of tasks that completed is not such a stop, and nor is the cleanup after the owner
+  is gone.
+- With `--prepared`, the deployment is known only once the plan has been read. A
+  stop before that is not seen, and the `apply` may start the deployment again. For
+  a file that is a short moment; in `prepare | apply` it is the whole preparation.
+- While the owner verifies the new plan, the running deployment is served as
+  usual. A `suspend_deployment` failure in that time refuses the `apply`.
+- While the owner stops the processes that the plan replaces, it answers nothing
+  until they have ended, up to about 4 s. A stop sent then is handled right after,
+  before anything is started. Restarts and `on_failure` wait for the same time, so
+  a `suspend_deployment` failure in it stops everything only after the new
+  processes have started.
+
+Before it sends its request, `reiny stop` waits for nothing on the disk but the
+owner's endpoint, so it
+also works on a file system that cannot be written. It says that the deployment may
+still be running when its owner does not confirm the stop. A stop sent to an owner
+that does not answer stays with it and is carried out when it goes on.
+
+An `apply` that began while the deployment was running starts nothing if that
+deployment has stopped or failed by the time the new plan is handed to the owner,
+for whatever reason: a signal to the owner, a `stop` of an older reiny, a
+`suspend_deployment` failure. It fails with the reason, and the next `apply` works.
+This does not concern a first `apply`, a deployment that had stopped or failed
+before the `apply` began, or one whose tasks ended normally.
+
 ### Cancelling `apply`
 
 Ctrl+C during an `apply` (or `run`) that started the deployment stops everything
@@ -827,6 +1243,40 @@ directory.
 
 On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
 deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
-started, as under `nohup`, stays ignored by it and by its modules. SIGKILL cannot
-be handled and SIGQUIT is not: both leave the modules running with no owner, so
-use `reiny stop` instead.
+started, as under `nohup`, stays ignored by it and by its modules.
+
+### When the owner is gone
+
+SIGKILL cannot be handled, SIGQUIT is not, and an owner can crash. On Unix the
+modules then notice by themselves: each inherits the read end of a pipe whose
+only write end the owner holds, and its end of file can only mean that the owner
+process has ended. A stopped or slow owner and a network fault end nothing.
+
+- A module built on the SDK, in any language, requests shutdown, and its process
+  exits two seconds later if it is still there, without running destructors or
+  `atexit` handlers. Owned children get the pipe from their host and do the same.
+  `ModuleContext::open` fails if the owner is gone already.
+- **Only that process ends.** `reiny stop` kills a module's whole process group;
+  here owned children that are not built on the SDK and ordinary subprocesses of
+  a module that had to be ended by force remain.
+- A wrapper has to hand the descriptor on to the module. `sh`, `bash`, `env`,
+  `nohup`, `setsid`, `timeout`, `stdbuf`, `uv run`, `cargo run`, Python's
+  `os.exec*` and `os.system` do. Python's `subprocess` (unless
+  `close_fds=False`) and `multiprocessing` with `spawn` or `forkserver` do not.
+  Node's `child_process` may or may not: Node keeps a descriptor from its
+  children only if no free number above 15 lies below it. `sudo`, `docker run`,
+  `ssh` and `ros2 run` are not tested.
+- A module that did not get the descriptor, one without the SDK, and one built
+  with an older SDK **keep running**, as before. Stop them by hand. One that has
+  the variable but cannot take the descriptor says so once.
+- A module built with an older SDK hands the descriptor on to everything it
+  starts. A program built on this SDK that it starts, such as an owned child, then
+  ends when the owner is gone while its host goes on.
+- If a module `exec`s another program after it opened its context, the watching
+  ends with it and the new program keeps running.
+- Programs that a module starts after it has opened its context do not get it,
+  and so keep running.
+
+The process the owner started is the one that is watched; `reiny stop` of a live
+owner is unchanged. On Windows the job object ends the modules with the owner,
+without a cooperative shutdown.

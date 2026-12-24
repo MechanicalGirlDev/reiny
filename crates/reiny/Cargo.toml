@@ -26,15 +26,25 @@ toml = { workspace = true }
 # `--config` is YAML by default (`.toml` / `.json` by extension); all deserialize into one `toml::Table`.
 # serde_yaml is archived upstream; `serde_yaml_ng` is the candidate if it needs replacing.
 serde_yaml = "0.9"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 serde = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Two uses: a forced exit (SIGKILL to the owned children, `_exit`) and the lease of the deployment
+# owner (descriptor flags and duplication).
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# A forced exit ends the process with `TerminateProcess`.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -13,13 +13,17 @@ categories = ["network-programming", "asynchronous"]
 [dependencies]
 reiny-engine = { path = "../reiny-engine", version = "0.11.0" }
 reiny-core = { path = "../reiny-core", version = "0.11.0" }
-reiny-link = { path = "../reiny-link", version = "0.11.0", default-features = false, features = ["std"] }
+# Pinned: this crate uses functions of reiny-link that are internal and may change in any release.
+reiny-link = { path = "../reiny-link", version = "=0.11.0", default-features = false, features = ["std"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 
 [dev-dependencies]
 prost = { workspace = true }
+# The CLI bridge (`reiny::bridge::forward`) and a server module (`conformance`) across a link.
+reiny = { path = "../reiny", version = "0.11.0", features = ["conformance"] }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

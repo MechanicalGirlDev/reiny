@@ -96,6 +96,14 @@ impl Hosted {
         !self.children.is_empty()
     }
 
+    /// The phase that the hosts are being stopped to reach.
+    pub(super) fn stopping_to(&self) -> Option<DeploymentPhase> {
+        match self.admission {
+            Admission::Aborting(phase) => Some(phase),
+            _ => None,
+        }
+    }
+
     pub(super) fn matches(&self, digest: &str) -> bool {
         matches!(
             self.admission,
@@ -107,8 +115,11 @@ impl Hosted {
     }
 }
 
-pub(super) fn validate(prepared: &crate::PreparedDeployment) -> Result<()> {
-    prepared.verify()?;
+pub(super) fn validate(
+    prepared: &crate::PreparedDeployment,
+    cancel: &crate::CancelToken,
+) -> Result<()> {
+    prepared.verify_with(cancel)?;
     ensure!(
         prepared.component_hosts.len() <= 64,
         "too many component hosts"

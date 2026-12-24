@@ -188,7 +188,13 @@ fn reiny_with_policy(
         }
     }
     if report.exists() {
+        // The launch also marks beside its report that it withdrew readiness at its end.
+        let mut mark = report.clone().into_os_string();
+        mark.push(".withdrawn");
         std::fs::remove_file(report).unwrap();
+        if std::path::Path::new(&mark).exists() {
+            std::fs::remove_file(mark).unwrap();
+        }
     }
     output
 }

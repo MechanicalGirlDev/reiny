@@ -1,0 +1,208 @@
+//! The mark an SDK leaves beside its report before it withdraws readiness itself, which is
+//! what tells its owner a fault or an end apart from a network that lost the token.
+
+use std::sync::{Mutex, PoisonError};
+
+use super::*;
+use crate::engine::{
+    BoxFuture, Callback, Caps, Guard, QueryCallback, READY_CHUNK, RawPublisher, RawReplies, Sample,
+};
+use crate::{Publisher, Result};
+
+/// The name the SDK gives the mark of `report.json`; the deployment owner looks for it.
+const MARK: &str = "report.json.withdrawn";
+
+/// Whether the mark was there at the moment something went away; `None` while it has not.
+type Seen = Arc<Mutex<Option<bool>>>;
+
+fn seen(state: &Seen) -> Option<bool> {
+    *state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn look(state: &Seen, mark: &std::path::Path) {
+    *state.lock().unwrap_or_else(PoisonError::into_inner) = Some(mark.exists());
+}
+
+/// The ordered local engine, looking for the mark when the readiness token and when the
+/// engine itself are dropped.
+struct Watching {
+    local: Local,
+    mark: PathBuf,
+    token_gone: Seen,
+    engine_gone: Seen,
+}
+
+struct Token {
+    _guard: Guard,
+    mark: PathBuf,
+    gone: Seen,
+}
+
+impl Drop for Token {
+    fn drop(&mut self) {
+        // Runs before `_guard` is dropped, so this is the state the withdrawal leaves in.
+        look(&self.gone, &self.mark);
+    }
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        look(&self.engine_gone, &self.mark);
+    }
+}
+
+impl Engine for Watching {
+    fn caps(&self) -> Caps {
+        self.local.caps()
+    }
+    fn publisher(&self, key: &Key, qos: &Qos) -> Result<Box<dyn RawPublisher>> {
+        self.local.publisher(key, qos)
+    }
+    fn subscribe(&self, key: &Key, callback: Callback<Sample>) -> Result<Guard> {
+        self.local.subscribe(key, callback)
+    }
+    fn declare_alive(&self, key: &Key) -> Result<Guard> {
+        let token = self.local.declare_alive(key)?;
+        if *key != Key::module(DOMAIN, Some(SENDER), READY_CHUNK) {
+            return Ok(token);
+        }
+        Ok(Box::new(Token {
+            _guard: token,
+            mark: self.mark.clone(),
+            gone: self.token_gone.clone(),
+        }))
+    }
+    fn alive(&self, key: &Key, duration: Duration) -> BoxFuture<'_, Result<Vec<Key>>> {
+        self.local.alive(key, duration)
+    }
+    fn watch_alive(&self, key: &Key, callback: Callback<Presence>) -> Result<Guard> {
+        self.local.watch_alive(key, callback)
+    }
+    fn respond(&self, key: &Key, callback: QueryCallback) -> Result<Guard> {
+        self.local.respond(key, callback)
+    }
+    fn query(&self, key: &Key, params: QueryParams) -> Result<Box<dyn RawReplies>> {
+        self.local.query(key, params)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A module reporting into its own directory. The context holds the only handle to the
+/// engine.
+struct Module {
+    cloudy: ModuleContext,
+    directory: Directory,
+    token_gone: Seen,
+    engine_gone: Seen,
+}
+
+async fn module(outputs: &[&str]) -> Module {
+    let directory = Directory::new();
+    let token_gone = Seen::default();
+    let engine_gone = Seen::default();
+    let bus = Arc::new(Watching {
+        local: Local::new(),
+        mark: directory.0.join(MARK),
+        token_gone: token_gone.clone(),
+        engine_gone: engine_gone.clone(),
+    });
+    let mut binding = bindings(SENDER);
+    for name in outputs {
+        binding.outputs.insert(
+            (*name).to_owned(),
+            OutputBinding {
+                contract: contract("test.Probe"),
+            },
+        );
+    }
+    let mut options = options(bus, binding);
+    options.module_report_path = Some(directory.0.join("report.json"));
+    let cloudy = ModuleContext::open(options).await.expect("module");
+    Module {
+        cloudy,
+        directory,
+        token_gone,
+        engine_gone,
+    }
+}
+
+fn open(cloudy: &ModuleContext) -> Publisher<Probe> {
+    cloudy.output::<Probe>("outgoing").expect("output")
+}
+
+#[tokio::test]
+async fn a_dropped_context_marks_the_withdrawal_before_the_token_goes() {
+    let module = module(&["outgoing"]).await;
+    let _output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    let mark = module.directory.0.join(MARK);
+    // Nothing but the SDK letting go of its own token leaves a mark.
+    assert!(!mark.exists());
+
+    drop(module.cloudy);
+
+    assert_eq!(seen(&module.token_gone), Some(true));
+    assert!(mark.exists());
+}
+
+#[tokio::test]
+async fn the_mark_is_there_before_the_engine_is_dropped() {
+    // Closing a transport takes its tokens with it, so the context lets go of readiness first.
+    let module = module(&[]).await;
+    module.cloudy.ready().expect("ready");
+
+    drop(module.cloudy);
+
+    assert_eq!(seen(&module.engine_gone), Some(true));
+}
+
+#[tokio::test]
+async fn a_dropped_port_marks_the_withdrawal_before_the_token_goes() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+
+    drop(output);
+
+    assert_eq!(seen(&module.token_gone), Some(true));
+}
+
+#[tokio::test]
+async fn a_port_dropped_before_readiness_leaves_no_mark() {
+    let module = module(&["outgoing"]).await;
+
+    drop(open(&module.cloudy));
+    drop(module.cloudy);
+
+    assert!(!module.directory.0.join(MARK).exists());
+}
+
+#[tokio::test]
+async fn ready_removes_the_mark_of_an_earlier_readiness() {
+    // A report path can outlive one context, or one process.
+    let module = module(&[]).await;
+    let mark = module.directory.0.join(MARK);
+    std::fs::write(&mark, "").expect("earlier mark");
+
+    module.cloudy.ready().expect("ready");
+
+    assert!(!mark.exists());
+}
+
+#[tokio::test]
+async fn readiness_is_withdrawn_even_when_the_mark_cannot_be_written() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    // A directory where the mark belongs: creating the file fails.
+    std::fs::create_dir(module.directory.0.join(MARK)).expect("obstacle");
+
+    drop(output);
+
+    assert!(seen(&module.token_gone).is_some());
+    timeout(PATIENCE, module.cloudy.shutdown())
+        .await
+        .expect("shutdown is still requested");
+}

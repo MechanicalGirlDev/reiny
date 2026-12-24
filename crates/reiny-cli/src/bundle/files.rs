@@ -1,4 +1,4 @@
-use super::{Context, Path, PathBuf, Result, ensure};
+use super::{BTreeSet, Context, Path, PathBuf, Result, ensure};
 
 pub(super) fn copy_config_tree(source: &Path, destination: &Path) -> Result<()> {
     std::fs::create_dir_all(destination)?;
@@ -19,20 +19,25 @@ pub(super) fn copy_tree(
     destination: &Path,
     output: &Path,
     omit_manifest: bool,
+    left_out: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     std::fs::create_dir_all(destination)?;
     let mut entries = std::fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let name = entry.file_name();
-        if name == ".git"
-            || name == ".reiny"
-            || name == "target"
-            || (omit_manifest && name == "main.yaml")
-        {
+        if name == ".git" || name == ".reiny" || (omit_manifest && name == "main.yaml") {
             continue;
         }
         let path = entry.path();
+        // A symlink called `target` cannot be bundled and is build output by custom.
+        if is_cargo_output(&path)
+            || is_build_cache(&path)
+            || (name == "target" && entry.file_type()?.is_symlink())
+        {
+            left_out.insert(path);
+            continue;
+        }
         if path.canonicalize()? == output {
             continue;
         }
@@ -43,12 +48,36 @@ pub(super) fn copy_tree(
         );
         let target = destination.join(name);
         if path.is_dir() {
-            copy_tree(&path, &target, output, false)?;
+            copy_tree(&path, &target, output, false, left_out)?;
         } else {
             copy_file(&path, &target)?;
         }
     }
     Ok(())
+}
+
+/// Whether Cargo made this directory, whatever it is called. A directory merely
+/// named `target` holds runtime files like any other.
+pub(super) fn is_cargo_output(directory: &Path) -> bool {
+    directory.join(".rustc_info.json").is_file()
+        || std::fs::read_to_string(directory.join("CACHEDIR.TAG"))
+            .is_ok_and(|tag| tag.contains("created by cargo"))
+}
+
+/// reiny's own cache, `<base>/cargo/<digest>`: with `CARGO_TARGET_DIR` as the base,
+/// Cargo tags only the digest directories.
+fn is_build_cache(directory: &Path) -> bool {
+    directory.file_name().is_some_and(|name| name == "cargo")
+        && std::fs::read_dir(directory).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name();
+                name.len() == 32
+                    && name
+                        .to_str()
+                        .is_some_and(|name| name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                    && is_cargo_output(&entry.path())
+            })
+        })
 }
 
 pub(super) fn copy_file(src: &Path, dst: &Path) -> Result<()> {
@@ -87,12 +116,42 @@ pub(super) fn copy_executable(src: &Path, dst: &Path) -> Result<()> {
         "executable wrapper collision: {}",
         dst.display()
     );
-    let wrapper = format!(
-        "#!/bin/sh\nHERE=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd) || exit 1\nLD_LIBRARY_PATH=\"$HERE${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" DYLD_LIBRARY_PATH=\"$HERE${{DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}}\" exec \"$HERE/{native_name}\" \"$@\"\n"
-    );
-    std::fs::write(dst, wrapper)?;
+    std::fs::write(dst, wrapper(&native_name))?;
     std::fs::set_permissions(dst, std::fs::metadata(src)?.permissions())?;
     Ok(())
+}
+
+/// `$0` is followed through symlinks, since the library and native file are beside
+/// the wrapper and not beside a link to it.
+fn wrapper(native_name: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+SELF=$0
+while [ -L "$SELF" ]; do
+    LINK=$(readlink "$SELF") || exit 1
+    case $LINK in
+        /*) SELF=$LINK ;;
+        *) SELF=$(dirname -- "$SELF")/$LINK ;;
+    esac
+done
+HERE=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd) || exit 1
+LD_LIBRARY_PATH="$HERE${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}" DYLD_LIBRARY_PATH="$HERE${{DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}}" exec "$HERE/{native_name}" "$@"
+"#
+    )
+}
+
+/// The native file behind an executable that an earlier bundle wrapped.
+pub(super) fn wrapped_native(executable: &Path) -> Option<PathBuf> {
+    let name = executable.file_name()?.to_str()?;
+    let native = executable.with_file_name(format!("{name}.runtime.so"));
+    let script = std::fs::read(executable).ok()?;
+    let exec = format!("exec \"$HERE/{name}.runtime.so\" \"$@\"");
+    (script.starts_with(b"#!/bin/sh\n")
+        && script
+            .windows(exec.len())
+            .any(|part| part == exec.as_bytes())
+        && native.is_file())
+    .then_some(native)
 }
 
 pub(super) fn is_runtime_library(path: &Path) -> bool {
@@ -107,11 +166,20 @@ pub(super) fn is_runtime_library(path: &Path) -> bool {
 }
 
 /// Linux linker-resolved dependencies supplement the immutable staged libraries.
-pub(super) fn collect_libs(bin: &Path, include_system: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+pub(super) fn collect_libs(
+    bin: &Path,
+    library_dir: Option<&Path>,
+    include_system: bool,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
-    let output = std::process::Command::new("ldd")
+    let mut command = std::process::Command::new("ldd");
+    if let Some(directory) = library_dir {
+        command.env("LD_LIBRARY_PATH", directory);
+    }
+    let output = command
         .arg(bin)
         .output()
         .context("ldd is required to discover Linux runtime libraries")?;

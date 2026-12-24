@@ -51,5 +51,7 @@ Throws(() => sender.Publisher("bad\0port", "Binary", 42));
 publisher.Dispose();
 try { publisher.Send(payload); throw new Exception("Disposed publisher accepted send"); }
 catch (ObjectDisposedException) { }
+Require(!receiver.IsShutdown(), "Shutdown before it was requested");
 receiver.Shutdown();
+Require(receiver.IsShutdown(), "Requested shutdown not reported");
 Console.WriteLine("C# local pub/sub smoke passed");

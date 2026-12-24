@@ -2,6 +2,8 @@
 
 #![allow(clippy::expect_used, clippy::too_many_lines)]
 
+mod reservation;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -201,6 +203,7 @@ async fn exercise(server_bus: Arc<dyn Engine>, client_bus: Arc<dyn Engine>) -> r
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoded_rpc_zenoh_graph() -> reiny::Result<()> {
+    let (_reserved, endpoint) = reservation::reserve();
     let configure = |listen| {
         let mut config = zenoh::Config::default();
         config
@@ -213,7 +216,7 @@ async fn encoded_rpc_zenoh_graph() -> reiny::Result<()> {
                 } else {
                     "connect/endpoints"
                 },
-                "[\"tcp/127.0.0.1:37591\"]",
+                &format!("[\"{endpoint}\"]"),
             )
             .map_err(anyhow::Error::msg)?;
         reiny::Result::Ok(config)

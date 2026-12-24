@@ -104,11 +104,15 @@ mod client;
 mod contracts;
 mod hosted;
 mod io;
+mod lease;
 mod owner;
 mod process;
 mod remote;
 mod status;
-pub use client::{DeploymentClient, StopSubscription, TerminalSubscription, last_status};
+mod stop_notice;
+pub use client::{
+    DeploymentClient, StopSubscription, TerminalSubscription, last_status, root_is_owned, stop,
+};
 pub use hosted::restarts_every_component_host;
 use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
@@ -122,10 +126,11 @@ pub use remote::{
 pub use status::{
     ComponentHostStatus, ComponentStatus, DeploymentPhase, DeploymentStatus, ModuleStatus,
 };
-fn validate_prepared(prepared: &PreparedDeployment) -> Result<()> {
+pub use stop_notice::StopNotice;
+fn validate_prepared(prepared: &PreparedDeployment, cancel: &crate::CancelToken) -> Result<()> {
     if prepared.components.is_empty() && prepared.component_hosts.is_empty() {
         crate::prepared::validate_legacy(&prepared.deployment, &prepared.domain, &prepared.nodes)
     } else {
-        hosted::validate(prepared)
+        hosted::validate(prepared, cancel)
     }
 }

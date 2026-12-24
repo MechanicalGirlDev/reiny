@@ -57,10 +57,17 @@ pub mod job;
 mod managed;
 mod pubsub;
 mod runtime;
+#[cfg(test)]
+#[path = "sdk_tests/busy.rs"]
+mod sdk_busy;
 #[cfg(any(test, feature = "conformance"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 #[path = "sdk_tests/conformance.rs"]
 mod sdk_conformance;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "sdk_tests/data_path.rs"]
+mod sdk_data_path;
 mod service;
 mod shutdown;
 #[cfg(any(test, feature = "conformance"))]
@@ -131,6 +138,48 @@ pub use toml as __toml;
 /// a wrong type shows up in the log instead of silently becoming the `[config]` default.
 #[doc(hidden)]
 pub mod __config {
+    use std::collections::BTreeMap;
+
+    use serde_json::value::RawValue;
+
+    /// Refuse an integer in `json`, found at `key`, that is not an `i64`. JSON has one
+    /// number type, and `serde_json` reads an integer beyond `u64` as a float, which
+    /// would round it without a word. Malformed text is left for the parser to report.
+    pub fn check_json_integers(json: &str, key: &str) -> anyhow::Result<()> {
+        check(json.trim_start(), key, 0)
+    }
+
+    fn check(json: &str, key: &str, depth: u8) -> anyhow::Result<()> {
+        // The parser refuses anything nested deeper than this.
+        if depth > 128 {
+            return Ok(());
+        }
+        match json.as_bytes().first() {
+            Some(b'{') => {
+                let map = serde_json::from_str::<BTreeMap<String, &RawValue>>(json);
+                for (name, value) in map.into_iter().flatten() {
+                    let dot = if key.is_empty() { "" } else { "." };
+                    check(value.get(), &format!("{key}{dot}{name}"), depth + 1)?;
+                }
+            }
+            Some(b'[') => {
+                let values = serde_json::from_str::<Vec<&RawValue>>(json);
+                for (index, value) in values.into_iter().flatten().enumerate() {
+                    check(value.get(), &format!("{key}[{index}]"), depth + 1)?;
+                }
+            }
+            Some(b'-' | b'0'..=b'9') if !json.trim_end().contains(['.', 'e', 'E']) => {
+                anyhow::ensure!(
+                    json.trim_end().parse::<i64>().is_ok(),
+                    "{key}: integer {} is outside the range of i64",
+                    json.trim_end()
+                );
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The key is in `[config]` but the value's type is not the declared one.
     pub fn warn_type(key: &str, expected: &str, value: &toml::Value) {
         tracing::warn!(
@@ -163,6 +212,9 @@ const DUPLICATE_CHECK: Duration = Duration::from_millis(300);
 /// It ties together the engine ([`engine::Engine`]), our instance id, the namespace, and cooperative shutdown.
 /// Every data operation uses a declared port name and verifies its compiled type.
 pub struct ModuleContext {
+    // First, so that it is dropped first, while the engine is still there: it withdraws the
+    // readiness, with the mark of that, and then waits for the answer to `@stop`.
+    module: managed::ModuleRuntime,
     engine: Arc<dyn Engine>,
     id: String,
     domain: String,
@@ -174,7 +226,6 @@ pub struct ModuleContext {
     config: Option<toml::Table>,
     /// The startup arguments reiny did not interpret (a launch's own `--port`, say).
     extra_args: Vec<String>,
-    module: managed::ModuleRuntime,
 }
 
 impl ModuleContext {
@@ -521,6 +572,17 @@ impl ModuleContext {
     #[must_use]
     pub fn config_table(&self) -> Option<&toml::Table> {
         self.config.as_ref()
+    }
+
+    /// Whether cooperative shutdown has been requested.
+    ///
+    /// This is a snapshot, not an atomic check-and-dispatch gate. Shutdown can
+    /// race an operation after it observes `false`; an already-admitted operation
+    /// may still have effects. Fresh port opens also check the shared shutdown
+    /// state under the port registry lock.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.is_triggered()
     }
 
     /// Wait until shutdown is requested (for a launch running its own loop).

@@ -6,6 +6,34 @@ use tokio::time::timeout;
 
 mod shared;
 
+#[test]
+fn a_failing_route_warns_at_once_and_then_once_per_interval() {
+    let mut log = FailureLog::default();
+    let start = Instant::now();
+    assert_eq!(log.record(start), Some(1));
+    for _ in 0..1000 {
+        assert_eq!(log.record(start), None);
+    }
+    let just_before = start + Duration::from_millis(4999);
+    assert_eq!(log.record(just_before), None);
+    assert_eq!(log.record(start + FAILURE_LOG_INTERVAL), Some(1003));
+    assert_eq!(log.record(start + FAILURE_LOG_INTERVAL), None);
+}
+
+#[test]
+fn recoveries_of_an_intermittent_route_are_logged_once_per_interval() {
+    let mut log = FailureLog::default();
+    let start = Instant::now();
+    assert_eq!(log.recover(start), None, "nothing failed");
+    log.record(start);
+    assert_eq!(log.recover(start), None, "the warning counted it");
+    log.record(start);
+    assert_eq!(log.recover(start), Some(2));
+    log.record(start);
+    assert_eq!(log.recover(start), None);
+    assert_eq!(log.recover(start + FAILURE_LOG_INTERVAL), Some(3));
+}
+
 #[derive(Clone, PartialEq, prost::Message)]
 struct Probe {
     #[prost(uint32, tag = "1")]

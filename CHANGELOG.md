@@ -2,6 +2,169 @@
 
 ## Unreleased
 
+### Breaking: a mistyped provider slot, and `stop` with another manifest
+
+- A `providers` mapping of a module call whose slot the called module does not use
+  is an error naming the module, the slot and the slots it has. It used to be
+  accepted, and the module ran on the provider it inherited. In a bundle, where
+  the executables' slots are renamed, a call whose module uses such a slot is not
+  checked.
+- `reiny stop <file>` stops nothing and fails when the file names another
+  `deployment` than the one running in its directory; no `apply` is cancelled by it.
+  The name is compared only while an owner runs there: after a crash or a reboot,
+  and when that cannot be told, the file stops as before. A file, lock or record
+  that cannot be read still stops, with a warning. `reiny stop` and
+  `reiny stop <directory>` are unchanged.
+
+### `reiny stop` works while an `apply` is in progress
+
+- A `reiny stop` while a repeated `apply` was still preparing (building, verifying)
+  succeeded, and the `apply` then started the whole deployment again. It now
+  cancels that `apply`, its builders included, which exits 130. The same holds for
+  a first `apply`; `stop` still reports that there is no owner yet.
+- An `apply` that began while the deployment was running now starts nothing if the
+  deployment has stopped or failed meanwhile, for whatever reason: a signal to the
+  owner, a `stop` of an older reiny, a `suspend_deployment` failure. It used to
+  start everything again and exit 0.
+- The cleanup of a failed or cancelled `apply`, and `DeploymentClient::stop`, cancel
+  an `apply` that is being prepared. Ending the owner of tasks that completed does
+  not, and nor does the cleanup after the owner is gone.
+- The owner verifies a new plan away from its loop, so `status`, failure handling
+  and `stop` go on meanwhile. A stop refuses the `apply`, and nothing is started
+  after it. It also refuses one that was still stopping the replaced processes.
+- A `suspend_deployment` failure, or a failure of the deployment as a whole, during
+  the verification refuses the `apply`.
+- A `wait_ready` from another client during the verification answers for the
+  deployment that is running.
+- `reiny stop` says that the deployment may still be running when its owner does
+  not confirm the stop, and no longer promises what a preparing `apply` will do. A
+  stop that another one overtook reports success. A stop sent to an owner that does
+  not answer stays with it and is carried out when it goes on.
+- `apply --prepared` reads the plan once, so a plan from a pipe is watched for a
+  stop too.
+- New in `reiny_launch`: `stop(root)`, `StopNotice` and
+  `PreparedDeployment::from_slice`. A stop leaves a note in `.reiny/stop-request`.
+  It sends its request without waiting for the note, and then waits up to 5 s for
+  the note to be written.
+- Mixed versions: an older `reiny stop` leaves no note, so it does not cancel a
+  preparation early; the `apply` still starts nothing if the deployment was running
+  when it began. An older `apply` ignores the note and can start the deployment
+  again after a stop.
+
+### Breaking: build every module again with 0.12.0
+
+Update the SDK dependency of every module to 0.12.0 and build it again. A module
+built with an older SDK leaves no mark when it withdraws its readiness, so the
+owner takes a fault for a lost connection. After one of these faults, a process
+that does not exit stays `Degraded` for ever, where 0.11.0 stopped it:
+
+- the context or a port handle is dropped;
+- a task that holds a port panics;
+- the main function returns an error while blocking work is left;
+- an owned child is lost or ends.
+
+### Modules stop when their deployment owner is gone
+
+On Unix, a module built on the SDK now requests shutdown when the owner process
+is killed or crashes, and exits two seconds later if it has not; only the module's
+own process is ended. `ModuleContext::open` fails if the owner is gone already.
+Such modules used to keep running with no owner. A stopped or slow owner and network faults
+change nothing. Modules without the SDK, with an older SDK, or behind a wrapper
+that closes inherited descriptors keep running as before. See
+`docs/modules.md`, "When the owner is gone".
+
+**Before updating to 0.12.0, run `reiny stop` on every deployment.** This release
+does not look for processes left without an owner: neither those an older reiny
+left nor those it leaves itself are found.
+
+### `qos` in component hosts, and why a host failed
+
+- Component hosts with the `routed_zenoh` transport accept `qos: command` and
+  `qos: sensor` outputs; they failed in preparation before. The policy holds for
+  readers on other hosts; readers on the same host are served by the unbounded
+  Local queue, which does not drop. With `command`, in a component host as in any
+  module, a put can block for up to 5 s when a peer hangs: see
+  `docs/modules.md`, "App-owned endpoint contracts".
+- An error that a hook of a component returns reaches the owner: `reiny status`
+  and the `apply` error show it with its context chain, as one line of at most
+  1 KiB, instead of only the failure category. Other failures, such as a syntax
+  error in a configuration, a listen port in use or a panic, still show little
+  more than the category. Do not put secrets into the errors of a component.
+
+### One commit per Git URL and ref
+
+- All instances of a deployment with the same `git` URL and `ref` use the same
+  commit. An instance that is added or renamed later takes the pin in `lock.yaml`
+  instead of fetching the ref again, and `reiny update` moves them together,
+  including the records of removed modules.
+- A change of `path` alone keeps the pin too; 0.11.0 fetched the `ref` again. A
+  `path` that the pinned commit does not have, such as a module added to a
+  monorepo later, is therefore an error. It names the commit and `reiny update`.
+- A `lock.yaml` that already pins two commits for one URL and ref is now an error
+  naming both and the `reiny update` command for the manifest in use. The lock
+  format is unchanged. Different
+  spellings of a URL are not treated as the same repository.
+
+### Breaking: `[config]` integers are `i64`
+
+- **Build every module again.** The conversion is in the generated code, so a
+  module built with 0.11.0 still turns `-3` into 18446744073709551613, without a
+  warning, also when a new launcher gives it the value.
+- Integer fields of the generated `config::Config` are `i64`, not `u64`. A negative
+  default now builds, and a negative override such as `-3` arrives as `-3` instead of
+  a huge positive number. Code that needs an unsigned value converts explicitly, for
+  example `Duration::from_millis(u64::try_from(cfg.delay_ms)?)`.
+- An integer outside `i64` in a configuration file or a component graph is an error
+  naming the file or graph entry and the key. JSON used to round one beyond `u64` to
+  a float.
+- Limit: in YAML, an integer of 2^128 or more (or below -2^127) is still read as a
+  float. In a `--config` file an integer field then warns and keeps its default;
+  as a `[config]` default in `schema.yaml` it makes an `f64` field.
+- Unchanged: floats stay floats, and an override of another type (an integer for a
+  float field included) is warned about and keeps the default. No schema fingerprint,
+  key or report changes.
+
+### A catalog without types builds
+
+- `reiny new <name>` without `--publish`, the command in the README, created a module
+  whose build failed with `protoc failed: Missing input file`. `reiny-build` now
+  runs `protoc` only when `schema.yaml` declares types; `config::Config` and the
+  rest are generated either way.
+
+### CLI: what was accepted and then did not work
+
+- `reiny <dir>` and `reiny --config <file>` reject further arguments. They used to
+  be ignored, `--detach` included.
+- `bundle` leaves out directories that Cargo created, not every directory named
+  `target`.
+- `new` and `init` refuse, before writing, a module or `--publish` name that could
+  not be planned or built. `add` declares `motor-driver` as `motor_driver`.
+- `init` of an existing package writes `locked: false` when it added dependencies.
+- Bundled launchers and executables run through a symlink, and a bundle can be
+  bundled again.
+- `bundle` prints each build output directory it leaves out, and leaves out a
+  symlink called `target` instead of failing on it.
+- `bundle --include-system` also works on a bundle that is bundled again.
+
+### Breaking: duplicate YAML keys and unknown port sections are errors
+
+These files were accepted before and now fail to load:
+
+- A key written twice in any mapping of `main.yaml`, `schema.yaml`, `lock.yaml` or
+  a `compile_ports` table. The last one used to win without a word.
+- A top-level key of a `compile_ports` table that is neither a port section nor a
+  key of `main.yaml` or `schema.yaml`, such as `rpc_server:`.
+
+### Git module sources stay inside their cache
+
+- Git run by the launcher no longer inherits repository variables such as `GIT_DIR`
+  or `GIT_INDEX_FILE`. Started from a Git hook, `update` could detach the caller's
+  own HEAD. `GIT_CONFIG_COUNT` and `GIT_CONFIG_PARAMETERS` still reach Git.
+- A cache repository damaged by an interrupted run or power cut is rebuilt, and so
+  is a checkout whose `.git` cannot be opened. Other damage inside a checkout is not
+  detected. Previously a broken cache failed every time, and Git could then fetch
+  into the repository around the deployment.
+
 ### Generated code follows prost's names, and imports are tracked
 
 - Messages such as `IMUData`, nested messages and camel-case or keyword packages
@@ -47,8 +210,134 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - The contract (`Engine` and its values, `Local`) lives in `reiny-engine` and is
   still re-exported as `reiny::engine`.
 
+### A second Ctrl+C or SIGTERM forces the exit
+
+- A second Ctrl+C or SIGTERM exits a `run_with` process at once (exit 130 or
+  143). Before, it was ignored. A signal within 0.5 s of the first one is not
+  counted, so that a parent that passes signals on (GNU `timeout`, a wrapper)
+  does not force the exit; one that takes longer still does. After every
+  `run_with` has returned the same rule holds: the first signal ends nothing and
+  is logged, a second one more than 0.5 s later ends the process (before, both
+  were ignored). A program that goes on for long after `run_with` takes two key
+  presses to stop.
+- A signal that comes when no run can still be asked (no `run_with` is running,
+  or all of them have already been asked to shut down: being torn down, or
+  stopped by the program or the owner) is carried over: the next `run_with`
+  calls the main function with shutdown already requested, so look before
+  enabling hardware. A signal that asked a run to shut down is not carried over.
+  Before, a signal between two runs was lost and the new run went on.
+  This errs on the side of stopping: with a Ctrl+C handler of your own that
+  calls `shutdown_now()`, or after ending a foreground command between two runs
+  with Ctrl+C, the next `run_with` can be stopped too. A run that never looked
+  at the shutdown has still answered its signal. To look before enabling
+  hardware, use a `biased` `tokio::select!` (see `run_with`).
+- A forced exit cleans up nothing. The owned children are killed, but not what
+  they started themselves (a shell script without `exec`), and on Windows an
+  owned child can remain. No destructor and no exit handler runs, and output
+  that is still buffered is lost.
+- Check when you update (modules get this when they are built again):
+  - Whatever stops your modules has to signal once and then wait for as long as
+    the cleanup takes. A supervisor that sends SIGINT and, one second later,
+    SIGTERM now skips the cleanup.
+  - A forced exit is a failed one. Under `restart: on_failure` or `always` the
+    module is started again although the old process skipped its cleanup, so
+    make hardware safe when a module starts, not only when it ends.
+
 ### Changed
 
+- **A module that loses readiness after its first `Ready` is no longer stopped for
+  that alone.** The 30 s limit counts only until a process has been ready once.
+  Afterwards a lost connection or a stalled process leaves it running and shows the
+  module and the deployment as `Degraded`, with the time, until readiness returns.
+  It used to stop the module for good once it was 30 s old. **Warning: a module
+  that hangs is not stopped any more**, and `restart` and `on_failure`, including
+  `suspend_deployment`, do not act on a mere loss. Restart it with `reiny stop` and
+  `apply`, or with an `apply` that changes it.
+- Readiness that the SDK withdraws itself (a dropped context or port, a lost or
+  ended owned child) still ends the module. A process that ends by itself within
+  2 s is now judged by its exit status, and is started again only as its `restart`
+  setting says. **One that does not is stopped and `Failed`, and `restart` does not
+  start it again, also right after its start**; the error is
+  `application withdrew its readiness`, and `suspend_deployment` acts. So release
+  the motors first, before any cleanup that takes long. A module that sets itself
+  up again has 2 s to call `ready()` again. This needs a module built with the
+  0.12.0 SDK (see "build every module again" above).
+- A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
+  failed publication. The message is dropped, the route stays, and a warning with
+  the number of failures so far appears at most every 5 s. Failures not yet
+  counted are reported when the route works again or ends.
+- `LinkEngine` calls subscriber and responder callbacks on a thread of its own,
+  without holding its lock. A subscriber that does not return no longer holds up
+  publishing to the peer, pings or `query` replies, on any tokio runtime. A sample
+  that is being delivered while its subscriber is dropped may still reach the
+  callback. Presence watchers still run under the lock.
+- A `LinkEngine` callback that panics on the delivery thread closes the link, so
+  that the peer notices, and publishing fails from then on.
+- A `reiny-link` `Host` no longer waits for `recv` before it reads, sends and
+  pings. Up to 1280 data events wait for a slow consumer; beyond that the oldest
+  of the endpoint with the most waiting is dropped instead of pushing back on the
+  peer, so the newest value of every endpoint arrives, and a warning with the
+  totals appears at most every 5 s. A request beyond 64 more is answered with
+  `busy` (`reiny_link::BUSY`; a `reiny` or `Host` caller gets `CallError::Busy`), the same
+  error as a full RPC server queue.
+- A restart or disconnection of the peer ends its session: its requests that have
+  not been delivered yet are dropped, replies to requests of an earlier session
+  are not sent, and nothing still queued for it goes to the next one (a call
+  whose request was still queued ends with its timeout). A request already
+  delivered to a responder, such as one waiting in the queue of an SDK server, can
+  still be executed.
+- `LinkEngine` checks publications and requests against what the peer declares
+  now, even while its callbacks are behind.
+- While the peer is gone but the callbacks have not been told yet, a publication
+  over a link fails. Once they have been, it returns `Ok` and sends nothing, as
+  before: `Ok` is no delivery receipt. When the transport ends, `Host::send`
+  returns `Ok(false)`.
+- Over a link, a request that cannot be queued (too large, send buffer or pending
+  table full) is an engine error instead of `NoReply`, and a reply that cannot be
+  queued is reported to the caller as an error instead of nothing. If even that
+  error does not fit the send buffer, it is logged and the caller times out.
+- `reiny-link` logs through `tracing` with the `std` feature. What it adds for
+  `reiny-engine-link` (`PendingReply`, `Host::send_raw_as`,
+  `start_call_raw_as`, `recv_in_session`, `reply_raw_in_session`,
+  `reply_err_raw_in_session`) is internal: hidden from the documentation, and it
+  may change. `Host::reply` and the other replies cannot tell that the peer has
+  restarted.
+- A `reiny-link` `Host` reads while it writes. An application that sent more than
+  the line carries could keep it from receiving, pinging and ticking, until it
+  took a live peer for gone and lost what was queued meanwhile, although `send`
+  had returned `Ok`. A firmware loop on `Link` was not affected. Now the excess
+  waits in the send buffer and is refused with `Full` once that is full. Hello,
+  Ping and replies go ahead of what waits there, so a reply can overtake data
+  sent before it, and data leaves a sixteenth of the buffer to them. What was
+  accepted can be up to about 1.4 s old when it leaves at 115200 baud and 16 s at
+  9600, plus what the serial driver of the system buffers. The one frame being
+  written when a session of the peer ends still goes out.
+- `Stream` no longer flushes a serial port: `flush` waits until the line has
+  carried everything and blocks the thread meanwhile. `Stream<T>` requires
+  `T: 'static` (see the breaking changes). A `Transport` of your own is looked at
+  between two `send`s and reads nothing while one is under way; its `recv` must
+  be cancel safe and return what has arrived at its first poll. A `recv` that
+  yields or sleeps first receives nothing while the application keeps sending,
+  the peer is then taken for gone, and what is not sent yet is discarded.
+- Over a link a stop command has no priority: it waits behind the data already
+  accepted, measured on a pseudo-terminal at about 3 to 4 s at 115200 baud and
+  37 s at 9600. Keep the rate of commands below what the line carries. `Full` means not
+  sent: do not ignore it, a request sent right after refused data can still get
+  through and run with the old target. A call that timed out may still be
+  executed. Have an emergency stop that does not depend on the link.
+- A second `HostEvent::Connected` can come without a restart of the peer, when it
+  says Hello twice. What was accepted before it and has not gone out is then
+  discarded, with a warning in the log: it may have been meant for a previous
+  run.
+- `run_with` requests shutdown when the main function returns, fails or panics, and
+  then waits at most 1.5 seconds for owned children. Before, a main that failed
+  could leave the process running with no signal handling, and an owned child was
+  killed without its cooperative stop.
+- Ctrl+C and SIGTERM are subscribed before the main function starts.
+- Dropping an `OwnedChild`, or the context that spawned it, now asks the child to
+  stop and kills it after one second, instead of killing it at once. `kill()`
+  still kills at once, also during that second. A host that calls
+  `process::exit` or crashes within it leaves the child running.
 - Ctrl+C during an `apply` or `run` on a deployment that was already running only
   stops waiting; it used to stop the deployment. The exit status stays 130 and the
   message says what became of the new plan and how to stop the deployment. Ctrl+C
@@ -86,9 +375,44 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   report are restarted as before.
 - A readiness wait that times out, as in `apply`, now names each `Failed` module
   and its error.
+- `--log-level` without a value or with one that is not a level, and
+  `--zenoh-config`, `--connect` or `--zenoh-mode` without a value, now fail the
+  launch like the other flags. Before, the flag was dropped, and `--log-level`
+  also took the next argument with it. `EngineSource::take_arguments` returns a
+  `Result` for this.
+- A flag without its value no longer takes what stood behind one of reiny's own
+  flags: `--connect --domain lab input.txt` is an error, not an endpoint named
+  `input.txt`.
+- reiny's flags and the transport flags are read behind a `--` as before, since
+  the launcher appends its flags there for a module started by a wrapper. The new
+  errors apply there too: an application argument `--log-level x` behind `--` now
+  fails the launch.
+- `--log-level off` turns reiny's logging off. Before, it was ignored.
+- A server holding 256 unreceived requests answers a further one at once with
+  `busy` instead of blocking the delivery thread of the engine, which also
+  stalled the module's subscriptions and `@stop`. The caller gets
+  `CallError::Busy`. A queued request whose caller timed out is still executed,
+  as before. With iceoryx2 the queue cannot fill (4 requests in flight per
+  client).
 
 ### Fixed
 
+- A `LinkEngine` presence watcher that panics no longer keeps the watchers after
+  it from being told, so they hear `Left` when that panic closes the link.
+- A latched subscriber no longer follows queued live samples with an older
+  retained value, or repeats one of them. While a live sample of a source waits to
+  be received, its retained reply is held, and delivered only if that sample is
+  evicted, even if the publisher has left by then. After a publisher restarts, its
+  retained value comes after what the old one left unread. A sample or reply that
+  cannot be decoded supersedes nothing.
+- Concurrent sends of one latched publisher retain the value that was published
+  last. They are now serialized.
+- A named input warns once per source about a sample of another schema.
+- `Local` honours the timeout of `alive` while a full subscriber holds its
+  delivery thread. `alive` therefore needs a tokio runtime with time enabled, as
+  awaiting a query reply already did.
+- A query timeout too large for the clock no longer panics in `Local` and the
+  iceoryx2 engine; it is cut to 30 years.
 - Ctrl+C early in a first `apply --detach` could leave module processes running
   without an owner.
 - An owner that rejected an `apply` after stopping modules stayed `Stopping` and
@@ -97,8 +421,8 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   while running the old one.
 - SIGTERM and SIGHUP sent to the deployment owner killed it and left every module
   running. They now stop the deployment as SIGINT does (Unix). A SIGHUP ignored
-  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still leave the
-  modules running.
+  at start, as under `nohup`, stays ignored. SIGKILL and SIGQUIT still kill only
+  the owner; see "When the owner is gone" above.
 - A task that reported and ended between two observations of the owner had its
   report ignored, which failed a deployment with a connection to that task. Such
   a task with an invalid report now fails; it used to be `Completed`.
@@ -114,8 +438,29 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Breaking Rust API
 
+- `reiny_link::transport::Stream<T>` is a `Transport` only for `T: 'static`.
+- `reiny::CallError` and `reiny_link::CallError` add `Busy`: an exhaustive
+  `match` needs the new arm. A handler that answers exactly `busy` reads as
+  `Busy` too, no longer as `Remote`.
+- The C ABI adds the status `REINY_EXEC_BUSY` (-17) and Python `BusyError`. It
+  is not a `RemoteError`: `except RemoteError` does not catch it, also when a
+  handler answered `busy`. No function signature changes. `reiny service call`
+  prints `the request queue of the server is full`.
+- `reiny_link::LinkConfig` adds `reply_timeout_ms` (default 10 000) and
+  `reiny_link::Event` adds `Unanswered { hash, seq }`. A `Link` now gives up a
+  request without an answer after that time, or when the peer starts a new
+  session, instead of holding its slot until the link drops. Update struct
+  literals with `..LinkConfig::default()`. A request given up this way may still
+  have been executed.
+- `reiny_link::Event` is `#[non_exhaustive]`: a `match` needs a `_` arm.
+- `Link::tick` returns `Unanswered` as well as `Disconnected`: do not discard
+  what it returns.
+- `Host` keeps waiting for each call until the timeout of that call, as before. A
+  link that connects through an ack now sends a Ping at once. The wire format is
+  unchanged.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
+- `ModuleStatus` is `#[non_exhaustive]`, so that fields can be added later.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
   Cargo-only struct. Update Rust struct literals to `BuildSpec::Cargo(CargoBuild)`
   or `BuildSpec::Command(CommandBuild)`; command builders declare their argv,
@@ -124,6 +469,16 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `reiny-launch` exposes preparation progress/cancellation types and
   `PreparedDeployment` file verification APIs. The CLI adds versioned
   `prepare`, `apply --prepared`, and `capabilities --json` contracts.
+
+### A stopping module gives its answer to `@stop` time to leave
+
+A module could end before its acknowledgement had been sent. The shutdown is still
+triggered first and at once, the reply now runs on a thread of its own, and dropping
+the `ModuleContext` waits at most 100 ms for it, so drop it after your cleanup.
+Without a `@stop` there is no wait. A forced exit does not run destructors and so does
+not wait either. The answer can still be lost: when the reply takes longer than
+100 ms, when no thread can be started for it (the module stops all the same), or when
+zenoh 1.10.1 loses it while the session closes.
 
 ## 0.11.0 - 2026-10-14
 

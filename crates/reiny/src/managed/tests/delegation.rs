@@ -311,6 +311,58 @@ async fn process_exit_with_a_stale_child_token_withdraws_host_readiness() {
 }
 
 #[tokio::test]
+async fn a_child_that_ends_marks_the_hosts_withdrawal() {
+    let directory = Directory::new();
+    let bus = Arc::new(Local::new());
+    let (mut host, mut process, _stdin) =
+        spawn_fixture(bus.clone(), &directory, host_bindings()).await;
+    host.module.report_path = Some(directory.0.join("host-report.json"));
+    let child = open_child(bus.clone(), &directory).await;
+    let _incoming = child.input::<Probe>("incoming").expect("input");
+    let _outgoing = child.output::<Probe>("outgoing").expect("output");
+    announce_child_ready(&bus, &child).await;
+    timeout(PATIENCE, process.wait_ready())
+        .await
+        .expect("bounded readiness")
+        .expect("report");
+    host.ready().expect("host ready");
+    let mark = directory.0.join("host-report.json.withdrawn");
+    assert!(!mark.exists());
+
+    let _status = timeout(PATIENCE, process.kill())
+        .await
+        .expect("kill reaps")
+        .expect("exit status");
+
+    assert!(mark.exists());
+}
+
+#[tokio::test]
+async fn a_child_that_loses_readiness_marks_the_hosts_withdrawal() {
+    let directory = Directory::new();
+    let bus = Arc::new(Local::new());
+    let (mut host, mut process, _stdin) =
+        spawn_fixture(bus.clone(), &directory, host_bindings()).await;
+    host.module.report_path = Some(directory.0.join("host-report.json"));
+    let child = open_child(bus.clone(), &directory).await;
+    let _incoming = child.input::<Probe>("incoming").expect("input");
+    let _outgoing = child.output::<Probe>("outgoing").expect("output");
+    announce_child_ready(&bus, &child).await;
+    timeout(PATIENCE, process.wait_ready())
+        .await
+        .expect("bounded readiness")
+        .expect("report");
+    host.ready().expect("host ready");
+
+    drop(child);
+    timeout(PATIENCE, host.shutdown())
+        .await
+        .expect("host failed");
+
+    assert!(directory.0.join("host-report.json.withdrawn").exists());
+}
+
+#[tokio::test]
 async fn a_ready_child_cannot_substitute_a_report_from_another_namespace() {
     let directory = Directory::new();
     let bus = Arc::new(Local::new());
@@ -381,4 +433,42 @@ async fn host_shutdown_delivers_child_stop_before_enforcing_process_reaping() {
         .await
         .expect("bounded reaping")
         .expect("reaped process");
+}
+
+// The runtime drops the supervisor, which kills the child: its pid may be reused after that, so a
+// later forced exit must not signal it.
+#[cfg(unix)]
+#[test]
+fn a_child_dropped_with_its_runtime_leaves_the_forced_exit_list() {
+    let directory = Directory::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (_host, child, _stdin) = runtime.block_on(spawn_fixture(
+        Arc::new(Local::new()),
+        &directory,
+        host_bindings(),
+    ));
+    runtime.block_on(tokio::task::yield_now());
+    assert!(crate::managed::owned::is_listed(child.id()));
+    drop(runtime);
+    assert!(!crate::managed::owned::is_listed(child.id()));
+}
+
+// Once a child is reaped its pid may be reused, so a forced exit must not signal it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reaped_child_leaves_the_forced_exit_list() {
+    let directory = Directory::new();
+    let (_host, mut child, stdin) =
+        spawn_fixture(Arc::new(Local::new()), &directory, host_bindings()).await;
+    assert!(crate::managed::owned::is_listed(child.id()));
+    // The fixture exits by itself once its input ends.
+    drop(stdin);
+    timeout(PATIENCE, child.wait())
+        .await
+        .expect("bounded exit")
+        .expect("reaped");
+    assert!(!crate::managed::owned::is_listed(child.id()));
 }

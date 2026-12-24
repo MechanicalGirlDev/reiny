@@ -1,5 +1,6 @@
 //! Deployment lifecycle decisions and the authenticated owner event loop.
 
+use std::collections::VecDeque;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,9 +12,11 @@ use super::{
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
     ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
-    STOP_GRACE, SshTarget, TICK, Waiter, atomic_json, authenticated, digest, disconnected, ensure,
-    hosted, lock_file, nonce, private_directory, receive, remote, reply, validate_prepared,
+    STOP_GRACE, SshTarget, StopNotice, TICK, Waiter, atomic_json, authenticated, digest,
+    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
+    validate_prepared,
 };
+use crate::CancelToken;
 
 /// Run one deployment owner until stop, cancellation, or an owner error.
 ///
@@ -73,6 +76,8 @@ struct Owner<'a> {
     remote: BTreeMap<String, remote::SshTarget>,
     waiters: Vec<Waiter>,
     launcher: ProcessLauncher,
+    /// `apply` requests that have no answer yet; the first one is being verified.
+    applies: VecDeque<applying::Apply>,
 }
 
 impl Drop for Owner<'_> {
@@ -97,7 +102,7 @@ impl<'a> Owner<'a> {
         remote: BTreeMap<String, SshTarget>,
     ) -> Result<Self> {
         desired.root = std::fs::canonicalize(&desired.root)?;
-        validate_prepared(&desired)?;
+        validate_prepared(&desired, &CancelToken::default())?;
         let cache = desired.root.join(".reiny");
         private_directory(&cache)?;
         let root_lock = lock_file(&cache.join("owner.lock"))?;
@@ -155,6 +160,7 @@ impl<'a> Owner<'a> {
             remote,
             waiters: Vec::new(),
             launcher,
+            applies: VecDeque::new(),
         };
         owner.install_desired_status();
         owner.publish()?;
@@ -224,6 +230,8 @@ impl<'a> Owner<'a> {
 
 impl Owner<'_> {
     fn serve(mut self, stop: &AtomicBool, on_listening: &dyn Fn() -> Result<()>) -> Result<()> {
+        // A stop from here on means that nothing is started.
+        let stops = StopNotice::watch(&self.desired.root);
         let mut result = (|| {
             on_listening()?;
             if stop.load(Ordering::Acquire) {
@@ -233,10 +241,19 @@ impl Owner<'_> {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            self.reconcile()?;
+            if stops.arrived() {
+                self.status.phase = DeploymentPhase::Stopped;
+            } else {
+                self.reconcile()?;
+            }
             self.publish()?;
             self.run(stop)
         })();
+        let refusal = result.as_ref().err().map_or_else(
+            || applying::STOPPED.to_owned(),
+            |error| format!("the deployment owner failed; nothing was started: {error:#}"),
+        );
+        self.refuse_applies(&refusal);
         if let Err(error) = self.stop_all() {
             result = Err(match result {
                 Ok(()) => error,
@@ -301,10 +318,12 @@ impl Owner<'_> {
                     Ok((stream, _)) => {
                         // A waiter holds its place until its event; make room
                         // by forgetting those whose client has gone.
-                        if connections.len().saturating_add(self.waiters.len()) >= MAX_CONNECTIONS {
+                        let held = self.waiters.len().saturating_add(self.applies.len());
+                        if connections.len().saturating_add(held) >= MAX_CONNECTIONS {
                             self.waiters.retain(|waiter| !disconnected(&waiter.stream));
                         }
-                        if connections.len().saturating_add(self.waiters.len()) < MAX_CONNECTIONS {
+                        let held = self.waiters.len().saturating_add(self.applies.len());
+                        if connections.len().saturating_add(held) < MAX_CONNECTIONS {
                             stream.set_nonblocking(true)?;
                             connections.push(Connection {
                                 stream,
@@ -332,8 +351,7 @@ impl Owner<'_> {
                         match request.action {
                             Action::Status => reply(connection.stream, Ok(self.status.clone())),
                             Action::Apply { prepared } => {
-                                let result = self.apply(*prepared).map(|()| self.status.clone());
-                                reply(connection.stream, result);
+                                self.queue_apply(connection.stream, prepared);
                             }
                             Action::Stop => {
                                 let result = (|| {
@@ -377,6 +395,8 @@ impl Owner<'_> {
                     }
                 }
             }
+            // After the requests, so that a stop among them wins.
+            self.advance_apply(stop);
             self.notify_waiters();
             std::thread::park_timeout(TICK);
         }
@@ -446,20 +466,29 @@ impl Owner<'_> {
             .then(|| Err(self.wait_timeout_error()))
     }
 
-    /// The timeout, followed by one line per module that is `Failed` at this moment.
+    /// The timeout, followed by one line per module that is `Failed` or has lost its
+    /// readiness at this moment.
     fn wait_timeout_error(&self) -> anyhow::Error {
-        let failed: String = self
+        let failed: Vec<_> = self
             .status
             .modules
             .iter()
             .filter(|(_, module)| module.phase == DeploymentPhase::Failed)
             .filter_map(|(name, module)| Some(format!("\n  {name}: {}", module.error.as_ref()?)))
             .collect();
-        if failed.is_empty() {
-            anyhow::anyhow!("deployment wait timed out")
-        } else {
-            anyhow::anyhow!("deployment wait timed out; failed modules:{failed}")
+        let degraded: Vec<_> = self
+            .degraded_modules()
+            .map(|(name, error)| format!("\n  {name}: {error}"))
+            .collect();
+        let mut message = "deployment wait timed out".to_owned();
+        if !failed.is_empty() {
+            message = format!("{message}; failed modules:{}", failed.concat());
         }
+        if !degraded.is_empty() {
+            let separator = if failed.is_empty() { "; " } else { "\n" };
+            message = format!("{message}{separator}degraded modules:{}", degraded.concat());
+        }
+        anyhow::anyhow!(message)
     }
 
     fn remove_endpoint(&self) -> Result<()> {
@@ -475,9 +504,20 @@ impl Owner<'_> {
         }
     }
 
+    /// What the loop does with an `apply`, in one call.
+    #[cfg(test)]
     fn apply(&mut self, mut prepared: PreparedDeployment) -> Result<()> {
         prepared.root = std::fs::canonicalize(&prepared.root)?;
-        validate_prepared(&prepared)?;
+        validate_prepared(&prepared, &CancelToken::default())?;
+        self.adopt(prepared, &|| false)
+    }
+
+    /// Adopt a verified plan. `interrupted` says whether a stop has arrived meanwhile.
+    fn adopt(
+        &mut self,
+        prepared: PreparedDeployment,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<()> {
         ensure!(
             prepared.root == self.desired.root
                 && prepared.deployment == self.desired.deployment
@@ -521,6 +561,13 @@ impl Owner<'_> {
         if let Err(error) = self.retire(&removed, &prepared) {
             self.resume_observing();
             return Err(error);
+        }
+        // Stopping what the plan replaces takes a while, in which a stop may arrive.
+        if interrupted() {
+            self.stop_all()?;
+            self.status.phase = DeploymentPhase::Stopped;
+            self.publish()?;
+            anyhow::bail!(applying::STOPPED);
         }
         self.desired = prepared;
         self.install_desired_status();
@@ -603,6 +650,7 @@ impl Owner<'_> {
             .collect();
         if !stopping.is_empty() {
             self.status.phase = DeploymentPhase::Stopping;
+            self.forget_losses(&stopping);
             for name in stopping {
                 let status = self
                     .status
@@ -856,8 +904,13 @@ impl Owner<'_> {
             } else {
                 self.status.phase = DeploymentPhase::Degraded;
             }
+        } else if self.degraded_modules().next().is_some() {
+            self.status.phase = DeploymentPhase::Degraded;
         } else {
             self.status.phase = DeploymentPhase::Starting;
+        }
+        if self.status.phase != DeploymentPhase::Failed {
+            self.status.error = self.losses();
         }
         Ok(())
     }
@@ -914,52 +967,53 @@ impl Owner<'_> {
         }
         let (path, started) = process.module_readiness()?;
         let ready = self.observer.ready(name)?;
+        let withdrawn = !ready && readiness::withdrawn(path);
         let node = self
             .desired
             .nodes
             .iter()
             .find(|node| node.namespace == name)
             .context("missing desired module")?;
-        if let Some(report) = read_report(path, node)? {
-            match report {
-                Ok(report) => {
-                    let status = self
-                        .status
-                        .modules
-                        .get_mut(name)
-                        .context("missing module status")?;
-                    status.report = Some(report);
-                    status.phase = if ready {
-                        DeploymentPhase::Ready
-                    } else {
-                        DeploymentPhase::Starting
-                    };
-                    if started.elapsed() >= Duration::from_mins(1) {
-                        self.attempts.remove(name);
-                    } else if let Some(attempts) = self.attempts.get_mut(name) {
-                        attempts.report_accepted();
-                    }
-                }
-                Err(error) => {
-                    self.stop_names(&[name.to_owned()])?;
-                    return self.failed(name, &format!("{error:#}"), false);
+        // The start deadline counts only until this process has been `Ready` once.
+        let was_ready = self.status.modules.get(name).is_some_and(|status| {
+            matches!(
+                status.phase,
+                DeploymentPhase::Ready | DeploymentPhase::Degraded
+            )
+        });
+        // A process that has been ready is never `Starting` again.
+        let overdue = started.elapsed() >= START_GRACE;
+        match read_report(path, node)? {
+            Some(Ok(report)) => {
+                self.status
+                    .modules
+                    .get_mut(name)
+                    .context("missing module status")?
+                    .report = Some(report);
+                self.record_readiness(name, ready);
+                if started.elapsed() >= Duration::from_mins(1) {
+                    self.attempts.remove(name);
+                } else if let Some(attempts) = self.attempts.get_mut(name) {
+                    attempts.report_accepted();
                 }
             }
-        } else if started.elapsed() >= START_GRACE {
-            self.stop_names(&[name.to_owned()])?;
-            return self.failed(name, "application readiness report timed out", false);
+            Some(Err(error)) => {
+                self.stop_names(&[name.to_owned()])?;
+                return self.failed(name, &format!("{error:#}"), false);
+            }
+            // The accepted report stands when its file has gone since.
+            None if was_ready => self.record_readiness(name, ready),
+            None if overdue => {
+                self.stop_names(&[name.to_owned()])?;
+                return self.failed(name, "application readiness report timed out", false);
+            }
+            None => {}
         }
-        if started.elapsed() >= START_GRACE
-            && self
-                .status
-                .modules
-                .get(name)
-                .is_some_and(|status| status.phase == DeploymentPhase::Starting)
-        {
-            self.stop_names(&[name.to_owned()])?;
-            self.failed(name, "application readiness timed out", false)?;
-        }
-        Ok(())
+        let Some(error) = self.readiness_failure(name, overdue, withdrawn)? else {
+            return Ok(());
+        };
+        self.stop_names(&[name.to_owned()])?;
+        self.failed(name, error, false)
     }
     fn failed(&mut self, name: &str, error: &str, restart: bool) -> Result<()> {
         let status = self
@@ -1051,8 +1105,10 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
     Ok(Some(report))
 }
 
+mod applying;
 mod attempts;
 mod connections;
+mod readiness;
 mod replace;
 #[cfg(test)]
 mod tests;

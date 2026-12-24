@@ -2,24 +2,29 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::time::{Duration, Instant};
 
 use reiny_core::bindings::{
     EndpointContract, ModuleBindings, PortEndpoint, PortReport, ResponseReport,
 };
 
-use crate::engine::{ChildEngineConfig, Guard, Key, STOP_CHUNK};
+use crate::engine::{ChildEngineConfig, Guard, Key, RawQuery, STOP_CHUNK};
 use crate::{MessageType, ModuleContext, Result, Service, validate_segment};
 
 mod admission;
 pub(crate) use crate::shutdown::HostedEvent;
+use crate::shutdown::Shutdown;
 pub(crate) use admission::{HostedOptions, PreparedAdmission, ReadyAdmission};
 mod admission_error;
 pub(crate) use admission_error::AdmissionError;
 mod bridging;
 mod dynamic;
 pub use dynamic::DeclaredPublisher;
+#[cfg(unix)]
+pub(crate) mod lease;
 mod owned;
+pub(crate) use owned::exit_now;
 mod ports;
 mod report;
 pub use owned::OwnedChild;
@@ -42,6 +47,9 @@ pub(crate) struct ModuleRuntime {
     pub(crate) child_engine_config: Option<ChildEngineConfig>,
     ports: Arc<Mutex<Ports>>,
     stop: Option<Guard>,
+    stop_answers: StopAnswers,
+    /// Every owned child's supervisor holds a receiver until the child is reaped.
+    supervision: tokio::sync::watch::Sender<()>,
 }
 
 impl Drop for ModuleRuntime {
@@ -49,13 +57,16 @@ impl Drop for ModuleRuntime {
         let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
         ports.ready = None;
         for (name, child) in &ports.children {
-            if child.kill.send(()).is_err() && !child.exited {
+            if child.kill.send(owned::Termination::Cooperative).is_err() && !child.exited {
                 tracing::warn!(
                     child = name,
                     "owned child supervisor ended before reporting process exit"
                 );
             }
         }
+        drop(ports);
+        // Last: the module is no longer ready and its children have been told to stop.
+        self.stop_answers.wait(STOP_ANSWER_PATIENCE);
     }
 }
 
@@ -64,7 +75,7 @@ struct Ports {
     inputs: BTreeMap<String, Registration>,
     outputs: BTreeMap<String, Registration>,
     children: BTreeMap<String, owned::ChildState>,
-    ready: Option<Guard>,
+    ready: Option<report::Announced>,
     admission: Option<Arc<()>>,
 }
 
@@ -157,6 +168,58 @@ impl Registration {
     }
 }
 
+/// How long the end of a module waits, in total, for its answers to `@stop`.
+const STOP_ANSWER_PATIENCE: Duration = Duration::from_millis(100);
+
+/// The answers to `@stop` that may still be on their way to the engine. The stop does not wait
+/// for them; only the end of the module does, so that the process does not end under them.
+#[derive(Clone, Default)]
+struct StopAnswers(Arc<Mutex<Vec<mpsc::Receiver<()>>>>);
+
+impl StopAnswers {
+    /// Trigger the shutdown, then answer on a thread of its own: a reply may block (a congested
+    /// link) or panic. The shutdown comes first and on the calling thread, so that a `@stop` is
+    /// heeded even when no `thread` can be started.
+    fn stop(
+        &self,
+        thread: std::thread::Builder,
+        shutdown: &Shutdown,
+        query: Box<dyn RawQuery>,
+        key: Key,
+    ) {
+        let (sending, sent) = mpsc::channel::<()>();
+        // Listed before the trigger, as the end of the module may follow at once.
+        self.pending().push(sent);
+        shutdown.trigger();
+        let thread = thread.spawn(move || {
+            // Dropped, ending the wait, when the reply returns or unwinds.
+            let _sending = sending;
+            if let Err(error) = query.reply(&key, b"ack".to_vec(), None) {
+                tracing::warn!(%key, %error, "stop acknowledgement failed");
+            }
+        });
+        if let Err(error) = thread {
+            tracing::warn!(%error, "stop acknowledgement failed");
+        }
+    }
+
+    /// Wait until the replies have returned, `patience` at the most for all of them. Without a
+    /// `@stop` there is nothing to wait for. A reply that returned is in the engine's hands, not
+    /// necessarily on the wire.
+    fn wait(&self, patience: Duration) {
+        // Taken out first: a `@stop` must not wait for this lock while the replies are waited for.
+        let pending = std::mem::take(&mut *self.pending());
+        let deadline = Instant::now() + patience;
+        for sent in pending {
+            let _ = sent.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Vec<mpsc::Receiver<()>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl ModuleContext {
     fn port_lease(&self, live: Arc<()>) -> ManagedPort {
         ManagedPort::new(
@@ -190,13 +253,12 @@ impl ModuleContext {
         let key = Key::module(&self.domain, Some(&self.id), STOP_CHUNK);
         let reply_key = key.clone();
         let shutdown = self.shutdown.clone();
+        let answers = self.module.stop_answers.clone();
         self.module.stop = Some(self.engine.respond(
             &key,
             Box::new(move |query| {
-                shutdown.trigger();
-                if let Err(error) = query.reply(&reply_key, b"ack".to_vec(), None) {
-                    tracing::warn!(key = %reply_key, %error, "stop acknowledgement failed");
-                }
+                let thread = std::thread::Builder::new().name("reiny-stop-ack".into());
+                answers.stop(thread, &shutdown, query, reply_key.clone());
             }),
         )?);
         Ok(())

@@ -100,6 +100,12 @@ pub extern "C" fn reiny_session_shutdown(handle: u64) -> i32 {
     })
 }
 
+export!(reiny_session_is_shutdown(handle: u64, out: *mut u8) {
+    output(out)?;
+    *out = u8::from(session(handle)?.is_shutdown());
+    Ok(())
+});
+
 export!(reiny_publisher_send(handle: u64, data: *const u8, len: usize) {
     publisher(handle)?.send(bytes(data, len)?).map_err(|e| e.to_string())
 });

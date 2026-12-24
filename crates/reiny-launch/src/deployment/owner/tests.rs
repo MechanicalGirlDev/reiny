@@ -7,6 +7,10 @@ use crate::deployment::TerminalSubscription;
 mod connections;
 #[cfg(unix)]
 mod failed_starts;
+#[cfg(target_os = "linux")]
+mod lease;
+#[cfg(unix)]
+mod readiness;
 #[cfg(unix)]
 mod rejected_apply;
 #[cfg(unix)]
@@ -65,6 +69,38 @@ fn completed_revision_notifies_before_the_next_desired_state() -> Result<()> {
     assert_eq!(completed.revision, completed_revision);
     assert!(completed.owner_alive);
     assert!(owner.waiters.is_empty());
+    Ok(())
+}
+
+/// The verification of a component plan hashes every bundle, and has to end when told.
+#[test]
+fn a_cancelled_token_ends_the_verification_of_a_component_plan() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::create_dir(root.path().join("bin"))?;
+    std::fs::create_dir(root.path().join("app"))?;
+    std::fs::write(
+        root.path()
+            .join("bin")
+            .join(format!("host{}", std::env::consts::EXE_SUFFIX)),
+        "host bytes",
+    )?;
+    std::fs::write(
+        root.path().join("app/main.yaml"),
+        "version: 4\ncomponent: {factory: unit, factory_revision: '1'}\n",
+    )?;
+    std::fs::write(
+        root.path().join("main.yaml"),
+        "version: 4\ndeployment: cancel\ndomain: cancel\nproviders:\n  local: {type: process, \
+         bin_dir: bin}\ncomponent_hosts:\n  host: {provider: local, bin: host}\nplacement:\n  \
+         cancel/app: host\nmodules:\n  app: {source: app}\n",
+    )?;
+    let prepared = crate::DeploymentPlan::load(root.path(), false)?.prepare()?;
+    let cancel = crate::CancelToken::default();
+    crate::deployment::validate_prepared(&prepared, &cancel)?;
+
+    cancel.cancel();
+
+    assert!(crate::deployment::validate_prepared(&prepared, &cancel).is_err());
     Ok(())
 }
 

@@ -82,15 +82,23 @@ fn manifest_path(path: &Path) -> Result<PathBuf, ModuleError> {
     ))
 }
 
+/// `bundle` gives every executable a provider slot of its own that starts with this.
+/// Shared with `reiny-cli`, not part of the API.
+#[doc(hidden)]
+pub const BUNDLE_SLOT_PREFIX: &str = "__bundle_";
+
 fn read_manifest(path: &Path) -> Result<ModuleManifest, ModuleError> {
     let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    serde_yaml::from_str(&text).map_err(|source| ModuleError::Yaml {
-        path: path.to_path_buf(),
-        source,
-    })
+    // A typed map keeps the last of two equal keys; reading a `Value` first rejects them.
+    serde_yaml::from_str::<serde_yaml::Value>(&text)
+        .and_then(|_| serde_yaml::from_str(&text))
+        .map_err(|source| ModuleError::Yaml {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn invalid(module: impl Into<String>, message: impl Into<String>) -> ModuleError {
