@@ -500,8 +500,8 @@ publishes, or release them on a thread that does not publish, and do not rely on
 `stop()` alone. An RPC reply can block in the same way.
 
 A shape that keeps the release out of the way: one task puts, one replies, and
-the main function only waits and releases, so it needs a multi-thread runtime or
-a thread of its own.
+the main function only waits and releases. Neither task may run on the thread of
+the main function: use the multi-thread runtime or give them threads of their own.
 
 ```rust
 let control = tokio::spawn(control_loop(command)); // puts
