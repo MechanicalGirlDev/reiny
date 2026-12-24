@@ -363,3 +363,28 @@ pub fn last_status(root: &Path) -> Result<Option<DeploymentStatus>> {
     status.owner_alive = false;
     Ok(Some(status))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Such as on a card that was remounted read-only. A user who may write anyway, such as
+    /// root, does not notice the difference.
+    #[test]
+    fn a_lock_that_cannot_be_written_still_says_whether_it_is_held() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".reiny"))?;
+        let path = root.path().join(".reiny/owner.lock");
+        let owner = std::fs::File::create(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+        assert!(!root_is_owned(root.path())?);
+
+        owner.try_lock()?;
+
+        assert!(root_is_owned(root.path())?);
+        owner.unlock()?;
+        Ok(())
+    }
+}

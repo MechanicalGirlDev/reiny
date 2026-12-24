@@ -116,6 +116,19 @@ mod tests {
     }
 
     #[test]
+    fn one_finished_task_beside_another_module_is_not_the_end_of_them() -> Result<()> {
+        let mut status = status("stopped", "completed")?;
+        let other = serde_json::from_value(json!({
+            "namespace": "d/n", "desired_fingerprint": "f", "actual_fingerprint": null,
+            "pid": null, "generation": 1, "phase": "stopped", "error": null, "report": null,
+        }))?;
+        status.modules.insert("d/n".into(), other);
+
+        assert_eq!(ended("g", &status, false), Some("was stopped"));
+        Ok(())
+    }
+
+    #[test]
     fn a_deployment_counts_as_running_until_it_has_ended() -> Result<()> {
         for phase in ["starting", "ready", "degraded", "stopping"] {
             assert_eq!(
