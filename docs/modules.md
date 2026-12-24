@@ -740,6 +740,13 @@ publisher or subscriber, so keep every port for as long as the module runs.
 configured server. `cloudy.rpc_server::<Request>("calculate")?` implements an RPC
 output. Both request and response types need compiled schema fingerprints.
 
+The order in which `apply` starts modules is not guaranteed, and `ready()` does not wait
+for anyone else's. A call made right after the start can therefore find no server and
+fail with `NoReply`. The SDK has no call that waits for a server, so send the first call
+again after a short delay while it answers `NoReply`, and give up when shutdown is
+requested. `NoReply` also means that a server dropped the request without answering:
+repeat only a request that may run twice, or ask with a harmless one first.
+
 For an `owned_children` entry, resolve the helper with
 `cloudy.artifact("worker")?`, build a `tokio::process::Command`, and pass it to
 `cloudy.spawn_owned_child("worker", &mut command, runtime_directory)?`.
@@ -1200,6 +1207,28 @@ directory.
 On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
 deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
 started, as under `nohup`, stays ignored by it and by its modules.
+
+### When the bus does not answer the owner
+
+The owner asks for readiness and for a cooperative stop over the bus, and waits for each
+answer only so long: 5 s for readiness, 3 s for a stop, 30 s for the sessions of a new
+plan. An answer that comes later is ignored.
+
+- The first query without an answer holds the owner for those 5 s; `status` and a stop wait
+  as long.
+- While the bus does not answer, a module that was `Ready` is `Degraded` and keeps
+  running; it is `Ready` again with the next answer. A module that is starting runs into
+  its start deadline. `owner.log` says when the bus stopped answering and when it
+  answered again; `status` shows only that readiness was lost.
+- A module that does not acknowledge a stop in time is killed as usual, without its own
+  cleanup.
+- A fault is seen through the mark that the module's SDK leaves beside its report, so it
+  is still acted on. A module built with an SDK that leaves none is only `Degraded`.
+- During an `apply` that needs new sessions, `status` is not answered until they are
+  open, 30 s at most. A stop cuts that wait short after 1 s.
+- A stop request that the owner gave up on may still leave it later, when the bus moves
+  again, and it names the module, not the process: a module restarted in between can
+  receive it and shut down.
 
 ### When the owner is gone
 
