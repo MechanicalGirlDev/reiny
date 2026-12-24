@@ -622,3 +622,17 @@ fn modules_past_the_start_limit_are_stopped_together() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_stop_beside_a_fault_shows_that_the_deployment_is_stopping() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    withdraw(&mut deployment, observer, &["a-logger"])?;
+    deployment.owner.observe()?;
+    assert_eq!(deployment.owner.status.phase, DeploymentPhase::Degraded);
+    // Answered at the next change of the state, with the phase of that moment.
+    let client = wait_for_ready(&mut deployment)?;
+    deployment.owner.stop_all()?;
+    let answer = answer_of(client)?;
+    assert!(answer.contains("deployment Stopping"), "{answer}");
+    Ok(())
+}

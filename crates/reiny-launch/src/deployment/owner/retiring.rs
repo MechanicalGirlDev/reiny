@@ -324,9 +324,6 @@ impl<'a> Owner<'a> {
             return Ok(());
         }
         let rest = self.begin_stopping_the_rest();
-        if self.retiring.suspending() {
-            self.retiring.suspension = Some(Suspension::Everyone);
-        }
         self.status.phase = DeploymentPhase::Stopping;
         rest.and(self.finish_retiring())
     }
