@@ -139,7 +139,11 @@ fn main() -> Result<()> {
             .stop()
             .err()
             .context("the owner saved its state after all")?;
-        assert!(format!("{error:#}").contains("persisting"), "{error:#}");
+        // A write that fails while the hosts end does not cut the stop short.
+        assert!(
+            format!("{error:#}").starts_with("stopped, but the state could not be saved"),
+            "{error:#}"
+        );
         println!("a stop that cannot be recorded ends every host: passed");
     }
     verification::a_failure_is_handled_meanwhile()?;

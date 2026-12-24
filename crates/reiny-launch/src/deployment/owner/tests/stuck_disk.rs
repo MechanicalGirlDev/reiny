@@ -474,3 +474,36 @@ fn no_new_owner_starts_while_a_write_of_the_last_one_is_held() -> Result<()> {
     }
     Ok(())
 }
+
+/// The endpoint is published after the record of the new owner, so that no client reads
+/// the record of the one before.
+#[test]
+fn an_owner_does_not_listen_before_its_first_record_is_saved() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let prepared = one_module(root.path(), &reporting("exec sleep 600")?, |_| {})?;
+    let held = hold(&prepared.root.join(".reiny/state.json"));
+    let observed: &'static Observed = Box::leak(Box::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let owner = {
+        let (prepared, stop) = (prepared.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || crate::deployment::serve(prepared, observed, &stop, &|| Ok(())))
+    };
+    let endpoint = prepared.root.join(".reiny/control.json");
+    std::thread::sleep(Duration::from_millis(500));
+    let early = endpoint.exists();
+
+    drop(held);
+
+    let deadline = Instant::now() + PATIENCE;
+    while !endpoint.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let listened = endpoint.exists();
+    stop.store(true, Ordering::Release);
+    owner
+        .join()
+        .map_err(|_| anyhow::anyhow!("the owner panicked"))??;
+    assert!(!early, "listening before the record is saved");
+    assert!(listened, "never listened");
+    Ok(())
+}
