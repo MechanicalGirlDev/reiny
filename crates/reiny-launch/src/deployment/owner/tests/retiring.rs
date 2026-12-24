@@ -521,19 +521,20 @@ fn a_wait_for_ready_fails_at_once_while_the_deployment_goes_on() -> Result<()> {
     deployment.settle()
 }
 
+/// A wait for `Ready` does not have to sit out the stop: the fault is known at its start.
 #[test]
-fn a_wait_for_ready_ends_with_the_stop_when_nothing_else_stays() -> Result<()> {
-    let (mut deployment, _observer) = running(&[], &[])?;
-    let _requests = hold_requests(&mut deployment);
-    stop_failed(&mut deployment, "module")?;
-    // Its deadline has passed, and the answer is still held for the end of the stop.
-    let client = wait_for_ready(&mut deployment)?;
-    deployment.owner.notify_waiters();
-    assert_eq!(deployment.owner.waiters.len(), 1);
-    deployment.settle()?;
-    deployment.owner.observe()?;
-    deployment.owner.publish()?;
-    let reply = answer_of(client)?;
-    assert!(reply.contains("deployment Failed: broken"), "{reply}");
+fn a_wait_for_ready_fails_at_once_whatever_else_stays() -> Result<()> {
+    for suspending in [&[][..], &["module"][..]] {
+        let (mut deployment, _observer) = running(&[], suspending)?;
+        let _requests = hold_requests(&mut deployment);
+        stop_failed(&mut deployment, "module")?;
+        let client = wait_for_ready(&mut deployment)?;
+        deployment.owner.notify_waiters();
+        assert!(running_still(&deployment, "module"));
+        let reason = format!("{}: broken", deployment.sibling("module"));
+        let reply = answer_of(client)?;
+        assert!(reply.contains(&reason), "{suspending:?}: {reply}");
+        deployment.settle()?;
+    }
     Ok(())
 }

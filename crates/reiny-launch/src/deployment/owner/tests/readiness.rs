@@ -506,9 +506,6 @@ fn a_lost_module_is_not_given_as_the_reason_another_one_is_stopping() -> Result<
     let switch: &'static Switch = Box::leak(Box::default());
     let mut deployment = Deployment::observed_beside(STAY_UP, switch, &[("camera", STAY_UP)])?;
     let camera = deployment.sibling("camera");
-    let node = deployment.owner.desired.nodes.iter_mut();
-    let node = node.into_iter().find(|node| node.namespace == camera);
-    node.context("no camera")?.run.on_failure = FailurePolicy::SuspendDeployment;
     // Only `module` reports; `camera` runs into its deadline.
     switch.0.store(true, Ordering::SeqCst);
     deployment.accept_report()?;
@@ -523,14 +520,9 @@ fn a_lost_module_is_not_given_as_the_reason_another_one_is_stopping() -> Result<
     });
     deployment.age_of(&camera, PAST_DEADLINE)?;
     deployment.owner.observe()?;
-    // Only a part is being stopped: the wait goes on.
-    assert_eq!(deployment.owner.waiters.len(), 1);
-    deployment.settle()?;
-    // Told once nothing runs any more, with what suspended the deployment.
-    deployment.owner.publish()?;
     let mut reply = String::new();
     std::io::Read::read_to_string(&mut client, &mut reply)?;
-    let reason = format!("deployment Suspended: {camera}: application readiness report timed out");
+    let reason = format!("deployment Degraded: {camera}: application readiness report timed out");
     assert!(reply.contains(&reason), "{reply}");
     deployment.owner.stop_all()
 }
