@@ -1212,3 +1212,54 @@ fn reiny_stop_reaches_the_owner_when_nothing_can_be_written() -> Result<()> {
     stopped?;
     ended
 }
+
+/// The cleanup of an `apply` that a stop cancelled must not read as another stop to an
+/// `apply` that has begun since, as in `reiny stop; reiny apply`.
+#[test]
+fn the_cleanup_of_a_stopped_apply_does_not_cancel_the_next_one() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("silent", Behaviour::Silent)])?;
+    let arguments = ["apply", "--detach", "--ready-timeout", READY];
+    let first = spawn(&deployment, &arguments)?;
+    let started = || Ok(deployment.written_pid("silent").is_ok());
+    wait_until("the first module", started)?;
+    std::thread::sleep(Duration::from_millis(500));
+    // Held back, so that its cleanup comes late.
+    let held = first.0.id().to_string();
+    signal("-STOP", &held)?;
+    let stopped = deployment.command(&["stop"]).output();
+    let next = stopped.map_err(anyhow::Error::from).and_then(|stopped| {
+        ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+        std::fs::remove_file(deployment.pid_file("silent"))?;
+        let next = spawn(&deployment, &arguments)?;
+        wait_until("the next module", started)?;
+        Ok(next)
+    });
+    signal("-CONT", &held)?;
+    let mut next = next?;
+    let (code, message) = finish(first)?;
+    assert_cancelled_by_stop_of_another(code, &message);
+    let module = deployment.written_pid("silent")?;
+
+    // Longer than an apply takes to notice a stop.
+    std::thread::sleep(Duration::from_secs(1));
+
+    let ended = next.0.try_wait()?;
+    assert!(
+        ended.is_none() && alive(module)?,
+        "the next apply was cancelled: {ended:?}"
+    );
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    finish(next)?;
+    wait_gone(module)
+}
+
+/// Like `assert_cancelled_by_stop`, when the deployment runs again by the time it says so.
+fn assert_cancelled_by_stop_of_another(code: Option<i32>, message: &str) {
+    assert_eq!(code, Some(130), "{message}");
+    assert!(
+        message.contains("a stop was asked for") || message.contains("was stopped"),
+        "{message}"
+    );
+}
