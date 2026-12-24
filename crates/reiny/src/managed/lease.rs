@@ -7,7 +7,6 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -17,16 +16,19 @@ use crate::shutdown::Shutdown;
 const OWNER_LEASE_ENV: &str = "REINY_OWNER_LEASE";
 /// How long the process may take to end after its owner is gone: the grace of `reiny stop`.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Where the watched duplicate goes: far above the numbers a program gets for its own files, so
+/// that closing one of those a second time does not hit it. Below 1024, for `select`.
+const WATCHED_NUMBER: RawFd = 1000;
+/// Kept free below a lower limit of open files: shells take the highest numbers, up to 255.
+const BELOW_THE_LIMIT: RawFd = 16;
 
 struct Lease {
-    /// A duplicate, so that closing the inherited number does not end the watching. A program
-    /// can still close or replace any number: an end of file does not count if another file,
-    /// by device and inode, is on the number by then.
+    /// A duplicate on a high number, so that closing the inherited number, or a number the
+    /// program had itself, does not end the watching. A program can still close or replace any
+    /// number, so the pipe is checked against device and inode before its end counts.
     pipe: File,
     device: u64,
     inode: u64,
-    /// Set once the owner's end was seen: a closed number can no longer say so.
-    gone: AtomicBool,
     shutdowns: Mutex<Vec<Shutdown>>,
 }
 
@@ -34,11 +36,6 @@ impl Lease {
     /// Whether our number still names the owner's pipe.
     fn intact(&self) -> bool {
         is_pipe(&self.pipe, self.device, self.inode)
-    }
-
-    /// Whether another file is on our number now. A closed number is not another file.
-    fn replaced(&self) -> bool {
-        !self.intact() && self.pipe.metadata().is_ok()
     }
 
     /// Whether the owner's end is closed, without reading.
@@ -135,7 +132,7 @@ pub(crate) fn watch(shutdown: &Shutdown) {
 
 /// Whether the deployment owner of this process is gone already.
 pub(crate) fn owner_is_gone() -> bool {
-    lease().is_some_and(|lease| lease.gone.load(Ordering::Acquire) || lease.ended())
+    lease().is_some_and(|lease| lease.ended())
 }
 
 /// Hand the lease on to an owned child, the only program of ours that gets it.
@@ -169,14 +166,9 @@ fn claim(value: &str) -> Result<Lease, String> {
     };
     let (inherited, device, inode) = parse()
         .ok_or_else(|| format!("{OWNER_LEASE_ENV}={value} is not <descriptor>:<device>:<inode>"))?;
-    // SAFETY: duplicating only reads the descriptor table; a closed number is an error.
-    let duplicate = unsafe { libc::fcntl(inherited, libc::F_DUPFD_CLOEXEC, 3) };
-    if duplicate < 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(format!("descriptor {inherited}: {error}"));
-    }
-    // SAFETY: `fcntl` has just created the descriptor, and nothing else owns it.
-    let pipe = File::from(unsafe { OwnedFd::from_raw_fd(duplicate) });
+    let pipe = duplicate_high(inherited)
+        .map(File::from)
+        .map_err(|error| format!("descriptor {inherited}: {error}"))?;
     if !is_pipe(&pipe, device, inode) {
         return Err(format!("descriptor {inherited} is not the owner's pipe"));
     }
@@ -188,9 +180,41 @@ fn claim(value: &str) -> Result<Lease, String> {
         pipe,
         device,
         inode,
-        gone: AtomicBool::new(false),
         shutdowns: Mutex::default(),
     })
+}
+
+/// Duplicate `inherited`, close-on-exec, to `WATCHED_NUMBER` or above. Where the limit of open
+/// files does not reach that far (256 is usual on macOS) it goes just below the limit, and
+/// where there is no room either, to half that number and so on.
+fn duplicate_high(inherited: RawFd) -> std::io::Result<OwnedFd> {
+    let mut lowest = WATCHED_NUMBER.min(open_file_limit().saturating_sub(BELOW_THE_LIMIT));
+    loop {
+        lowest = lowest.max(3);
+        // SAFETY: duplicating only reads the descriptor table; a closed number is an error.
+        let duplicate = unsafe { libc::fcntl(inherited, libc::F_DUPFD_CLOEXEC, lowest) };
+        if duplicate >= 0 {
+            // SAFETY: `fcntl` has just created the descriptor, and nothing else owns it.
+            return Ok(unsafe { OwnedFd::from_raw_fd(duplicate) });
+        }
+        if lowest == 3 {
+            return Err(std::io::Error::last_os_error());
+        }
+        lowest /= 2;
+    }
+}
+
+/// The soft limit of open files; `RawFd::MAX` where there is none or it cannot be read.
+fn open_file_limit() -> RawFd {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` only writes into the struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return RawFd::MAX;
+    }
+    RawFd::try_from(limit.rlim_cur).unwrap_or(RawFd::MAX)
 }
 
 fn is_pipe(file: &File, device: u64, inode: u64) -> bool {
@@ -227,15 +251,11 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
             }
         }
     }
-    // The end of another file that the program put on our number is not the owner's. A number
-    // that is merely closed has delivered no other file's end: the read was under way on the
-    // owner's pipe. (Another file that ended and was closed again before this look would pass.)
-    if lease.replaced() {
+    // The end of another file that the program put on our number is not the owner's.
+    if !lease.intact() {
         warn("no longer watching the deployment owner: the program replaced the descriptor");
         return;
     }
-    // Before the shutdowns are taken: an `open` that misses them must see this.
-    lease.gone.store(true, Ordering::Release);
     let cooperative = Arc::clone(lease);
     // Beside this thread, which keeps the time: neither a stop hook nor a full log pipe may
     // hold back the forced exit.

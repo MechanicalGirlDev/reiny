@@ -38,8 +38,11 @@ rest, both naming the process ID and the command. `reiny stop` also works withou
 a live owner. A detached daemon built on the SDK is now stopped with its
 deployment. See `docs/modules.md`, "When the owner is gone".
 
-A module whose program closed the descriptor of the owner's pipe now stops when
-the owner is gone; 0.12.0 keeps it running.
+The SDK now watches the owner's pipe on a high descriptor number (1000, or just
+below a lower limit of open files), so that a second `close` of a number the
+program had for a file of its own no longer leaves the module running after its
+owner is gone, as in 0.12.0. An owned child gets the pipe on that number, which a
+Node wrapper hands on: an SDK program it starts now stops with the owner.
 
 **Run `reiny stop` before updating from 0.12.0 as well.** 0.12.0 writes no
 records, so what its owners left cannot be found.

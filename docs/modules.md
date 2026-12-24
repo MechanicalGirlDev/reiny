@@ -1215,9 +1215,13 @@ process has ended. A stopped or slow owner and a network fault end nothing.
 - If a module `exec`s another program after it opened its context, the watching
   ends with it and the new program keeps running.
 - Programs that a module starts after it has opened its context do not get it.
-- A program that closes descriptors it did not open still stops, as a rule. If
-  another file has taken the number by the time the owner dies, or `dup2` put one
-  there, the module goes on until the next `apply` or `stop`.
+- The SDK watches the pipe on a high descriptor number (1000, or just below a
+  lower limit of open files), so that a second `close` of a number the program had
+  for a file of its own does not hit it. A program that closes or replaces that
+  descriptor all the same (`closefrom`, `close_range`, `dup2`) goes on until the
+  next `apply` or `stop`.
+- An owned child gets the pipe on that high number, which a Node wrapper hands on
+  to what it starts.
 
 The process the owner started is the one that is watched; `reiny stop` of a live
 owner is unchanged. On Windows the job object ends the modules with the owner,

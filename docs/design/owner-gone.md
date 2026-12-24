@@ -25,8 +25,11 @@ covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 - The SDK (`run_with` and `ModuleContext::open`, so every language) uses the
   descriptor only if it is a pipe with the named device and inode, and looks again
   at its end of file, before anything is stopped. Anything else is left alone, with
-  one warning: a mistake must leave a module running, not stop one. A number that
-  the program merely closed still counts: the read under way was on the pipe.
+  one warning: a mistake must leave a module running, not stop one.
+- It reads from a duplicate on a high number (1000, or just below a lower limit of
+  open files), so that a stray `close` of a number the program had does not hit
+  it. That does not change what counts at the end of file: a descriptor that is
+  closed or replaced by then is not believed, and the module goes on.
 - `open` fails if the owner is gone by the time it would return.
 - On EOF it requests shutdown and ends the process if it is still there after 2 s,
   with `_exit`, so that no exit handler can keep it. Only that process ends.
@@ -41,6 +44,7 @@ covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 | started by hand | no variable: unchanged |
 | module without the SDK, or with an older SDK | not notified; found by (b) |
 | wrapper that closes descriptors (Python `subprocess`, `multiprocessing` `spawn`; Node `child_process` for low numbers) | not notified; found by (b) |
+| program closes or replaces the watched descriptor (`closefrom`, `dup2`) | not notified; found by (b) |
 | hosted component host | ends when its control connection does (run: gone within 12 ms of `SIGKILL`) |
 | Windows | the job object kills modules with the owner, not cooperatively (read in the code, not run) |
 | Ctrl+C of a first apply whose owner hangs | the CLI kills the owner, so SDK modules stop; others wait for (b) |
