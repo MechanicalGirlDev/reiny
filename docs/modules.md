@@ -1186,6 +1186,13 @@ or does not answer holds back neither a stop nor failure handling.
   anyone is told of it. One that takes more than 100 ms is not waited for again
   until it has caught up, so `Ready` and `Completed` can then be reported before
   they are recorded.
+- A write that fails, on a full or read-only disk, ends the deployment while it is
+  running: the first change of state that cannot be written, such as one module
+  exiting, stops all modules, whatever their `on_failure`.
+- The owner's log, `.reiny/owner.log`, is written on a thread of its own as well.
+  Lines that do not fit in its queue while the disk does not answer, or that cannot
+  be written, are dropped, and the log says how many once it takes lines again. At
+  its end the owner waits up to 1 s for the log.
 - That the deployment has stopped is reported only once it is recorded. The owner
   waits up to 10 s. After that, or after a write that fails, `reiny stop` exits
   with 1 and says `stopped, but the state could not be saved`: the modules have
@@ -1204,7 +1211,7 @@ or does not answer holds back neither a stop nor failure handling.
   not start the host. A `reiny stop` that arrives meanwhile waits that long too.
 - Not covered: the bindings and the plan are still written, without the sync, on
   the owner's loop. A file system on which such a `write`, or creating a directory
-  or a log file, blocks still holds a start or an `apply`.
+  or a module's log file, blocks still holds a start or an `apply`.
 
 ### Cancelling `apply`
 

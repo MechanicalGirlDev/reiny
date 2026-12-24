@@ -23,6 +23,12 @@
   deployment as it is.
 - Starting a module and taking over a plan no longer `fsync` the bindings and the
   cached plan. The records of SSH placements are saved off the owner's loop.
+- The owner wrote `.reiny/owner.log` on that thread, too. A line that did not
+  return, such as the warning for a module that withdrew its readiness, held the
+  same things; one that failed, on a full or read-only disk, ended the owner, and
+  the modules were killed without their cleanup. The log now has a thread of its
+  own and drops what it cannot write.
+- A `reiny` command no longer panics when its warning cannot be written.
 
 ## 0.12.0 - 2026-12-25
 
