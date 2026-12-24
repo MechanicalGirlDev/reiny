@@ -528,7 +528,9 @@ fn project_infos(manifest: &Manifest) -> Vec<ProjectInfo> {
 mod discovery;
 mod names;
 use discovery::{find_manifest, parse_manifest, parse_yaml};
+#[cfg(feature = "descriptors")]
 mod ports;
+#[cfg(feature = "descriptors")]
 pub use ports::compile_ports;
 
 /// per-project: own `exported_types` plus each dependency project's public types.

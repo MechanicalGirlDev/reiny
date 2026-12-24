@@ -134,7 +134,12 @@ fn absolute(base: &Path, path: &Path) -> PathBuf {
 }
 
 fn check_type(port: &str, expected: &PortSpec, actual: &PortConnection) -> Result<(), ModuleError> {
-    if actual.type_name.is_empty() || expected.type_name == actual.type_name {
+    // An untyped composite output takes its type from its source, which `connect` checks.
+    // An untyped composite input is refused when its manifest is validated.
+    if actual.type_name.is_empty()
+        || expected.type_name.is_empty()
+        || expected.type_name == actual.type_name
+    {
         Ok(())
     } else {
         Err(ModuleError::TypeMismatch {

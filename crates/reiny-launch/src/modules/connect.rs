@@ -1,6 +1,7 @@
 use super::{
     ArtifactResource, BTreeMap, BTreeSet, ComponentModule, ExecutableModule, Loader, ModuleError,
-    PortAddress, PortSources, ResolvedConnection, check_contract, invalid, resolve_endpoint,
+    PortAddress, PortSources, ResolvedConnection, ResolvedRoute, check_contract, invalid,
+    resolve_endpoint,
 };
 
 pub(super) struct ConnectedModules {
@@ -83,6 +84,7 @@ impl Loader {
                 }
             }
         }
+        self.check_output_assertions(&resolved)?;
         let mut nodes = Vec::new();
         let mut components = Vec::new();
         let mut resources = Vec::new();
@@ -111,6 +113,38 @@ impl Loader {
             components,
             resources,
         })
+    }
+
+    /// A caller's `type` on an output holds for its source, also through an untyped alias.
+    /// Inputs are always typed, so `check_type` has compared theirs already.
+    fn check_output_assertions(
+        &self,
+        resolved: &BTreeMap<PortAddress, Vec<ResolvedRoute>>,
+    ) -> Result<(), ModuleError> {
+        for (namespace, instance) in &self.instances {
+            for (child, call) in &instance.manifest.modules {
+                for (name, port) in &call.outputs {
+                    if port.type_name.is_empty() {
+                        continue;
+                    }
+                    let address = PortAddress {
+                        namespace: format!("{namespace}/{child}"),
+                        input: false,
+                        name: name.clone(),
+                    };
+                    for route in &resolved[&address] {
+                        if route.contract.type_name != port.type_name {
+                            return Err(ModuleError::TypeMismatch {
+                                port: address.to_string(),
+                                expected: port.type_name.clone(),
+                                actual: route.contract.type_name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn references(

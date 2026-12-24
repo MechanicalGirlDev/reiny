@@ -873,3 +873,40 @@ fn ctrl_c_during_a_first_apply_cleans_up_everything() -> Result<()> {
     }
     Ok(())
 }
+
+/// `status <file>` shows what runs in the file's directory, so it says when that is
+/// another deployment than the file's.
+#[test]
+fn status_with_another_deployments_manifest_warns() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.start_healthy()?;
+    let root = deployment.root.path().to_owned();
+    let main = std::fs::read_to_string(root.join("main.yaml"))?;
+    std::fs::write(root.join("sim.yaml"), main.replace(&deployment.name, "sim"))?;
+    std::fs::write(root.join("broken.yaml"), "deployment: [\n")?;
+    std::fs::write(root.join("unnamed.yaml"), "version: 3\n")?;
+    for (argument, warns) in [
+        ("sim.yaml", true),
+        ("main.yaml", false),
+        ("broken.yaml", false),
+        ("unnamed.yaml", false),
+        (".", false),
+    ] {
+        let shown = Command::new(BIN)
+            .args(["status", argument])
+            .current_dir(&root)
+            .output()?;
+        let message = String::from_utf8_lossy(&shown.stderr);
+        assert!(shown.status.success(), "{argument}: {message}");
+        let state: DeploymentStatus = serde_json::from_slice(&shown.stdout)?;
+        assert_eq!(state.deployment, deployment.name, "{argument}");
+        if warns {
+            for part in ["warning:", "'sim'", deployment.name.as_str()] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+        } else {
+            assert!(message.is_empty(), "{argument}: {message}");
+        }
+    }
+    Ok(())
+}

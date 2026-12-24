@@ -63,6 +63,12 @@ jobs:
           cargo clippy -p reiny --all-targets -- -D warnings
           cargo test -p reiny
 
+      # reiny-build promises that schema resolution builds without protoc.
+      - name: reiny-build without default features
+        run: |
+          cargo clippy -p reiny-build --no-default-features -- -D warnings
+          cargo clippy -p reiny-build --no-default-features --features descriptors -- -D warnings
+
       # Neither reiny nor reiny-engine may depend on a transport, whatever the feature or target.
       - name: no transport under reiny or reiny-engine
         run: |

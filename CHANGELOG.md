@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed: accepted configurations and builds that failed
+
+- A caller's `type` on a composite output that declares none was rejected
+  (`expected , found ...`). It is now compared with the type of the source.
+- A `ref` that looks like an abbreviated commit id now fails with that reason. Git
+  cannot fetch one; write the full id.
+- `reiny-build` builds with `default-features = false`, with and without the
+  `descriptors` feature.
+- `reiny status <file>` showed the deployment that runs in the file's directory
+  also when the file names another one. It now says so on stderr; the output is
+  unchanged.
+
 ### Modules stop when their deployment owner is gone
 
 On Unix, a module built on the SDK now requests shutdown when the owner process
