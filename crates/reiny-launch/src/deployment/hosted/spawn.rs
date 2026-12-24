@@ -103,7 +103,7 @@ impl Hosted {
             .stdin(Stdio::from(reader))
             .stderr(File::create(directory.join("stderr.log"))?);
         let process = launcher
-            .spawn(command, ProcessObservation::Hosted)
+            .spawn(command, name, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;
         let pid = process.id().context("spawned host has no PID")?;
         self.children.insert(name.to_owned(), process);

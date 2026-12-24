@@ -77,6 +77,30 @@ that closes inherited descriptors keep running as before. See
 does not look for processes left without an owner: neither those an older reiny
 left nor those it leaves itself are found.
 
+### 0.12.x: `apply` and `stop` clear up after a dead owner
+
+This changes what 0.12.0 does, described above. On Linux, processes that a dead owner left are now found by the records that the
+owner and SDK processes write, and stopped before a new owner starts anything:
+`SIGTERM`, then `SIGKILL` two seconds later. What cannot be told apart is not
+touched: `apply` then starts nothing, and `reiny stop` fails after stopping the
+rest, both naming the process ID and the command. A detached daemon built on the
+SDK is now stopped with its deployment.
+
+`reiny stop` also works without a live owner: it stops what the records of its
+directory name, and exits 0 once that is gone. With nothing to stop it fails with
+`deployment has no live owner`, as before. A look for left processes that does not
+finish within 20 seconds is given up with a failure. See `docs/modules.md`, "When
+the owner is gone".
+
+The SDK now watches the owner's pipe on a high descriptor number (1000, or just
+below a lower limit of open files), so that a second `close` of a number the
+program had for a file of its own no longer leaves the module running after its
+owner is gone, as in 0.12.0. An owned child gets the pipe on that number, which a
+Node wrapper hands on: an SDK program it starts now stops with the owner.
+
+**Run `reiny stop` before updating from 0.12.0 as well.** 0.12.0 writes no
+records, so what its owners left cannot be found.
+
 ### `qos` in component hosts, and why a host failed
 
 - Component hosts with the `routed_zenoh` transport accept `qos: command` and

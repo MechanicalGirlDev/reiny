@@ -12,14 +12,18 @@ categories = ["network-programming", "no-std", "embedded"]
 
 [features]
 bindings = ["dep:serde"]
+# The record a process of a deployment leaves about itself; needs `std` and Linux.
+owner-record = ["bindings", "dep:serde_json"]
 
 [dependencies]
 # no_std prost (alloc required). Not inherited: the workspace `prost` assumes std.
 prost = { version = "0.14", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
+tempfile = "3"
 
 [lints]
 workspace = true

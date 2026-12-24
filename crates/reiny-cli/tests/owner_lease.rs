@@ -82,6 +82,7 @@ mod unix {
         let output = Command::new(REINY)
             .args(arguments)
             .current_dir(root)
+            .env("TMPDIR", root)
             .stdin(Stdio::null())
             .stderr(log)
             .output()?;

@@ -26,6 +26,8 @@ pub(crate) mod lease;
 mod owned;
 pub(crate) use owned::exit_now;
 mod ports;
+#[cfg(target_os = "linux")]
+pub(crate) mod record;
 mod report;
 pub use owned::OwnedChild;
 #[cfg(test)]

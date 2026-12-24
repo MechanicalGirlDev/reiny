@@ -12,7 +12,8 @@ use anyhow::{Context, Result};
 use reiny_engine_zenoh::ZenohOptions;
 use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::{
-    DeploymentClient, DeploymentPhase, DeploymentPlan, ModuleObserver, PreparedDeployment,
+    DeploymentClient, DeploymentPhase, DeploymentPlan, DeploymentStatus, ModuleObserver,
+    PreparedDeployment,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,13 +55,48 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
             ),
         }
     }
-    let state = reiny_launch::stop(&root)?;
+    let state = match reiny_launch::stop(&root) {
+        Ok(state) => Some(state),
+        // There may be no owner because it died, and processes of it left.
+        Err(unreached) => stop_left(&root, unreached)?,
+    };
+    let Some(state) = state else {
+        return Ok(());
+    };
     if json {
         print_json(&state)
     } else {
         println!("{}", serde_json::to_string_pretty(&state)?);
         Ok(())
     }
+}
+
+/// Without an owner, stop what a dead one left. Everything certain is stopped before what
+/// could not be decided fails the command. With nothing to stop, `unreached` stands. The
+/// state to print is that of the dead owner, if it can still be read.
+fn stop_left(root: &Path, unreached: anyhow::Error) -> Result<Option<DeploymentStatus>> {
+    let looked = reiny_launch::stop_leftovers(root).with_context(|| format!("{unreached:#}"))?;
+    let Some(leftovers) = looked else {
+        return Err(unreached);
+    };
+    for line in leftovers.stopped.iter().chain(&leftovers.ended) {
+        eprintln!("reiny: {line}");
+    }
+    if let Some(failure) = leftovers.failure() {
+        anyhow::bail!(failure);
+    }
+    // The processes are gone by now: a state that cannot be read does not undo that.
+    let state = reiny_launch::last_status(root)
+        .and_then(|state| state.context("there is none"))
+        .inspect_err(|error| eprintln!("warning: the last state cannot be shown: {error:#}"));
+    Ok(state.ok().map(|mut state| {
+        state.phase = DeploymentPhase::Stopped;
+        for module in state.modules.values_mut() {
+            module.phase = DeploymentPhase::Stopped;
+            module.pid = None;
+        }
+        state
+    }))
 }
 
 /// Refuse, or warn, as the record of the running owner says. A deployment that ended is

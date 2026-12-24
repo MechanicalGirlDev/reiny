@@ -24,9 +24,9 @@ pub use apply_progress::{ApplyEvent, ApplyStatus};
 pub use artifacts::{BuildKind, BuildSpec, CargoBuild, CommandBuild};
 pub use deployment::{
     ComponentHostStatus, ComponentStatus, DeploymentClient, DeploymentPhase, DeploymentStatus,
-    ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget, StopNotice,
-    StopSubscription, TerminalSubscription, last_status, reconcile_remote, remote_ownership,
-    root_is_owned, serve, serve_remote, stop,
+    Leftovers, ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget,
+    StopNotice, StopSubscription, TerminalSubscription, clear_leftovers, last_status,
+    reconcile_remote, remote_ownership, root_is_owned, serve, serve_remote, stop, stop_leftovers,
 };
 pub use modules::{
     ArtifactResource, BUNDLE_SLOT_PREFIX, DeploymentPlan, ExecutableModule, FailurePolicy,

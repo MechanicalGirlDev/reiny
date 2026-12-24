@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use attempts::{Attempts, FAILED_START_LIMIT};
 
 use super::contracts::validate_report;
+#[cfg(target_os = "linux")]
+use super::leftovers::take_over;
+use super::leftovers::{OwnerRecords, identity, shared_directory};
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
     Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
@@ -107,13 +110,16 @@ impl<'a> Owner<'a> {
         private_directory(&cache)?;
         let root_lock = lock_file(&cache.join("owner.lock"))?;
         super::remote::refuse_unresolved(&desired.root)?;
-        let global = std::env::temp_dir().join("reiny-deployment-owners-v1");
+        let global = shared_directory();
         private_directory(&global)?;
-        let identity = digest(&serde_json::to_vec(&(
-            &desired.domain,
-            &desired.deployment,
-        ))?);
+        let identity = identity(&desired)?;
         let global_lock = lock_file(&global.join(format!("{identity}.lock")))?;
+        // Before anything is started: a driver must not run twice.
+        #[cfg(target_os = "linux")]
+        if let Some(failure) = take_over(&cache, &global, &identity).failure() {
+            anyhow::bail!("nothing was started; {failure}");
+        }
+        let records = OwnerRecords::create(&cache, &global, &identity);
         let generation = nonce()?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
@@ -139,8 +145,10 @@ impl<'a> Owner<'a> {
             resources: desired.resources.clone(),
             error: None,
         };
-        let launcher =
-            ProcessLauncher::new(cache.join("generations").join(&status.owner_generation))?;
+        let launcher = ProcessLauncher::new(
+            cache.join("generations").join(&status.owner_generation),
+            records,
+        )?;
         let mut owner = Self {
             desired,
             observer,
@@ -254,7 +262,10 @@ impl Owner<'_> {
             |error| format!("the deployment owner failed; nothing was started: {error:#}"),
         );
         self.refuse_applies(&refusal);
-        if let Err(error) = self.stop_all() {
+        if let Err(error) = self
+            .stop_all()
+            .and_then(|()| self.launcher.finish_records())
+        {
             result = Err(match result {
                 Ok(()) => error,
                 Err(original) => original.context(format!("cleanup also failed: {error:#}")),
@@ -356,6 +367,7 @@ impl Owner<'_> {
                             Action::Stop => {
                                 let result = (|| {
                                     self.stop_all()?;
+                                    self.launcher.finish_records()?;
                                     self.remove_endpoint()?;
                                     self.status.phase = DeploymentPhase::Stopped;
                                     self.status.owner_alive = false;

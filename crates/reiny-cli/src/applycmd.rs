@@ -154,6 +154,13 @@ fn apply(
         if let Some(existing) = &client {
             send_plan(existing, prepared, &mut plan, &runtime, control, protocol)?;
         } else {
+            // Here, so that what cannot be decided reaches the caller and not only the
+            // owner's log. The owner looks again under its own locks.
+            if let Some(failure) = reiny_launch::clear_leftovers(prepared)?.failure() {
+                anyhow::bail!("nothing was started; {failure}");
+            }
+            // A stop may have arrived while that took its time.
+            watch.check()?;
             owner = Some(Owner::start(prepared, !detach, timeout, control, protocol)?);
             // Not abandoned on cancellation: without this endpoint the owner could only
             // be killed, which leaves its modules running.

@@ -928,6 +928,23 @@ finally:
 - In Node the calls are synchronous, so a signal handler runs only while the loop
   yields to the event loop (`await new Promise(setImmediate)`).
 
+**In a binding, ask whether you are being stopped.** `receive` returns nothing
+both when its timeout passes and when shutdown was requested, and there is no
+other query yet. A loop that just receives again is never told: the module is
+killed two seconds later with nothing released, on `reiny stop` as well. Call
+`ready()` after an empty `receive`. Once shutdown was requested it fails with
+`module is shutting down`; leave the loop then, and release the hardware.
+
+**`SIGTERM` is a cooperative stop only under `run_with`.** A module with its own
+runtime around `ModuleContext::open`, and a module in C, C++, Python, Node or
+another binding, dies of it at once: no `finally`, `atexit`, `exit` hook or
+destructor runs. Such a module still stops cooperatively when the deployment
+asks it to. But whatever sends `SIGTERM` (`kill`, systemd, a container, or the
+sweep of processes a dead owner left) releases nothing unless the program handles
+the signal. A handler alone is not enough in C, C++, Python and Node: it runs
+between calls, so a long `receive` delays it until `SIGKILL`. Receive with a short
+timeout and check the handler's flag between calls.
+
 Only owned children and `spawn_blocking` work are waited for. A task started with
 `tokio::spawn` is cut off when the main function ends, even if it has only just
 seen the shutdown. If such a task cleans up after shutdown (makes hardware safe,
@@ -994,7 +1011,7 @@ text in `Event::Error` and compares
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
 | `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
 | `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
-| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
+| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. Without a running owner it stops what a dead one left ([below](#reiny-stop-without-a-running-owner), Linux). A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
 | `reiny new` / `init` / `add` | Scaffold a leaf module, or add a local schema dependency. |
@@ -1148,7 +1165,8 @@ nothing that ran before it is still running.
 
 - While the `apply` is still preparing, or waiting for readiness, it is cancelled
   as by Ctrl+C: running builders are reaped and it exits 130. This covers a first
-  `apply` too, although `stop` then reports that the deployment has no live owner.
+  `apply` too, although `stop` then reports that the deployment has no live owner,
+  unless a dead owner had left processes for it to stop.
 - The cleanup of a failed or cancelled `apply` that stops its deployment uses the
   same stop, so it cancels another `apply` that is being prepared. Ending the owner
   of tasks that completed is not such a stop, and nor is the cleanup after the owner
@@ -1233,7 +1251,8 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   `ModuleContext::open` fails if the owner is gone already.
 - **Only that process ends.** `reiny stop` kills a module's whole process group;
   here owned children that are not built on the SDK and ordinary subprocesses of
-  a module that had to be ended by force remain.
+  a module that had to be ended by force remain; the next `apply` or `stop` names
+  them (see below).
 - A wrapper has to hand the descriptor on to the module. `sh`, `bash`, `env`,
   `nohup`, `setsid`, `timeout`, `stdbuf`, `uv run`, `cargo run`, Python's
   `os.exec*` and `os.system` do. Python's `subprocess` (unless
@@ -1242,16 +1261,99 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   children only if no free number above 15 lies below it. `sudo`, `docker run`,
   `ssh` and `ros2 run` are not tested.
 - A module that did not get the descriptor, one without the SDK, and one built
-  with an older SDK **keep running**, as before. Stop them by hand. One that has
-  the variable but cannot take the descriptor says so once.
+  with an older SDK keep running until the next `apply` or `stop` stops or names
+  them (see below).
+  One that has the variable but cannot take the descriptor says so once.
 - A module built with an older SDK hands the descriptor on to everything it
   starts. A program built on this SDK that it starts, such as an owned child, then
   ends when the owner is gone while its host goes on.
 - If a module `exec`s another program after it opened its context, the watching
   ends with it and the new program keeps running.
-- Programs that a module starts after it has opened its context do not get it,
-  and so keep running.
+- Programs that a module starts after it has opened its context do not get it.
+- The SDK watches the pipe on a high descriptor number (1000, or just below a
+  lower limit of open files), so that a second `close` of a number the program had
+  for a file of its own does not hit it. A program that closes or replaces that
+  descriptor all the same (`closefrom`, `close_range`, `dup2`) goes on until the
+  next `apply` or `stop`.
+- An owned child gets the pipe on that high number, which a Node wrapper hands on
+  to what it starts.
 
 The process the owner started is the one that is watched; `reiny stop` of a live
 owner is unchanged. On Windows the job object ends the modules with the owner,
 without a cooperative shutdown.
+
+#### What the next `apply` and `stop` do about what is left (Linux)
+
+The owner records every process it starts, and every process built on the SDK
+records itself, in `.reiny/records/` and in the lock directory that all
+deployments of a user share. A record names a process by boot, process ID and
+start time. An `apply` that starts a new owner, and a `reiny stop` that finds no
+owner, stop what dead owners left before anything else happens: they give it the
+grace to end by itself, then send `SIGTERM`, two seconds later `SIGKILL`, and
+wait up to five seconds. A live `reiny stop` does the same with the processes
+that recorded themselves and outlived their module.
+
+| What is found | What happens |
+|---|---|
+| a record, and the process carries the owner's token | stopped |
+| a record, and the environment of the process cannot be read (file capabilities, non-dumpable) | stopped |
+| a record, and the environment can be read without the token, another user, or a damaged record | not touched, reported |
+| the token but no record | not touched, reported |
+| no record, in the process group of a recorded module, environment unreadable | not touched, reported |
+| anything else | not touched |
+
+A process is only ever signalled if it has a record. For what is reported,
+`apply` starts nothing and names the process ID and the command to end it;
+`stop` first stops everything it is sure of and then fails with the same
+message.
+
+**A program that a module detaches on purpose belongs to the deployment.** A
+daemon built on the SDK records itself and is stopped by `reiny stop` and by the
+next `apply` after a dead owner. Any other daemon that a module started carries
+the owner's token and has no record: after a dead owner `apply` refuses until you
+end it. To keep a daemon out of this, start it outside of the deployment, for
+example as a systemd service; if a module has to start it, give it a new
+environment without the module's `REINY_*` variables (`env -i`, or `env=` in
+Python).
+
+A changed `apply` or a restart that replaces a module does not end what the old
+instance detached; a later `reiny stop`, or the next owner after this one, does.
+
+##### `reiny stop` without a running owner
+
+It always notes the stop, so that an `apply` in preparation is cancelled, and then
+stops what the records **of this directory** name, whichever file or directory it
+was given: names are compared only with a running owner. The lock directory adds
+the copies of the same owners' records, never those of an owner that started from
+another directory. While an owner of the same deployment (name and domain) runs,
+nothing of it is touched: a copied directory carries the records of one.
+
+| What it finds | Exit | What it says |
+|---|---|---|
+| nothing on record still runs | 1 | `deployment has no live owner` |
+| processes, all gone at the end | 0 | one `reiny: left process pid … (module …)` line each (`stopped by SIGTERM`, `needed SIGKILL` or `ended by itself`), then the dead owner's last state with everything stopped; a warning instead if that cannot be read |
+| something it cannot decide | 1 | `processes left by an earlier owner could not be decided:` and a line each, after stopping what is certain |
+| the look does not finish | 1 | `… did not finish within 20 s …` |
+
+The same 20 seconds bound the look of an `apply` before it starts an owner, and
+the last one of a live owner that stops. A process in an uninterruptible wait on a
+disk that does not answer can keep `reiny` itself from exiting; no limit inside it
+changes that.
+
+While another command looks (an `apply` before it starts anything, a second
+`stop`), `stop` touches nothing and says that the deployment may still be running.
+The `apply` is cancelled all the same; run `reiny stop` again.
+
+**What cannot be found** — check by hand if you use any of these:
+
+- a process with file capabilities, or a non-dumpable one, that has no record and
+  left the module's process group: nobody can see that it was started by the
+  deployment;
+- a program that is not built on the SDK and was started with a new environment;
+- processes on other hosts (SSH component hosts);
+- anything an owner left whose record directories could not be made: it warns and
+  starts its modules all the same;
+- what an owner of reiny 0.12.0 or older left. **Run `reiny stop` before you
+  update from such a version.**
+
+On macOS reiny cannot look, and says so when the last owner did not end cleanly.

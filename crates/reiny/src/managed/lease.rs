@@ -16,11 +16,16 @@ use crate::shutdown::Shutdown;
 const OWNER_LEASE_ENV: &str = "REINY_OWNER_LEASE";
 /// How long the process may take to end after its owner is gone: the grace of `reiny stop`.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Where the watched duplicate goes: far above the numbers a program gets for its own files, so
+/// that closing one of those a second time does not hit it. Below 1024, for `select`.
+const WATCHED_NUMBER: RawFd = 1000;
+/// Kept free below a lower limit of open files: shells take the highest numbers, up to 255.
+const BELOW_THE_LIMIT: RawFd = 16;
 
 struct Lease {
-    /// A duplicate, so that closing the inherited number does not end the watching. A program
-    /// can still close or replace any number, so the pipe is checked against device and inode
-    /// before its end counts.
+    /// A duplicate on a high number, so that closing the inherited number, or a number the
+    /// program had itself, does not end the watching. A program can still close or replace any
+    /// number, so the pipe is checked against device and inode before its end counts.
     pipe: File,
     device: u64,
     inode: u64,
@@ -88,12 +93,28 @@ fn lease() -> Option<&'static Arc<Lease>> {
 }
 
 /// Never silent: the language bindings run without a log subscriber.
-fn warn(message: &str) {
+pub(super) fn warn(message: &str) {
     if tracing::dispatcher::has_been_set() {
         tracing::warn!("{message}");
     } else {
         // Nothing to do where even this cannot be said.
         drop(writeln!(std::io::stderr(), "reiny: {message}"));
+    }
+}
+
+/// For the thread that keeps the time of the forced exit: a line on stderr if it can be written
+/// without waiting, and none otherwise. A pipe that takes anything takes a line this short.
+fn warn_without_waiting(message: &str) {
+    let line = format!("reiny: {message}\n");
+    let mut poll = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one live `pollfd` and no waiting.
+    if unsafe { libc::poll(&raw mut poll, 1, 0) } == 1 && poll.revents & libc::POLLOUT != 0 {
+        // SAFETY: the line is live for the length given; nothing to do if it is not taken.
+        unsafe { libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len()) };
     }
 }
 
@@ -145,14 +166,9 @@ fn claim(value: &str) -> Result<Lease, String> {
     };
     let (inherited, device, inode) = parse()
         .ok_or_else(|| format!("{OWNER_LEASE_ENV}={value} is not <descriptor>:<device>:<inode>"))?;
-    // SAFETY: duplicating only reads the descriptor table; a closed number is an error.
-    let duplicate = unsafe { libc::fcntl(inherited, libc::F_DUPFD_CLOEXEC, 3) };
-    if duplicate < 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(format!("descriptor {inherited}: {error}"));
-    }
-    // SAFETY: `fcntl` has just created the descriptor, and nothing else owns it.
-    let pipe = File::from(unsafe { OwnedFd::from_raw_fd(duplicate) });
+    let pipe = duplicate_high(inherited)
+        .map(File::from)
+        .map_err(|error| format!("descriptor {inherited}: {error}"))?;
     if !is_pipe(&pipe, device, inode) {
         return Err(format!("descriptor {inherited} is not the owner's pipe"));
     }
@@ -166,6 +182,39 @@ fn claim(value: &str) -> Result<Lease, String> {
         inode,
         shutdowns: Mutex::default(),
     })
+}
+
+/// Duplicate `inherited`, close-on-exec, to `WATCHED_NUMBER` or above. Where the limit of open
+/// files does not reach that far (256 is usual on macOS) it goes just below the limit, and
+/// where there is no room either, to half that number and so on.
+fn duplicate_high(inherited: RawFd) -> std::io::Result<OwnedFd> {
+    let mut lowest = WATCHED_NUMBER.min(open_file_limit().saturating_sub(BELOW_THE_LIMIT));
+    loop {
+        lowest = lowest.max(3);
+        // SAFETY: duplicating only reads the descriptor table; a closed number is an error.
+        let duplicate = unsafe { libc::fcntl(inherited, libc::F_DUPFD_CLOEXEC, lowest) };
+        if duplicate >= 0 {
+            // SAFETY: `fcntl` has just created the descriptor, and nothing else owns it.
+            return Ok(unsafe { OwnedFd::from_raw_fd(duplicate) });
+        }
+        if lowest == 3 {
+            return Err(std::io::Error::last_os_error());
+        }
+        lowest /= 2;
+    }
+}
+
+/// The soft limit of open files; `RawFd::MAX` where there is none or it cannot be read.
+fn open_file_limit() -> RawFd {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit` only writes into the struct.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return RawFd::MAX;
+    }
+    RawFd::try_from(limit.rlim_cur).unwrap_or(RawFd::MAX)
 }
 
 fn is_pipe(file: &File, device: u64, inode: u64) -> bool {
@@ -217,6 +266,8 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
             warn("the deployment owner is gone; stopping");
         });
     if spawned.is_err() {
+        // Written first: the process may end as soon as shutdown is requested.
+        warn_without_waiting("the deployment owner is gone; stopping");
         lease.shut_down();
     }
     std::thread::sleep(EXIT_GRACE);
