@@ -26,8 +26,9 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
   descriptor only if it is a pipe with the named device and inode, and looks again
   at its end of file, before anything is stopped. Anything else is left alone, with
   one warning: a mistake must leave a module running, not stop one.
-- It reads from a duplicate on a high number (1000, or just below a lower limit of
-  open files), so that a stray `close` of a number the program had does not hit
+- It reads from a duplicate on a high number (1000, or with a lower limit of open
+  files the first of 500, 250, 125 and so on that it allows; `fcntl` alone says
+  which), so that a stray `close` of a number the program had does not hit
   it. That does not change what counts at the end of file: a descriptor that is
   closed or replaced by then is not believed, and the module goes on.
 - `open` fails if the owner is gone by the time it would return.

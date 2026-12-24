@@ -117,7 +117,8 @@ fn replace_the_lease_descriptors() {
 }
 
 /// Close `numbers`, whoever owns them, as a program does that closes what it takes for its own.
-/// Only once the watcher reads: before that there is no end it could see. Returns that thread.
+/// The watcher is waited for first, so that the close hits a `read` that is under way, as in a
+/// program that has run for a while. Returns that thread.
 #[cfg(target_os = "linux")]
 fn close_while_watched(numbers: &[i32]) -> i32 {
     let watcher = wait_for_the_read(&lease_numbers());
@@ -400,6 +401,32 @@ fn helper() {
             Ok(())
         })
         .expect("clean exit"),
+        "ended-pipe-then-context" => {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let _first = ModuleContext::open(options()).await.unwrap();
+                replace_the_lease_descriptors();
+                ModuleContext::open(options()).await.unwrap();
+                say("second opened");
+            });
+        }
+        #[cfg(target_os = "linux")]
+        "high-numbers-closed" => run_with(host_options(), |cloudy| async move {
+            let mut numbers = lease_numbers();
+            numbers.retain(|number| *number >= OWN_FILES);
+            close_while_watched(&numbers);
+            let runtime = tempfile::tempdir()?;
+            let mut command = tokio::process::Command::new(cloudy.artifact("driver")?);
+            match cloudy.spawn_owned_child("driver", &mut command, runtime.path()) {
+                Ok(_) => say("spawned"),
+                Err(error) => say(&format!("not spawned: {error:#}")),
+            }
+            say("up");
+            cloudy.shutdown().await;
+            say("shutdown");
+            Ok(())
+        })
+        .expect("clean exit"),
         other => panic!("unknown mode {other}"),
     }
 }
@@ -408,6 +435,7 @@ struct Module {
     child: Child,
     lines: mpsc::Receiver<String>,
     seen: Vec<String>,
+    mode: String,
     /// Everything else on stderr.
     warnings: mpsc::Receiver<String>,
 }
@@ -511,6 +539,7 @@ impl Module {
             child,
             lines,
             seen: Vec::new(),
+            mode: mode.to_owned(),
             warnings,
         }
     }
@@ -546,28 +575,62 @@ impl Module {
 
     fn wait_for(&mut self, wanted: &str) {
         while !self.seen.iter().any(|line| line.starts_with(wanted)) {
-            let line = self
-                .lines
-                .recv_timeout(PATIENCE)
-                .unwrap_or_else(|_| panic!("no {wanted:?}; saw {:?}", self.seen));
-            self.seen.push(line);
+            match self.lines.recv_timeout(PATIENCE) {
+                Ok(line) => self.seen.push(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let report = self.report();
+                    panic!("timed out after {PATIENCE:?} waiting for {wanted:?}; {report}")
+                }
+                // Its stderr is closed: it is ending or has ended.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = self.ended_within(PATIENCE);
+                    let report = self.report();
+                    panic!("the module ended before it said {wanted:?}; {report}")
+                }
+            }
         }
     }
 
-    fn exit(&mut self) -> ExitStatus {
-        let deadline = Instant::now() + PATIENCE;
+    fn ended_within(&mut self, patience: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + patience;
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            let status = self.child.try_wait().unwrap();
+            if status.is_some() || Instant::now() >= deadline {
                 return status;
             }
-            assert!(Instant::now() < deadline, "the module did not exit");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
+    /// Which module this is, whether it runs, and all it wrote to stderr.
+    fn report(&mut self) -> String {
+        let status = self.child.try_wait().unwrap().map_or_else(
+            || "still running".to_owned(),
+            |status| format!("ended with {status}"),
+        );
+        self.seen.extend(self.lines.try_iter());
+        format!(
+            "mode {:?}, {status}, said {:?}, other stderr {:?}",
+            self.mode,
+            self.seen,
+            self.warnings.try_iter().collect::<Vec<_>>()
+        )
+    }
+
+    fn exit(&mut self) -> ExitStatus {
+        if let Some(status) = self.ended_within(PATIENCE) {
+            return status;
+        }
+        let report = self.report();
+        panic!("timed out after {PATIENCE:?} waiting for the module to exit; {report}")
+    }
+
     fn still_running_after(&mut self, wait: Duration) {
         std::thread::sleep(wait);
-        assert_eq!(self.child.try_wait().unwrap(), None, "{:?}", self.seen);
+        if self.child.try_wait().unwrap().is_some() {
+            let report = self.report();
+            panic!("the module stopped although it should go on; {report}");
+        }
     }
 }
 
@@ -681,7 +744,7 @@ fn stops_and_cleans_up(mut module: Module, owner: std::io::PipeWriter) {
 #[test]
 fn the_watched_descriptor_has_a_high_number() {
     // 256 is the usual soft limit on macOS, 64 is below any high number of a larger one.
-    for (limit, watched) in [(1024, 1000), (256, 240), (64, 48)] {
+    for (limit, watched) in [(1024, 1000), (256, 250), (64, 62)] {
         let (mut module, owner) = Module::spawn_limited("where-is-it", limit, None);
         let numbers = module.numbers();
         assert!(numbers.contains(&watched), "limit {limit}: {numbers:?}");
@@ -692,8 +755,8 @@ fn the_watched_descriptor_has_a_high_number() {
 #[test]
 fn a_lease_inherited_above_the_limit_is_taken() {
     // An owned child gets its host's high number and may have a lower limit of its own.
-    let (mut module, owner) = Module::spawn_limited("where-is-it", 256, Some(1000));
-    assert_eq!(module.numbers(), [240, 1000]);
+    let (mut module, owner) = Module::spawn_limited("where-is-it", 64, Some(200));
+    assert_eq!(module.numbers(), [62, 200]);
     stops_and_cleans_up(module, owner);
 }
 
@@ -701,7 +764,7 @@ fn a_lease_inherited_above_the_limit_is_taken() {
 fn a_taken_top_of_the_limit_leaves_a_lower_high_number() {
     let (mut module, owner) = Module::spawn_limited("top-taken", 256, None);
     let numbers = module.numbers();
-    assert!(numbers.contains(&120), "{numbers:?}");
+    assert!(numbers.contains(&125), "{numbers:?}");
     stops_and_cleans_up(module, owner);
 }
 
@@ -851,4 +914,61 @@ fn a_program_the_module_starts_does_not_get_the_lease() {
     );
     drop(owner);
     assert!(module.exit().success());
+}
+
+/// The end of another file on our number is not the owner's, for `open` either.
+#[test]
+fn an_ended_pipe_on_the_number_does_not_refuse_a_context() {
+    let (mut module, _owner) = Module::spawn("ended-pipe-then-context");
+    module.wait_for("second opened");
+    assert!(module.exit().success());
+}
+
+/// The limit of the design where it differs from 0.12.0: the watched number is a high one, so
+/// closing only those loses it.
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_the_high_numbers_keeps_the_module_running_and_refuses_an_owned_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bundle = tempfile::tempdir().unwrap();
+    let script = bundle.path().join("driver.sh");
+    let driver = bundle.path().join("driver");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A subprocess copy keeps this process from holding a write descriptor at exec.
+    assert!(
+        Command::new("cp")
+            .arg("-p")
+            .args([&script, &driver])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (read, owner) = std::io::pipe().unwrap();
+    let limits = (Some(1024), None);
+    let mut module = Module::start(
+        "high-numbers-closed",
+        read,
+        Some(bundle.path()),
+        None,
+        limits,
+    );
+    module.wait_for("up");
+    assert!(
+        module
+            .seen
+            .iter()
+            .any(|line| line.starts_with("not spawned: ")
+                && line.contains("closed the descriptor of the deployment owner's pipe")),
+        "{:?}",
+        module.seen
+    );
+    drop(owner);
+    module.still_running_after(SETTLED);
+    let report = module.report();
+    assert!(
+        report.contains("no longer watching the deployment owner"),
+        "{report}"
+    );
 }

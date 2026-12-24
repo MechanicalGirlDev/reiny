@@ -19,8 +19,6 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Where the watched duplicate goes: far above the numbers a program gets for its own files, so
 /// that closing one of those a second time does not hit it. Below 1024, for `select`.
 const WATCHED_NUMBER: RawFd = 1000;
-/// Kept free below a lower limit of open files: shells take the highest numbers, up to 255.
-const BELOW_THE_LIMIT: RawFd = 16;
 
 struct Lease {
     /// A duplicate on a high number, so that closing the inherited number, or a number the
@@ -119,6 +117,11 @@ pub(crate) fn owner_is_gone() -> bool {
     lease().is_some_and(|lease| lease.ended())
 }
 
+/// Whether the program closed the watched descriptor, which an owned child would need.
+pub(crate) fn closed() -> bool {
+    lease().is_some_and(|lease| lease.pipe.metadata().is_err())
+}
+
 /// Hand the lease on to an owned child, the only program of ours that gets it.
 pub(crate) fn pass_on(command: &mut tokio::process::Command) {
     let Some(lease) = lease() else {
@@ -168,11 +171,10 @@ fn claim(value: &str) -> Result<Lease, String> {
     })
 }
 
-/// Duplicate `inherited`, close-on-exec, to `WATCHED_NUMBER` or above. Where the limit of open
-/// files does not reach that far (256 is usual on macOS) it goes just below the limit, and
-/// where there is no room either, to half that number and so on.
+/// Duplicate `inherited`, close-on-exec, to `WATCHED_NUMBER` or above. Where that fails, as
+/// with a lower limit of open files (256 is usual on macOS), to half of it, and so on.
 fn duplicate_high(inherited: RawFd) -> std::io::Result<OwnedFd> {
-    let mut lowest = WATCHED_NUMBER.min(open_file_limit().saturating_sub(BELOW_THE_LIMIT));
+    let mut lowest = WATCHED_NUMBER;
     loop {
         lowest = lowest.max(3);
         // SAFETY: duplicating only reads the descriptor table; a closed number is an error.
@@ -186,19 +188,6 @@ fn duplicate_high(inherited: RawFd) -> std::io::Result<OwnedFd> {
         }
         lowest /= 2;
     }
-}
-
-/// The soft limit of open files; `RawFd::MAX` where there is none or it cannot be read.
-fn open_file_limit() -> RawFd {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `getrlimit` only writes into the struct.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
-        return RawFd::MAX;
-    }
-    RawFd::try_from(limit.rlim_cur).unwrap_or(RawFd::MAX)
 }
 
 fn is_pipe(file: &File, device: u64, inode: u64) -> bool {
