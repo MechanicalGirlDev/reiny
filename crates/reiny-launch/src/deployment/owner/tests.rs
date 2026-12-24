@@ -15,6 +15,8 @@ mod readiness;
 mod rejected_apply;
 #[cfg(unix)]
 mod retiring;
+#[cfg(target_os = "linux")]
+mod stuck_disk;
 #[cfg(unix)]
 mod task_report;
 

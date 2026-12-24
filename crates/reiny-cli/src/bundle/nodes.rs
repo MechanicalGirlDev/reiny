@@ -76,7 +76,7 @@ pub(super) fn bundle_nodes(
             &destination,
         )?;
         write_bundle_files(&destination)?;
-        let mut slot = format!("__bundle_{index}");
+        let mut slot = format!("{}{index}", reiny_launch::BUNDLE_SLOT_PREFIX);
         while slots.contains(&slot) {
             slot.push('_');
         }

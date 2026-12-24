@@ -6,6 +6,7 @@ use anyhow::{Context, Result, ensure};
 use reiny_core::host_protocol::{HostOutcome, SessionIdentity};
 use serde::{Deserialize, Serialize};
 
+use super::super::state_writer::StateWriter;
 use super::super::{atomic_json, digest, lock_file, private_directory};
 
 /// Remote descendant cleanup cannot be established by an SSH command exit.
@@ -107,6 +108,36 @@ pub(in crate::deployment) fn persist(
     atomic_json(&path, record)?;
     std::fs::File::open(directory)?.sync_all()?;
     Ok(())
+}
+
+/// `persist` on the writer's thread: the owner's loop, which stops the other hosts, does not
+/// wait for it.
+pub(in crate::deployment) fn persist_later(
+    writer: &StateWriter,
+    root: &Path,
+    record: &RemoteOwnership,
+    new: bool,
+) -> Result<()> {
+    let path = root
+        .join(".reiny/remote-ownership")
+        .join(format!("{}.json", key(&record.identity)?));
+    let (root, record) = (root.to_owned(), record.clone());
+    writer.write(path, move |_| persist(&root, &record, new));
+    Ok(())
+}
+
+/// Save a new reservation and wait for it: no SSH effect may precede it.
+pub(in crate::deployment) fn reserve(
+    writer: &StateWriter,
+    root: &Path,
+    record: &RemoteOwnership,
+) -> Result<()> {
+    persist_later(writer, root, record, true)?;
+    ensure!(
+        writer.flush(),
+        "the disk does not answer: the remote host was not started"
+    );
+    writer.failure()
 }
 
 /// Release the replacement prohibition for one exact generation.

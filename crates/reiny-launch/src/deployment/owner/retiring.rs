@@ -233,7 +233,7 @@ impl<'a> Owner<'a> {
         }
     }
 
-    /// The state is saved first; one that cannot be saved holds no request back.
+    /// The state is noted first: no request waits for the disk or fails for it.
     fn ask_the_unasked(&mut self, now: Instant) -> Result<()> {
         if self
             .retiring
@@ -243,7 +243,7 @@ impl<'a> Owner<'a> {
         {
             return Ok(());
         }
-        let saved = self.publish().context("persisting stopping state");
+        let noted = self.note();
         for (name, leaving) in &mut self.retiring.modules {
             if leaving.kill_at.is_none() {
                 let (answered, answer) = channel();
@@ -252,7 +252,7 @@ impl<'a> Owner<'a> {
                 (self.retiring.ask)(name.clone(), answered);
             }
         }
-        saved
+        noted
     }
 
     /// A module has the grace from the answer to its own request, whoever else is silent.
@@ -317,6 +317,6 @@ impl<'a> Owner<'a> {
             std::thread::park_timeout(TICK);
         }
         // Whoever waits for this end is told before anything else happens.
-        result.and(self.publish())
+        result.and(self.note())
     }
 }

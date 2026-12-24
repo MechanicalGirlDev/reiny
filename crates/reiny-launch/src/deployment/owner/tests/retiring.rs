@@ -327,21 +327,21 @@ fn nothing_is_started_again_while_the_deployment_is_being_suspended() -> Result<
 }
 
 #[test]
-fn a_state_that_cannot_be_saved_leaves_nothing_running() -> Result<()> {
+fn a_state_that_cannot_be_saved_holds_no_request_back() -> Result<()> {
     let (mut deployment, _observer) = running(&["controller"], &["controller"])?;
     let requests = hold_requests(&mut deployment);
     let state = deployment.owner.cache.join("state.json");
     std::fs::remove_file(&state)?;
     std::fs::create_dir(&state)?;
-    let failed = stop_failed(&mut deployment, "controller")
-        .err()
-        .context("saved")?;
-    assert!(format!("{failed:#}").contains("persisting stopping state"));
+    stop_failed(&mut deployment, "controller")?;
     assert_eq!(asked(&requests), ["controller"]);
     // The healthy module is asked too, once the controller is gone.
     let gone = Instant::now() + Duration::from_secs(4);
-    assert!(deployment.owner.advance(gone).is_err());
+    deployment.owner.advance(gone)?;
     assert_eq!(asked(&requests), ["controller", "module"]);
+    // The loop hears of the failed write, and ends the owner.
+    assert!(deployment.owner.writer.wait(IO_TIMEOUT));
+    assert!(deployment.owner.publish().is_err());
     deployment.owner.advance(gone + Duration::from_secs(4))?;
     assert!(deployment.owner.children.is_empty());
     Ok(())

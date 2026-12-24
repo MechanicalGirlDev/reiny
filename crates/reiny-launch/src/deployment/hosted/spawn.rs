@@ -4,6 +4,7 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -97,6 +98,11 @@ impl Hosted {
             &directory,
             listener.local_addr()?.port(),
         )?;
+        // A crash after this reservation can only leave Unknown, never erase the remote
+        // execution obligation. No SSH effects precede it.
+        if let Some(record) = &remote {
+            super::super::remote::reserve(&self.writer, &desired.root, record)?;
+        }
         // A host ends when its control connection does.
         super::super::lease::withhold(&mut command);
         command
@@ -131,6 +137,7 @@ impl Hosted {
                 failure: None,
                 remote,
                 gate,
+                writer: Arc::clone(&self.writer),
             },
         );
         let status = deployment
@@ -217,9 +224,6 @@ fn launch(
             tree_cleanup: super::super::remote::RemoteTreeCleanup::Unknown,
             reconciliation: None,
         };
-        // A crash after this reservation can only leave Unknown, never erase
-        // the remote execution obligation. No SSH effects precede this fsync.
-        super::super::remote::persist(&desired.root, &record, true)?;
         remote = Some(record);
         let (read, write) = std::io::pipe()?;
         stdout_reader = Some(read);

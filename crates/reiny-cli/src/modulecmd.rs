@@ -11,7 +11,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use reiny_engine_zenoh::ZenohOptions;
 use reiny_engine_zenoh::zenoh::{self, Wait};
-use reiny_launch::{DeploymentClient, DeploymentPlan, ModuleObserver, PreparedDeployment};
+use reiny_launch::{
+    DeploymentClient, DeploymentPhase, DeploymentPlan, ModuleObserver, PreparedDeployment,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::KEY_ROOT;
@@ -36,13 +38,110 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
 }
 
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
-    let state = reiny_launch::stop(&root_dir(path)?)?;
+    let root = root_dir(path)?;
+    // Decided before anything is noted or sent, so that a refused stop cancels no `apply`.
+    // Only the record of a running owner is compared, and in doubt it stops: what a crash
+    // or a reboot left must not keep an `apply` of another name from being cancelled. The
+    // record is read, not the owner asked, as an owner that replaces processes answers
+    // nothing.
+    if path.is_file() {
+        match reiny_launch::root_is_owned(&root) {
+            Ok(true) => compare_with_record(path, &root)?,
+            Ok(false) => {}
+            Err(error) => crate::warn(format_args!(
+                "warning: the owner lock cannot be read: {error:#}; stopping without \
+                 comparing the names"
+            )),
+        }
+    }
+    let state = reiny_launch::stop(&root)?;
     if json {
         print_json(&state)
     } else {
         println!("{}", serde_json::to_string_pretty(&state)?);
         Ok(())
     }
+}
+
+/// Refuse, or warn, as the record of the running owner says. A deployment that ended is
+/// not one to protect.
+fn compare_with_record(manifest: &Path, root: &Path) -> Result<()> {
+    let Some(record) = reiny_launch::last_status(root).transpose() else {
+        return Ok(());
+    };
+    // A new owner takes the lock before it writes its record: until then the record is
+    // still that of the owner before it, whose process is gone.
+    if cfg!(target_os = "linux")
+        && record
+            .as_ref()
+            .is_ok_and(|state| !Path::new(&format!("/proc/{}", state.owner_pid)).exists())
+    {
+        return Ok(());
+    }
+    if record.as_ref().is_ok_and(|state| {
+        matches!(
+            state.phase,
+            DeploymentPhase::Stopped | DeploymentPhase::Completed
+        )
+    }) {
+        return Ok(());
+    }
+    if let Some(warning) = refuse_another_deployment(manifest, root, || Ok(record?.deployment))? {
+        crate::warn(format_args!("warning: {warning}"));
+    }
+    Ok(())
+}
+
+/// `stop <file>` means the deployment that file declares. Only a file that plainly
+/// names another one than the record of its directory is refused: stopping must not
+/// get harder because the file or the record is broken.
+fn refuse_another_deployment(
+    manifest: &Path,
+    root: &Path,
+    recorded: impl FnOnce() -> Result<String>,
+) -> Result<Option<String>> {
+    let named = match declared_deployment(manifest) {
+        Ok(named) => named,
+        Err(error) => {
+            return Ok(Some(format!(
+                "no deployment name from {}: {error:#}; stopping the one running there",
+                manifest.display()
+            )));
+        }
+    };
+    let recorded = match recorded() {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            return Ok(Some(format!(
+                "the record of the deployment cannot be read: {error:#}; \
+                 stopping it without comparing with '{named}'"
+            )));
+        }
+    };
+    if recorded == named {
+        return Ok(None);
+    }
+    anyhow::bail!(
+        "{} declares deployment '{named}', but the last record of its directory is of \
+         '{recorded}'; nothing was stopped. To stop what runs there: `reiny stop {}`",
+        manifest.display(),
+        reiny_launch::shell_word(&root.display().to_string())
+    )
+}
+
+fn declared_deployment(manifest: &Path) -> Result<String> {
+    /// Typed as the loader reads it: `deployment: 2` is the name "2".
+    #[derive(serde::Deserialize)]
+    struct Declared {
+        deployment: Option<String>,
+    }
+    let text = std::fs::read_to_string(manifest)?;
+    // The loader refuses a duplicate key anywhere, which the typed read would skip.
+    serde_yaml::from_str::<serde_yaml::Value>(&text)?;
+    serde_yaml::from_str::<Declared>(&text)?
+        .deployment
+        .filter(|name| !name.is_empty())
+        .context("it declares no `deployment`")
 }
 
 pub(crate) fn supervise(path: &Path) -> Result<()> {
@@ -209,4 +308,56 @@ pub(crate) fn root_dir(path: &Path) -> Result<PathBuf> {
 fn print_json(value: &impl Serialize) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(root: &Path) -> Result<PathBuf> {
+        let path = root.join("sim.yaml");
+        std::fs::write(&path, "deployment: sim\n")?;
+        Ok(path)
+    }
+
+    #[test]
+    fn a_stop_that_cannot_compare_the_names_goes_on_with_a_warning() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let sim = manifest(directory.path())?;
+        let warning =
+            refuse_another_deployment(&sim, directory.path(), || anyhow::bail!("no answer"))?
+                .context("silent")?;
+        assert!(
+            warning.contains("no answer") && warning.contains("'sim'"),
+            "{warning}"
+        );
+        Ok(())
+    }
+
+    /// The command in the refusal is pasted into a shell.
+    #[cfg(unix)]
+    #[test]
+    fn the_printed_stop_command_names_the_directory_for_a_shell() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for name in ["plain", "two words", "nop's $robot;x", r"back\slash"] {
+            let root = directory.path().join(name);
+            std::fs::create_dir(&root)?;
+            let sim = manifest(&root)?;
+            let refused = refuse_another_deployment(&sim, &root, || Ok("robot".into()));
+            let message = refused.err().context("another deployment")?.to_string();
+            let word = message
+                .split_once("`reiny stop ")
+                .and_then(|(_, rest)| rest.strip_suffix('`'))
+                .context("no command")?;
+            let read = std::process::Command::new("sh")
+                .args(["-c", &format!("printf %s {word}")])
+                .output()?;
+            assert_eq!(
+                String::from_utf8_lossy(&read.stdout),
+                root.display().to_string(),
+                "{message}"
+            );
+        }
+        Ok(())
+    }
 }
