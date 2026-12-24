@@ -9,6 +9,7 @@ use tokio::sync::{Notify, watch};
 pub(crate) enum HostedEvent {
     StopRequested,
     ReadinessLost,
+    TransportClosed,
 }
 
 /// Synchronous revocation to run before publishing a hosted stop/loss event.
@@ -25,6 +26,7 @@ pub(crate) struct Shutdown {
 #[derive(Default)]
 struct Inner {
     flag: AtomicBool,
+    transport_closed: AtomicBool,
     notify: Notify,
     hosted: Option<watch::Sender<Option<HostedEvent>>>,
     stop_hook: OnceLock<Arc<dyn StopHook>>,
@@ -91,6 +93,18 @@ impl Shutdown {
     }
 
     /// Poll whether it has been triggered.
+    /// The transport closed under the module: shut down, and remember why.
+    pub(crate) fn close_transport(&self) {
+        self.inner.transport_closed.store(true, Ordering::SeqCst);
+        // Before `trigger`, which would report a requested stop: the first event stands.
+        self.hosted_event(HostedEvent::TransportClosed);
+        self.trigger();
+    }
+
+    pub(crate) fn is_transport_closed(&self) -> bool {
+        self.inner.transport_closed.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn is_triggered(&self) -> bool {
         self.inner.flag.load(Ordering::SeqCst)
     }

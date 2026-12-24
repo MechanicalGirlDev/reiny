@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -46,7 +47,7 @@ pub(crate) struct ModuleRuntime {
     pub(crate) config_dir: Option<PathBuf>,
     pub(crate) child_engine_config: Option<ChildEngineConfig>,
     ports: Arc<Mutex<Ports>>,
-    stop: Option<Guard>,
+    stop: Option<StopPort>,
     stop_answers: StopAnswers,
     /// Every owned child's supervisor holds a receiver until the child is reaped.
     supervision: tokio::sync::watch::Sender<()>,
@@ -168,6 +169,63 @@ impl Registration {
     }
 }
 
+/// What the log and the error of a module say when its transport closed under it.
+pub(crate) const TRANSPORT_CLOSED: &str = "the transport closed";
+
+/// The responder of `@stop`. An engine that drops its callback while the module still holds it has
+/// closed the transport: the module can no longer be reached or stopped, and ends itself.
+struct StopPort {
+    released: Arc<AtomicBool>,
+    _responder: Guard,
+}
+
+impl Drop for StopPort {
+    fn drop(&mut self) {
+        // Before the field goes: what follows is the end of the module, not a fault.
+        self.released.store(true, Ordering::Release);
+    }
+}
+
+/// Held by the callback of the `@stop` responder, so that it is dropped with it.
+struct Reachable {
+    released: Arc<AtomicBool>,
+    shutdown: Shutdown,
+    ports: Weak<Mutex<Ports>>,
+    log: tracing::Dispatch,
+}
+
+impl Drop for Reachable {
+    fn drop(&mut self) {
+        if self.released.load(Ordering::Acquire) {
+            return;
+        }
+        // At once, on this thread and without a lock: the streams end after this.
+        self.shutdown.close_transport();
+        // The rest on a thread of its own: this one is the engine's, the mark is a file and the
+        // log is the program's.
+        let ports = self.ports.clone();
+        let log = self.log.clone();
+        let report = std::thread::Builder::new()
+            .name("reiny-transport".into())
+            .spawn(move || {
+                if let Some(ports) = ports.upgrade() {
+                    // Withdrawn as after any fault, so that a deployment owner sees one.
+                    let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
+                    ports.admission = None;
+                    ports.ready = None;
+                }
+                tracing::dispatcher::with_default(&log, || {
+                    tracing::error!(
+                        "{TRANSPORT_CLOSED}: the engine dropped the responder of `@stop`, so this \
+                         module can no longer be reached or stopped; shutting down"
+                    );
+                });
+            });
+        // Without the thread the shutdown stands; the mark follows at the end of the module.
+        drop(report);
+    }
+}
+
 /// How long the end of a module waits, in total, for its answers to `@stop`.
 const STOP_ANSWER_PATIENCE: Duration = Duration::from_millis(100);
 
@@ -254,13 +312,25 @@ impl ModuleContext {
         let reply_key = key.clone();
         let shutdown = self.shutdown.clone();
         let answers = self.module.stop_answers.clone();
-        self.module.stop = Some(self.engine.respond(
+        let released: Arc<AtomicBool> = Arc::default();
+        let reachable = Reachable {
+            released: Arc::clone(&released),
+            shutdown: shutdown.clone(),
+            ports: Arc::downgrade(&self.module.ports),
+            log: tracing::dispatcher::get_default(Clone::clone),
+        };
+        let responder = self.engine.respond(
             &key,
             Box::new(move |query| {
+                let _reachable = &reachable;
                 let thread = std::thread::Builder::new().name("reiny-stop-ack".into());
                 answers.stop(thread, &shutdown, query, reply_key.clone());
             }),
-        )?);
+        )?;
+        self.module.stop = Some(StopPort {
+            released,
+            _responder: responder,
+        });
         Ok(())
     }
 }
