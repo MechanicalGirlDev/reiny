@@ -217,11 +217,14 @@ impl Cli {
         } else {
             command
         });
-        if command == "apply-source" {
+        if command == "apply-source" || command == "apply-follow-source" {
             // Builds from the manifest, as an operator's repeated apply does.
             process
                 .arg(fixture.root.path())
-                .args(["--ready-timeout", "20", "--detach"]);
+                .args(["--ready-timeout", "20"]);
+            if command == "apply-source" {
+                process.arg("--detach");
+            }
         } else if command == "prepare" {
             process
                 .arg(fixture.root.path())
@@ -238,7 +241,7 @@ impl Cli {
         process.args(["--events", "jsonl"]);
         if command == "apply-detached" {
             process.arg("--detach");
-        } else if command != "apply-source" {
+        } else if !command.ends_with("-source") {
             process.arg("--control-stdin");
         }
         let mut child = process
@@ -1184,4 +1187,69 @@ async fn a_stop_cancels_an_apply_of_a_prepared_plan_read_from_a_pipe() -> Result
     let error = events.last().context("terminal")?["error"].to_string();
     ensure!(error.contains("was stopped"), "{error}");
     closed(replaced).await
+}
+
+/// A foreground apply ends its owner once its tasks are done. That is not a stop, so
+/// another apply that is being prepared goes on. `owner` says whether the foreground
+/// apply is the one that started the deployment.
+#[cfg(unix)]
+async fn completed_tasks_cancel_nothing(owner: bool) -> Result<()> {
+    let fixture = Fixture::new()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let session = fabric()?;
+    let runtime = (listener.local_addr()?.to_string(), endpoint(&session)?);
+    let runtime = Some((runtime.0.as_str(), runtime.1.as_str()));
+    let _ready = session
+        .liveliness()
+        .declare_token(fixture.ready_key())
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    let describe = |gate: Option<String>| -> Result<()> {
+        fixture.manifest(gate, runtime)?;
+        set_run(&fixture, "kind", "task")
+    };
+    describe(None)?;
+    let started = Cli::spawn(
+        if owner {
+            "apply-follow-source"
+        } else {
+            "apply-source"
+        },
+        &fixture,
+    )?;
+    let app = connection(&listener).await?;
+    let mut following = if owner {
+        started
+    } else {
+        started.finish("stopped", 0).await?;
+        Cli::spawn("apply-follow-source", &fixture)?
+    };
+    following.event("ready").await?;
+    describe(Some(gate.local_addr()?.to_string()))?;
+    let preparing = Cli::spawn("apply-source", &fixture)?;
+    let mut building = [connection(&gate).await?, connection(&gate).await?];
+
+    drop(app);
+    following.finish("stopped", 0).await?;
+    release(&mut building).await?;
+
+    preparing.finish("stopped", 0).await?;
+    let app = connection(&listener).await?;
+    reiny_launch::DeploymentClient::find(fixture.root.path())?
+        .context("owner")?
+        .stop()?;
+    closed(app).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn tasks_that_end_a_foreground_apply_cancel_no_other_apply() -> Result<()> {
+    completed_tasks_cancel_nothing(true).await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn tasks_that_end_a_repeated_foreground_apply_cancel_no_other_apply() -> Result<()> {
+    completed_tasks_cancel_nothing(false).await
 }

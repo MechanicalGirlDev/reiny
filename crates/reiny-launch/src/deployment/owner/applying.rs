@@ -207,6 +207,45 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn an_apply_verified_while_the_deployment_fails_is_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
+        owner.status.phase = DeploymentPhase::Failed;
+        verification.send(Ok(prepared))?;
+
+        owner.advance_apply(&AtomicBool::new(false));
+
+        let error = answer(&mut client)?;
+        assert!(error.contains("failed during this apply"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn an_apply_verified_while_hosts_are_failing_is_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1)?;
+        hosted.stop_all(
+            &prepared,
+            &mut owner.status,
+            StopReason::AdmissionAborted,
+            DeploymentPhase::Failed,
+        )?;
+        owner.hosted = Some(hosted);
+        verification.send(Ok(prepared))?;
+
+        owner.advance_apply(&AtomicBool::new(false));
+
+        let error = answer(&mut client)?;
+        assert!(error.contains("failed during this apply"), "{error}");
+        Ok(())
+    }
+
     /// The hosts of a suspending deployment take a while to end, during which the phase
     /// does not say yet that it is suspended.
     #[test]

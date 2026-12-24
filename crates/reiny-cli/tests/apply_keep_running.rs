@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
@@ -1117,4 +1117,98 @@ fn an_apply_cancelled_by_a_stop_does_not_claim_that_an_unanswering_owner_stopped
     deployment.command(&["stop"]).output()?;
     wait_gone(healthy)?;
     wait_gone(silent)
+}
+
+/// Delays `fsync`, as a slow disk does, in a process that preloads it.
+#[cfg(target_os = "linux")]
+const SLOW_FSYNC: &str = "
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <unistd.h>
+int fsync(int fd) {
+    int (*real)(int) = (int (*)(int))dlsym(RTLD_NEXT, \"fsync\");
+    usleep(500000);
+    return real(fd);
+}
+";
+
+/// Whoever is told that the deployment is stopped must also find it recorded.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_successful_reiny_stop_has_recorded_the_stop() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let source = deployment.root.path().join("slow.c");
+    let library = deployment.root.path().join("slow.so");
+    std::fs::write(&source, SLOW_FSYNC)?;
+    let compiled = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .arg("-ldl")
+        .status()?;
+    ensure!(compiled.success(), "compiling the slow disk");
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    // The owner inherits the slow disk from the `apply` that starts it.
+    let applied = deployment
+        .command(&["apply", "--detach", "--ready-timeout", READY])
+        .env("LD_PRELOAD", &library)
+        .output()?;
+    ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+
+    let recorded = reiny_launch::last_status(deployment.root.path())?.context("no record")?;
+    assert_eq!(recorded.phase, DeploymentPhase::Stopped);
+    Ok(())
+}
+
+/// The owner's lock explains why a stop failed; it never holds the request back.
+#[test]
+fn reiny_stop_stops_without_a_usable_owner_lock() -> Result<()> {
+    for removed in [false, true] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        let owner = deployment.status()?.owner_pid;
+        let lock = deployment.root.path().join(".reiny/owner.lock");
+        if removed {
+            std::fs::remove_file(&lock)?;
+        } else {
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400))?;
+        }
+
+        let stopped = deployment.command(&["stop"]).output()?;
+
+        ensure!(
+            stopped.status.success(),
+            "lock removed: {removed}: {}",
+            stderr(&stopped)
+        );
+        wait_gone(healthy)?;
+        wait_gone(owner)?;
+    }
+    Ok(())
+}
+
+/// Like a card that was remounted read-only, which is when a robot has to be stopped.
+#[test]
+fn reiny_stop_reaches_the_owner_when_nothing_can_be_written() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    let cache = deployment.root.path().join(".reiny");
+    let writable = std::fs::metadata(&cache)?.permissions();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o500))?;
+    if std::fs::write(cache.join("probe"), "").is_ok() {
+        std::fs::set_permissions(&cache, writable)?;
+        println!("skipped: this user writes whatever the mode says");
+        return deployment.stop_leaves_nothing(healthy);
+    }
+
+    let stopped = deployment.command(&["stop"]).output();
+    let ended = wait_gone(healthy).and_then(|()| wait_gone(owner));
+    std::fs::set_permissions(&cache, writable)?;
+
+    stopped?;
+    ended
 }
