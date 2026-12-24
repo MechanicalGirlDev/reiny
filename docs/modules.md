@@ -1158,6 +1158,28 @@ for whatever reason: a signal to the owner, a `stop` of an older reiny, a
 This does not concern a first `apply`, a deployment that had stopped or failed
 before the `apply` began, or one whose tasks ended normally.
 
+### When the state cannot be saved
+
+The owner writes `.reiny/state.json` on a thread of its own, so a disk that is slow
+or does not answer holds back neither a stop nor failure handling.
+
+- A disk that keeps up has each change before modules are asked to stop and before
+  anyone is told of it. One that takes more than 100 ms is not waited for again
+  until it has caught up, so `Ready` and `Completed` can then be reported before
+  they are recorded.
+- That the deployment has stopped is reported only once it is recorded. The owner
+  waits up to 10 s. After that, or after a write that fails, `reiny stop` exits
+  with 1 and says `stopped, but the state could not be saved`: the modules have
+  ended, and `.reiny/state.json` still shows an earlier state.
+- While something is unwritten, no module is restarted and an `apply` waits. After
+  10 s without progress it is refused.
+- A start does not sync what it writes (a module's bindings, the plan that was
+  taken over). The one exception is the reservation of a remote host, which must be
+  on disk before SSH is run: the owner waits up to 10 s for it and otherwise does
+  not start the host.
+- Not covered: a file system on which creating a directory or a log file blocks
+  still holds a start.
+
 ### Cancelling `apply`
 
 Ctrl+C during an `apply` (or `run`) that started the deployment stops everything

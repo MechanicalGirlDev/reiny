@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### A disk that does not answer no longer keeps modules running
+
+- The owner saved its state with an `fsync` on the thread that serves `stop` and
+  ends processes. While that `fsync` did not return, `reiny stop`, SIGTERM,
+  failure handling and `suspend_deployment` did nothing, and the modules went on
+  running. The state is now written on a thread of its own.
+- `reiny stop` fails with `stopped, but the state could not be saved: …` when
+  everything has ended but the record of it could not be written. It waits up to
+  10 s for the disk. A write that fails with an error is reported the same way.
+- While the state is unwritten, no module is restarted and an `apply` waits; after
+  10 s without progress it is refused.
+- Starting a module and taking over a plan no longer `fsync` the bindings and the
+  cached plan. The records of SSH placements are saved off the owner's loop.
+
 ### `reiny stop` works while an `apply` is in progress
 
 - A `reiny stop` while a repeated `apply` was still preparing (building, verifying)
