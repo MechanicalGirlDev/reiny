@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Ctrl+C ends an `apply` whose owner does not answer
+
+- `apply` asks a running owner more than once before it sends the plan, and each time it
+  waited up to 30 s for an owner that does not answer, Ctrl+C or not: the command could
+  take 60 s to end. Ctrl+C, SIGTERM, SIGHUP or a `reiny stop` now end these waits at
+  once. A cancelled `apply` then waits at most 5 s for the owner that it reports on.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its
