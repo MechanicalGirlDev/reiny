@@ -520,3 +520,38 @@ fn an_owner_does_not_listen_before_its_first_record_is_saved() -> Result<()> {
     assert!(listened, "never listened");
     Ok(())
 }
+
+#[test]
+fn that_the_deployment_has_stopped_is_told_once_it_is_recorded() -> Result<()> {
+    for writable in [true, false] {
+        let root = tempfile::tempdir()?;
+        let prepared = one_module(root.path(), "exec sleep 600", |_| {})?;
+        let observed: &'static Observed = Box::leak(Box::default());
+        let mut owner = Owner::new(prepared, observed, BTreeMap::new())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let _client = TcpStream::connect(listener.local_addr()?)?;
+        owner.waiters.push(Waiter {
+            stream: listener.accept()?.0,
+            action: Action::WaitTerminal,
+            deadline: None,
+        });
+        let state = owner.desired.root.join(".reiny/state.json");
+        let held = writable.then(|| hold(&state));
+        let refused = (!writable).then(|| refuse(&owner.desired.root));
+
+        // As on the way to a stop, and as the loop does in each pass after it.
+        owner.status.phase = DeploymentPhase::Stopped;
+        owner.note()?;
+        std::thread::sleep(Duration::from_millis(200));
+        owner.notify_waiters();
+        assert_eq!(owner.waiters.len(), 1, "told without a record, {writable}");
+
+        drop((held, refused));
+        if writable {
+            ensure!(owner.writer.wait(PATIENCE), "not written");
+            owner.notify_waiters();
+            assert!(owner.waiters.is_empty(), "not told once recorded");
+        }
+    }
+    Ok(())
+}
