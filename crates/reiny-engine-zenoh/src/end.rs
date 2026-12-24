@@ -17,6 +17,24 @@ const LOG_PATIENCE: Duration = Duration::from_millis(500);
 /// A responder's callback, where the end of the session can take it before anything else goes.
 pub(crate) type Responder = Mutex<Option<Arc<QueryCallback>>>;
 
+/// What the callback of a subscription or a watcher holds. The fields go in this order.
+pub(crate) struct Delivering<T> {
+    _first: RespondersFirst,
+    pub(crate) on_event: T,
+}
+
+/// zenoh closes a session by dropping the queryables last. So when the program closes it, the
+/// first other callback to go takes the responders' with it, before its stream ends.
+struct RespondersFirst(End);
+
+impl Drop for RespondersFirst {
+    fn drop(&mut self) {
+        if self.0.session.upgrade().is_some_and(|it| it.is_closed()) {
+            self.0.drop_responders();
+        }
+    }
+}
+
 /// What a callback holds to end the session it was declared on.
 #[derive(Clone)]
 pub(crate) struct End {
@@ -32,6 +50,14 @@ impl End {
             session: Arc::downgrade(session),
             dead: Arc::default(),
             responders: Arc::default(),
+        }
+    }
+
+    /// Hold the callback of a subscription or a watcher.
+    pub(crate) fn delivering<T>(&self, on_event: T) -> Delivering<T> {
+        Delivering {
+            _first: RespondersFirst(self.clone()),
+            on_event,
         }
     }
 

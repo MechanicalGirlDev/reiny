@@ -100,6 +100,9 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Answer queries on `key` (a concrete key) through `on_query`. Dropping one unanswered finalizes it.
     /// `on_query`'s type is [`QueryCallback`].
+    ///
+    /// Hold `on_query` as long as the guard: the SDK takes its drop for the loss of the transport,
+    /// so an engine that returns `Ok` and drops it ends a module at its start.
     fn respond(&self, key: &Key, on_query: QueryCallback) -> Result<Guard>;
 
     /// Fire a query at every responder matching `key` (a pattern).

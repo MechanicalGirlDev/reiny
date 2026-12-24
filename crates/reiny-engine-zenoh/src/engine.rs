@@ -88,10 +88,13 @@ impl Engine for Zenoh {
         key.validate()?;
         let pattern = key.clone();
         let end = self.end();
+        let held = end.delivering(on_sample);
         let subscriber = self
             .session
             .declare_subscriber(key.to_string())
             .callback(move |sample: ZSample| {
+                // Whole, so that its fields are dropped in their order.
+                let held = &held;
                 end.run(|| {
                     if sample.kind() != SampleKind::Put {
                         return;
@@ -99,7 +102,7 @@ impl Engine for Zenoh {
                     if let Some(sample) = convert(&sample)
                         && pattern.matches(&sample.key)
                     {
-                        on_sample(sample);
+                        (held.on_event)(sample);
                     }
                 });
             })
@@ -149,12 +152,14 @@ impl Engine for Zenoh {
         key.validate()?;
         let pattern = key.clone();
         let end = self.end();
+        let held = end.delivering(on_event);
         let subscriber = self
             .session
             .liveliness()
             .declare_subscriber(key.to_string())
             .history(true)
             .callback(move |sample: ZSample| {
+                let held = &held;
                 end.run(|| {
                     let Some(key) = Key::parse(sample.key_expr().as_str()) else {
                         return;
@@ -162,7 +167,7 @@ impl Engine for Zenoh {
                     if !pattern.matches(&key) {
                         return;
                     }
-                    on_event(match sample.kind() {
+                    (held.on_event)(match sample.kind() {
                         SampleKind::Put => Presence::Joined(key),
                         SampleKind::Delete => Presence::Left(key),
                     });
