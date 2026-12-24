@@ -1229,6 +1229,8 @@ plan. An answer that comes later is ignored.
 - A stop request that the owner gave up on may still leave it later, when the bus moves
   again, and it names the module, not the process: a module restarted in between can
   receive it and shut down.
+- At most 8 stop requests of one module are left hanging. A further one is not sent, and
+  that module is killed as usual.
 
 ### When the owner is gone
 
