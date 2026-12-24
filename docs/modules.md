@@ -546,7 +546,7 @@ The value counts for everything of that module that blocks: `command` puts,
 queries and replies. The price is that a link which only stalls, as on Wi-Fi, is
 closed sooner, and what is sent meanwhile is lost although `put` returns `Ok`.
 With a 100 Hz `command` beside a 500 KB/s `sensor` stream and a 6 s stall,
-nothing was lost with the default, and 212 to 310 of about 600 samples with
+nothing was lost with the default, and about 200 to 350 of 600 samples with
 500 ms. A component host cannot set it: its `zenoh_config` accepts only connect
 and listen endpoints and multicast scouting.
 
