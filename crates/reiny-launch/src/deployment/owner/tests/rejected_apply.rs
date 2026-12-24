@@ -59,18 +59,39 @@ impl ModuleObserver for RecordsConfigurations {
     }
 }
 
+/// A failed apply leaves the running modules alone, so the plan is recorded first.
 #[test]
-fn a_plan_that_cannot_be_saved_is_withdrawn_from_the_observer() -> Result<()> {
+fn a_plan_that_cannot_be_recorded_stops_nothing() -> Result<()> {
     let mut deployment = Deployment::start_beside(STAY_UP, &[("removed", STAY_UP)])?;
     let observer: &'static RecordsConfigurations = Box::leak(Box::default());
     deployment.owner.observer = observer;
     let saved = deployment.owner.cache.join("prepared.json");
     std::fs::remove_file(&saved)?;
     std::fs::create_dir(&saved)?;
+    let running: Vec<_> = deployment.owner.children.keys().cloned().collect();
     let mut plan = deployment.owner.desired.clone();
     plan.nodes.truncate(1);
+
     assert!(deployment.owner.apply(plan).is_err());
+
+    assert!(deployment.owner.children.keys().eq(&running));
     let configured = observer.0.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!(*configured, [1, 2]);
+    assert!(configured.is_empty(), "{configured:?}");
+    drop(configured);
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn the_record_after_a_rejected_apply_is_the_running_plan() -> Result<()> {
+    let mut deployment = Deployment::start_beside(STAY_UP, &[("removed", STAY_UP)])?;
+    deployment.owner.observer = &RejectsConfiguration;
+    let saved = deployment.owner.cache.join("prepared.json");
+    let before = std::fs::read(&saved)?;
+    let mut plan = deployment.owner.desired.clone();
+    plan.nodes.truncate(1);
+
+    assert!(deployment.owner.apply(plan).is_err());
+
+    assert_eq!(std::fs::read(&saved)?, before);
     deployment.owner.stop_all()
 }
