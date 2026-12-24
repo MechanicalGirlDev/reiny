@@ -9,6 +9,7 @@ mod control;
 mod data;
 mod flowart;
 mod modulecmd;
+mod ownerlog;
 mod preparecmd;
 mod project;
 
@@ -163,10 +164,10 @@ enum Command {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let code = match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error:#}");
+            ownerlog::say(&format!("{error:#}"));
             if matches!(
                 error.downcast_ref::<reiny_launch::PrepareError>(),
                 Some(reiny_launch::PrepareError::Cancelled)
@@ -176,7 +177,9 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         }
-    }
+    };
+    ownerlog::finish();
+    code
 }
 
 fn run() -> Result<()> {
@@ -254,7 +257,8 @@ fn dispatch(command: Command) -> Result<()> {
             modulecmd::stop(&path, json)
         }
         Command::Supervise { prepared } => {
-            init_tracing("info");
+            let log = ownerlog::start().context("starting the log thread")?;
+            init_tracing_into("info", move || log.clone());
             modulecmd::supervise(&prepared)
         }
         Command::Bundle {
@@ -353,10 +357,17 @@ fn positional_module(argv: &[String]) -> Option<PathBuf> {
 }
 
 fn init_tracing(level: &str) {
+    init_tracing_into(level, std::io::stderr);
+}
+
+fn init_tracing_into<W>(level: &str, writer: W)
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
     let level = tracing::Level::from_str(level).unwrap_or(tracing::Level::INFO);
     if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(level)
-        .with_writer(std::io::stderr)
+        .with_writer(writer)
         // A line that cannot be written is lost. `tracing` would say so with `eprintln!`,
         // which panics when standard error is what takes no writes.
         .log_internal_errors(false)
