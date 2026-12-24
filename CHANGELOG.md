@@ -396,10 +396,10 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   engine is closed: publishing, declaring and querying fail, presence is
   withdrawn and the other callbacks are dropped, so their streams end. What
   happens to the process then follows the rules there were: a module that drops a
-  port after its stream ends shuts down; one that stays without presence is
-  stopped by the owner 30 s after its start at the earliest and left `failed`.
-  A module older than that is restarted only if it has exited before the owner
-  looks again.
+  port after its stream ends shuts down, and `restart` decides; one that keeps
+  its ports stays, `Degraded`. `reiny stop` cannot reach such a zenoh module
+  through its closed session: it is killed after the 2 s of grace without its
+  cleanup, which ran before.
 - A link is closed, and its presence withdrawn, after a callback panic also when
   the log cannot be written or a write to it never returns. A zenoh session is
   closed then too, and whoever delivered on its own thread gets it back.
