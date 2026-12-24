@@ -489,6 +489,16 @@ Local queues sends without a bound; Link reports a full send buffer as an
 error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
+
+With Zenoh, an input with the default `fifo` that the module does not read, or
+reads more slowly than it is filled, can keep `reiny stop` from reaching the
+module. Once 256 samples wait, the thread that received the next one waits for the
+reader, and the stop request arrives on those same threads. The module is then
+killed without cleanup, although `reiny stop` reports success. This needs neither
+a hung peer nor a broken network. Read every input until the process ends, also
+during a slow startup and during cleanup, or give the input
+`buffer: { latest: 1 }`, which keeps only the newest sample and drops the others.
+
 With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
 default `wait_before_close`) when a peer hangs, such as a suspended process or a
 host that stops reading. Zenoh then closes that link and the put returns `Ok`.
@@ -509,6 +519,9 @@ let server = tokio::spawn(serve(requests));        // replies
 module.shutdown().await;
 motors.release(); // first: do not join `control` or `server` before this
 ```
+
+This shape helps only if the stop arrives: every input must be read as described
+above, in all of these tasks.
 
 The release must not need anything the putting or replying task holds, such as a
 lock or the motor driver itself. It is no guarantee either: give the hardware a
