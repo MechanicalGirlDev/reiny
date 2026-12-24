@@ -639,9 +639,10 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
 - `ready()` publishes `@ready`, which is separate from the `@launch` presence
   token. `apply` waits for it.
 - A `@stop` request makes the module begin to stop at once, and is acknowledged on
-  the side. Dropping the `ModuleContext` waits at most 100 ms for that reply. The
-  ack means "stop requested", not "process exited", and it can still be lost when
-  the process exits first.
+  the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
+  keep the context until the cleanup is done: release the motors first, then drop
+  the context. The ack means "stop requested", not "process exited", and it can
+  still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
   applications use their own YAML-generated named port tables.
@@ -675,6 +676,67 @@ context does the same. `child.wait().await` observes that reaped exit. An explic
 `child.kill().await` ends the child at once, also while that cooperative stop is
 under way.
 
+A first Ctrl+C or SIGTERM asks a `run_with` process to shut down. Another signal
+within 0.5 s of that first one is not counted. A later one, of either kind, exits
+the process at once (130 or 143): its owned children are killed and nothing else
+is cleaned up, so hardware is left as it is. After several quick presses, press
+once more after 0.5 s to force the exit. Only signals count; a stop from the
+deployment owner does not.
+
+A forced exit kills the owned children themselves, not what they started: a shell
+script that runs its program without `exec` leaves that program behind, and on
+Windows an owned child itself can remain. Nothing else runs, neither destructors
+nor exit handlers, and output that is still buffered (the rest of a line, C
+stdio) is lost. The owner sees a failed process, so under `restart: on_failure` or
+`always` it starts the module again although the cleanup was skipped: make
+hardware safe when a module starts, too.
+
+The 0.5 s are for parents that pass signals on: GNU `timeout` signals both the
+module and its process group, and a wrapper script may forward what the module
+also got from the terminal. A parent that takes longer than 0.5 s to pass a
+signal on still forces the exit, and the cleanup is skipped. So does a
+supervisor that sends SIGINT and then SIGTERM a second later: let it signal once
+and wait for as long as the cleanup takes. The owner runs each module in its own
+process group, so a terminal's Ctrl+C does not reach the modules of an `apply`
+or `run` (what the CLI does with it is described under 'Cancelling apply').
+
+The same holds once every `run_with` in the process has returned: the first
+signal ends nothing, so that it does not cut off what the program still does, and
+is only logged; one more than 0.5 s later ends the program. A program that goes on
+for long after `run_with` therefore takes two key presses to stop, and a
+supervisor that sends SIGTERM once has to follow it with SIGKILL.
+
+A signal is carried over to the next `run_with` when no run could still be asked
+as it came: none was running (it came between two calls), or all of them had
+already been asked to shut down (being torn down, or stopped by the program
+itself or by the owner). The next `run_with` then calls the main function with
+shutdown already requested, so **the main function has to look before it enables
+hardware**; one more signal after 0.5 s forces the exit. A signal that asked a
+run to shut down has been answered and is not carried over: the next `run_with`
+counts from the start again.
+
+This errs on the side of stopping. A program with a Ctrl+C handler of its own that
+calls `shutdown_now()` can find one Ctrl+C stopping the next `run_with` too, as
+that handler may run first; so can a Ctrl+C that ends a foreground command which
+the program runs between two calls. On the other hand, a run that never looked at
+the shutdown (finite work, or releasing in a `Drop` at the end of the main
+function) has answered all the same, and the next one starts as usual.
+
+To look before enabling hardware, in the main function (`biased` matters: without
+it the other branch can win):
+
+```rust
+tokio::select! {
+    biased;
+    () = cloudy.shutdown() => return Ok(()),
+    () = std::future::ready(()) => {}
+}
+// Enable the hardware here.
+```
+
+Windows watches Ctrl+C only; Ctrl+Break keeps the system's default and ends the
+process.
+
 `run_with` (and so `#[reiny::main]`) requests shutdown however the main function
 ends, and waits at most 1.5 seconds for owned children before it drops the tokio
 runtime. With a runtime of your own (`ModuleContext::open`), call
@@ -686,8 +748,104 @@ leaves the child running.
 
 A module of a deployment has **two seconds to make its hardware safe** when the
 deployment stops it, and the same two seconds when the owner process is gone (see
-[when the owner is gone](#when-the-owner-is-gone)). The cooperative shutdown runs
-first, so the cleanup belongs on the path that runs after it.
+[when the owner is gone](#when-the-owner-is-gone)). It is asked to stop first and
+killed if it is still there after that. **Being asked runs no code by itself**:
+the cleanup belongs on the path that the module takes once it has noticed. In
+Rust, `cloudy.shutdown().await` returns and `recv()` returns `None`. In the
+bindings the module has to ask.
+
+### A binding module has to ask whether it is stopping
+
+This applies to Python, Node, C, C++, C#, Kotlin, Swift and Ruby. `receive`
+returns nothing both when its timeout passes and once a stop was requested, so
+**a loop that only receives again never learns of the stop**. It is killed with
+nothing released, and `reiny stop` reports success all the same.
+
+For now, call `ready()` after an empty `receive`. After its first success it
+returns at once, and it fails with `module is shutting down` once a stop was
+requested. Leave the loop then:
+
+```python
+#!/usr/bin/env python3
+"""A module that releases its motor when it is told to stop."""
+
+import signal
+import sys
+
+from reiny_ffi import FfiError, Session
+
+SCHEMA = 42  # The schema fingerprint that both ends of the port use.
+
+
+class Motor:  # Stands for your driver.
+    def enable(self):
+        print("motor enabled", file=sys.stderr, flush=True)
+
+    def drive(self, payload):
+        pass
+
+    def release(self):
+        print("motor released", file=sys.stderr, flush=True)
+
+
+terminated = False
+
+
+def on_sigterm(signum, frame):
+    global terminated
+    terminated = True
+
+
+def stop_requested(session):
+    try:
+        session.ready()
+    except FfiError:
+        return True
+    return False
+
+
+signal.signal(signal.SIGTERM, on_sigterm)
+# reiny starts a module with `--name value` pairs.
+arguments = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+session = Session.open(
+    arguments["--name"],
+    arguments["--domain"],
+    arguments.get("--zenoh-config"),
+    arguments["--module-bindings"],
+)
+# The input `command` of type `Command`, as main.yaml declares it.
+commands = session.subscriber("command", "Command", SCHEMA)
+motor = Motor()
+try:
+    session.ready()
+    motor.enable()
+    while not terminated:
+        message = commands.receive(100)  # milliseconds
+        if message is not None:
+            motor.drive(message.payload)
+        elif stop_requested(session):
+            break
+finally:
+    motor.release()
+```
+
+- A stop from the deployment (`reiny stop`, Ctrl+C on `apply`, the loss of the
+  owner) wakes a blocked `receive` at once, whatever its timeout, and it keeps
+  returning nothing even while messages arrive. The release has to be finished two
+  seconds after the request.
+- **A signal does not interrupt `receive`**: the call goes on until a message or
+  its timeout. Keep the timeout short if you handle signals.
+- **`SIGTERM` alone ends such a module without any cleanup**, `finally` included,
+  unless the program handles it as above. systemd, containers and `kill` send it.
+  `SIGKILL` cannot be handled.
+- `reiny stop` exits with success also when it had to kill the module. Whether the
+  release ran shows in the module's own output (`stderr.log` below the module's
+  directory in `.reiny/generations/`), not in the exit code.
+- A module that only sends asks in the same way, calling `ready()` in its loop.
+- In C, `reiny_subscription_receive` gives handle 0 and `reiny_session_ready`
+  returns -1. In Node, `ready()` throws `ReinyError`; the calls are synchronous,
+  so a signal handler runs only while the loop yields to the event loop
+  (`await new Promise(setImmediate)`).
 
 Only owned children and `spawn_blocking` work are waited for. A task started with
 `tokio::spawn` is cut off when the main function ends, even if it has only just

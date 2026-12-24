@@ -5,8 +5,10 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -59,7 +61,7 @@ async fn host_main(cloudy: ModuleContext, variant: String) -> reiny::Result<()> 
     let runtime = PathBuf::from(std::env::var_os("OWNED_RUNTIME").expect("runtime"));
     let mut command = tokio::process::Command::new(cloudy.artifact("driver")?);
     command.env(ROLE, "child");
-    if variant == "stubborn" || variant.starts_with("kill") {
+    if variant == "stubborn" || variant == "forced" || variant.starts_with("kill") {
         command.env("OWNED_STUBBORN", "1");
     }
     let mut child = cloudy.spawn_owned_child("driver", &mut command, &runtime)?;
@@ -99,7 +101,11 @@ async fn host_main(cloudy: ModuleContext, variant: String) -> reiny::Result<()> 
         _ => {}
     }
     cloudy.shutdown().await;
-    if variant == "waits" {
+    if variant == "forced" {
+        eprintln!("HOST_STOPPING");
+        std::future::pending::<()>().await;
+    }
+    if variant == "waits" || variant == "group" {
         child.wait().await?;
     }
     Ok(())
@@ -156,7 +162,8 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     )
     .expect("bindings");
     let marker = dir.join("marker");
-    let mut host = Command::new(std::env::current_exe().expect("exe"))
+    let mut command = Command::new(std::env::current_exe().expect("exe"));
+    command
         .arg("--zenoh-config")
         .arg(&config)
         .args(["--name", "host", "--domain"])
@@ -167,14 +174,16 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         .env(MARKER, &marker)
         .env("OWNED_RUNTIME", &runtime)
         .env("REINY_BUNDLE_DIR", &bundle)
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn host");
+        .stderr(Stdio::piped());
+    // A group of its own, so that "group" can signal it as a terminal would.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut host = command.spawn().expect("spawn host");
     let stderr = host.stderr.take().expect("piped");
     let (send, lines) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line == "HOST_READY" || line.starts_with("KILL_MS ") {
+            if line.starts_with("HOST_") || line.starts_with("KILL_MS ") {
                 let _ = send.send(line);
             } else {
                 eprintln!("{line}");
@@ -186,9 +195,7 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         let _ = host.wait();
         panic!("host never became ready");
     }
-    if matches!(variant, "waits" | "returns" | "stubborn") {
-        assert!(signal("-TERM", &host.id().to_string()), "SIGTERM");
-    }
+    ask_to_end(variant, host.id(), &lines);
     let deadline = Instant::now() + Duration::from_secs(10);
     while host.try_wait().expect("wait").is_none() {
         if Instant::now() > deadline {
@@ -212,6 +219,9 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
         println!("owned child {variant} run {run}: {millis} ms");
         return millis < KILL_AT_ONCE_MS;
     }
+    if variant == "forced" {
+        return forced_exit(&mut host, &marker, run);
+    }
     if variant == "stubborn" {
         let pid = std::fs::read_to_string(marker.with_extension("pid")).expect("child pid");
         return !signal("-0", &pid);
@@ -219,9 +229,50 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     marker.exists()
 }
 
+/// Send the host the signals of this case; the ones ending by themselves get none.
+fn ask_to_end(variant: &str, pid: u32, lines: &mpsc::Receiver<String>) {
+    match variant {
+        "waits" | "returns" | "stubborn" => {
+            assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
+        }
+        // One Ctrl+C: host and child both get it, and the child gets its host's stop too.
+        "group" => assert!(signal("-INT", &format!("-{pid}")), "SIGINT"),
+        "forced" => {
+            assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
+            let stopping = lines.recv_timeout(Duration::from_secs(5));
+            assert_eq!(stopping.as_deref(), Ok("HOST_STOPPING"));
+            // Past the window in which a second signal is not counted.
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(signal("-TERM", &pid.to_string()), "SIGTERM");
+        }
+        _ => {}
+    }
+}
+
+/// Whether the forced exit of an ended host left no child, with the code of SIGTERM.
+fn forced_exit(host: &mut Child, marker: &Path, run: usize) -> bool {
+    let pid = std::fs::read_to_string(marker.with_extension("pid")).expect("child pid");
+    let gone = !signal("-0", &pid) || is_zombie(&pid);
+    if !gone {
+        signal("-KILL", &pid);
+    }
+    let code = host.wait().expect("status").code();
+    println!("owned child forced run {run}: host exit {code:?}, child gone {gone}");
+    gone && code == Some(143)
+}
+
+/// A killed process that nobody has reaped still answers `kill -0`, and the forced exit leaves
+/// the reaping to init.
+fn is_zombie(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, state)| state.trim_start().starts_with('Z'))
+    })
+}
+
 fn signal(kind: &str, pid: &str) -> bool {
     Command::new("kill")
-        .args([kind, pid])
+        .args([kind, "--", pid])
         .stderr(Stdio::null())
         .status()
         .expect("kill")
@@ -247,6 +298,8 @@ fn controller() {
         "kill",
         "kill-after-drop",
         "kill-after-shutdown",
+        "group",
+        "forced",
     ];
     for variant in variants {
         let failed = (0..runs)

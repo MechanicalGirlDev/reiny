@@ -147,6 +147,39 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - The contract (`Engine` and its values, `Local`) lives in `reiny-engine` and is
   still re-exported as `reiny::engine`.
 
+### A second Ctrl+C or SIGTERM forces the exit
+
+- A second Ctrl+C or SIGTERM exits a `run_with` process at once (exit 130 or
+  143). Before, it was ignored. A signal within 0.5 s of the first one is not
+  counted, so that a parent that passes signals on (GNU `timeout`, a wrapper)
+  does not force the exit; one that takes longer still does. After every
+  `run_with` has returned the same rule holds: the first signal ends nothing and
+  is logged, a second one more than 0.5 s later ends the process (before, both
+  were ignored). A program that goes on for long after `run_with` takes two key
+  presses to stop.
+- A signal that comes when no run can still be asked (no `run_with` is running,
+  or all of them have already been asked to shut down: being torn down, or
+  stopped by the program or the owner) is carried over: the next `run_with`
+  calls the main function with shutdown already requested, so look before
+  enabling hardware. A signal that asked a run to shut down is not carried over.
+  Before, a signal between two runs was lost and the new run went on.
+  This errs on the side of stopping: with a Ctrl+C handler of your own that
+  calls `shutdown_now()`, or after ending a foreground command between two runs
+  with Ctrl+C, the next `run_with` can be stopped too. A run that never looked
+  at the shutdown has still answered its signal. To look before enabling
+  hardware, use a `biased` `tokio::select!` (see `run_with`).
+- A forced exit cleans up nothing. The owned children are killed, but not what
+  they started themselves (a shell script without `exec`), and on Windows an
+  owned child can remain. No destructor and no exit handler runs, and output
+  that is still buffered is lost.
+- Check when you update (modules get this when they are built again):
+  - Whatever stops your modules has to signal once and then wait for as long as
+    the cleanup takes. A supervisor that sends SIGINT and, one second later,
+    SIGTERM now skips the cleanup.
+  - A forced exit is a failed one. Under `restart: on_failure` or `always` the
+    module is started again although the old process skipped its cleanup, so
+    make hardware safe when a module starts, not only when it ends.
+
 ### Changed
 
 - **A module that loses readiness after its first `Ready` is no longer stopped for
@@ -368,14 +401,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `PreparedDeployment` file verification APIs. The CLI adds versioned
   `prepare`, `apply --prepared`, and `capabilities --json` contracts.
 
-### A stopping module no longer exits under its answer to `@stop`
+### A stopping module gives its answer to `@stop` time to leave
 
 A module could end before its acknowledgement had been sent. The shutdown is still
 triggered first and at once, the reply now runs on a thread of its own, and dropping
-the `ModuleContext` (after your cleanup, if you hold it that long) waits at most 100 ms
-for it. Without a `@stop` there is no wait. A forced exit does not run destructors and
-so does not wait either. Delivery is still not guaranteed: zenoh 1.10.1 flushes what is
-queued when a session closes, but drops the batch it is writing at that moment.
+the `ModuleContext` waits at most 100 ms for it, so drop it after your cleanup.
+Without a `@stop` there is no wait. A forced exit does not run destructors and so does
+not wait either. The answer can still be lost: when the reply takes longer than
+100 ms, when no thread can be started for it (the module stops all the same), or when
+zenoh 1.10.1 loses it while the session closes.
 
 ## 0.11.0 - 2026-10-14
 

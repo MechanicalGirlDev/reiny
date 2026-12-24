@@ -210,7 +210,9 @@ reject calls inside an active Tokio runtime.
 Each subscription uses the receive-buffer policy from its prepared contract;
 the default is a 256-message FIFO with backpressure. Drain it to avoid stalling
 delivery. `receive(timeout_ms)` returns no
-message on timeout or shutdown. Concurrent receivers compete for the same
+message on timeout or shutdown, and the two look alike: a loop that only receives
+again is killed without cleanup. See
+[a binding module has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping). Concurrent receivers compete for the same
 FIFO; each sample goes to only one receiver. `Session.shutdown()` wakes pending
 receives and prevents further receive delivery. It is cooperative shutdown,
 not forced disposal; it does not revoke publisher handles or remove presence.

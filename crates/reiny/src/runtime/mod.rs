@@ -18,6 +18,7 @@ use crate::engine::{ChildEngineConfig, EngineChoice};
 use crate::managed::MODULE_REPORT_ENV;
 use crate::{DEFAULT_DOMAIN, ModuleContext, Result};
 
+mod signals;
 mod startup;
 pub(crate) use startup::parse_config;
 
@@ -268,7 +269,54 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// Build a tokio runtime, set up the engine and shutdown (Ctrl+C / SIGTERM), and run the caller's
 /// `async fn main(cloudy)`.
 ///
-/// Ctrl+C and SIGTERM are subscribed before `user` is called.
+/// Ctrl+C and SIGTERM are subscribed before `user` is called, and stay so for the life of the
+/// process:
+///
+/// - The first one asks for shutdown.
+/// - One within 0.5 s of the first is not counted, so that a parent that passes signals on (GNU
+///   `timeout`, a wrapper script) does not turn one key press into two.
+/// - **A later one, of either kind, exits the process at once** with 130 (Ctrl+C) or 143
+///   (SIGTERM). The owned children themselves are killed (not what they started; on Windows
+///   they can remain) and nothing else is cleaned up: no destructor and no exit handler runs,
+///   and output that is still buffered is lost.
+/// - The same holds once every `run_with` has returned: the first signal ends nothing, so that
+///   it does not cut off what the program still does, and only a later one exits. A program that
+///   goes on for long after `run_with` therefore takes two key presses to stop.
+///
+/// A signal is carried over to the next `run_with` when no run could still be asked as it came:
+/// none was running (it came between two calls), or all of them had already been asked to shut
+/// down (being torn down, or stopped by the program itself or by the owner). The next `run_with`
+/// then **calls `user` with shutdown already requested: look before enabling hardware.** One more
+/// signal after 0.5 s forces the exit.
+///
+/// A signal that asked a run to shut down has been answered and is not carried over: the next
+/// `run_with` that starts while no other is running counts from the start again. One that starts
+/// while another is being stopped by a signal is asked to shut down at once, too.
+///
+/// This errs on the side of stopping. A program with a Ctrl+C handler of its own that calls
+/// [`ModuleContext::shutdown_now`] can find one Ctrl+C stopping the next `run_with` too: the
+/// handler may run first, and then there is nobody left to ask. So can a Ctrl+C that ends a
+/// foreground command which the program runs between two calls. On the other hand, a run that
+/// never looked at the shutdown (finite work, or releasing in a `Drop` at the end of `user`) has
+/// answered all the same, and the next one starts as usual.
+///
+/// To look before enabling hardware (`biased`, or the other branch can win):
+///
+/// ```no_run
+/// # fn demo(options: reiny::RuntimeOptions) -> reiny::Result<()> {
+/// reiny::run_with(options, |cloudy| async move {
+///     tokio::select! {
+///         biased;
+///         () = cloudy.shutdown() => return Ok(()),
+///         () = std::future::ready(()) => {}
+///     }
+///     // Enable the hardware here.
+///     cloudy.shutdown().await;
+///     // Make it safe again here.
+///     Ok(())
+/// })
+/// # }
+/// ```
 ///
 /// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
 /// children are asked to stop.
@@ -301,16 +349,10 @@ where
     let cloudy = rt.block_on(ModuleContext::open(opts))?;
     let shutdown = cloudy.shutdown_handle();
     let supervision = cloudy.supervision();
+    // The watch itself outlives this registration.
+    let registration = signals::watch(shutdown.clone());
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        rt.block_on(async {
-            let signal = termination_signal();
-            let on_signal = shutdown.clone();
-            tokio::spawn(async move {
-                signal.await;
-                on_signal.trigger();
-            });
-            user(cloudy).await
-        })
+        rt.block_on(async { user(cloudy).await })
     }));
 
     shutdown.trigger();
@@ -322,48 +364,11 @@ where
             tracing::warn!("owned children were not reaped in time");
         }
     });
+    // In this order: until the runtime is gone, blocking work may still be cleaning up, and the
+    // first signal must not end the process under it.
+    drop(rt);
+    drop(registration);
     outcome.unwrap_or_else(|panic| resume_unwind(panic))
-}
-
-/// Subscribe to the termination signals now and return the wait for the first one. A signal raised
-/// before that future is first polled is kept. On unix that is SIGINT and SIGTERM (what
-/// launchers, containers and systemd use). Where a signal cannot be subscribed to it never
-/// arrives: "cannot wait" must not mean "exit right now".
-#[cfg(unix)]
-fn termination_signal() -> impl Future<Output = ()> + Send {
-    use tokio::signal::unix::{Signal, SignalKind, signal};
-
-    async fn received(subscription: &mut Option<Signal>) {
-        if let Some(subscription) = subscription
-            && subscription.recv().await.is_some()
-        {
-            return;
-        }
-        std::future::pending::<()>().await;
-    }
-
-    let mut interrupt = signal(SignalKind::interrupt()).ok();
-    let mut terminate = signal(SignalKind::terminate()).ok();
-    async move {
-        tokio::select! {
-            () = received(&mut interrupt) => tracing::info!("Ctrl+C received; shutting down"),
-            () = received(&mut terminate) => tracing::info!("SIGTERM received; shutting down"),
-        }
-    }
-}
-
-#[cfg(windows)]
-fn termination_signal() -> impl Future<Output = ()> + Send {
-    let interrupt = tokio::signal::windows::ctrl_c();
-    async move {
-        if let Ok(mut interrupt) = interrupt
-            && interrupt.recv().await.is_some()
-        {
-            tracing::info!("Ctrl+C received; shutting down");
-            return;
-        }
-        std::future::pending().await
-    }
 }
 
 #[cfg(test)]
