@@ -515,7 +515,8 @@ modules again, so that they do not keep the old version.
 - **An owner that really hangs** (Unix): `reiny stop` gives up after about 35 s with exit 1
   and has stopped nothing, and a waiting `apply` kills the owner late (after Ctrl+C: about
   70 s with 1 to 5 modules, 130 s with 20). To stop at once, run `kill -KILL <pid>` with the
-  `owner_pid` in `.reiny/state.json` (a plain `kill`, or ending `apply`, does not help).
+  `owner_pid` in `.reiny/state.json`; a waiting `apply` prints this command when the stop is
+  slow (a plain `kill`, or ending `apply`, does not help).
   SDK modules then stop within about 2 s; end the others by hand
   (`pgrep -af -- --module-bindings` on Linux), or cut the power.
 - The owner of a deployment holds about 850 file descriptors for 18 modules (0.11.0 as well).
