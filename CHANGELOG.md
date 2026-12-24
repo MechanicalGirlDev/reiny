@@ -14,7 +14,7 @@
   start everything again and exit 0.
 - The cleanup of a failed or cancelled `apply`, and `DeploymentClient::stop`, cancel
   an `apply` that is being prepared. Ending the owner of tasks that completed does
-  not.
+  not, and nor does the cleanup after the owner is gone.
 - The owner verifies a new plan away from its loop, so `status`, failure handling
   and `stop` go on meanwhile. A stop refuses the `apply`, and nothing is started
   after it. It also refuses one that was still stopping the replaced processes.

@@ -1070,7 +1070,8 @@ nothing that ran before it is still running.
   `apply` too, although `stop` then reports that the deployment has no live owner.
 - The cleanup of a failed or cancelled `apply` that stops its deployment uses the
   same stop, so it cancels another `apply` that is being prepared. Ending the owner
-  of tasks that completed is not such a stop.
+  of tasks that completed is not such a stop, and nor is the cleanup after the owner
+  is gone.
 - With `--prepared`, the deployment is known only once the plan has been read. A
   stop before that is not seen, and the `apply` may start the deployment again. For
   a file that is a short moment; in `prepare | apply` it is the whole preparation.

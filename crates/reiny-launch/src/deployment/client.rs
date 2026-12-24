@@ -93,16 +93,21 @@ impl DeploymentClient {
     /// that is preparing the deployment is cancelled too, unless the owner's latest answer
     /// to this client was `Completed`: ending the owner of finished tasks is not a stop.
     pub fn stop(&self) -> Result<DeploymentStatus> {
-        let note = (!self.completed.load(Ordering::Acquire)).then(|| Note::leave(&self.root));
-        let result = self.request_stop();
+        let sent = self.open(Action::Stop, Some(START_GRACE));
+        // An owner that refuses the connection is gone, and a note for it would only cancel
+        // an `apply` begun since, as between `reiny stop` and the next `apply`.
+        let gone = sent.as_ref().is_err_and(refused);
+        let completed = self.completed.load(Ordering::Acquire);
+        let note = (!gone && !completed).then(|| Note::leave(&self.root));
+        let result = self.finish_stop(sent);
         if let Some(note) = note {
             note.wait();
         }
         result
     }
 
-    fn request_stop(&self) -> Result<DeploymentStatus> {
-        self.request(Action::Stop, Some(START_GRACE))
+    fn finish_stop(&self, sent: Result<TcpStream>) -> Result<DeploymentStatus> {
+        sent.and_then(|stream| self.answer(stream))
             .or_else(|error| {
                 // Another stop may have ended the owner before it answered this one.
                 if let Some(status) = self.ended_stopped() {
@@ -199,7 +204,10 @@ impl DeploymentClient {
     }
 
     fn request(&self, action: Action, timeout: Option<Duration>) -> Result<DeploymentStatus> {
-        let mut stream = self.open(action, timeout)?;
+        self.answer(self.open(action, timeout)?)
+    }
+
+    fn answer(&self, mut stream: TcpStream) -> Result<DeploymentStatus> {
         let status = decode_response(&mut stream, &self.control.owner_generation)?;
         let completed = status.phase == DeploymentPhase::Completed;
         self.completed.store(completed, Ordering::Release);
@@ -223,6 +231,13 @@ impl DeploymentClient {
     }
 }
 
+/// Whether nothing listens where the request was to go.
+fn refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+}
+
 /// Stop the deployment of `root`, and cancel an `apply` that is preparing it.
 ///
 /// # Errors
@@ -236,7 +251,7 @@ pub fn stop(root: &Path) -> Result<DeploymentStatus> {
     // With an endpoint the request always goes out first: nothing else on the disk may hold
     // it back.
     let result = match owner {
-        Some(owner) => owner.request_stop(),
+        Some(owner) => owner.finish_stop(owner.open(Action::Stop, Some(START_GRACE))),
         None => Err(without_endpoint(root)),
     };
     note.wait();
