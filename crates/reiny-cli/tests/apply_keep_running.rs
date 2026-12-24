@@ -1507,31 +1507,197 @@ fn the_record_of_completed_tasks_refuses_nothing() -> Result<()> {
     Ok(())
 }
 
-/// An owner that crashed leaves a record that still says it runs. The refusal stays, and
-/// the command it prints says what is the case.
+/// Bring the deployment to `phase` with its owner alive. Returns the module that runs.
+fn reach(deployment: &mut Deployment, phase: DeploymentPhase) -> Result<Option<u32>> {
+    let mut healthy = deployment.start_healthy()?;
+    match phase {
+        DeploymentPhase::Ready => return Ok(Some(healthy)),
+        DeploymentPhase::Failed => {}
+        DeploymentPhase::Suspended => {
+            // Ready first: a failure during an `apply` would make that stop everything.
+            let manifest = deployment.root.path().join("healthy/main.yaml");
+            let mut module: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
+            module["run"]["on_failure"] = "suspend_deployment".into();
+            std::fs::write(&manifest, serde_yaml::to_string(&module)?)?;
+            let applied = deployment.apply(READY)?;
+            ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+            healthy = deployment.pid(&deployment.status()?, "healthy")?;
+        }
+        other => anyhow::bail!("no way to {other:?}"),
+    }
+    signal("-KILL", &healthy.to_string())?;
+    wait_until("the phase", || Ok(deployment.status()?.phase == phase))?;
+    Ok(None)
+}
+
+/// Kill the owner, as a crash or a reboot does: the record of `phase` stays.
+fn crash(deployment: &mut Deployment, phase: DeploymentPhase) -> Result<()> {
+    let module = reach(deployment, phase)?;
+    let owner = deployment.status()?.owner_pid;
+    signal("-KILL", &owner.to_string())?;
+    wait_gone(owner)?;
+    if let Some(module) = module {
+        // This module has no SDK that would end it with its owner.
+        signal("-KILL", &module.to_string())?;
+        wait_gone(module)?;
+    }
+    let recorded = reiny_launch::last_status(deployment.root.path())?.context("no record")?;
+    assert_eq!(recorded.phase, phase);
+    Ok(())
+}
+
+/// The record a crash leaves describes nothing that runs: it must not keep an `apply` of
+/// another name from being cancelled.
 #[test]
-fn after_a_crashed_owner_the_printed_command_says_that_none_is_left() -> Result<()> {
+fn the_record_of_a_dead_owner_does_not_keep_an_apply_from_being_cancelled() -> Result<()> {
+    for phase in [
+        DeploymentPhase::Ready,
+        DeploymentPhase::Failed,
+        DeploymentPhase::Suspended,
+    ] {
+        let mut deployment = Deployment::new()?;
+        crash(&mut deployment, phase)?;
+        let next = format!("{}-next", deployment.name);
+        deployment.describe_as(&next, &[("healthy", Behaviour::Healthy)])?;
+        let mut apply = apply_held_in_its_build(&deployment)?;
+
+        let stopped = reiny_in(&deployment, &["stop", "main.yaml"]).output()?;
+
+        let message = stderr(&stopped);
+        ensure!(
+            !message.contains("declares deployment"),
+            "{phase:?}: {message}"
+        );
+        wait_until("the apply to end", || Ok(apply.0.try_wait()?.is_some()))?;
+        // What the message says of modules that may be left depends on the record.
+        let (code, message) = finish(apply)?;
+        assert_eq!(code, Some(130), "{phase:?}: {message}");
+        assert!(
+            message.contains("while this apply was preparing it: cancelled"),
+            "{phase:?}: {message}"
+        );
+        assert!(deployment.client()?.is_none(), "{phase:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn after_a_crashed_owner_no_name_is_compared() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    crash(&mut deployment, DeploymentPhase::Ready)?;
+    write_other_manifest(&deployment)?;
+
+    let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+    let message = stderr(&stopped);
+    assert_eq!(stopped.status.code(), Some(1), "{message}");
+    assert!(message.contains("no live owner"), "{message}");
+    assert!(!message.contains("declares deployment"), "{message}");
+    Ok(())
+}
+
+/// Neither `failed` nor `suspended` is an end: the owner still runs, and its name is
+/// still compared.
+#[test]
+fn a_failed_or_suspended_deployment_with_a_live_owner_is_still_compared() -> Result<()> {
+    for phase in [DeploymentPhase::Failed, DeploymentPhase::Suspended] {
+        let mut deployment = Deployment::new()?;
+        reach(&mut deployment, phase)?;
+        write_other_manifest(&deployment)?;
+
+        let refused = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+        let message = stderr(&refused);
+        assert_eq!(refused.status.code(), Some(1), "{phase:?}: {message}");
+        assert!(message.contains("nothing was stopped"), "{message}");
+        let stopped = deployment.command(&["stop"]).output()?;
+        ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    }
+    Ok(())
+}
+
+/// An owner that has recorded `stopped` is on its way out: there is nothing to protect.
+#[test]
+fn a_stopped_record_is_not_compared_while_its_owner_still_holds_the_lock() -> Result<()> {
     let mut deployment = Deployment::new()?;
     let healthy = deployment.start_healthy()?;
     let owner = deployment.status()?.owner_pid;
     write_other_manifest(&deployment)?;
-    signal("-KILL", &owner.to_string())?;
-    wait_gone(owner)?;
-    // This module has no SDK that would end it with its owner.
-    signal("-KILL", &healthy.to_string())?;
-    let root = std::fs::canonicalize(deployment.root.path())?;
+    let state = deployment.root.path().join(".reiny/state.json");
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&state)?)?;
+    record["phase"] = "stopped".into();
+    std::fs::write(&state, serde_json::to_vec(&record)?)?;
 
-    let refused = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+    let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
 
-    let message = stderr(&refused);
-    assert_eq!(refused.status.code(), Some(1), "{message}");
-    let command = format!("`reiny stop {}`", root.display());
-    assert!(message.contains(&command), "{message}");
-    let followed = Command::new(BIN).arg("stop").arg(&root).output()?;
-    let message = stderr(&followed);
-    assert_eq!(followed.status.code(), Some(1), "{message}");
-    assert!(message.contains("no live owner"), "{message}");
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    wait_gone(healthy)?;
+    wait_gone(owner)
+}
+
+/// In doubt it stops: with the lock gone, or not readable, no name is compared.
+#[test]
+fn stop_with_another_manifest_stops_when_the_owner_lock_says_nothing() -> Result<()> {
+    for removed in [false, true] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        let owner = deployment.status()?.owner_pid;
+        write_other_manifest(&deployment)?;
+        let lock = deployment.root.path().join(".reiny/owner.lock");
+        if removed {
+            std::fs::remove_file(&lock)?;
+        } else {
+            std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000))?;
+        }
+
+        let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
+
+        let message = stderr(&stopped);
+        ensure!(stopped.status.success(), "removed={removed}: {message}");
+        assert_eq!(
+            message.contains("warning: the owner lock cannot be read"),
+            !removed,
+            "{message}"
+        );
+        wait_gone(healthy)?;
+        wait_gone(owner)?;
+    }
     Ok(())
+}
+
+/// `stop <file>` holds the owner lock shared for a moment. An `apply` whose owner starts
+/// then must not take that for another owner.
+#[test]
+fn an_apply_that_starts_while_the_owner_lock_is_asked_about_succeeds() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    // The first `apply` leaves the lock file behind, so that there is something to ask.
+    let first = deployment.start_healthy()?;
+    deployment.stop_leaves_nothing(first)?;
+    let root = deployment.root.path().to_owned();
+    let asking = std::fs::File::open(root.join(".reiny/owner.lock"))?;
+    asking.try_lock_shared()?;
+    let owner_of = format!(
+        "__supervise .*{}",
+        root.file_name().context("a root")?.to_string_lossy()
+    );
+
+    let mut apply = spawn(
+        &deployment,
+        &["apply", "--detach", "--ready-timeout", READY],
+    )?;
+    wait_until("the owner", || {
+        let found = Command::new("pgrep").args(["-f", &owner_of]).output()?;
+        Ok(found.status.success() || apply.0.try_wait()?.is_some())
+    })?;
+    // Held a little longer than it takes the owner to come for the lock.
+    std::thread::sleep(Duration::from_millis(200));
+    asking.unlock()?;
+
+    let (code, message) = finish(apply)?;
+    assert_eq!(code, Some(0), "{message}");
+    let healthy = deployment.pid(&deployment.status()?, "healthy")?;
+    deployment.stop_leaves_nothing(healthy)
 }
 
 #[test]

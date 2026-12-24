@@ -40,20 +40,19 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
     // Decided before anything is noted or sent, so that a refused stop cancels no `apply`.
-    // The record is read, not the owner asked: an owner that replaces processes answers
-    // nothing. A deployment that ended is not one to protect, and its record must not keep
-    // an `apply` that is being prepared from being cancelled.
-    if path.is_file()
-        && let Some(record) = reiny_launch::last_status(&root).transpose()
-        && !record.as_ref().is_ok_and(|state| {
-            matches!(
-                state.phase,
-                DeploymentPhase::Stopped | DeploymentPhase::Completed
-            )
-        })
-        && let Some(warning) = refuse_another_deployment(path, &root, || Ok(record?.deployment))?
-    {
-        eprintln!("warning: {warning}");
+    // Only the record of a running owner is compared, and in doubt it stops: what a crash
+    // or a reboot left must not keep an `apply` of another name from being cancelled. The
+    // record is read, not the owner asked, as an owner that replaces processes answers
+    // nothing.
+    if path.is_file() {
+        match reiny_launch::root_is_owned(&root) {
+            Ok(true) => compare_with_record(path, &root)?,
+            Ok(false) => {}
+            Err(error) => eprintln!(
+                "warning: the owner lock cannot be read: {error:#}; stopping without \
+                 comparing the names"
+            ),
+        }
     }
     let state = reiny_launch::stop(&root)?;
     if json {
@@ -62,6 +61,26 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&state)?);
         Ok(())
     }
+}
+
+/// Refuse, or warn, as the record of the running owner says. A deployment that ended is
+/// not one to protect.
+fn compare_with_record(manifest: &Path, root: &Path) -> Result<()> {
+    let Some(record) = reiny_launch::last_status(root).transpose() else {
+        return Ok(());
+    };
+    if record.as_ref().is_ok_and(|state| {
+        matches!(
+            state.phase,
+            DeploymentPhase::Stopped | DeploymentPhase::Completed
+        )
+    }) {
+        return Ok(());
+    }
+    if let Some(warning) = refuse_another_deployment(manifest, root, || Ok(record?.deployment))? {
+        eprintln!("warning: {warning}");
+    }
+    Ok(())
 }
 
 /// `stop <file>` means the deployment that file declares. Only a file that plainly
