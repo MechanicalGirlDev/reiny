@@ -357,6 +357,8 @@ fn init_tracing(level: &str) {
     if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(level)
         .with_writer(std::io::stderr)
+        // Reporting a failed write panics when standard error is what failed.
+        .log_internal_errors(false)
         .try_init()
     {
         eprintln!("tracing already initialized: {error}");

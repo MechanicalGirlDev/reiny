@@ -41,7 +41,7 @@ mod linux {
         .expect("module");
     }
 
-    pub fn main() {
+    pub(crate) fn main() {
         if std::env::var_os(CHILD).is_some() {
             module();
             return;

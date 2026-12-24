@@ -19,6 +19,7 @@ use prost::Message;
 use tokio::sync::Notify;
 
 use crate::bus_metadata::{RawPresence, attachment_fingerprint, declare_schema, fingerprint};
+use crate::deferred_log;
 use crate::engine::{
     self, Delivery, DeliveryResult, Engine, Guard, Key, Payload, QueryParams, RawPublisher,
     RawQuery, RawReplies, SUB_CHUNK,
@@ -154,7 +155,10 @@ fn declare_latch(
             };
             // Carry the same fingerprint the live path does. Without it, only latched replies would slip past the check.
             if let Err(e) = query.reply_payload(&reply_key, payload, fingerprint(schema)) {
-                tracing::warn!(key = %reply_key, error = %e, "latched reply failed");
+                let key = reply_key.clone();
+                deferred_log::write(move || {
+                    tracing::warn!(key = %key, error = %e, "latched reply failed");
+                });
             }
         }),
     )
@@ -385,10 +389,14 @@ impl Counters {
     fn note_evicted(&self) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
         if !self.warned.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                ty = %self.ty,
-                "receive ring is full; dropping the oldest sample. Read faster or raise `.latest(n)`"
-            );
+            let ty = self.ty.clone();
+            deferred_log::write(move || {
+                tracing::warn!(
+                    ty = %ty,
+                    "receive ring is full; dropping the oldest sample. Read faster or raise \
+                     `.latest(n)`"
+                );
+            });
         }
     }
 
@@ -397,28 +405,38 @@ impl Counters {
         self.dropped.fetch_add(1, Ordering::Relaxed);
         let due = lock(&self.overflow).add(now);
         match due {
-            Some(Due::Started) => tracing::warn!(
-                port = %self.port,
-                ty = %self.ty,
-                capacity = FIFO_CAPACITY,
-                "input buffer is full; from now on its oldest samples are dropped, and a later \
-                 warning counts them. Read it faster, or use `.latest(n)` if only the newest matter"
-            ),
+            Some(Due::Started) => {
+                let (port, ty) = (self.port.clone(), self.ty.clone());
+                deferred_log::write(move || {
+                    tracing::warn!(
+                        port = %port,
+                        ty = %ty,
+                        capacity = FIFO_CAPACITY,
+                        "input buffer is full; from now on its oldest samples are dropped, and a \
+                         later warning counts them. Read it faster, or use `.latest(n)` if only \
+                         the newest matter"
+                    );
+                });
+            }
             Some(Due::Dropped(dropped)) => self.warn_overflow(dropped),
             None => {}
         }
     }
 
     fn warn_overflow(&self, dropped: u64) {
-        tracing::warn!(
-            port = %self.port,
-            ty = %self.ty,
-            dropped,
-            total = self.dropped.load(Ordering::Relaxed),
-            capacity = FIFO_CAPACITY,
-            "input buffer is full; its oldest samples were dropped. Read it faster, or use \
-             `.latest(n)` if only the newest matter"
-        );
+        let (port, ty) = (self.port.clone(), self.ty.clone());
+        let total = self.dropped.load(Ordering::Relaxed);
+        deferred_log::write(move || {
+            tracing::warn!(
+                port = %port,
+                ty = %ty,
+                dropped,
+                total,
+                capacity = FIFO_CAPACITY,
+                "input buffer is full; its oldest samples were dropped. Read it faster, or use \
+                 `.latest(n)` if only the newest matter"
+            );
+        });
     }
 }
 

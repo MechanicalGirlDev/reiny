@@ -331,8 +331,11 @@ where
     Fut: Future<Output = Result<()>>,
 {
     if opts.install_tracing {
+        // A write that fails is not reported: the report goes to standard error with `eprintln!`,
+        // which panics when that fails too, as on a full disk, and takes the logging thread with it.
         let _ = tracing_subscriber::fmt()
             .with_max_level(opts.max_level())
+            .log_internal_errors(false)
             .try_init();
     }
 

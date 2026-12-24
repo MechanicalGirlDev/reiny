@@ -52,7 +52,7 @@ impl Write for Log {
     }
 }
 
-/// What `body` logs on this thread.
+/// What `body` logs from this thread.
 fn logged(body: impl FnOnce()) -> Vec<String> {
     let log = Log::default();
     let sink = log.clone();
@@ -60,7 +60,10 @@ fn logged(body: impl FnOnce()) -> Vec<String> {
         .with_ansi(false)
         .with_writer(move || sink.clone())
         .finish();
-    tracing::subscriber::with_default(subscriber, body);
+    tracing::subscriber::with_default(subscriber, || {
+        body();
+        crate::deferred_log::flush(Duration::from_secs(5));
+    });
     log.lines()
 }
 
