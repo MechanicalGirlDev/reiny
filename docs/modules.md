@@ -1085,14 +1085,18 @@ rest still has them:
 faulty, suspend_deployment   asked at once, each with its own deadline
 faulty, other                asked at once, each with its own deadline
 healthy                      asked when every one of the first has ended, and
-                             every one of the second has ended or 2 s have passed
-                             since the suspension began
+                             none of the second holds them any longer
 ```
 
-A module that has reported a fault itself and has not ended counts as faulty
-here. So a faulty controller keeps its driver for up to 2 s, and a faulty module
-that hangs delays the healthy ones by 2 s at most. The deployment is `Stopping`
-once the healthy modules are asked, and `Suspended` when nothing runs.
+One of the second holds them until it ends, for 2 s from the start of the
+suspension at most, and only if it has answered its stop request or was asked
+less than 300 ms ago. So a faulty controller that answers keeps its driver, and a
+frozen module delays the others by 300 ms. A module that has reported a fault
+itself and has not ended counts as faulty here and holds them for the 2 s without
+an answer, as it may have closed what would answer. **A controller the owner
+found faulty whose answer takes longer than 300 ms, over a congested or slow
+network, can lose the others while it is still ending.** The deployment is
+`Stopping` once the healthy modules are asked, and `Suspended` when nothing runs.
 
 `apply` does not wait for the stop to learn of it: a wait for readiness fails as
 soon as a module is stopped for a fault. `apply` itself then waits until the

@@ -616,7 +616,6 @@ fn an_observer_that_returns_from_the_request_has_answered_it() -> Result<()> {
     deployment
         .owner
         .advance(asked_at + Duration::from_millis(400))?;
-    let driver = deployment.sibling("driver");
-    assert!(observer.asked(&driver).is_none());
+    assert!(observer.asked("driver").is_none());
     deployment.settle()
 }

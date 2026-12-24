@@ -16,11 +16,13 @@ another left the later ones more time, so that a cleanup of 5 s could run to its
 end in all but the first.
 
 With `on_failure: suspend_deployment`, the healthy modules are now asked after
-every faulty module that suspends the deployment has ended, and every other
-faulty one has ended or 2 s have passed: a faulty controller keeps its driver
-while it brings the robot to rest. A faulty module that hangs can delay the
-healthy ones by 2 s where they were asked at once before. See `docs/modules.md`,
-"CLI lifecycle".
+every faulty module that suspends the deployment has ended, and no other faulty
+one is still ending. Such a one is waited for, 2 s at most, if it has answered
+its stop request (300 ms to do so) or has reported the fault itself: a faulty
+controller keeps its driver while it brings the robot to rest. Healthy modules
+can be asked up to 2 s later than before. See `docs/modules.md`, "CLI
+lifecycle". An `apply` started while the deployment is being suspended can be
+refused; apply again.
 
 A `wait_ready` that fails for a module being stopped returns as the stop begins,
 as before, but `status` now answers meanwhile: read right after, it can still show
