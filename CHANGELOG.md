@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Breaking: a module ends when its transport closes under it
+
+A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
+`Local` and a link. Before, delivery stopped while publishing still returned
+`Ok`, peers kept seeing the module and it stayed `ready`.
+
+A module of a deployment whose transport closes, that way or because the program
+closes the session it handed in while the module is not shutting down, can no longer be
+reached by `reiny stop`. It now requests shutdown, logs `the transport closed:
+...`, withdraws its readiness, and `run_with` returns an error, so `restart` acts
+as set. A task that ends this way is `Failed` whatever it exits with; a launcher
+older than this release goes by the exit status. A cleanup of more than 2 s ends
+the module `Failed` without a restart. A component host fails with
+`ReadinessLost`. A network that is only lost for a while does not do any of this.
+Close a session of your own after `run_with` has returned, or drop the
+`ModuleContext` first. A link now also closes, and a zenoh session gives a
+publishing thread back, when the log about the panic cannot be written.
+
+**Authors of an engine:** when your engine closes, drop the callbacks of the
+responders first, before any other callback, and hold the callback of `respond`
+for as long as its guard. The SDK takes its drop for the loss of the transport,
+so an engine that returns `Ok` and drops it ends every module at its start.
+
 ### A stray `close` no longer keeps a module running after its owner is gone
 
 On Unix a module watches the deployment owner on a descriptor of its own. That
