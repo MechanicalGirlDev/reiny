@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Breaking: build every module again with 0.12.0
+
+Update the SDK dependency of every module to 0.12.0 and build it again. A module
+built with an older SDK leaves no mark when it withdraws its readiness, so the
+owner takes a fault for a lost connection. After one of these faults, a process
+that does not exit stays `Degraded` for ever, where 0.11.0 stopped it:
+
+- the context or a port handle is dropped;
+- a task that holds a port panics;
+- the main function returns an error while blocking work is left;
+- an owned child is lost or ends.
+
 ### Modules stop when their deployment owner is gone
 
 On Unix, a module built on the SDK now requests shutdown when the owner process
@@ -170,6 +182,23 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 ### Changed
 
+- **A module that loses readiness after its first `Ready` is no longer stopped for
+  that alone.** The 30 s limit counts only until a process has been ready once.
+  Afterwards a lost connection or a stalled process leaves it running and shows the
+  module and the deployment as `Degraded`, with the time, until readiness returns.
+  It used to stop the module for good once it was 30 s old. **Warning: a module
+  that hangs is not stopped any more**, and `restart` and `on_failure`, including
+  `suspend_deployment`, do not act on a mere loss. Restart it with `reiny stop` and
+  `apply`, or with an `apply` that changes it.
+- Readiness that the SDK withdraws itself (a dropped context or port, a lost or
+  ended owned child) still ends the module. A process that ends by itself within
+  2 s is now judged by its exit status, and is started again only as its `restart`
+  setting says. **One that does not is stopped and `Failed`, and `restart` does not
+  start it again, also right after its start**; the error is
+  `application withdrew its readiness`, and `suspend_deployment` acts. So release
+  the motors first, before any cleanup that takes long. A module that sets itself
+  up again has 2 s to call `ready()` again. This needs a module built with the
+  0.12.0 SDK (see "build every module again" above).
 - A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
   failed publication. The message is dropped, the route stays, and a warning with
   the number of failures so far appears at most every 5 s. Failures not yet
@@ -358,6 +387,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   unchanged.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
+- `ModuleStatus` is `#[non_exhaustive]`, so that fields can be added later.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
   Cargo-only struct. Update Rust struct literals to `BuildSpec::Cargo(CargoBuild)`
   or `BuildSpec::Command(CommandBuild)`; command builders declare their argv,
