@@ -35,6 +35,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// Longer than the grace, so that a module still running then is left alone.
 const SETTLED: Duration = Duration::from_secs(3);
 /// Below this are the numbers a program gets for its own files, and so may close twice.
+#[cfg(target_os = "linux")]
 const OWN_FILES: i32 = 100;
 
 fn options() -> RuntimeOptions {
@@ -377,7 +378,7 @@ fn helper() {
                 say("shutdown");
                 Ok(())
             })
-            .expect("clean exit")
+            .expect("clean exit");
         }
         #[cfg(target_os = "linux")]
         "every-number-closed" => run_with(options(), |cloudy| async move {
