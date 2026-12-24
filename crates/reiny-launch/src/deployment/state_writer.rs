@@ -1,9 +1,10 @@
 //! What a running owner saves, written on a thread of its own: a disk that does not answer
 //! must hold back neither a stop nor the owner's loop.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use super::{BTreeMap, Context, Duration, Instant, Path, PathBuf, Result};
+use super::{BTreeMap, Context, Duration, FileLock, Instant, Path, PathBuf, Result};
 
 /// How long the loop gives a disk that keeps up, before it goes on without it.
 const PATIENCE: Duration = Duration::from_millis(100);
@@ -23,6 +24,9 @@ struct Queue {
     /// Why a write failed, until someone asks.
     error: Option<anyhow::Error>,
     closed: bool,
+    /// The deployment's locks, handed over by an owner that ended before all was written.
+    /// The thread ends after the last write, and they go with the queue.
+    locks: Vec<FileLock>,
 }
 
 #[derive(Default)]
@@ -54,7 +58,12 @@ impl Shared {
             drop(queue);
             let mut failed = None;
             for (path, write) in jobs {
-                if let Err(error) = write(&path) {
+                // The thread goes on: a dead one would look like a disk that never answers.
+                let written =
+                    catch_unwind(AssertUnwindSafe(|| write(&path))).unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("writing {} panicked", path.display()))
+                    });
+                if let Err(error) = written {
                     failed = Some(error);
                 }
             }
@@ -140,6 +149,15 @@ impl StateWriter {
         } else {
             SAVE_LIMIT
         })
+    }
+
+    /// Let go of the deployment's `locks` once nothing is left to write. A write the disk
+    /// still holds would land on the files of a new owner, so none may start until then.
+    pub(super) fn release(&self, locks: Vec<FileLock>) {
+        let mut queue = self.0.queue();
+        if queue.written < queue.handed {
+            queue.locks = locks;
+        }
     }
 
     /// The error of a write that failed, told once.

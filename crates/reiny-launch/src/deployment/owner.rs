@@ -94,7 +94,7 @@ impl Drop for Owner<'_> {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => tracing::error!(%error, "could not remove owner endpoint"),
         }
-        self.locks.clear();
+        self.writer.release(std::mem::take(&mut self.locks));
     }
 }
 
