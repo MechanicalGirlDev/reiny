@@ -29,6 +29,7 @@ export class Session {
   subscriber(name: string, typeName: string, schema: bigint): Subscription;
   ready(): void;
   shutdown(): void;
+  isShutdown(): boolean;
   dispose(): void;
 }
 

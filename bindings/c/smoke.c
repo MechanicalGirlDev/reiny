@@ -63,7 +63,21 @@ int main(int argc, char **argv) {
     REQUIRE(msg == 0);
     OK(reiny_release(source));
     OK(reiny_release(source_port));
+    uint8_t stopping = 2;
+    OK(reiny_session_is_shutdown(a, &stopping));
+    REQUIRE(stopping == 0);
+    OK(reiny_session_is_shutdown(b, &stopping));
+    REQUIRE(stopping == 0);
+    REQUIRE(reiny_session_is_shutdown(a, NULL) == -1);
+    stopping = 2;
+    REQUIRE(reiny_session_is_shutdown(bus, &stopping) == -1);
+    REQUIRE(stopping == 2); /* Outputs change only on success. */
+    /* Releasing a port of a ready module requests its shutdown. */
     OK(reiny_release(pub));
+    OK(reiny_session_is_shutdown(a, &stopping));
+    REQUIRE(stopping == 1);
+    OK(reiny_session_is_shutdown(b, &stopping));
+    REQUIRE(stopping == 0);
     OK(reiny_release(sub));
     OK(reiny_session_shutdown(a));
     OK(reiny_session_shutdown(b));

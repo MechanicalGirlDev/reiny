@@ -678,6 +678,11 @@ There are no type-only publish/subscribe/RPC APIs or engine/session escape hatch
 Do not substitute a schema catalog for an executable definition and explicit
 composition wiring.
 
+**Releasing a port after `ready()` requests the shutdown of the module**: dropping
+it in Rust, `reiny_release`, `dispose()` or the destructor of the C++ wrapper,
+and in Python, Kotlin, Swift or Ruby merely letting go of the last reference to a
+publisher or subscriber, so keep every port for as long as the module runs.
+
 ### Named RPC and owned processes
 
 `cloudy.rpc_client::<Request>("calculate")?` opens a named RPC input using its single
@@ -744,15 +749,10 @@ the program runs between two calls. On the other hand, a run that never looked a
 the shutdown (finite work, or releasing in a `Drop` at the end of the main
 function) has answered all the same, and the next one starts as usual.
 
-To look before enabling hardware, in the main function (`biased` matters: without
-it the other branch can win):
+To look before enabling hardware, in the main function:
 
 ```rust
-tokio::select! {
-    biased;
-    () = cloudy.shutdown() => return Ok(()),
-    () = std::future::ready(()) => {}
-}
+if cloudy.is_shutdown() { return Ok(()); }
 // Enable the hardware here.
 ```
 
@@ -783,9 +783,8 @@ returns nothing both when its timeout passes and once a stop was requested, so
 **a loop that only receives again never learns of the stop**. It is killed with
 nothing released, and `reiny stop` reports success all the same.
 
-For now, call `ready()` after an empty `receive`. After its first success it
-returns at once, and it fails with `module is shutting down` once a stop was
-requested. Leave the loop then:
+Ask `is_shutdown()` in the condition of the loop. It is true once a stop was
+requested:
 
 ```python
 #!/usr/bin/env python3
@@ -794,7 +793,7 @@ requested. Leave the loop then:
 import signal
 import sys
 
-from reiny_ffi import FfiError, Session
+from reiny_ffi import Session
 
 SCHEMA = 42  # The schema fingerprint that both ends of the port use.
 
@@ -818,14 +817,6 @@ def on_sigterm(signum, frame):
     terminated = True
 
 
-def stop_requested(session):
-    try:
-        session.ready()
-    except FfiError:
-        return True
-    return False
-
-
 signal.signal(signal.SIGTERM, on_sigterm)
 # reiny starts a module with `--name value` pairs.
 arguments = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -841,12 +832,10 @@ motor = Motor()
 try:
     session.ready()
     motor.enable()
-    while not terminated:
+    while not terminated and not session.is_shutdown():
         message = commands.receive(100)  # milliseconds
         if message is not None:
             motor.drive(message.payload)
-        elif stop_requested(session):
-            break
 finally:
     motor.release()
 ```
@@ -863,11 +852,11 @@ finally:
 - `reiny stop` exits with success also when it had to kill the module. Whether the
   release ran shows in the module's own output (`stderr.log` below the module's
   directory in `.reiny/generations/`), not in the exit code.
-- A module that only sends asks in the same way, calling `ready()` in its loop.
-- In C, `reiny_subscription_receive` gives handle 0 and `reiny_session_ready`
-  returns -1. In Node, `ready()` throws `ReinyError`; the calls are synchronous,
-  so a signal handler runs only while the loop yields to the event loop
-  (`await new Promise(setImmediate)`).
+- A module that only sends asks in the same way.
+- The query is `is_shutdown()` in Python, Ruby and C++, `isShutdown()` in Node,
+  Kotlin and Swift, `IsShutdown()` in C# and `reiny_session_is_shutdown` in C.
+- In Node the calls are synchronous, so a signal handler runs only while the loop
+  yields to the event loop (`await new Promise(setImmediate)`).
 
 Only owned children and `spawn_blocking` work are waited for. A task started with
 `tokio::spawn` is cut off when the main function ends, even if it has only just

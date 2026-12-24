@@ -300,16 +300,12 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// never looked at the shutdown (finite work, or releasing in a `Drop` at the end of `user`) has
 /// answered all the same, and the next one starts as usual.
 ///
-/// To look before enabling hardware (`biased`, or the other branch can win):
+/// To look before enabling hardware:
 ///
 /// ```no_run
 /// # fn demo(options: reiny::RuntimeOptions) -> reiny::Result<()> {
 /// reiny::run_with(options, |cloudy| async move {
-///     tokio::select! {
-///         biased;
-///         () = cloudy.shutdown() => return Ok(()),
-///         () = std::future::ready(()) => {}
-///     }
+///     if cloudy.is_shutdown() { return Ok(()); }
 ///     // Enable the hardware here.
 ///     cloudy.shutdown().await;
 ///     // Make it safe again here.
