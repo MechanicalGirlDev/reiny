@@ -2,6 +2,7 @@
 name = "reiny-engine-link"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -11,10 +12,10 @@ keywords = ["reiny", "serial", "udp", "transport"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-reiny-engine = { path = "../reiny-engine", version = "0.11.0" }
-reiny-core = { path = "../reiny-core", version = "0.11.0" }
+reiny-engine = { path = "../reiny-engine", version = "0.12.0" }
+reiny-core = { path = "../reiny-core", version = "0.12.0" }
 # Pinned: this crate uses functions of reiny-link that are internal and may change in any release.
-reiny-link = { path = "../reiny-link", version = "=0.11.0", default-features = false, features = ["std"] }
+reiny-link = { path = "../reiny-link", version = "=0.12.0", default-features = false, features = ["std"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
@@ -22,7 +23,7 @@ anyhow = { workspace = true }
 [dev-dependencies]
 prost = { workspace = true }
 # The CLI bridge (`reiny::bridge::forward`) and a server module (`conformance`) across a link.
-reiny = { path = "../reiny", version = "0.11.0", features = ["conformance"] }
+reiny = { path = "../reiny", version = "0.12.0", features = ["conformance"] }
 tracing-subscriber = { workspace = true }
 
 [lints]
