@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A foreground `run` or `apply` of components fails when its stop is not recorded
+
+- A component deployment told those who wait that it had stopped before it wrote
+  the last record. When that write failed, `reiny stop` failed as it should, but a
+  foreground `run` or `apply` ended with success.
+
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
 - It reported `deployment has no live owner: removing owner endpoint ...`. It now says

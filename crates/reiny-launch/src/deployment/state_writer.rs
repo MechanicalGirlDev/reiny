@@ -118,6 +118,12 @@ impl StateWriter {
         queue.written < queue.handed
     }
 
+    /// Whether everything handed over is in its file: nothing waits and nothing failed.
+    pub(super) fn saved(&self) -> bool {
+        let queue = self.0.queue();
+        queue.written >= queue.handed && queue.error.is_none()
+    }
+
     /// Whether the disk has finished nothing for so long that it is not waited for.
     pub(super) fn stalled(&self) -> bool {
         let queue = self.0.queue();
