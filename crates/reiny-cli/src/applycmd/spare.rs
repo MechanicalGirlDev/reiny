@@ -54,6 +54,15 @@ pub(super) fn spare(
     let cancelled = control.check().is_err();
     let state = match &status {
         Ok(status)
+            if status.phase == DeploymentPhase::Stopping
+                && status
+                    .component_hosts
+                    .values()
+                    .any(|host| host.pid.is_some()) =>
+        {
+            Some("so apply did not stop it; its owner is stopping every component host")
+        }
+        Ok(status)
             if status
                 .component_hosts
                 .values()
