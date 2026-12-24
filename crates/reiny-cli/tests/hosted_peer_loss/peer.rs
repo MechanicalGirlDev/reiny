@@ -212,6 +212,8 @@ pub(crate) struct Settings {
     pub(crate) revision: u32,
     pub(crate) fail_prepare: bool,
     pub(crate) prepare_millis: u64,
+    /// How long the component takes to stop, after it has reported that it was asked to.
+    pub(crate) stop_millis: u64,
 }
 
 /// Set by a component told to fail: its host then lingers after reporting the failure, so
@@ -348,7 +350,9 @@ impl Component for Node {
     fn stop<'a>(&'a mut self, context: &'a ComponentContext, _: StopReason) -> ComponentFuture<'a> {
         Box::pin(async move {
             self.work.clear();
-            self.report(context.id(), "stop")
+            self.report(context.id(), "stop")?;
+            tokio::time::sleep(Duration::from_millis(self.settings.stop_millis)).await;
+            Ok(())
         })
     }
 }

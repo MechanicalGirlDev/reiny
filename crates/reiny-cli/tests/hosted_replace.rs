@@ -27,5 +27,7 @@ fn main() -> anyhow::Result<()> {
         return peer::run();
     }
     scenarios::only_the_affected_hosts_are_replaced()?;
-    scenarios::what_reaches_every_host()
+    scenarios::what_reaches_every_host()?;
+    scenarios::a_failed_replacement_next_to_a_suspending_host_stops_everything()?;
+    scenarios::a_stop_while_hosts_are_being_replaced_starts_nothing()
 }

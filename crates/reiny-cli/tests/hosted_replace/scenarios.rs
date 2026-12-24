@@ -307,3 +307,72 @@ pub(super) fn what_reaches_every_host() -> Result<()> {
     println!("a mismatch with suspend_deployment anywhere stops everything: passed");
     Ok(())
 }
+
+/// One host with `suspend_deployment` is enough: a replacement that fails stops everything,
+/// whichever host fails and whatever its own policy says.
+pub(super) fn a_failed_replacement_next_to_a_suspending_host_stops_everything() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    // The one with the policy is replaced along with the one that fails, and then kept.
+    for (suspending, also_replaced) in [(STEADY, true), (CONSUMER, false)] {
+        layout.suspend = vec![suspending];
+        layout.part("source").settings.fail_prepare = false;
+        live.change(&layout)?;
+        net.events.grows(&ALL, 3)?;
+        layout.part("source").settings.fail_prepare = true;
+        if also_replaced {
+            layout.part("beat").settings.revision += 1;
+        }
+        refused(live.change(&layout), "producer")?;
+        live.all_stopped()?;
+        let status = main.status()?;
+        ensure!(status["phase"] == "suspended", "not suspended: {status}");
+    }
+    println!("a failed replacement next to a suspend_deployment host stops everything: passed");
+    Ok(())
+}
+
+/// A `stop` that arrives while the replaced hosts are ending: no new one is started.
+pub(super) fn a_stop_while_hosts_are_being_replaced_starts_nothing() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.part("source").settings.stop_millis = 1200;
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.part("source").settings.revision += 1;
+    main.prepare(&net, &layout)?;
+
+    let (applied, stopped) = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        wait("the old producer to be asked to stop", || {
+            Ok(net.events.stopped("source"))
+        })?;
+        let stopped = main.stop()?;
+        let applied = apply.join().map_err(|_| anyhow::anyhow!("apply thread"))?;
+        anyhow::Ok((applied, stopped))
+    })?;
+
+    let generation = |name: &str| stopped["component_hosts"][name]["generation"].as_u64();
+    ensure!(
+        generation(PRODUCER) == before.get(PRODUCER).map(|process| process.1),
+        "a host was started after the stop: {stopped}"
+    );
+    ensure!(
+        stopped["phase"] == "stopped" && processes(&stopped)?.is_empty(),
+        "stop left hosts: {stopped}"
+    );
+    ensure!(applied.is_err(), "apply was accepted over a stop");
+    println!("a stop while hosts are being replaced starts nothing: passed");
+    Ok(())
+}

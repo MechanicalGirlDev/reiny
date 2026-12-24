@@ -300,4 +300,31 @@ mod tests {
         assert!(error.contains("was suspended"), "{error}");
         Ok(())
     }
+
+    /// The hosts are looked at again before any is replaced. What is seen then counts: a
+    /// deployment suspended in the meantime is not started again.
+    #[test]
+    fn hosts_found_suspended_while_being_replaced_are_not_started_again() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1)?;
+        hosted.stop_all(
+            &prepared,
+            &mut owner.status,
+            StopReason::DeploymentFailure,
+            DeploymentPhase::Suspended,
+        )?;
+        owner.hosted = Some(hosted);
+        let since = Since {
+            interrupted: &|| false,
+            failed: false,
+        };
+
+        let replaced = owner.replace_hosts(&prepared, &since);
+
+        let error = format!("{:#}", replaced.err().context("left to a full restart")?);
+        assert!(error.contains("was suspended"), "{error}");
+        Ok(())
+    }
 }
