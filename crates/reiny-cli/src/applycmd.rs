@@ -624,15 +624,26 @@ impl Owner {
     fn announce_slow_stop(&self) -> mpsc::Sender<()> {
         let (waiting, ended) = mpsc::channel();
         let announced = Arc::clone(&self.announced);
+        // Taken here, as the thread cannot borrow the child.
+        let owner = self.child.id();
         let notice = std::thread::Builder::new().spawn(move || {
             if ended.recv_timeout(STOP_NOTICE) == Err(RecvTimeoutError::Timeout)
                 && !announced.swap(true, Ordering::Relaxed)
             {
                 // Elsewhere the owner is in a job that ends with this process.
                 let kill = if cfg!(unix) {
+                    // Nothing but this `apply` kills an owner that hangs.
+                    let hung = owner.map(|pid| {
+                        format!(
+                            " If the modules do not stop, the owner may be hung: ending this \
+                             command then leaves them running; `kill -KILL {pid}` stops the \
+                             modules built on the SDK."
+                        )
+                    });
                     format!(
-                        " `kill {}` ends this command and leaves the owner to finish the stop.",
-                        std::process::id()
+                        " `kill {}` ends this command and leaves the owner to finish the stop.{}",
+                        std::process::id(),
+                        hung.unwrap_or_default()
                     )
                 } else {
                     String::new()
