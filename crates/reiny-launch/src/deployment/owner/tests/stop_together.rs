@@ -14,10 +14,14 @@ const WITHDREW: &str = "application withdrew its readiness";
 struct Recorded {
     unready: Mutex<BTreeSet<String>>,
     asked: Mutex<Vec<Instant>>,
+    /// The module whose readiness cannot be read.
+    unreadable: Mutex<Option<String>>,
 }
 
 impl ModuleObserver for Recorded {
     fn ready(&self, namespace: &str) -> Result<bool> {
+        let unreadable = self.unreadable.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
+        ensure!(unreadable.as_deref() != Some(namespace), "no answer");
         let unready = self.unready.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok(!unready.contains(namespace))
     }
@@ -204,5 +208,50 @@ fn an_exit_that_suspends_leaves_the_others_their_reason() -> Result<()> {
     let why = format!("{d}: process exited: exit status: 7");
     assert_eq!(deployment.owner.status.error.as_deref(), Some(why.as_str()));
     assert_failed(&deployment, &b, WITHDREW);
+    Ok(())
+}
+
+#[test]
+fn a_pass_that_fails_still_stops_what_it_has_found() -> Result<()> {
+    let (mut deployment, observer) = four(STAY_UP)?;
+    // `b` is found before the pass comes to `c`.
+    let [b, c, _, _] = names(&deployment);
+    withdraw(&mut deployment, observer, std::slice::from_ref(&b))?;
+    *observer
+        .unreadable
+        .lock()
+        .map_err(|e| anyhow::anyhow!("{e}"))? = Some(c);
+
+    assert!(deployment.owner.observe().is_err());
+
+    assert_failed(&deployment, &b, WITHDREW);
+    // The owner of an `apply` that failed like this goes on, and has to observe.
+    assert_ne!(deployment.owner.status.phase, DeploymentPhase::Stopping);
+    Ok(())
+}
+
+#[test]
+fn a_pass_and_its_stop_that_both_fail_are_both_reported() -> Result<()> {
+    let (mut deployment, observer) = four(STAY_UP)?;
+    let [b, c, _, _] = names(&deployment);
+    withdraw(&mut deployment, observer, std::slice::from_ref(&b))?;
+    *observer
+        .unreadable
+        .lock()
+        .map_err(|e| anyhow::anyhow!("{e}"))? = Some(c);
+    // The stopping state cannot be saved over a directory.
+    let state = deployment.owner.cache.join("state.json");
+    std::fs::remove_file(&state)?;
+    std::fs::create_dir(&state)?;
+
+    let failed = deployment
+        .owner
+        .observe()
+        .err()
+        .context("the pass went well")?;
+
+    let error = format!("{failed:#}");
+    assert!(error.contains("no answer"), "{error}");
+    assert!(error.contains("persisting stopping state"), "{error}");
     Ok(())
 }

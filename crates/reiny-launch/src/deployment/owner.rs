@@ -790,14 +790,24 @@ impl Owner<'_> {
         // The modules to stop, each with why. They are stopped together after the pass, so
         // that one which takes its whole grace holds none of the others back.
         let mut failures = Vec::new();
+        let mut observed = Ok(());
         for name in names {
-            self.observe_process(&name, &mut failures)?;
-            if self.status.phase == DeploymentPhase::Suspended {
+            observed = self.observe_process(&name, &mut failures);
+            if observed.is_err() || self.status.phase == DeploymentPhase::Suspended {
                 break;
             }
         }
-        // Also when an exit has suspended the deployment, to record why they failed.
-        self.stop_failed(failures)?;
+        // Also when the pass fails or an exit has suspended the deployment.
+        let stopped = self.stop_failed(failures);
+        if let Err(error) = observed {
+            // An `apply` that fails like this leaves the owner running, which has to observe.
+            self.resume_observing();
+            return Err(match stopped {
+                Ok(()) => error,
+                Err(cleanup) => error.context(format!("stopping also failed: {cleanup:#}")),
+            });
+        }
+        stopped?;
         if self.status.phase == DeploymentPhase::Suspended {
             return Ok(());
         }
