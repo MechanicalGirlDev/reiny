@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::fixture::{CONSUMER, Deployment, HOSTS, Net, PRODUCER, STEADY, rss_kib, signal, wait};
 
@@ -63,9 +63,9 @@ impl Kept {
                     "{host} is not running: {status}\n{}",
                     deployment.log_tail(host)
                 );
-                Ok(status["component_hosts"][host]["pid"]
+                status["component_hosts"][host]["pid"]
                     .as_u64()
-                    .unwrap_or_default())
+                    .with_context(|| format!("{host} has no process: {status}"))
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(
@@ -237,14 +237,14 @@ pub(super) fn one_owner_loses_a_host() -> Result<()> {
 
     let crashing = Deployment::start(&net, "crashing", &[PRODUCER], false)?;
     back(&net, &main, "other-schema")?;
-    signal(net.events.pid("source").unwrap_or_default(), "-KILL")?;
+    signal(net.events.process("source")?, "-KILL")?;
     absent(&net, &main, "crash")?;
     drop(crashing);
 
     let silent = Deployment::start(&net, "silent", &[PRODUCER], false)?;
     back(&net, &main, "crash")?;
     // A peer that keeps its connection but neither reads nor writes, like a cut cable.
-    let pid = net.events.pid("source").unwrap_or_default();
+    let pid = net.events.process("source")?;
     signal(pid, "-STOP")?;
     let observed = absent(&net, &main, "silent");
     signal(pid, "-CONT")?;
@@ -253,7 +253,7 @@ pub(super) fn one_owner_loses_a_host() -> Result<()> {
 
     // Loss and return over and over, to see whether anything accumulates.
     for cycle in 1..=setting("REINY_PEER_LOSS_CYCLES", 2)? {
-        signal(net.events.pid("source").unwrap_or_default(), "-KILL")?;
+        signal(net.events.process("source")?, "-KILL")?;
         wait("the owner to see the crash", || {
             Ok(silent.status()?["component_hosts"][PRODUCER]["pid"].is_null())
         })?;

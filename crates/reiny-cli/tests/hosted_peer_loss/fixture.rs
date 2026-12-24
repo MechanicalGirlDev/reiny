@@ -98,6 +98,13 @@ impl Events {
         self.report(component)?.value["pid"].as_u64()
     }
 
+    /// The process of `component`, to signal it. Never a made-up number: `kill` with 0
+    /// reaches the whole process group of the test.
+    pub(crate) fn process(&self, component: &str) -> Result<u64> {
+        self.pid(component)
+            .with_context(|| format!("no process reported for {component}"))
+    }
+
     pub(crate) fn stopped(&self, component: &str) -> bool {
         self.report(component)
             .is_some_and(|report| report.value["event"] == "stop")
@@ -478,6 +485,7 @@ pub(crate) fn rss_kib(pid: u64) -> Result<u64> {
 }
 
 pub(crate) fn signal(pid: u64, signal: &str) -> Result<()> {
+    ensure!(pid > 1, "refusing to signal process {pid}");
     ensure!(
         Command::new("kill")
             .args([signal, &pid.to_string()])
