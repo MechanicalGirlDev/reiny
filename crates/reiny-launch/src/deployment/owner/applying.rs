@@ -56,8 +56,11 @@ impl Owner<'_> {
     /// How the deployment as a whole has failed, or is about to: `Suspended` or `Failed`.
     fn failure(&self) -> Option<DeploymentPhase> {
         let stopping_to = self.hosted.as_ref().and_then(hosted::Hosted::stopping_to);
+        // As with hosts, a suspension under way does not show in the phase yet.
+        let suspending = self.retiring.suspending();
         stopping_to
             .into_iter()
+            .chain(suspending.then_some(DeploymentPhase::Suspended))
             .chain([self.status.phase])
             .find(|phase| matches!(phase, DeploymentPhase::Suspended | DeploymentPhase::Failed))
     }
