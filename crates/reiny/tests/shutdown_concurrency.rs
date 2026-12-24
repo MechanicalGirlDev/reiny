@@ -1,5 +1,6 @@
-//! Shutdown with more than one party: two runtimes in one process that share a signal, and many
-//! waiters and callers of one launch's shutdown.
+//! Shutdown with more than one party: two runtimes in one process that share a signal, many
+//! waiters and callers of one launch's shutdown, and a main function that looks for a request
+//! before it goes on.
 
 #![allow(clippy::expect_used, clippy::panic)] // tests may fail by panicking
 
@@ -167,6 +168,26 @@ async fn concurrent_repeated_shutdown_releases_every_waiter() {
                 .await
                 .unwrap_or_else(|_| panic!("round {round}: a waiter was not released"))
                 .expect("no panic");
+        }
+    }
+}
+
+/// The way `run_with` documents to look before enabling hardware. `biased` matters: without it
+/// the other branch is tried first about half of the time.
+#[tokio::test]
+async fn a_requested_shutdown_is_seen_before_anything_is_enabled() {
+    let cloudy = ModuleContext::open(options("m")).await.expect("open");
+    for requested in [false, true] {
+        if requested {
+            cloudy.shutdown_now();
+        }
+        for round in 0..100 {
+            let enables = tokio::select! {
+                biased;
+                () = cloudy.shutdown() => false,
+                () = std::future::ready(()) => true,
+            };
+            assert_eq!(enables, !requested, "round {round}");
         }
     }
 }
