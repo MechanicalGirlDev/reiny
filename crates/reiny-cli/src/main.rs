@@ -357,6 +357,9 @@ fn init_tracing(level: &str) {
     if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(level)
         .with_writer(std::io::stderr)
+        // A line that cannot be written is lost. `tracing` would say so with `eprintln!`,
+        // which panics when standard error is what takes no writes.
+        .log_internal_errors(false)
         .try_init()
     {
         eprintln!("tracing already initialized: {error}");
