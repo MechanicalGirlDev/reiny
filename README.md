@@ -157,9 +157,10 @@ not done that within 15 s, it exits with an error and the file is incomplete. A
 second Ctrl+C changes nothing.
 
 The last line is `<file> — N messages, M dropped`. `M` counts the samples that
-reached the recorder and are not in the file. A sample lost before that, at the
-sender or on the way (the default `qos` drops under congestion), is not seen, so
-`0 dropped` does not mean that everything published is in the file.
+reached the recorder and are not in the file; if there are any, the file is still
+complete and the exit status is 1. A sample lost before that, at the sender or on
+the way (the default `qos` drops under congestion), is not seen, so `0 dropped`
+does not mean that everything published is in the file.
 
 Repeat `--map recorded-key=output` for every selected recorded channel and
 declared replay output. The exact recorded namespace and port are retained in

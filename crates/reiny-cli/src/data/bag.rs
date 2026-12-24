@@ -180,6 +180,12 @@ fn record(args: &RecordArgs) -> Result<()> {
     let queue::Outcome { written, dropped } = outcome;
     tracing::info!(messages = written, dropped, out = %out.display(), "recording finished");
     println!("{} — {written} messages, {dropped} dropped", out.display());
+    // The file is complete, but not all that arrived is in it: a script must be able to tell.
+    anyhow::ensure!(
+        dropped == 0,
+        "{dropped} messages that arrived are not in {}",
+        out.display()
+    );
     Ok(())
 }
 

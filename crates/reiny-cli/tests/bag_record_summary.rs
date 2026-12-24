@@ -141,5 +141,9 @@ fn a_complete_recording_says_that_nothing_was_dropped() {
 fn what_reached_the_recorder_and_is_not_in_the_file_is_counted() {
     let (status, line) = record(5, 2);
     assert!(line.ends_with("— 5 messages, 2 dropped"), "{line}");
-    assert!(status.success(), "{status:?}");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "a recording with a hole is not a success"
+    );
 }
