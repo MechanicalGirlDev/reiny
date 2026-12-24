@@ -33,6 +33,9 @@
 
 ### Breaking: a module ends when its transport closes under it
 
+**Update the CLI together with the modules, or a task that lost its transport
+counts as completed.**
+
 A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
 `Local` and a link. Before, delivery stopped while publishing still returned
 `Ok`, peers kept seeing the module and it stayed `ready`.
