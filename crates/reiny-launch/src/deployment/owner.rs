@@ -473,20 +473,29 @@ impl Owner<'_> {
             .then(|| Err(self.wait_timeout_error()))
     }
 
-    /// The timeout, followed by one line per module that is `Failed` at this moment.
+    /// The timeout, followed by one line per module that is `Failed` or has lost its
+    /// readiness at this moment.
     fn wait_timeout_error(&self) -> anyhow::Error {
-        let failed: String = self
+        let failed: Vec<_> = self
             .status
             .modules
             .iter()
             .filter(|(_, module)| module.phase == DeploymentPhase::Failed)
             .filter_map(|(name, module)| Some(format!("\n  {name}: {}", module.error.as_ref()?)))
             .collect();
-        if failed.is_empty() {
-            anyhow::anyhow!("deployment wait timed out")
-        } else {
-            anyhow::anyhow!("deployment wait timed out; failed modules:{failed}")
+        let degraded: Vec<_> = self
+            .degraded_modules()
+            .map(|(name, error)| format!("\n  {name}: {error}"))
+            .collect();
+        let mut message = "deployment wait timed out".to_owned();
+        if !failed.is_empty() {
+            message = format!("{message}; failed modules:{}", failed.concat());
         }
+        if !degraded.is_empty() {
+            let separator = if failed.is_empty() { "; " } else { "\n" };
+            message = format!("{message}{separator}degraded modules:{}", degraded.concat());
+        }
+        anyhow::anyhow!(message)
     }
 
     fn remove_endpoint(&self) -> Result<()> {
@@ -642,6 +651,7 @@ impl Owner<'_> {
             .collect();
         if !stopping.is_empty() {
             self.status.phase = DeploymentPhase::Stopping;
+            self.forget_losses(&stopping);
             for name in stopping {
                 let status = self
                     .status
@@ -895,8 +905,13 @@ impl Owner<'_> {
             } else {
                 self.status.phase = DeploymentPhase::Degraded;
             }
+        } else if self.degraded_modules().next().is_some() {
+            self.status.phase = DeploymentPhase::Degraded;
         } else {
             self.status.phase = DeploymentPhase::Starting;
+        }
+        if self.status.phase != DeploymentPhase::Failed {
+            self.status.error = self.losses();
         }
         Ok(())
     }
@@ -953,52 +968,53 @@ impl Owner<'_> {
         }
         let (path, started) = process.module_readiness()?;
         let ready = self.observer.ready(name)?;
+        let withdrawn = !ready && readiness::withdrawn(path);
         let node = self
             .desired
             .nodes
             .iter()
             .find(|node| node.namespace == name)
             .context("missing desired module")?;
-        if let Some(report) = read_report(path, node)? {
-            match report {
-                Ok(report) => {
-                    let status = self
-                        .status
-                        .modules
-                        .get_mut(name)
-                        .context("missing module status")?;
-                    status.report = Some(report);
-                    status.phase = if ready {
-                        DeploymentPhase::Ready
-                    } else {
-                        DeploymentPhase::Starting
-                    };
-                    if started.elapsed() >= Duration::from_mins(1) {
-                        self.attempts.remove(name);
-                    } else if let Some(attempts) = self.attempts.get_mut(name) {
-                        attempts.report_accepted();
-                    }
-                }
-                Err(error) => {
-                    self.stop_names(&[name.to_owned()])?;
-                    return self.failed(name, &format!("{error:#}"), false);
+        // The start deadline counts only until this process has been `Ready` once.
+        let was_ready = self.status.modules.get(name).is_some_and(|status| {
+            matches!(
+                status.phase,
+                DeploymentPhase::Ready | DeploymentPhase::Degraded
+            )
+        });
+        // A process that has been ready is never `Starting` again.
+        let overdue = started.elapsed() >= START_GRACE;
+        match read_report(path, node)? {
+            Some(Ok(report)) => {
+                self.status
+                    .modules
+                    .get_mut(name)
+                    .context("missing module status")?
+                    .report = Some(report);
+                self.record_readiness(name, ready);
+                if started.elapsed() >= Duration::from_mins(1) {
+                    self.attempts.remove(name);
+                } else if let Some(attempts) = self.attempts.get_mut(name) {
+                    attempts.report_accepted();
                 }
             }
-        } else if started.elapsed() >= START_GRACE {
-            self.stop_names(&[name.to_owned()])?;
-            return self.failed(name, "application readiness report timed out", false);
+            Some(Err(error)) => {
+                self.stop_names(&[name.to_owned()])?;
+                return self.failed(name, &format!("{error:#}"), false);
+            }
+            // The accepted report stands when its file has gone since.
+            None if was_ready => self.record_readiness(name, ready),
+            None if overdue => {
+                self.stop_names(&[name.to_owned()])?;
+                return self.failed(name, "application readiness report timed out", false);
+            }
+            None => {}
         }
-        if started.elapsed() >= START_GRACE
-            && self
-                .status
-                .modules
-                .get(name)
-                .is_some_and(|status| status.phase == DeploymentPhase::Starting)
-        {
-            self.stop_names(&[name.to_owned()])?;
-            self.failed(name, "application readiness timed out", false)?;
-        }
-        Ok(())
+        let Some(error) = self.readiness_failure(name, overdue, withdrawn)? else {
+            return Ok(());
+        };
+        self.stop_names(&[name.to_owned()])?;
+        self.failed(name, error, false)
     }
     fn failed(&mut self, name: &str, error: &str, restart: bool) -> Result<()> {
         let status = self
@@ -1093,5 +1109,6 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
 mod applying;
 mod attempts;
 mod connections;
+mod readiness;
 #[cfg(test)]
 mod tests;

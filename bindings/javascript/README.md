@@ -36,7 +36,9 @@ one `LocalBus` share an in-process bus. Domains isolate traffic.
 
 Calls are synchronous, including `receive(timeoutMs)`.
 Use a Node worker thread when blocking must not pause an application's event
-loop. A receive deadline returns `undefined`; every native error throws
+loop. A receive deadline returns `undefined`, and so does a requested stop (see
+[A module of a deployment has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping)).
+Every native error throws
 `ReinyError`, which exposes the native status and error text.
 Payloads are copied binary bytes, including embedded NULs. Schema fingerprints
 and timestamps use `bigint`, never lossy JavaScript numbers.

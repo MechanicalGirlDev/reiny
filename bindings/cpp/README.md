@@ -30,3 +30,8 @@ Both session constructors require an absolute prepared module-bindings JSON path
 Publisher and subscriber registration take the declared port name, type name, and
 mandatory uint64 schema. Inputs use exact sources from the prepared contract.
 Register all declared ports before `Session::ready()`. The smoke uses schema 42.
+
+`receive` gives nothing on a timeout and also once a stop was requested; after an
+empty one, `Session::ready()` fails if it was. A loop that only receives again is killed
+without cleanup:
+[A module of a deployment has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping).
