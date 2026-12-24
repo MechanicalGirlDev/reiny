@@ -50,8 +50,7 @@ pub trait ModuleObserver: Sync {
 
     /// Whether this namespace currently declares application readiness.
     fn ready(&self, namespace: &str) -> Result<bool>;
-    /// Request cooperative application shutdown. `Ok` means the module answered: a
-    /// suspension that waits for it to end does not do so for one that returns `Err`.
+    /// Request cooperative application shutdown.
     fn request_stop(&self, namespace: &str) -> Result<()>;
 }
 
