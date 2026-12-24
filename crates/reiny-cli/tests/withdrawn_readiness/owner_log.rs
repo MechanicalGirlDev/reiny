@@ -123,3 +123,39 @@ fn a_log_that_hangs_does_not_keep_a_deployment_from_being_suspended() -> Result<
     assert!(deployment.root.path().join("healthy.cleaned").exists());
     Ok(())
 }
+
+/// An owner that ends with an error says so last. It waits for its log, but not for ever,
+/// and a log that takes nothing does not change how it ends.
+#[test]
+fn an_owner_ends_although_its_last_line_cannot_be_written() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let _log = Log::pipe(root.path())?;
+    Log::hang(root.path())?;
+    let hung = std::fs::File::options()
+        .write(true)
+        .open(root.path().join(".reiny/owner.log"))?;
+    let full = std::fs::File::options().write(true).open("/dev/full")?;
+
+    for (stderr, log) in [(hung, "hung"), (full, "full")] {
+        let mut owner = Command::new(BIN)
+            .arg("__supervise")
+            .arg(root.path().join("no-plan"))
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ended = loop {
+            if let Some(ended) = owner.try_wait()? {
+                break ended;
+            }
+            if Instant::now() >= deadline {
+                owner.kill()?;
+                owner.wait()?;
+                anyhow::bail!("the owner waits for its {log} log");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(ended.code(), Some(1), "{log}: {ended}");
+    }
+    Ok(())
+}
