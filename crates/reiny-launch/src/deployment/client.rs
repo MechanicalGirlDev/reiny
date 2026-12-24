@@ -460,4 +460,34 @@ mod tests {
         owner.unlock()?;
         Ok(())
     }
+
+    /// Only a refused connection says that an owner is gone. Any other failure to reach it
+    /// may leave it running, and an `apply` that is being prepared has to hear of the stop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_is_noted_unless_the_owner_refuses_the_connection() -> Result<()> {
+        // Nothing listens on the first. The second cannot be connected to at all: TCP has
+        // no route to the broadcast address of the loopback network.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let unreachable = std::net::SocketAddr::from(([127, 255, 255, 255], closed.port()));
+        for (address, noted) in [(closed, false), (unreachable, true)] {
+            let root = tempfile::tempdir()?;
+            std::fs::create_dir(root.path().join(".reiny"))?;
+            std::fs::write(
+                root.path().join(".reiny/control.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "address": address, "token": "t", "owner_generation": "g",
+                }))?,
+            )?;
+            let client = DeploymentClient::endpoint(root.path())?.context("no endpoint")?;
+            let notice = crate::StopNotice::watch(root.path());
+
+            let stopped = client.stop();
+
+            let error = format!("{:#}", stopped.err().context("stopped")?);
+            assert!(error.contains("may still be running"), "{address}: {error}");
+            assert_eq!(notice.arrived(), noted, "{address}: {error}");
+        }
+        Ok(())
+    }
 }
