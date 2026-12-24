@@ -538,3 +538,40 @@ fn a_wait_for_ready_fails_at_once_whatever_else_stays() -> Result<()> {
     }
     Ok(())
 }
+
+/// A stop goes first: whoever was waiting for the end of a fault's stops is asked at once.
+#[test]
+fn a_stop_does_not_wait_for_the_suspending_module_being_stopped() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-arm", "driver"], &["a-arm"])?;
+    withdraw(&mut deployment, observer, &["a-arm"])?;
+    deployment.owner.observe()?;
+    assert!(observer.asked("driver").is_none());
+    deployment.owner.stop_all()?;
+    let arm = observer.asked("a-arm").context("a-arm not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(arm);
+    assert!(
+        waited < STOP_GRACE / 2,
+        "asked {waited:?} after the faulty one"
+    );
+    assert!(deployment.owner.children.is_empty());
+    assert_eq!(status(&deployment, "a-arm").phase, DeploymentPhase::Failed);
+    Ok(())
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_faulty_module_that_does_not_suspend() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    withdraw(&mut deployment, observer, &["a-logger"])?;
+    deployment.owner.observe()?;
+    deployment.owner.stop_all()?;
+    let logger = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger);
+    assert!(
+        waited < STOP_GRACE / 2,
+        "asked {waited:?} after the faulty one"
+    );
+    assert!(deployment.owner.children.is_empty());
+    Ok(())
+}
