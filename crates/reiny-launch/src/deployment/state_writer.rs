@@ -186,6 +186,20 @@ mod tests {
     }
 
     #[test]
+    fn a_write_that_panics_is_a_failure_and_the_next_one_is_written() -> Result<()> {
+        let writer = StateWriter::new()?;
+        writer.write("record".into(), |_| {
+            std::panic::resume_unwind(Box::new("a bug in the write"))
+        });
+        ensure!(writer.wait(SOON), "not tried");
+        writer.write("state".into(), |_| Ok(()));
+        ensure!(writer.wait(SOON), "not written");
+
+        assert!(writer.failure().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn a_failure_is_kept_until_someone_asks() -> Result<()> {
         let writer = StateWriter::new()?;
         writer.write("record".into(), |_| bail!("full"));

@@ -12,6 +12,7 @@ use tempfile::TempDir;
 use super::failed_starts::{add_modules, one_module};
 use super::*;
 use crate::deployment::io::held::{Hold, Refusal, hold, refuse};
+use crate::deployment::lock_file;
 use crate::deployment::{DeploymentClient, last_status};
 use crate::{FailurePolicy, RunSpec};
 
@@ -453,4 +454,23 @@ fn an_apply_over_a_state_file_that_cannot_be_written_stops_nothing() -> Result<(
     served.refuses(&plan, UNSAVABLE)?;
 
     served.stops_without_a_record()
+}
+
+/// The write the disk still holds would land on whatever a new owner has saved meanwhile.
+#[test]
+fn no_new_owner_starts_while_a_write_of_the_last_one_is_held() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.disk_stops_answering();
+    served.stops_without_a_record()?;
+    let lock = served.prepared.root.join(".reiny/owner.lock");
+    assert!(lock_file(&lock).is_err(), "a new owner may start");
+
+    served.held = None;
+
+    let deadline = Instant::now() + PATIENCE;
+    while lock_file(&lock).is_err() {
+        ensure!(Instant::now() < deadline, "the lock is kept");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
 }
