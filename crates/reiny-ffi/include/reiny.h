@@ -48,6 +48,10 @@ REINY_API int32_t reiny_session_publisher(reiny_handle session, const char *name
 REINY_API int32_t reiny_session_subscriber(reiny_handle session, const char *name, const char *type_name, uint64_t schema, reiny_handle *out);
 REINY_API int32_t reiny_session_ready(reiny_handle session);
 REINY_API int32_t reiny_session_shutdown(reiny_handle session);
+/* *out is 1 once shutdown was requested, else 0: by the deployment, by
+ * reiny_session_shutdown, or because a port was released after
+ * reiny_session_ready. */
+REINY_API int32_t reiny_session_is_shutdown(reiny_handle session, uint8_t *out);
 REINY_API int32_t reiny_publisher_send(reiny_handle publisher, const uint8_t *data, size_t size);
 REINY_API int32_t reiny_subscription_receive(reiny_handle subscription, uint64_t timeout_ms, reiny_handle *out);
 REINY_API int32_t reiny_message_payload(reiny_handle message, reiny_handle *out);

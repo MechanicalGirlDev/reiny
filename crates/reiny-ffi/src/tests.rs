@@ -400,3 +400,17 @@ fn network_sessions_exchange_protobuf_using_configuration_files() {
     assert_eq!(message.source, "network-sender");
     assert_eq!(message.schema, Some(Ping::SCHEMA_FINGERPRINT));
 }
+
+#[test]
+fn a_session_says_whether_shutdown_was_requested() {
+    let bus = LocalBus::new();
+    let session = connect(&bus, "foreign", "rust", "test");
+    let native = native(&session, &bus);
+    assert!(!session.is_shutdown());
+    assert!(!native.is_shutdown());
+    session.shutdown();
+    assert!(session.is_shutdown());
+    assert!(!native.is_shutdown(), "another module goes on");
+    native.shutdown_now();
+    assert!(native.is_shutdown());
+}

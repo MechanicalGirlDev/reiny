@@ -574,6 +574,17 @@ impl ModuleContext {
         self.config.as_ref()
     }
 
+    /// Whether cooperative shutdown has been requested.
+    ///
+    /// This is a snapshot, not an atomic check-and-dispatch gate. Shutdown can
+    /// race an operation after it observes `false`; an already-admitted operation
+    /// may still have effects. Fresh port opens also check the shared shutdown
+    /// state under the port registry lock.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.is_triggered()
+    }
+
     /// Wait until shutdown is requested (for a launch running its own loop).
     pub async fn shutdown(&self) {
         self.shutdown.wait().await;

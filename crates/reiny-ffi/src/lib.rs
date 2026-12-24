@@ -220,6 +220,13 @@ impl Session {
     pub fn shutdown(&self) {
         self.cloudy.shutdown_now();
     }
+
+    /// Whether cooperative shutdown has been requested: by the deployment, by
+    /// [`Session::shutdown`], or because a port was released after [`Session::ready`].
+    /// A snapshot: it can be requested right afterwards.
+    pub fn is_shutdown(&self) -> bool {
+        self.cloudy.is_shutdown()
+    }
 }
 
 /// An owned declared output retaining its module.

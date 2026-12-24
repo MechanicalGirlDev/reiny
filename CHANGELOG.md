@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### `is_shutdown()`: ask whether a shutdown was requested
+
+`receive` in a language binding returns nothing both on a timeout and on a
+requested stop, so a loop had no direct way to learn that it is being stopped.
+`Session.is_shutdown()` (Python, Kotlin, Swift, Ruby; `isShutdown()` in Node,
+`IsShutdown()` in C#, `is_shutdown()` in C++, `reiny_session_is_shutdown` in C)
+and `ModuleContext::is_shutdown()` in Rust answer it, with the meaning of
+`ComponentContext::is_shutdown()`. Note that releasing a port after `ready()`
+also requests a shutdown, as before. Loop on it:
+
+```python
+while not session.is_shutdown():
+    message = commands.receive(100)
+```
+
 ### Modules stop when their deployment owner is gone
 
 On Unix, a module built on the SDK now requests shutdown when the owner process

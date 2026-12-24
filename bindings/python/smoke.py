@@ -34,7 +34,10 @@ def main() -> None:
     else:
         raise AssertionError("invalid type name was accepted")
 
+    assert not receiver.is_shutdown()
     receiver.shutdown()
+    assert receiver.is_shutdown()
+    assert not sender.is_shutdown()
     assert subscription.receive(1000) is None
 
     # Exercise the generated network constructor and config-file contract too.

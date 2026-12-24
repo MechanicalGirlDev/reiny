@@ -212,7 +212,11 @@ the default is a 256-message FIFO with backpressure. Drain it to avoid stalling
 delivery. `receive(timeout_ms)` returns no
 message on timeout or shutdown. Concurrent receivers compete for the same
 FIFO; each sample goes to only one receiver. `Session.shutdown()` wakes pending
-receives and prevents further receive delivery. It is cooperative shutdown,
+receives and prevents further receive delivery. `Session.is_shutdown()` tells
+whether it was requested, by you or by the deployment: a loop asks it, since
+`receive` cannot say. Releasing a publisher or subscriber
+after `ready()` requests a shutdown too, so keep them for as long as the module
+runs. It is cooperative shutdown,
 not forced disposal; it does not revoke publisher handles or remove presence.
 
 ## Checks
