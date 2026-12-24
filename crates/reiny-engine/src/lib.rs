@@ -17,6 +17,10 @@
 //!   delivery is dead: from then on publishing fails, the engine's presence tokens are gone for
 //!   every observer and new ones are never seen, so that whoever watches can act. The other
 //!   callbacks need not be called again. `panic_conformance` (feature `conformance`) checks it.
+//! - **An engine that ends drops its responders' callbacks, and before any other callback.** The
+//!   SDK takes the drop of its `@stop` responder, while it still holds the [`Guard`], for the loss
+//!   of the transport, and has to know of it before its streams end. A connection that is only
+//!   lost for a while ends nothing and drops nothing.
 //! - **Dropping a [`Guard`] undeclares.** A subscriber / token / responder disappears with its handle.
 //! - **Everything but [`Engine::alive`] is synchronous.** `await` on a zenoh 1.x builder is equivalent
 //!   to `ready(wait())`, so making it async buys nothing. The only thing that really waits is

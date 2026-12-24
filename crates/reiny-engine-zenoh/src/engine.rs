@@ -179,11 +179,19 @@ impl Engine for Zenoh {
         key.validate()?;
         let responder = key.clone();
         let end = self.end();
+        let held = end.hold(on_query);
         let queryable = self
             .session
             .declare_queryable(key.to_string())
             .callback(move |query: Query| {
                 end.run(|| {
+                    let callback = held
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let Some(on_query) = callback else {
+                        return; // The session is ending.
+                    };
                     let Some(key) = Key::parse(query.key_expr().as_str()) else {
                         return;
                     };

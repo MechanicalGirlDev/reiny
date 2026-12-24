@@ -188,10 +188,11 @@ enum Op {
 /// The state only the delivery thread touches.
 #[derive(Default)]
 struct Bus {
+    /// First, so that they are dropped first when the bus ends.
+    responders: Vec<(u64, Key, QueryCallback)>,
     subscribers: Vec<(u64, Key, Callback<Delivery>)>,
     tokens: Vec<(u64, Key)>,
     watchers: Vec<(u64, Key, Callback<Presence>)>,
-    responders: Vec<(u64, Key, QueryCallback)>,
 }
 
 impl Bus {

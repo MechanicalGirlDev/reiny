@@ -210,10 +210,18 @@ impl Engine for Routed {
         let end = self.remote.end();
         let callback: Arc<dyn Fn(Box<dyn reiny_engine::RawQuery>) + Send + Sync> =
             Arc::new(move |query| end.run_and_unwind(|| callback(query)));
-        let local = Arc::clone(&callback);
+        // The remote side alone holds the callback: it is what the owner of a deployment reaches,
+        // and the callback has to go when it ends.
+        let local = Arc::downgrade(&callback);
         Ok(Box::new((
-            self.local
-                .respond(key, Box::new(move |query| local(query)))?,
+            self.local.respond(
+                key,
+                Box::new(move |query| {
+                    if let Some(callback) = local.upgrade() {
+                        callback(query);
+                    }
+                }),
+            )?,
             self.remote
                 .respond(key, Box::new(move |query| callback(query)))?,
         )))

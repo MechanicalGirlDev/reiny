@@ -233,8 +233,9 @@ struct RrPorts {
 
 #[derive(Default)]
 struct State {
-    subscribers: Vec<SubEntry>,
+    /// First, so that the responders' callbacks are dropped first when the engine ends.
     servers: Vec<SrvEntry>,
+    subscribers: Vec<SubEntry>,
     watchers: Vec<WatchEntry>,
 }
 

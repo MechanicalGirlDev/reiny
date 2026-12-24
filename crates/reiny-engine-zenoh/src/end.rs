@@ -3,8 +3,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
+
+use reiny_engine::QueryCallback;
 
 use reiny_engine::Result;
 use zenoh::{Session, Wait};
@@ -12,12 +14,16 @@ use zenoh::{Session, Wait};
 /// How long the thread of a panicked callback waits for the line about it to be written.
 const LOG_PATIENCE: Duration = Duration::from_millis(500);
 
+/// A responder's callback, where the end of the session can take it before anything else goes.
+pub(crate) type Responder = Mutex<Option<Arc<QueryCallback>>>;
+
 /// What a callback holds to end the session it was declared on.
 #[derive(Clone)]
 pub(crate) struct End {
     /// Weak: the session keeps its callbacks, and would not close on drop if they kept it.
     session: Weak<Session>,
     dead: Arc<AtomicBool>,
+    responders: Arc<Mutex<Vec<Weak<Responder>>>>,
 }
 
 impl End {
@@ -25,6 +31,27 @@ impl End {
         Self {
             session: Arc::downgrade(session),
             dead: Arc::default(),
+            responders: Arc::default(),
+        }
+    }
+
+    /// Hold the callback of a responder for its queryable, so that [`end`](Self::end) can drop it.
+    pub(crate) fn hold(&self, callback: QueryCallback) -> Arc<Responder> {
+        let held = Arc::new(Mutex::new(Some(Arc::new(callback))));
+        let mut responders = lock(&self.responders);
+        responders.retain(|responder| responder.strong_count() > 0);
+        responders.push(Arc::downgrade(&held));
+        held
+    }
+
+    /// Closing the session drops the callbacks in an order of its own, and the responders have to
+    /// go first.
+    fn drop_responders(&self) {
+        let responders = std::mem::take(&mut *lock(&self.responders));
+        for responder in responders.iter().filter_map(Weak::upgrade) {
+            let callback = lock(&responder).take();
+            // Outside the lock, and caught: a destructor of the program's.
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(callback)));
         }
     }
 
@@ -57,6 +84,7 @@ impl End {
         if self.dead.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.drop_responders();
         if let Some(session) = self.session.upgrade() {
             // On a thread of its own: closing waits for zenoh's tasks, and this may be one.
             let closing = std::thread::Builder::new()
@@ -88,4 +116,8 @@ impl End {
         drop(line);
         let _ = done.recv_timeout(LOG_PATIENCE);
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
