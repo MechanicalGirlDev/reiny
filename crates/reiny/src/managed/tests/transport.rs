@@ -107,3 +107,46 @@ async fn a_responder_that_cannot_be_declared_is_not_a_closed_transport() {
     let said = String::from_utf8_lossy(&log);
     assert!(!said.contains("the transport closed"), "{said}");
 }
+
+/// A program that goes by `is_shutdown()` may exit as soon as it sees it, so the mark that says
+/// why has to be there by then, however long it takes to write.
+#[tokio::test]
+#[expect(clippy::panic, reason = "the fault under test")]
+async fn the_mark_is_there_when_the_shutdown_can_first_be_seen() {
+    let directory = tempfile::tempdir().expect("directory");
+    let report = directory.path().join("report.json");
+    let bus = Local::new();
+    let mut options = options(Arc::new(bus.clone()), bindings(SENDER));
+    options.module_report_path = Some(report.clone());
+    let cloudy = ModuleContext::open(options).await.expect("module");
+    let shutdown = cloudy.shutdown_handle();
+    // What the mark waits for, held for a while by someone else.
+    let ports = Arc::clone(&cloudy.module.ports);
+    let (holding, held) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _ports = ports
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        holding.send(()).expect("held");
+        std::thread::sleep(Duration::from_millis(100));
+    });
+    held.recv().expect("held");
+
+    let key = Key::output(DOMAIN, SENDER, "fault", "Probe");
+    let subscriber = bus
+        .subscribe(&key, Box::new(|_| panic!("the transport closes")))
+        .expect("subscriber");
+    bus.publisher(&key, &crate::Qos::DEFAULT)
+        .expect("publisher")
+        .put(vec![0], None)
+        .expect("put");
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !shutdown.is_triggered() {
+        assert!(std::time::Instant::now() < deadline, "no shutdown");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mark = std::fs::read_to_string(super::super::report::withdrawal_mark(&report));
+    assert_eq!(mark.ok().as_deref(), Some("transport-closed\n"));
+    holder.join().expect("holder");
+    std::mem::forget(subscriber);
+}
