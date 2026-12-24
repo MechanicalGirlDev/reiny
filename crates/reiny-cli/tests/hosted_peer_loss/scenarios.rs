@@ -22,6 +22,9 @@ const TO_SOURCE: (&str, &str) = ("source", "recv:ack");
 const LONGEST_STALL: Duration = Duration::from_secs(3);
 /// One warning per source is expected; a warning per sample would exceed this at once.
 const LOG_GROWTH: u64 = 16 * 1024;
+/// What a kept host may grow while the peer is away. Normal growth stays below 1 MiB, and
+/// 1 MiB lost with every failed call passes this within the shortest absence.
+const RSS_GROWTH_KIB: u64 = 8 * 1024;
 
 fn setting(name: &str, default: u64) -> Result<u64> {
     std::env::var(name).map_or(Ok(default), |text| Ok(text.parse()?))
@@ -152,6 +155,12 @@ fn absent(net: &Net, deployment: &Deployment, case: &str) -> Result<()> {
         "calls to the absent peer neither succeed nor fail"
     );
     for (index, host) in [CONSUMER, STEADY].iter().enumerate() {
+        ensure!(
+            after.rss[index] <= before.rss[index] + RSS_GROWTH_KIB,
+            "{host} grew from {} to {} KiB",
+            before.rss[index],
+            after.rss[index]
+        );
         if after.log[index] > before.log[index] {
             println!("LOG case={case} {host}:\n{}", deployment.log_tail(host));
         }
