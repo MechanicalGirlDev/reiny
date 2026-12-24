@@ -176,26 +176,57 @@ fn record(args: &RecordArgs) -> Result<()> {
         move || stop.load(Ordering::SeqCst) || deadline.is_some_and(|at| Instant::now() >= at),
         move || managed && module_stopping.load(Ordering::SeqCst),
         queue::LIMITS,
-        move |written| {
-            tracing::error!(
-                out = %shown,
-                written,
-                "the disk did not take the rest in time; the file is incomplete"
-            );
-            std::process::exit(1);
-        },
-    )?;
-
-    let queue::Outcome { written, dropped } = outcome;
-    tracing::info!(messages = written, dropped, out = %out.display(), "recording finished");
-    println!("{} — {written} messages, {dropped} dropped", out.display());
-    // The file is complete, but not all that arrived is in it: a script must be able to tell.
-    anyhow::ensure!(
-        dropped == 0,
-        "{dropped} messages that arrived are not in {}",
-        out.display()
+        move |written| give_up(&shown, written),
     );
-    Ok(())
+
+    let queue::Outcome { written, dropped } = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            say(&format!("{} — incomplete file: {error:#}", out.display()));
+            return Err(error.context(format!("incomplete file: {}", out.display())));
+        }
+    };
+    tracing::info!(messages = written, dropped, out = %out.display(), "recording finished");
+    if dropped == 0 {
+        say(&format!(
+            "{} — {written} messages, 0 dropped",
+            out.display()
+        ));
+        return Ok(());
+    }
+    say(&format!(
+        "{} — complete file, {dropped} samples lost ({written} messages written)",
+        out.display()
+    ));
+    // Not all that arrived is in the file: a script must be able to tell.
+    bail!("complete file, {dropped} samples lost: {}", out.display())
+}
+
+/// Print a line; one that cannot be written must not end the recorder another way.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// Say that the file is incomplete and end the process: the thread that writes it does not
+/// return. The lines go from a thread of their own, as the output may be a file on the disk that
+/// hangs.
+fn give_up(out: &str, written: u64) -> ! {
+    use std::io::Write;
+    let line = format!(
+        "{out} — incomplete file: the disk did not take the rest in time ({written} messages \
+         written)"
+    );
+    let error = format!("incomplete file: {out}");
+    let (said, saying) = std::sync::mpsc::sync_channel::<()>(0);
+    std::thread::spawn(move || {
+        let _said = said;
+        say(&line);
+        let _ = writeln!(std::io::stderr(), "{error}");
+    });
+    // Short: a deployment that is stopping kills soon after.
+    let _ = saying.recv_timeout(Duration::from_millis(100));
+    std::process::exit(1)
 }
 
 /// A deployment starts a module that failed again, with the same `--out`: what an earlier start
@@ -257,7 +288,7 @@ impl queue::Sink for McapSink {
     }
 
     fn finish(&mut self) -> Result<()> {
-        self.state.writer.finish().map_err(anyhow::Error::msg)?;
+        self.state.writer.finish().context("finishing the file")?;
         Ok(())
     }
 }
@@ -730,7 +761,7 @@ fn write_sample<W: std::io::Write + std::io::Seek>(
             Some((fqn, subset)) => state
                 .writer
                 .add_schema(fqn, "protobuf", subset)
-                .map_err(anyhow::Error::msg)?,
+                .context("writing the file")?,
             None => 0,
         };
         let mut meta: BTreeMap<String, String> = BTreeMap::new();
@@ -752,7 +783,7 @@ fn write_sample<W: std::io::Write + std::io::Seek>(
         let id = state
             .writer
             .add_channel(schema_id, key, "protobuf", &meta)
-            .map_err(anyhow::Error::msg)?;
+            .context("writing the file")?;
         state.channels.insert(key.to_string(), (id, 0));
         id
     };
@@ -776,7 +807,7 @@ fn write_sample<W: std::io::Write + std::io::Seek>(
             },
             payload,
         )
-        .map_err(anyhow::Error::msg)?;
+        .context("writing the file")?;
     Ok(true)
 }
 

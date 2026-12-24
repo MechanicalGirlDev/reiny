@@ -293,5 +293,6 @@ fn a_file_that_could_not_be_written_is_called_incomplete() {
     let output = recorder.wait_with_output().expect("record");
     let line = last_line(&output);
     assert!(line.contains("— incomplete file"), "{line}: {output:?}");
+    assert!(line.contains("No space left"), "why: {line}");
     assert_eq!(output.status.code(), Some(1));
 }
