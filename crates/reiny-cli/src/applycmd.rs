@@ -30,7 +30,7 @@ use crate::preparecmd::{self, BuildOptions, Protocol};
 const STOP_DEADLINE: Duration = Duration::from_secs(30);
 /// Added to `STOP_DEADLINE` for every module. An owner whose modules miss their start
 /// deadline stops them one after another and answers nobody until it has: for each, up to
-/// 2 s for the stop request, 2 s of grace, then the kill.
+/// 3 s for the stop request (2 s unless the bus hangs), 2 s of grace, then the kill.
 const STOP_PER_MODULE: Duration = Duration::from_secs(5);
 /// A stop that takes longer than this says what it is waiting for.
 const STOP_NOTICE: Duration = Duration::from_secs(5);
