@@ -44,8 +44,10 @@ A module of a deployment whose transport closes, that way or because the program
 closes the session it handed in while the module is not shutting down, can no longer be
 reached by `reiny stop`. It now requests shutdown, logs `the transport closed:
 ...`, withdraws its readiness, and `run_with` returns an error, so `restart` acts
-as set. A task that ends this way is `Failed` whatever it exits with; a launcher
-older than this release goes by the exit status. A cleanup of more than 2 s ends
+as set. A task that ends this way is `Failed` whatever it exits with, as long as
+the reason can be written beside the report: with a full disk, or a mark only half
+written, a task that exits 0 is `Completed`. A launcher older than this release
+goes by the exit status. A cleanup of more than 2 s ends
 the module `Failed` without a restart. A component host fails with
 `ReadinessLost`. A network that is only lost for a while does not do any of this.
 Close a session of your own after `run_with` has returned, or drop the

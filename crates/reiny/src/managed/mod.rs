@@ -279,7 +279,10 @@ impl Loss {
         // is over: the line goes out first, as it is.
         if self.log.is::<tracing::subscriber::NoSubscriber>() {
             use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "reiny: {said}");
+            let unmarked = failed.map_or_else(String::new, |error| {
+                format!(" (cannot mark why readiness was withdrawn: {error})")
+            });
+            let _ = writeln!(std::io::stderr(), "reiny: {said}{unmarked}");
             drop(marked);
             return;
         }

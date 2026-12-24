@@ -1094,7 +1094,8 @@ withdraws the readiness and writes why beside the report, and `run_with` returns
 an error, so `restart` acts as set. **A task that ends this way is `Failed`,
 whatever it exits with**: a program that runs its own loop, and a Python or C
 task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny`
-goes by the exit status. The rule above applies: a cleanup that takes more than
+goes by the exit status, and so does this one when the reason cannot be written
+(a full disk, a mark only half written). The rule above applies: a cleanup that takes more than
 2 s ends the module `Failed` without a restart, and about 4 s after the fault it
 is killed. Release the motors first. A network that is only lost for a while does
 not do this: the module stays `Degraded`.

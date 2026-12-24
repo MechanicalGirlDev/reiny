@@ -133,6 +133,13 @@ fn own_session(mode: &str, root: &Path) {
         failed().await;
         match mode {
             "own-panics" => panic_a_callback(&engine),
+            "own-panics-unmarked" => {
+                // A directory where the mark goes: it cannot be written, as on a full disk.
+                let mut mark = std::env::var_os("REINY_MODULE_REPORT").expect("report");
+                mark.push(".withdrawn");
+                std::fs::create_dir(mark).expect("directory");
+                panic_a_callback(&engine);
+            }
             "own-closes" => engine.session().close().await.expect("close"),
             "own-drops-port" => drop(output),
             // Its own release has shut the module down before the session goes.
@@ -473,6 +480,8 @@ fn a_task_whose_transport_closed_has_failed() -> Result<()> {
         "own-drops-port-then-closes",
         "own-ends",
         "own-drops-context-then-closes",
+        // The reason is lost with the mark, so the exit status is what is left.
+        "own-panics-unmarked",
     ];
     let modes: Vec<_> = lost
         .iter()
@@ -508,7 +517,13 @@ fn a_task_whose_transport_closed_has_failed() -> Result<()> {
     let said = output_of_modules(&deployment.root.path().join(".reiny"))?;
     assert_eq!(
         said.matches("the transport closed: ").count(),
-        lost.len(),
+        lost.len() + 1,
+        "{said}"
+    );
+    assert!(
+        said.lines()
+            .any(|line| line.contains("the transport closed: ")
+                && line.contains("cannot mark why readiness was withdrawn: ")),
         "{said}"
     );
     Ok(())
