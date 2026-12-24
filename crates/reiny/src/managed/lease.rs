@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -19,11 +20,13 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 
 struct Lease {
     /// A duplicate, so that closing the inherited number does not end the watching. A program
-    /// can still close or replace any number, so the pipe is checked against device and inode
-    /// before its end counts.
+    /// can still close or replace any number: an end of file does not count if another file,
+    /// by device and inode, is on the number by then.
     pipe: File,
     device: u64,
     inode: u64,
+    /// Set once the owner's end was seen: a closed number can no longer say so.
+    gone: AtomicBool,
     shutdowns: Mutex<Vec<Shutdown>>,
 }
 
@@ -31,6 +34,11 @@ impl Lease {
     /// Whether our number still names the owner's pipe.
     fn intact(&self) -> bool {
         is_pipe(&self.pipe, self.device, self.inode)
+    }
+
+    /// Whether another file is on our number now. A closed number is not another file.
+    fn replaced(&self) -> bool {
+        !self.intact() && self.pipe.metadata().is_ok()
     }
 
     /// Whether the owner's end is closed, without reading.
@@ -111,7 +119,7 @@ pub(crate) fn watch(shutdown: &Shutdown) {
 
 /// Whether the deployment owner of this process is gone already.
 pub(crate) fn owner_is_gone() -> bool {
-    lease().is_some_and(|lease| lease.ended())
+    lease().is_some_and(|lease| lease.gone.load(Ordering::Acquire) || lease.ended())
 }
 
 /// Hand the lease on to an owned child, the only program of ours that gets it.
@@ -164,6 +172,7 @@ fn claim(value: &str) -> Result<Lease, String> {
         pipe,
         device,
         inode,
+        gone: AtomicBool::new(false),
         shutdowns: Mutex::default(),
     })
 }
@@ -202,11 +211,15 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
             }
         }
     }
-    // The end of another file that the program put on our number is not the owner's.
-    if !lease.intact() {
+    // The end of another file that the program put on our number is not the owner's. A number
+    // that is merely closed has delivered no other file's end: the read was under way on the
+    // owner's pipe. (Another file that ended and was closed again before this look would pass.)
+    if lease.replaced() {
         warn("no longer watching the deployment owner: the program replaced the descriptor");
         return;
     }
+    // Before the shutdowns are taken: an `open` that misses them must see this.
+    lease.gone.store(true, Ordering::Release);
     let cooperative = Arc::clone(lease);
     // Beside this thread, which keeps the time: neither a stop hook nor a full log pipe may
     // hold back the forced exit.
