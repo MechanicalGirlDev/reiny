@@ -43,7 +43,8 @@ pub(crate) trait Bus: Send + Sync + 'static {
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     /// Far above the query's own 200 ms, which a hanging bus does not keep: a loaded host
-    /// must not be taken for one.
+    /// must not be taken for one. Below the 5 s that `reiny status` waits for its answer,
+    /// which the owner cannot give while it waits here.
     pub(crate) ready: Duration,
     /// Above the request's own 2 s, and below the owner's patience with a module.
     pub(crate) stop: Duration,
@@ -52,7 +53,7 @@ pub(crate) struct Limits {
 }
 
 pub(crate) const LIMITS: Limits = Limits {
-    ready: Duration::from_secs(5),
+    ready: Duration::from_secs(3),
     stop: Duration::from_secs(3),
     open: Duration::from_secs(30),
 };

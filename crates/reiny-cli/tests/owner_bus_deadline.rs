@@ -427,6 +427,25 @@ fn a_ready_module_is_degraded_while_the_bus_is_silent_and_ready_again() -> Resul
     Ok(())
 }
 
+/// `reiny status` waits 5 s for its answer; a query that hangs must not use that up.
+#[test]
+fn status_is_answered_while_the_first_query_hangs() -> Result<()> {
+    let running = Running::start(YES, YES)?;
+    running.module_in(DeploymentPhase::Ready, Duration::from_secs(12))?;
+    running.stub.script().ready = HANG;
+    let until = Instant::now() + Duration::from_secs(6);
+    let mut slowest = Duration::ZERO;
+    while Instant::now() < until {
+        let asked = Instant::now();
+        running.status(Duration::from_secs(12))?;
+        slowest = slowest.max(asked.elapsed());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    println!("TABLE status-while-first-query-hangs: slowest {slowest:.1?}");
+    ensure!(slowest < Duration::from_secs(4), "status took {slowest:?}");
+    Ok(())
+}
+
 #[test]
 fn a_fault_the_module_marks_is_acted_on_while_the_bus_is_silent() -> Result<()> {
     let running = Running::start(YES, YES)?;

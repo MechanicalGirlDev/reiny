@@ -1211,10 +1211,10 @@ started, as under `nohup`, stays ignored by it and by its modules.
 ### When the bus does not answer the owner
 
 The owner asks for readiness and for a cooperative stop over the bus, and waits for each
-answer only so long: 5 s for readiness, 3 s for a stop, 30 s for the sessions of a new
+answer only so long: 3 s for readiness, 3 s for a stop, 30 s for the sessions of a new
 plan. An answer that comes later is ignored.
 
-- The first query without an answer holds the owner for those 5 s; `status` and a stop wait
+- The first query without an answer holds the owner for those 3 s; `status` and a stop wait
   as long.
 - While the bus does not answer, a module that was `Ready` is `Degraded` and keeps
   running; it is `Ready` again with the next answer. A module that is starting runs into
