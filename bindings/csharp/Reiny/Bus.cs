@@ -83,6 +83,12 @@ public sealed class Session : Resource
         Native.Check(Native.SessionShutdown(session));
         return 0;
     });
+
+    public bool IsShutdown() => WithHandle(session =>
+    {
+        Native.Check(Native.SessionIsShutdown(session, out var requested));
+        return requested != 0;
+    });
 }
 
 public sealed class Publisher : Resource

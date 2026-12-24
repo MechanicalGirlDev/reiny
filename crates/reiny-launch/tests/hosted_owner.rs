@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 mod peer;
 #[path = "hosted_owner/support.rs"]
 mod support;
+#[path = "hosted_owner/verification.rs"]
+mod verification;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,6 +131,8 @@ fn main() -> Result<()> {
         harness.stop()?;
         println!("post-activation suspend policy stops the whole owned graph: passed");
     }
+    verification::a_failure_is_handled_meanwhile()?;
+    verification::a_stop_cancels_it()?;
     graph_schema_abort()
 }
 

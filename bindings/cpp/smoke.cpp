@@ -30,7 +30,9 @@ int main(int argc, char** argv) {
         if (!message || !message->payload().bytes().empty())
             throw std::runtime_error("empty message mismatch");
         if (sub.receive(1)) throw std::runtime_error("expected timeout");
+        if (sender.is_shutdown()) throw std::runtime_error("shutdown before it was requested");
         sender.shutdown();
+        if (!sender.is_shutdown()) throw std::runtime_error("requested shutdown not reported");
         receiver.shutdown();
         std::cout << "C++ RAII smoke passed\n";
         return 0;

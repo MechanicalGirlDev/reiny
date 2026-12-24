@@ -34,3 +34,8 @@ Register all declared ports before `reiny_session_ready`. The smoke uses schema 
 
 `bindings\c\check-windows.cmd compile-only` initializes MSVC and compiles both
 C and C++ smokes without linking or running the native library.
+
+`receive` gives nothing on a timeout and also once a stop was requested; after an
+empty one, `reiny_session_is_shutdown` tells which it was. A loop that only receives again is killed
+without cleanup:
+[A module of a deployment has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping).

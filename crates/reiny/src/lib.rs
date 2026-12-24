@@ -212,8 +212,8 @@ const DUPLICATE_CHECK: Duration = Duration::from_millis(300);
 /// It ties together the engine ([`engine::Engine`]), our instance id, the namespace, and cooperative shutdown.
 /// Every data operation uses a declared port name and verifies its compiled type.
 pub struct ModuleContext {
-    // First, so that it is dropped first, while the engine is still there: it ends by waiting for
-    // the answer to `@stop`.
+    // First, so that it is dropped first, while the engine is still there: it withdraws the
+    // readiness, with the mark of that, and then waits for the answer to `@stop`.
     module: managed::ModuleRuntime,
     engine: Arc<dyn Engine>,
     id: String,
@@ -572,6 +572,17 @@ impl ModuleContext {
     #[must_use]
     pub fn config_table(&self) -> Option<&toml::Table> {
         self.config.as_ref()
+    }
+
+    /// Whether cooperative shutdown has been requested.
+    ///
+    /// This is a snapshot, not an atomic check-and-dispatch gate. Shutdown can
+    /// race an operation after it observes `false`; an already-admitted operation
+    /// may still have effects. Fresh port opens also check the shared shutdown
+    /// state under the port registry lock.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.is_triggered()
     }
 
     /// Wait until shutdown is requested (for a launch running its own loop).

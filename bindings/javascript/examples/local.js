@@ -45,7 +45,9 @@ try {
   assert.throws(() => sender.publisher("out", "Binary", 18446744073709551616n));
   publisher.dispose();
   assert.throws(() => publisher.send(payload));
+  assert.equal(receiver.isShutdown(), false);
   receiver.shutdown();
+  assert.equal(receiver.isShutdown(), true);
   console.log("JavaScript local pub/sub smoke passed");
 } finally {
   for (const resource of owned.reverse()) resource.dispose();

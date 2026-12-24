@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use reiny_core::Qos;
+use reiny_core::{CongestionControl, Qos};
 use reiny_engine::Key;
 use reiny_engine::{
     BoxFuture, Callback, Caps, DeliveryResult, Engine, Guard, Local, Presence, QueryCallback,
@@ -119,14 +119,20 @@ impl Engine for Routed {
             liveliness: a.liveliness && b.liveliness,
             query: a.query && b.query,
             attachment: a.attachment && b.attachment,
-            congestion_control: a.congestion_control && b.congestion_control,
+            // The Local queue is unbounded and never congests, so only the network has to
+            // enforce a policy.
+            congestion_control: b.congestion_control,
         }
     }
 
     fn publisher(&self, key: &Key, qos: &Qos) -> Result<Box<dyn RawPublisher>> {
         self.owned(key)?;
+        let local = Qos {
+            congestion_control: CongestionControl::BackendDefault,
+            ..*qos
+        };
         Ok(Box::new(Publisher {
-            local: self.local.publisher(key, qos)?,
+            local: self.local.publisher(key, &local)?,
             remote: self.remote.publisher(key, qos)?,
         }))
     }

@@ -19,19 +19,20 @@ mod windows_job;
 #[cfg(windows)]
 pub use windows_job::WindowsJobCompletion;
 
-pub use acquire::GitSource;
+pub use acquire::{GitSource, shell_word};
 pub use apply_progress::{ApplyEvent, ApplyStatus};
 pub use artifacts::{BuildKind, BuildSpec, CargoBuild, CommandBuild};
 pub use deployment::{
     ComponentHostStatus, ComponentStatus, DeploymentClient, DeploymentPhase, DeploymentStatus,
-    ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget, StopSubscription,
-    TerminalSubscription, last_status, reconcile_remote, remote_ownership, serve, serve_remote,
+    ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget, StopNotice,
+    StopSubscription, TerminalSubscription, last_status, reconcile_remote, remote_ownership,
+    root_is_owned, serve, serve_remote, stop,
 };
 pub use modules::{
-    ArtifactResource, DeploymentPlan, ExecutableModule, FailurePolicy, ModuleCall, ModuleError,
-    ModuleManifest, ModuleSource, PortAddress, PortConnection, PortSources, PortSpec, ProviderKind,
-    ProviderSpec, ResolvedConnection, ResourceSpec, RestartPolicy, RunKind, RunSpec,
-    check_manifest,
+    ArtifactResource, BUNDLE_SLOT_PREFIX, DeploymentPlan, ExecutableModule, FailurePolicy,
+    ModuleCall, ModuleError, ModuleManifest, ModuleSource, PortAddress, PortConnection,
+    PortSources, PortSpec, ProviderKind, ProviderSpec, ResolvedConnection, ResourceSpec,
+    RestartPolicy, RunKind, RunSpec, check_manifest,
 };
 pub use prepared::{PreparedComponent, PreparedComponentHost, PreparedDeployment, PreparedModule};
 /// A registered component declaration with factory identity and configuration.

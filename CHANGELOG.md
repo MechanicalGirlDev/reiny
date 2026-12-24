@@ -2,6 +2,67 @@
 
 ## Unreleased
 
+### Breaking: a mistyped provider slot, and `stop` with another manifest
+
+- A `providers` mapping of a module call whose slot the called module does not use
+  is an error naming the module, the slot and the slots it has. It used to be
+  accepted, and the module ran on the provider it inherited. In a bundle, where
+  the executables' slots are renamed, a call whose module uses such a slot is not
+  checked.
+- `reiny stop <file>` stops nothing and fails when the file names another
+  `deployment` than the one running in its directory; no `apply` is cancelled by it.
+  The name is compared only while an owner runs there: after a crash or a reboot,
+  and when that cannot be told, the file stops as before. A file, lock or record
+  that cannot be read still stops, with a warning. `reiny stop` and
+  `reiny stop <directory>` are unchanged.
+
+### `reiny stop` works while an `apply` is in progress
+
+- A `reiny stop` while a repeated `apply` was still preparing (building, verifying)
+  succeeded, and the `apply` then started the whole deployment again. It now
+  cancels that `apply`, its builders included, which exits 130. The same holds for
+  a first `apply`; `stop` still reports that there is no owner yet.
+- An `apply` that began while the deployment was running now starts nothing if the
+  deployment has stopped or failed meanwhile, for whatever reason: a signal to the
+  owner, a `stop` of an older reiny, a `suspend_deployment` failure. It used to
+  start everything again and exit 0.
+- The cleanup of a failed or cancelled `apply`, and `DeploymentClient::stop`, cancel
+  an `apply` that is being prepared. Ending the owner of tasks that completed does
+  not, and nor does the cleanup after the owner is gone.
+- The owner verifies a new plan away from its loop, so `status`, failure handling
+  and `stop` go on meanwhile. A stop refuses the `apply`, and nothing is started
+  after it. It also refuses one that was still stopping the replaced processes.
+- A `suspend_deployment` failure, or a failure of the deployment as a whole, during
+  the verification refuses the `apply`.
+- A `wait_ready` from another client during the verification answers for the
+  deployment that is running.
+- `reiny stop` says that the deployment may still be running when its owner does
+  not confirm the stop, and no longer promises what a preparing `apply` will do. A
+  stop that another one overtook reports success. A stop sent to an owner that does
+  not answer stays with it and is carried out when it goes on.
+- `apply --prepared` reads the plan once, so a plan from a pipe is watched for a
+  stop too.
+- New in `reiny_launch`: `stop(root)`, `StopNotice` and
+  `PreparedDeployment::from_slice`. A stop leaves a note in `.reiny/stop-request`.
+  It sends its request without waiting for the note, and then waits up to 5 s for
+  the note to be written.
+- Mixed versions: an older `reiny stop` leaves no note, so it does not cancel a
+  preparation early; the `apply` still starts nothing if the deployment was running
+  when it began. An older `apply` ignores the note and can start the deployment
+  again after a stop.
+
+### Breaking: build every module again with 0.12.0
+
+Update the SDK dependency of every module to 0.12.0 and build it again. A module
+built with an older SDK leaves no mark when it withdraws its readiness, so the
+owner takes a fault for a lost connection. After one of these faults, a process
+that does not exit stays `Degraded` for ever, where 0.11.0 stopped it:
+
+- the context or a port handle is dropped;
+- a task that holds a port panics;
+- the main function returns an error while blocking work is left;
+- an owned child is lost or ends.
+
 ### Modules stop when their deployment owner is gone
 
 On Unix, a module built on the SDK now requests shutdown when the owner process
@@ -15,6 +76,20 @@ that closes inherited descriptors keep running as before. See
 **Before updating to 0.12.0, run `reiny stop` on every deployment.** This release
 does not look for processes left without an owner: neither those an older reiny
 left nor those it leaves itself are found.
+
+### `qos` in component hosts, and why a host failed
+
+- Component hosts with the `routed_zenoh` transport accept `qos: command` and
+  `qos: sensor` outputs; they failed in preparation before. The policy holds for
+  readers on other hosts; readers on the same host are served by the unbounded
+  Local queue, which does not drop. With `command`, in a component host as in any
+  module, a put can block for up to 5 s when a peer hangs: see
+  `docs/modules.md`, "App-owned endpoint contracts".
+- An error that a hook of a component returns reaches the owner: `reiny status`
+  and the `apply` error show it with its context chain, as one line of at most
+  1 KiB, instead of only the failure category. Other failures, such as a syntax
+  error in a configuration, a listen port in use or a panic, still show little
+  more than the category. Do not put secrets into the errors of a component.
 
 ### One commit per Git URL and ref
 
@@ -135,8 +210,58 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 - The contract (`Engine` and its values, `Local`) lives in `reiny-engine` and is
   still re-exported as `reiny::engine`.
 
+### A second Ctrl+C or SIGTERM forces the exit
+
+- A second Ctrl+C or SIGTERM exits a `run_with` process at once (exit 130 or
+  143). Before, it was ignored. A signal within 0.5 s of the first one is not
+  counted, so that a parent that passes signals on (GNU `timeout`, a wrapper)
+  does not force the exit; one that takes longer still does. After every
+  `run_with` has returned the same rule holds: the first signal ends nothing and
+  is logged, a second one more than 0.5 s later ends the process (before, both
+  were ignored). A program that goes on for long after `run_with` takes two key
+  presses to stop.
+- A signal that comes when no run can still be asked (no `run_with` is running,
+  or all of them have already been asked to shut down: being torn down, or
+  stopped by the program or the owner) is carried over: the next `run_with`
+  calls the main function with shutdown already requested, so look before
+  enabling hardware. A signal that asked a run to shut down is not carried over.
+  Before, a signal between two runs was lost and the new run went on.
+  This errs on the side of stopping: with a Ctrl+C handler of your own that
+  calls `shutdown_now()`, or after ending a foreground command between two runs
+  with Ctrl+C, the next `run_with` can be stopped too. A run that never looked
+  at the shutdown has still answered its signal. To look before enabling
+  hardware, use a `biased` `tokio::select!` (see `run_with`).
+- A forced exit cleans up nothing. The owned children are killed, but not what
+  they started themselves (a shell script without `exec`), and on Windows an
+  owned child can remain. No destructor and no exit handler runs, and output
+  that is still buffered is lost.
+- Check when you update (modules get this when they are built again):
+  - Whatever stops your modules has to signal once and then wait for as long as
+    the cleanup takes. A supervisor that sends SIGINT and, one second later,
+    SIGTERM now skips the cleanup.
+  - A forced exit is a failed one. Under `restart: on_failure` or `always` the
+    module is started again although the old process skipped its cleanup, so
+    make hardware safe when a module starts, not only when it ends.
+
 ### Changed
 
+- **A module that loses readiness after its first `Ready` is no longer stopped for
+  that alone.** The 30 s limit counts only until a process has been ready once.
+  Afterwards a lost connection or a stalled process leaves it running and shows the
+  module and the deployment as `Degraded`, with the time, until readiness returns.
+  It used to stop the module for good once it was 30 s old. **Warning: a module
+  that hangs is not stopped any more**, and `restart` and `on_failure`, including
+  `suspend_deployment`, do not act on a mere loss. Restart it with `reiny stop` and
+  `apply`, or with an `apply` that changes it.
+- Readiness that the SDK withdraws itself (a dropped context or port, a lost or
+  ended owned child) still ends the module. A process that ends by itself within
+  2 s is now judged by its exit status, and is started again only as its `restart`
+  setting says. **One that does not is stopped and `Failed`, and `restart` does not
+  start it again, also right after its start**; the error is
+  `application withdrew its readiness`, and `suspend_deployment` acts. So release
+  the motors first, before any cleanup that takes long. A module that sets itself
+  up again has 2 s to call `ready()` again. This needs a module built with the
+  0.12.0 SDK (see "build every module again" above).
 - A bridge route (`reiny bridge`, `bridge::forward`) no longer ends at the first
   failed publication. The message is dropped, the route stays, and a warning with
   the number of failures so far appears at most every 5 s. Failures not yet
@@ -337,6 +462,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   unchanged.
 - `ModuleObserver` requires `Sync`, and the owner calls `request_stop` from
   several threads at once.
+- `ModuleStatus` is `#[non_exhaustive]`, so that fields can be added later.
 - `BuildSpec` is now a tagged `Cargo` / `Command` enum rather than the
   Cargo-only struct. Update Rust struct literals to `BuildSpec::Cargo(CargoBuild)`
   or `BuildSpec::Command(CommandBuild)`; command builders declare their argv,
@@ -346,14 +472,15 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   `PreparedDeployment` file verification APIs. The CLI adds versioned
   `prepare`, `apply --prepared`, and `capabilities --json` contracts.
 
-### A stopping module no longer exits under its answer to `@stop`
+### A stopping module gives its answer to `@stop` time to leave
 
 A module could end before its acknowledgement had been sent. The shutdown is still
 triggered first and at once, the reply now runs on a thread of its own, and dropping
-the `ModuleContext` (after your cleanup, if you hold it that long) waits at most 100 ms
-for it. Without a `@stop` there is no wait. A forced exit does not run destructors and
-so does not wait either. Delivery is still not guaranteed: zenoh 1.10.1 flushes what is
-queued when a session closes, but drops the batch it is writing at that moment.
+the `ModuleContext` waits at most 100 ms for it, so drop it after your cleanup.
+Without a `@stop` there is no wait. A forced exit does not run destructors and so does
+not wait either. The answer can still be lost: when the reply takes longer than
+100 ms, when no thread can be started for it (the module stops all the same), or when
+zenoh 1.10.1 loses it while the session closes.
 
 ## 0.11.0 - 2026-10-14
 

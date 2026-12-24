@@ -115,9 +115,25 @@ impl PreparedDeployment {
     /// Load a supported envelope and verify its payload and all frozen bytes.
     /// This does not resolve a plan, invoke a builder, or repair artifacts.
     pub fn load_file(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)?;
-        let envelope: Envelope = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse prepared file {}", path.display()))?;
+        Self::load(
+            &std::fs::read(path)?,
+            &format!("prepared file {}", path.display()),
+        )
+    }
+
+    /// Like [`Self::load_file`], for the bytes of a file that has been read already, such
+    /// as one from a pipe.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`Self::load_file`].
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        Self::load(bytes, "prepared file")
+    }
+
+    fn load(bytes: &[u8], source: &str) -> Result<Self> {
+        let envelope: Envelope =
+            serde_json::from_slice(bytes).with_context(|| format!("parse {source}"))?;
         ensure!(
             matches!(envelope.version, 1 | crate::PREPARED_FILE_VERSION),
             "unsupported prepared file version {}",
@@ -135,7 +151,7 @@ impl PreparedDeployment {
         );
         if envelope.version == 1 {
             // New optional fields must not widen the original strict v1 shape.
-            let raw: serde_json::Value = serde_json::from_slice(&bytes)?;
+            let raw: serde_json::Value = serde_json::from_slice(bytes)?;
             ensure!(
                 raw["deployment"].get("components").is_none()
                     && raw["deployment"].get("component_hosts").is_none(),

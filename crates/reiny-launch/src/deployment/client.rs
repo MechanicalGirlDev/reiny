@@ -1,9 +1,13 @@
 use std::fs::TryLockError;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
+use super::stop_notice::Note;
 use super::{
     Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind, IO_TIMEOUT,
-    OpenOptions, Path, PreparedDeployment, Request, Response, Result, START_GRACE, STATUS_VERSION,
-    TcpStream, bail, ensure, read_frame, write_frame,
+    OpenOptions, Path, PathBuf, PreparedDeployment, Request, Response, Result, START_GRACE,
+    STATUS_VERSION, TcpStream, bail, ensure, read_frame, write_frame,
 };
 
 /// An authenticated connection capability for one owner incarnation.
@@ -12,12 +16,31 @@ use super::{
 #[derive(Clone)]
 pub struct DeploymentClient {
     control: Control,
+    root: PathBuf,
+    /// Whether the owner's latest answer was `Completed`; shared by clones.
+    completed: Arc<AtomicBool>,
 }
 
 impl DeploymentClient {
     /// Find and authenticate the owner of a root. Stale files return `None`, and so
     /// does an unreadable endpoint file while no owner holds the root.
     pub fn find(root: &Path) -> Result<Option<Self>> {
+        let Some(client) = Self::endpoint(root)? else {
+            return Ok(None);
+        };
+        // A newly published endpoint can still be reconciling its children.
+        // Use the same bound as apply, rather than treating slow startup as stale.
+        match client.request(Action::Status, Some(START_GRACE)) {
+            Ok(_) => Ok(Some(client)),
+            Err(error) => {
+                tracing::debug!(%error, "deployment owner is unavailable");
+                Ok(None)
+            }
+        }
+    }
+
+    /// The endpoint published under `root`, without asking its owner anything.
+    fn endpoint(root: &Path) -> Result<Option<Self>> {
         let bytes = match std::fs::read(root.join(".reiny/control.json")) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -41,16 +64,11 @@ impl DeploymentClient {
             control.version == 1 && control.address.ip().is_loopback(),
             "invalid owner control address"
         );
-        let client = Self { control };
-        // A newly published endpoint can still be reconciling its children.
-        // Use the same bound as apply, rather than treating slow startup as stale.
-        match client.request(Action::Status, Some(START_GRACE)) {
-            Ok(_) => Ok(Some(client)),
-            Err(error) => {
-                tracing::debug!(%error, "deployment owner is unavailable");
-                Ok(None)
-            }
-        }
+        Ok(Some(Self {
+            control,
+            root: root.to_owned(),
+            completed: Arc::default(),
+        }))
     }
 
     /// Read live state from the authenticated owner.
@@ -71,9 +89,54 @@ impl DeploymentClient {
         )
     }
 
-    /// Stop all owned process trees; returns only after they have been reaped.
+    /// Stop all owned process trees; returns only after they have been reaped. An `apply`
+    /// that is preparing the deployment is cancelled too, unless the owner's latest answer
+    /// to this client was `Completed`: ending the owner of finished tasks is not a stop.
     pub fn stop(&self) -> Result<DeploymentStatus> {
-        self.request(Action::Stop, Some(START_GRACE))
+        let sent = self.open(Action::Stop, Some(START_GRACE));
+        // An owner that refuses the connection is gone, and a note for it would only cancel
+        // an `apply` begun since, as between `reiny stop` and the next `apply`.
+        let gone = sent.as_ref().is_err_and(refused);
+        let completed = self.completed.load(Ordering::Acquire);
+        let note = (!gone && !completed).then(|| Note::leave(&self.root));
+        let result = self.finish_stop(sent);
+        if let Some(note) = note {
+            note.wait();
+        }
+        result
+    }
+
+    fn finish_stop(&self, sent: Result<TcpStream>) -> Result<DeploymentStatus> {
+        sent.and_then(|stream| self.answer(stream))
+            .or_else(|error| {
+                // Another stop may have ended the owner before it answered this one.
+                if let Some(status) = self.ended_stopped() {
+                    return Ok(status);
+                }
+                // A lock that is there and free is the only proof that no owner is left.
+                let gone = self.root.join(".reiny/owner.lock").exists()
+                    && matches!(root_is_owned(&self.root), Ok(false));
+                Err(error.context(if gone {
+                    "deployment has no live owner"
+                } else {
+                    "the deployment may still be running: its owner did not confirm the stop"
+                }))
+            })
+    }
+
+    /// The final state of this owner, if it is gone and left the deployment stopped.
+    fn ended_stopped(&self) -> Option<DeploymentStatus> {
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while root_is_owned(&self.root).ok()? {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last_status(&self.root).ok()?.filter(|status| {
+            status.owner_generation == self.control.owner_generation
+                && status.phase == DeploymentPhase::Stopped
+        })
     }
 
     /// Subscribe until shutdown has reaped all owned children.
@@ -141,8 +204,14 @@ impl DeploymentClient {
     }
 
     fn request(&self, action: Action, timeout: Option<Duration>) -> Result<DeploymentStatus> {
-        let mut stream = self.open(action, timeout)?;
-        decode_response(&mut stream, &self.control.owner_generation)
+        self.answer(self.open(action, timeout)?)
+    }
+
+    fn answer(&self, mut stream: TcpStream) -> Result<DeploymentStatus> {
+        let status = decode_response(&mut stream, &self.control.owner_generation)?;
+        let completed = status.phase == DeploymentPhase::Completed;
+        self.completed.store(completed, Ordering::Release);
+        Ok(status)
     }
 
     fn open(&self, action: Action, timeout: Option<Duration>) -> Result<TcpStream> {
@@ -162,11 +231,66 @@ impl DeploymentClient {
     }
 }
 
-/// Whether some process holds the root's owner lock at this moment.
-fn root_is_owned(root: &Path) -> Result<bool> {
+/// Whether nothing listens where the request was to go.
+fn refused(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+}
+
+/// Stop the deployment of `root`, and cancel an `apply` that is preparing it.
+///
+/// # Errors
+///
+/// When there is no owner to stop, or the owner does not confirm that it stopped. The
+/// message says whether the deployment may still be running.
+pub fn stop(root: &Path) -> Result<DeploymentStatus> {
+    // Read first: whoever ends the owner once the note is there removes this file.
+    let owner = DeploymentClient::endpoint(root)?;
+    let note = Note::leave(root);
+    // With an endpoint the request always goes out first: nothing else on the disk may hold
+    // it back.
+    let result = match owner {
+        Some(owner) => owner.finish_stop(owner.open(Action::Stop, Some(START_GRACE))),
+        None => Err(without_endpoint(root)),
+    };
+    note.wait();
+    result
+}
+
+/// Why nothing could be asked to stop.
+fn without_endpoint(root: &Path) -> anyhow::Error {
+    if !root.join(".reiny").is_dir() {
+        return anyhow::anyhow!(
+            "nothing was stopped: {} has no .reiny directory, so a deployment that runs cannot \
+             be reached from here",
+            root.display()
+        );
+    }
+    match root_is_owned(root) {
+        Ok(false) => anyhow::anyhow!("deployment has no live owner"),
+        Ok(true) => anyhow::anyhow!(
+            "the deployment may still be running: an owner holds {} but has not published how \
+             to reach it; run `reiny stop` again",
+            root.display()
+        ),
+        Err(error) => error.context(format!(
+            "the deployment may still be running: the owner lock of {} cannot be read",
+            root.display()
+        )),
+    }
+}
+
+/// Whether some process holds the root's owner lock at this moment. Neither waits nor
+/// writes anything.
+///
+/// # Errors
+/// The lock file is there but cannot be opened or asked.
+/// Shared with `reiny-cli`, not part of the API.
+#[doc(hidden)]
+pub fn root_is_owned(root: &Path) -> Result<bool> {
     let file = match OpenOptions::new()
         .read(true)
-        .write(true)
         .open(root.join(".reiny/owner.lock"))
     {
         Ok(file) => file,
@@ -259,4 +383,33 @@ pub fn last_status(root: &Path) -> Result<Option<DeploymentStatus>> {
     );
     status.owner_alive = false;
     Ok(Some(status))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// Such as on a card that was remounted read-only. A user who may write anyway, such as
+    /// root, does not notice the difference.
+    #[test]
+    fn a_lock_that_cannot_be_written_still_says_whether_it_is_held() -> Result<()> {
+        let empty = tempfile::tempdir()?;
+        assert!(!root_is_owned(empty.path())?);
+        assert!(std::fs::read_dir(empty.path())?.next().is_none());
+
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".reiny"))?;
+        let path = root.path().join(".reiny/owner.lock");
+        let owner = std::fs::File::create(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400))?;
+        assert!(!root_is_owned(root.path())?);
+
+        owner.try_lock()?;
+
+        assert!(root_is_owned(root.path())?);
+        owner.unlock()?;
+        Ok(())
+    }
 }
