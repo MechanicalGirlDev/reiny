@@ -1259,6 +1259,20 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   ends when the owner is gone while its host goes on.
 - If a module `exec`s another program after it opened its context, the watching
   ends with it and the new program keeps running.
+- The SDK watches the pipe on a high descriptor number (1000; with a lower limit
+  of open files the first of 500, 250, 125 and so on that it allows), so that a
+  second `close` of a number the program had for a file of its own does not hit
+  it. A program that closes or replaces that descriptor all the same (`closefrom`,
+  `close_range`, `dup2`) **keeps running** when the owner is gone.
+- That differs from 0.12.0 for a program that closes **only the high numbers**
+  after opening its context, such as `close_range(16, ..)`: 0.12.0 watched a low
+  number, so it stopped such a module and could still start an owned child. Now
+  the module keeps running, with a warning, and `spawn_owned_child` fails and
+  says that the descriptor was closed.
+- An owned child gets the pipe on that high number. A Node wrapper hands it on to
+  what it starts, so an SDK program further down stops with the owner too. To
+  leave such a program out, run `delete process.env.REINY_OWNER_LEASE` in the
+  wrapper before it starts it.
 - Programs that a module starts after it has opened its context do not get it,
   and so keep running.
 
