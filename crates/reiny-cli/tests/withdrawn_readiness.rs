@@ -1,0 +1,345 @@
+//! Real CLI, owner and SDK modules: a module that withdraws its own readiness after a fault
+//! is stopped, as a failure, instead of going on running as `Degraded`.
+//!
+//! The modules are this test binary again, started through a script per executable. Every
+//! fault here leaves the process running and deaf to the shutdown the SDK requests.
+#![cfg(unix)]
+#![allow(clippy::expect_used, clippy::panic)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use reiny::{ModuleContext, RuntimeOptions};
+use reiny_engine_zenoh::ZenohOptions;
+use reiny_engine_zenoh::zenoh::{self, Wait};
+use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus, ModuleStatus};
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_reiny");
+/// For the owner to act, on a loaded machine.
+const PATIENCE: Duration = Duration::from_secs(90);
+/// The script name of a module; `child` is its owned child.
+const EXECUTABLE: &str = "module";
+const WITHDREW: &str = "application withdrew its readiness";
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct Sample {
+    #[prost(uint32, tag = "1")]
+    value: u32,
+}
+
+impl reiny::MessageType for Sample {
+    const TYPE_NAME: &'static str = "t.Sample";
+    const SCHEMA_FINGERPRINT: u64 = 1;
+    const DESCRIPTOR: Option<reiny::Descriptor> = None;
+}
+
+/// The module side of this test binary; does nothing when the suite runs normally.
+#[test]
+fn module() {
+    let argument = |key: &str| {
+        std::env::args().find_map(|argument| Some(argument.strip_prefix(key)?.to_owned()))
+    };
+    let (Some(mode), Some(root)) = (argument("mode="), argument("root=")) else {
+        return;
+    };
+    let options = RuntimeOptions::from_args("module", ZenohOptions::default());
+    reiny::run_with(options, |cloudy| serve(cloudy, mode, PathBuf::from(root))).expect("module");
+}
+
+async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Result<()> {
+    std::fs::write(
+        root.join(format!("{mode}.pid")),
+        std::process::id().to_string(),
+    )?;
+    if mode == "host" {
+        let runtime = root.join("host-runtime");
+        std::fs::create_dir(&runtime)?;
+        let mut command = tokio::process::Command::new(cloudy.artifact("child")?);
+        command.arg(format!("root={}", root.display()));
+        let mut child = cloudy.spawn_owned_child("driver", &mut command, &runtime)?;
+        child.wait_ready().await?;
+        cloudy.ready()?;
+        return std::future::pending().await;
+    }
+    let output = cloudy.output::<Sample>("value")?;
+    cloudy.ready()?;
+    if mode == "child" || mode == "healthy" {
+        cloudy.shutdown().await;
+        return Ok(());
+    }
+    while !root.join("fail").exists() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    match mode.as_str() {
+        "main-errors" => {
+            // A worker that does not watch shutdown outlives the main function.
+            tokio::task::spawn_blocking(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            });
+            return Err(std::io::Error::other("the device failed").into());
+        }
+        "task-panics" => {
+            tokio::spawn(async move {
+                let _output = output;
+                panic!("the command task failed");
+            });
+        }
+        "port-dropped" => drop(output),
+        "ends" => return Ok(()),
+        other => panic!("unknown mode {other}"),
+    }
+    std::future::pending().await
+}
+
+struct Deployment {
+    root: tempfile::TempDir,
+    name: String,
+    /// The router every module and the owner connect to.
+    _router: zenoh::Session,
+}
+
+impl Drop for Deployment {
+    fn drop(&mut self) {
+        if let Ok(Some(client)) = DeploymentClient::find(self.root.path())
+            && let Err(error) = client.stop()
+        {
+            eprintln!("deployment cleanup: {error:#}");
+        }
+    }
+}
+
+impl Deployment {
+    /// Apply one module per mode and return once all of them are ready.
+    fn start(modes: &[&str], on_failure: &str) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let name = format!(
+            "withdrawn-{}",
+            root.path()
+                .file_name()
+                .context("temp directory")?
+                .to_string_lossy()
+                .trim_start_matches('.')
+        );
+        let scouting = json!({ "multicast": { "enabled": false }, "gossip": { "enabled": false } });
+        let mut config = zenoh::Config::default();
+        for (key, value) in [
+            ("mode", "\"router\"".to_owned()),
+            ("listen/endpoints", "[\"tcp/127.0.0.1:0\"]".to_owned()),
+            ("scouting", scouting.to_string()),
+        ] {
+            config
+                .insert_json5(key, &value)
+                .map_err(anyhow::Error::msg)?;
+        }
+        let router = zenoh::open(config).wait().map_err(anyhow::Error::msg)?;
+        let endpoint = router
+            .info()
+            .locators()
+            .wait()
+            .first()
+            .map(ToString::to_string)
+            .context("Zenoh listener")?;
+        std::fs::write(
+            root.path().join("zenoh.json"),
+            json!({ "mode": "client", "scouting": scouting }).to_string(),
+        )?;
+        std::fs::create_dir(root.path().join("bin"))?;
+        let test_binary = std::env::current_exe()?;
+        script(root.path(), EXECUTABLE, &test_binary, "")?;
+        script(root.path(), "child", &test_binary, "mode=child")?;
+
+        let mut modules = serde_json::Map::new();
+        for mode in modes {
+            let contract = json!({ "type": "t.Sample" });
+            let mut manifest = json!({
+                "version": 3,
+                "run": {
+                    "provider": "local", "bin": EXECUTABLE, "on_failure": on_failure,
+                    "args": [format!("mode={mode}"), format!("root={}", root.path().display())],
+                },
+                "out": { "value": contract },
+            });
+            let mut call = json!({ "source": mode, "out": { "value": contract } });
+            if *mode == "host" {
+                manifest["run"]["companions"] = json!(["child"]);
+                manifest["owned_children"] = json!({ "driver": { "outputs": ["value"] } });
+            }
+            call.as_object_mut().context("call")?.remove("out");
+            modules.insert((*mode).to_owned(), call);
+            let directory = root.path().join(mode);
+            std::fs::create_dir(&directory)?;
+            std::fs::write(
+                directory.join("main.yaml"),
+                serde_yaml::to_string(&manifest)?,
+            )?;
+        }
+        std::fs::write(
+            root.path().join("main.yaml"),
+            serde_yaml::to_string(&json!({
+                "version": 3, "deployment": name,
+                "providers": { "local": {
+                    "type": "process", "bin_dir": "bin",
+                    "zenoh_config": "zenoh.json", "connect": [endpoint],
+                }},
+                "modules": Value::Object(modules),
+            }))?,
+        )?;
+        let applied = Command::new(BIN)
+            .args(["apply", "--detach", "--ready-timeout", "60"])
+            .arg(root.path())
+            .stdout(Stdio::null())
+            .output()?;
+        let deployment = Self {
+            root,
+            name,
+            _router: router,
+        };
+        ensure!(
+            applied.status.success(),
+            "apply: {}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        Ok(deployment)
+    }
+
+    fn status(&self) -> Result<DeploymentStatus> {
+        DeploymentClient::find(self.root.path())?
+            .context("no live owner")?
+            .status()
+    }
+
+    fn module<'a>(&self, status: &'a DeploymentStatus, mode: &str) -> Result<&'a ModuleStatus> {
+        status
+            .modules
+            .get(&format!("{}/{mode}", self.name))
+            .with_context(|| format!("no module {mode}"))
+    }
+
+    fn pid(&self, mode: &str) -> Result<u32> {
+        let file = self.root.path().join(format!("{mode}.pid"));
+        Ok(std::fs::read_to_string(file)?.trim().parse()?)
+    }
+
+    /// Let the modules that wait for it fail or end.
+    fn fail(&self) -> Result<()> {
+        std::fs::write(self.root.path().join("fail"), "")?;
+        Ok(())
+    }
+
+    fn wait_for(&self, done: impl Fn(&DeploymentStatus) -> bool) -> Result<DeploymentStatus> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let status = match self.status() {
+                Ok(status) => status,
+                // The owner answers nothing while it stops modules, one after another, and
+                // several of them take longer than a status request waits.
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if done(&status) {
+                return Ok(status);
+            }
+            ensure!(Instant::now() < deadline, "gave up waiting: {status:#?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// The executable `name`: the test binary, as the module side of it.
+fn script(root: &Path, name: &str, test_binary: &Path, mode: &str) -> Result<()> {
+    let path = root.join("bin").join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\nexec '{}' --exact module --nocapture -- {mode} \"$@\"\n",
+            test_binary.display()
+        ),
+    )?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+fn kill(pid: u32) -> Result<()> {
+    let status = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()?;
+    ensure!(status.success(), "kill {pid}: {status}");
+    Ok(())
+}
+
+fn alive(pid: u32) -> Result<bool> {
+    Ok(Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()?
+        .success())
+}
+
+#[test]
+fn a_module_that_withdraws_after_a_fault_is_stopped() -> Result<()> {
+    let faults = ["main-errors", "task-panics", "port-dropped", "host"];
+    let modes: Vec<_> = faults.iter().copied().chain(["ends", "healthy"]).collect();
+    let deployment = Deployment::start(&modes, "report")?;
+    let healthy = deployment.pid("healthy")?;
+
+    deployment.fail()?;
+    kill(deployment.pid("child")?)?;
+
+    let status = deployment.wait_for(|status| {
+        faults.iter().chain(&["ends"]).all(|mode| {
+            deployment
+                .module(status, mode)
+                .is_ok_and(|module| module.phase == DeploymentPhase::Failed)
+        })
+    })?;
+    for mode in faults {
+        let error = deployment.module(&status, mode)?.error.as_deref();
+        assert_eq!(error, Some(WITHDREW), "{mode}");
+        assert!(!alive(deployment.pid(mode)?)?, "{mode} is still running");
+    }
+    // A module that ends on its own is judged by how it ended, as ever.
+    let ended = deployment.module(&status, "ends")?.error.as_deref();
+    assert_eq!(ended, Some("process exited: exit status: 0"));
+    let module = deployment.module(&status, "healthy")?;
+    assert_eq!(module.phase, DeploymentPhase::Ready);
+    assert_eq!(module.pid, Some(healthy));
+    Ok(())
+}
+
+/// A module of `mode` whose failure suspends the deployment, beside a healthy one.
+fn suspends(mode: &str, fail: impl FnOnce(&Deployment) -> Result<()>) -> Result<()> {
+    let deployment = Deployment::start(&[mode, "healthy"], "suspend_deployment")?;
+
+    fail(&deployment)?;
+
+    let status = deployment.wait_for(|status| status.phase == DeploymentPhase::Suspended)?;
+    let error = deployment.module(&status, mode)?.error.as_deref();
+    assert_eq!(error, Some(WITHDREW));
+    assert!(!alive(deployment.pid(mode)?)?);
+    assert!(!alive(deployment.pid("healthy")?)?);
+    Ok(())
+}
+
+#[test]
+fn a_main_that_fails_suspends_the_deployment() -> Result<()> {
+    suspends("main-errors", Deployment::fail)
+}
+
+#[test]
+fn a_task_that_panics_suspends_the_deployment() -> Result<()> {
+    suspends("task-panics", Deployment::fail)
+}
+
+#[test]
+fn an_owned_child_that_ends_suspends_the_deployment() -> Result<()> {
+    suspends("host", |deployment| kill(deployment.pid("child")?))
+}

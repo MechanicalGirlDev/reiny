@@ -31,6 +31,9 @@ async fn failures_stop_peers_and_skip_panicked_components_cleanup() {
 
         assert_eq!(primary.code, code, "{behavior:?}");
         assert_eq!(primary.instance.as_deref(), Some("app/fault"));
+        if matches!(behavior, Behavior::PrepareError) {
+            assert_eq!(primary.message, "prepare failure: no such device");
+        }
         assert!(cleanup.is_empty(), "{cleanup:?}");
         assert_eq!(handle.status().phase, HostPhase::Failed);
         let mut observed = Vec::new();

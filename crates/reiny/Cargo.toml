@@ -34,8 +34,13 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# Only for the lease of the deployment owner: descriptor flags and duplication.
+# Two uses: a forced exit (SIGKILL to the owned children, `_exit`) and the lease of the deployment
+# owner (descriptor flags and duplication).
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# A forced exit ends the process with `TerminateProcess`.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

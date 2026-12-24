@@ -163,11 +163,12 @@ impl ModuleContext {
         if report != prepared.report {
             return Err(AdmissionError::StaleTicket);
         }
-        ports.ready = Some(
-            self.engine
-                .declare_alive(&Key::module(&self.domain, Some(&self.id), READY_CHUNK))
-                .map_err(|error| AdmissionError::Transport(error.to_string()))?,
-        );
+        let token = self
+            .engine
+            .declare_alive(&Key::module(&self.domain, Some(&self.id), READY_CHUNK))
+            .map_err(|error| AdmissionError::Transport(error.to_string()))?;
+        // A hosted component reports over the host protocol: there is no report to mark.
+        ports.ready = Some(super::report::Announced::new(token, None));
         drop(ports);
         Ok(ReadyAdmission {
             _prepared: prepared,

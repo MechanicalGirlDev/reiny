@@ -253,7 +253,5 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
     std::thread::sleep(EXIT_GRACE);
     // Only this process ends. Owned children built on the SDK watch the pipe themselves; other
     // owned children and ordinary subprocesses remain.
-    // SAFETY: `_exit` ends the process at once. `exit` would run `atexit` handlers and C++
-    // destructors, one of which may never return.
-    unsafe { libc::_exit(1) }
+    super::owned::leave(1)
 }

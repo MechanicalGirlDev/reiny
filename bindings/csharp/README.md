@@ -28,7 +28,8 @@ configuration is a path to a Zenoh JSON5/JSON/YAML file. Sessions from one local
 in-process bus; domains and prepared input source routes isolate traffic.
 
 Every native failure throws `InvalidOperationException` with the native
-error text. A receive deadline returns `null`. Payloads are copied byte arrays;
+error text. A receive deadline returns `null`, and so does a requested stop (see
+[A module of a deployment has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping)). Payloads are copied byte arrays;
 schema and timestamp are nullable `ulong`. No native message or buffer
 allocation remains after returning a message.
 
