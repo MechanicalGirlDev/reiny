@@ -47,6 +47,22 @@ fn apply(root: &Path, errors: &str) -> Result<Apply> {
     Ok(Apply(child))
 }
 
+/// The module `node`, which idles.
+fn module(root: &Path) -> Result<()> {
+    std::fs::create_dir(root.join("bin"))?;
+    std::fs::create_dir(root.join("node"))?;
+    std::fs::write(
+        root.join("node/main.yaml"),
+        "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+    )?;
+    std::fs::write(root.join("bin/idle"), "#!/bin/sh\nexec sleep 90\n")?;
+    std::fs::set_permissions(
+        root.join("bin/idle"),
+        std::fs::Permissions::from_mode(0o755),
+    )?;
+    Ok(())
+}
+
 fn manifest(root: &Path, zenoh: &str) -> Result<()> {
     let name = root.file_name().context("temp name")?.to_string_lossy();
     std::fs::write(
@@ -81,21 +97,37 @@ fn until<T>(limit: Duration, what: &str, mut look: impl FnMut() -> Option<T>) ->
     }
 }
 
+/// An owner that gives up before it has said it is there: `apply` says why, not only that.
+#[test]
+fn apply_says_why_the_owner_gave_up() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = std::fs::canonicalize(directory.path())?;
+    module(&root)?;
+    // An address that no host has, so the session cannot listen there.
+    std::fs::write(
+        root.join("elsewhere.json5"),
+        "{ scouting: { multicast: { enabled: false } }, listen: { endpoints: [\"tcp/192.0.2.1:7\"] } }",
+    )?;
+    manifest(&root, "elsewhere.json5")?;
+    let _deployment = Deployment(root.clone());
+    let mut applying = apply(&root, "apply.log")?;
+    let status = until(Duration::from_secs(60), "end of apply", || {
+        applying.0.try_wait().ok().flatten()
+    })?;
+    ensure!(!status.success());
+    let errors = std::fs::read_to_string(root.join("apply.log"))?;
+    ensure!(
+        errors.contains("owner exited before bootstrap") && errors.contains("192.0.2.1"),
+        "apply said: {errors}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_signalled_owner_gives_up_sessions_that_never_open() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = std::fs::canonicalize(directory.path())?;
-    std::fs::create_dir(root.join("bin"))?;
-    std::fs::create_dir(root.join("node"))?;
-    std::fs::write(
-        root.join("node/main.yaml"),
-        "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
-    )?;
-    std::fs::write(root.join("bin/idle"), "#!/bin/sh\nexec sleep 90\n")?;
-    std::fs::set_permissions(
-        root.join("bin/idle"),
-        std::fs::Permissions::from_mode(0o755),
-    )?;
+    module(&root)?;
     std::fs::write(root.join("open.json5"), format!("{{ {ALONE} }}"))?;
     // Nothing listens there, and the session waits for it for ever.
     std::fs::write(
