@@ -172,8 +172,7 @@ async fn concurrent_repeated_shutdown_releases_every_waiter() {
     }
 }
 
-/// The way `run_with` documents to look before enabling hardware. `biased` matters: without it
-/// the other branch is tried first about half of the time.
+/// The way `run_with` documents to look before enabling hardware.
 #[tokio::test]
 async fn a_requested_shutdown_is_seen_before_anything_is_enabled() {
     let cloudy = ModuleContext::open(options("m")).await.expect("open");
@@ -181,13 +180,6 @@ async fn a_requested_shutdown_is_seen_before_anything_is_enabled() {
         if requested {
             cloudy.shutdown_now();
         }
-        for round in 0..100 {
-            let enables = tokio::select! {
-                biased;
-                () = cloudy.shutdown() => false,
-                () = std::future::ready(()) => true,
-            };
-            assert_eq!(enables, !requested, "round {round}");
-        }
+        assert_eq!(cloudy.is_shutdown(), requested);
     }
 }

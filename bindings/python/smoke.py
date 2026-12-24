@@ -40,6 +40,18 @@ def main() -> None:
     assert not sender.is_shutdown()
     assert subscription.receive(1000) is None
 
+    # A publisher that is merely let go takes its ready module with it, as the docs warn.
+    careless = bus.connect("sender", "smoke-release", str(fixtures / "sender.json"))
+
+    def publish_once() -> None:
+        publisher = careless.publisher("out", "Binary", 42)
+        careless.ready()
+        publisher.send(payload)
+        assert not careless.is_shutdown()
+
+    publish_once()
+    assert careless.is_shutdown()
+
     # Exercise the generated network constructor and config-file contract too.
     with TemporaryDirectory() as directory:
         config = Path(directory) / "zenoh.json"

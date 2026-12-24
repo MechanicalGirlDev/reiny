@@ -656,6 +656,11 @@ There are no type-only publish/subscribe/RPC APIs or engine/session escape hatch
 Do not substitute a schema catalog for an executable definition and explicit
 composition wiring.
 
+**Releasing a port after `ready()` requests the shutdown of the module**: dropping
+it in Rust, `reiny_release`, `dispose()` or the destructor of the C++ wrapper,
+and in Python, Kotlin, Swift or Ruby merely letting go of the last reference to a
+publisher or subscriber, so keep every port for as long as the module runs.
+
 ### Named RPC and owned processes
 
 `cloudy.rpc_client::<Request>("calculate")?` opens a named RPC input using its single
@@ -722,15 +727,10 @@ the program runs between two calls. On the other hand, a run that never looked a
 the shutdown (finite work, or releasing in a `Drop` at the end of the main
 function) has answered all the same, and the next one starts as usual.
 
-To look before enabling hardware, in the main function (`biased` matters: without
-it the other branch can win):
+To look before enabling hardware, in the main function:
 
 ```rust
-tokio::select! {
-    biased;
-    () = cloudy.shutdown() => return Ok(()),
-    () = std::future::ready(()) => {}
-}
+if cloudy.is_shutdown() { return Ok(()); }
 // Enable the hardware here.
 ```
 

@@ -414,3 +414,18 @@ fn a_session_says_whether_shutdown_was_requested() {
     native.shutdown_now();
     assert!(native.is_shutdown());
 }
+
+/// What the docs warn of: a port that goes away takes a ready module with it.
+#[test]
+fn releasing_a_port_of_a_ready_module_requests_its_shutdown() {
+    let bus = LocalBus::new();
+    let session = connect(&bus, "foreign", "rust", "test");
+    let native = native(&session, &bus);
+    let publisher = native.output::<Ping>("outgoing").unwrap();
+    let _subscriber = native.input::<Ping>("incoming").unwrap();
+    native.ready().unwrap();
+    assert!(!native.is_shutdown());
+    drop(publisher);
+    assert!(native.is_shutdown());
+    assert!(!session.is_shutdown(), "another module goes on");
+}

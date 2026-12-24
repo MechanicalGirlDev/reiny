@@ -170,7 +170,7 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
   calls `shutdown_now()`, or after ending a foreground command between two runs
   with Ctrl+C, the next `run_with` can be stopped too. A run that never looked
   at the shutdown has still answered its signal. To look before enabling
-  hardware, use a `biased` `tokio::select!` (see `run_with`).
+  hardware, ask `is_shutdown()` (see `run_with`).
 - A forced exit cleans up nothing. The owned children are killed, but not what
   they started themselves (a shell script without `exec`), and on Windows an
   owned child can remain. No destructor and no exit handler runs, and output
