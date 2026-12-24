@@ -28,40 +28,46 @@ async fn the_end_of_a_module_is_not_a_closed_transport() {
     }
 }
 
-/// `Local`, except that it takes no responder.
-struct NoResponder(Local);
+/// `Local`, except that it drops the callback of a responder at once, and says that it failed or
+/// that it did not.
+struct NoResponder {
+    local: Local,
+    takes: bool,
+}
 
 impl Engine for NoResponder {
     fn caps(&self) -> Caps {
-        self.0.caps()
+        self.local.caps()
     }
 
     fn publisher(&self, key: &Key, qos: &crate::Qos) -> Result<Box<dyn RawPublisher>> {
-        self.0.publisher(key, qos)
+        self.local.publisher(key, qos)
     }
 
     fn subscribe(&self, key: &Key, callback: Callback<Sample>) -> Result<Guard> {
-        self.0.subscribe(key, callback)
+        self.local.subscribe(key, callback)
     }
 
     fn declare_alive(&self, key: &Key) -> Result<Guard> {
-        self.0.declare_alive(key)
+        self.local.declare_alive(key)
     }
 
     fn alive(&self, key: &Key, timeout: Duration) -> BoxFuture<'_, Result<Vec<Key>>> {
-        self.0.alive(key, timeout)
+        self.local.alive(key, timeout)
     }
 
     fn watch_alive(&self, key: &Key, callback: Callback<Presence>) -> Result<Guard> {
-        self.0.watch_alive(key, callback)
+        self.local.watch_alive(key, callback)
     }
 
-    fn respond(&self, _: &Key, _: QueryCallback) -> Result<Guard> {
-        anyhow::bail!("this engine takes no responder")
+    fn respond(&self, key: &Key, callback: QueryCallback) -> Result<Guard> {
+        drop(callback);
+        anyhow::ensure!(self.takes, "this engine takes no responder");
+        self.local.respond(key, Box::new(|_| {}))
     }
 
     fn query(&self, key: &Key, params: QueryParams) -> Result<Box<dyn RawReplies>> {
-        self.0.query(key, params)
+        self.local.query(key, params)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -97,7 +103,10 @@ async fn a_responder_that_cannot_be_declared_is_not_a_closed_transport() {
             .with_writer(move || writer.clone())
             .finish(),
     );
-    let engine: Arc<dyn Engine> = Arc::new(NoResponder(Local::new()));
+    let engine: Arc<dyn Engine> = Arc::new(NoResponder {
+        local: Local::new(),
+        takes: false,
+    });
     let opened = ModuleContext::open(options(engine, bindings(SENDER))).await;
     assert!(opened.is_err());
     let log = log
@@ -207,5 +216,64 @@ async fn a_mark_that_cannot_be_written_yet_does_not_hold_the_ports() {
         .write(true)
         .open(&mark);
     assert!(released.is_ok(), "the ports were not released");
+    std::mem::forget(subscriber);
+}
+
+/// An engine that says `Ok` and has dropped the callback has no responder for this module.
+#[tokio::test]
+async fn a_responder_dropped_by_an_engine_that_says_ok_ends_the_module() {
+    let engine: Arc<dyn Engine> = Arc::new(NoResponder {
+        local: Local::new(),
+        takes: true,
+    });
+    let cloudy = ModuleContext::open(options(engine, bindings(SENDER)))
+        .await
+        .expect("module");
+    let shutdown = cloudy.shutdown_handle();
+    assert!(shutdown.is_transport_closed() && shutdown.is_triggered());
+}
+
+/// Until the reason is written no shutdown shows, but the loss counts already: `ready` must not
+/// remove the mark with a new report.
+#[cfg(unix)]
+#[tokio::test]
+#[expect(clippy::panic, reason = "the fault under test")]
+async fn the_loss_counts_while_the_mark_is_still_being_written() {
+    let directory = tempfile::tempdir().expect("directory");
+    let report = directory.path().join("report.json");
+    let bus = Local::new();
+    let mut options = options(Arc::new(bus.clone()), bindings(SENDER));
+    options.module_report_path = Some(report.clone());
+    let cloudy = ModuleContext::open(options).await.expect("module");
+    let shutdown = cloudy.shutdown_handle();
+    let mark = super::super::report::withdrawal_mark(&report);
+    let made = std::process::Command::new("mkfifo")
+        .arg(&mark)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+
+    let key = Key::output(DOMAIN, SENDER, "fault", "Probe");
+    let subscriber = bus
+        .subscribe(&key, Box::new(|_| panic!("the transport closes")))
+        .expect("subscriber");
+    bus.publisher(&key, &crate::Qos::DEFAULT)
+        .expect("publisher")
+        .put(vec![0], None)
+        .expect("put");
+    let deadline = std::time::Instant::now() + PATIENCE;
+    while !shutdown.is_transport_closed() {
+        assert!(std::time::Instant::now() < deadline, "no loss");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let seen = shutdown.is_triggered();
+    let refused = cloudy.ready().map_err(|error| error.to_string());
+    // Lets the writer go on, so that no thread stays behind.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&mark);
+    assert!(!seen, "the loss showed only with the shutdown");
+    assert_eq!(refused, Err("module is shutting down".to_owned()));
     std::mem::forget(subscriber);
 }
