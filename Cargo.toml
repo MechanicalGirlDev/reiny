@@ -30,8 +30,9 @@ default-members = [
 exclude = ["examples"]
 
 [workspace.package]
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/MechanicalGirlDev/reiny"
 homepage = "https://github.com/MechanicalGirlDev/reiny"
@@ -105,7 +106,7 @@ toml = "1"
 ctrlc = "3"
 
 # Zenoh pub/sub
-zenoh = { version = "1.0", default-features = false, features = ["transport_tcp", "transport_udp"] }
+zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp", "transport_udp"] }
 
 # Bag format (`reiny bag`). The default zstd / lz4 features are also needed to read other tools' bags.
 mcap = "0.26"
