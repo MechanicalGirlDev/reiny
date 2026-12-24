@@ -787,11 +787,19 @@ impl Owner<'_> {
             DeploymentPhase::Starting | DeploymentPhase::Ready | DeploymentPhase::Degraded => {}
         }
         let names: Vec<_> = self.children.keys().cloned().collect();
+        // The modules to stop, each with why. They are stopped together after the pass, so
+        // that one which takes its whole grace holds none of the others back.
+        let mut failures = Vec::new();
         for name in names {
-            self.observe_process(&name)?;
+            self.observe_process(&name, &mut failures)?;
             if self.status.phase == DeploymentPhase::Suspended {
-                return Ok(());
+                break;
             }
+        }
+        // Also when an exit has suspended the deployment, to record why they failed.
+        self.stop_failed(failures)?;
+        if self.status.phase == DeploymentPhase::Suspended {
+            return Ok(());
         }
         let due: Vec<_> = self
             .retries
@@ -861,7 +869,28 @@ impl Owner<'_> {
         Ok(())
     }
 
-    fn observe_process(&mut self, name: &str) -> Result<()> {
+    /// Stop the modules of `failures` together and record why each had to be.
+    fn stop_failed(&mut self, failures: Vec<(String, String)>) -> Result<()> {
+        let suspends = |name: &String| {
+            self.desired.nodes.iter().any(|node| {
+                &node.namespace == name && node.run.on_failure == FailurePolicy::SuspendDeployment
+            })
+        };
+        if failures.iter().any(|(name, _)| suspends(name)) {
+            // Everything goes down, so one grace serves the others as well.
+            self.stop_all()?;
+        } else {
+            let names: Vec<_> = failures.iter().map(|(name, _)| name.clone()).collect();
+            self.stop_names(&names)?;
+        }
+        for (name, error) in failures {
+            self.failed(&name, &error, false)?;
+        }
+        Ok(())
+    }
+
+    /// Poll the running process of `name`; add it to `failures` if it has to be stopped.
+    fn observe_process(&mut self, name: &str, failures: &mut Vec<(String, String)>) -> Result<()> {
         let process = self
             .children
             .get_mut(name)
@@ -944,22 +973,22 @@ impl Owner<'_> {
                 }
             }
             Some(Err(error)) => {
-                self.stop_names(&[name.to_owned()])?;
-                return self.failed(name, &format!("{error:#}"), false);
+                failures.push((name.to_owned(), format!("{error:#}")));
+                return Ok(());
             }
             // The accepted report stands when its file has gone since.
             None if was_ready => self.record_readiness(name, ready),
             None if overdue => {
-                self.stop_names(&[name.to_owned()])?;
-                return self.failed(name, "application readiness report timed out", false);
+                let error = "application readiness report timed out";
+                failures.push((name.to_owned(), error.to_owned()));
+                return Ok(());
             }
             None => {}
         }
-        let Some(error) = self.readiness_failure(name, overdue, withdrawn)? else {
-            return Ok(());
-        };
-        self.stop_names(&[name.to_owned()])?;
-        self.failed(name, error, false)
+        if let Some(error) = self.readiness_failure(name, overdue, withdrawn)? {
+            failures.push((name.to_owned(), error.to_owned()));
+        }
+        Ok(())
     }
     fn failed(&mut self, name: &str, error: &str, restart: bool) -> Result<()> {
         let status = self
@@ -983,7 +1012,10 @@ impl Owner<'_> {
             .on_failure;
         match policy {
             FailurePolicy::SuspendDeployment => {
-                self.status.error = Some(format!("{name}: {error}"));
+                // The first to suspend the deployment names why.
+                if self.status.phase != DeploymentPhase::Suspended {
+                    self.status.error = Some(format!("{name}: {error}"));
+                }
                 self.retries.clear();
                 self.stop_all()?;
                 self.status.phase = DeploymentPhase::Suspended;
