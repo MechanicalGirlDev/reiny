@@ -494,8 +494,10 @@ A `fifo` input holds up to 256 samples, in order. When the module reads it more
 slowly than it is filled, or not at all, the oldest sample is dropped to make
 room, for every `qos`, `command` included. This also happens to a fast reader when
 more than 256 arrive in a burst before it gets to them. The module logs a warning with the
-port name and the number lost, at most one every 5 s; `stats().dropped` counts
-all of them. Nothing waits for the reader, because that would also hold back
+port name at the first loss, without a number. The number follows with a loss at
+least 5 s later, or when the input is dropped, so one burst is not counted in the
+log until then, and not at all if the process is killed; `stats().dropped` has
+the count at any time. Nothing waits for the reader, because that would also hold back
 whatever else the module receives, the request of `reiny stop` among it.
 `command` keeps a publisher from dropping under congestion on the way; it does
 not promise that the application sees the sample. A command that is sent once

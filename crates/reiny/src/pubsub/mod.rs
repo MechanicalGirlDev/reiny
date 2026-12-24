@@ -333,18 +333,27 @@ struct Overflow {
     unreported: u64,
 }
 
+/// What a fifo's warning has to say.
+enum Due {
+    /// Samples are being dropped from now on. How many is not known yet.
+    Started,
+    /// This many were dropped since the last count.
+    Dropped(u64),
+}
+
 impl Overflow {
-    /// Count one dropped sample. When a warning is due, how many were dropped since the last one.
-    fn add(&mut self, now: Instant) -> Option<u64> {
+    /// Count one dropped sample, and say what warning is due.
+    fn add(&mut self, now: Instant) -> Option<Due> {
         self.unreported += 1;
-        if self
-            .warned_at
-            .is_some_and(|at| now.saturating_duration_since(at) < OVERFLOW_WARNING_EVERY)
-        {
+        let Some(warned_at) = self.warned_at else {
+            self.warned_at = Some(now);
+            return Some(Due::Started);
+        };
+        if now.saturating_duration_since(warned_at) < OVERFLOW_WARNING_EVERY {
             return None;
         }
         self.warned_at = Some(now);
-        Some(std::mem::take(&mut self.unreported))
+        Some(Due::Dropped(std::mem::take(&mut self.unreported)))
     }
 }
 
@@ -387,8 +396,16 @@ impl Counters {
     fn note_overflow(&self, now: Instant) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
         let due = lock(&self.overflow).add(now);
-        if let Some(dropped) = due {
-            self.warn_overflow(dropped);
+        match due {
+            Some(Due::Started) => tracing::warn!(
+                port = %self.port,
+                ty = %self.ty,
+                capacity = FIFO_CAPACITY,
+                "input buffer is full; from now on its oldest samples are dropped, and a later \
+                 warning counts them. Read it faster, or use `.latest(n)` if only the newest matter"
+            ),
+            Some(Due::Dropped(dropped)) => self.warn_overflow(dropped),
+            None => {}
         }
     }
 
@@ -435,6 +452,10 @@ struct Ring {
     notify: Notify,
     /// No sample can arrive any more (see [`EndOfStream`]).
     ended: AtomicBool,
+    /// Runs once, right after a reader has found the queue empty: a test puts the last sample and
+    /// the end of the stream exactly there.
+    #[cfg(test)]
+    found_empty: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Held by a fifo's engine callback: once the engine lets that go, the stream ends when the queue
@@ -455,6 +476,8 @@ impl Ring {
             capacity,
             notify: Notify::new(),
             ended: AtomicBool::new(false),
+            #[cfg(test)]
+            found_empty: Mutex::default(),
         }
     }
 
@@ -486,7 +509,10 @@ impl Ring {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            // Read before looking at the queue: the last push happened before the stream ended.
+            // The flag is read before the queue is looked at, never after. The last sample is
+            // pushed before the stream ends, so "ended, and then empty" means that nothing is left.
+            // The other way round, that push and the end can both fall between the look and the
+            // read, and the sample is lost.
             let ended = self.ended.load(Ordering::Acquire);
             {
                 let mut queued = queued.map(|queued| lock(queued));
@@ -494,6 +520,10 @@ impl Ring {
                 if let Some(sample) = sample {
                     let taken = record_taken(queued.as_deref_mut(), expected, &sample);
                     return Some((sample, taken));
+                }
+                #[cfg(test)]
+                if let Some(found_empty) = lock(&self.found_empty).take() {
+                    found_empty();
                 }
             }
             if ended {
@@ -512,9 +542,9 @@ impl Ring {
 /// # buffering
 ///
 /// By default a subscriber holds up to 256 samples in order (`latest(n)`: the newest n). When the
-/// default buffer is full, its oldest sample is thrown away, with a warning that names the port and
-/// counts what was lost; [`Subscriber::stats`] counts it too. This is so for `command` publishers as
-/// well: their `QoS` holds a publisher back on the way to the receiving process, not until the
+/// default buffer is full, its oldest sample is thrown away, with a warning that names the port;
+/// a later warning counts what was lost, and [`Subscriber::stats`] has the count at any time. This
+/// is so for `command` publishers as well: their `QoS` holds a publisher back on the way to the receiving process, not until the
 /// application has read. A command that is sent once can therefore be lost: send it as an RPC and
 /// check the reply.
 ///
@@ -1356,8 +1386,8 @@ mod tests {
         );
     }
 
-    /// `latest(n)` keeps the newest n and drops the oldest — the opposite of the default Fifo, and the
-    /// reason a GUI reading a high-rate state at frame rate does not stall the whole launch.
+    /// `latest(n)` keeps the newest n and drops the oldest, as the default Fifo does at 256. A GUI
+    /// reading a high-rate state at frame rate wants a small n, not a queue of old values.
     #[tokio::test]
     async fn ring_keeps_the_newest_and_drops_the_oldest() {
         let ring = Ring::new(2);

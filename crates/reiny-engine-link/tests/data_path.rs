@@ -66,7 +66,7 @@ async fn an_unread_input_stalls_no_other_input() {
     assert_eq!((stats.received, stats.dropped), (600, 600 - 256));
 }
 
-/// A subscriber that is not being read may stall reception, but a command to the MCU must still
+/// A callback that does not return may stall reception, but a command to the MCU must still
 /// leave: `put` takes the lock that the receive task holds while it is blocked in a callback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_link_subscriber_does_not_block_publishing() {
@@ -74,7 +74,7 @@ async fn a_full_link_subscriber_does_not_block_publishing() {
     link.publishes::<Blob>("position").unwrap();
     link.subscribes::<Blob>("command").unwrap();
     let (mcu, engine) = Box::pin(connect(link)).await;
-    // Stands for a full reiny Fifo (the callback blocks until the app reads).
+    // reiny's own callbacks never wait, but the engine does not require that of a callback.
     let (release, gate) = std_mpsc::channel::<()>();
     let gate = std::sync::Mutex::new(gate);
     let (entered_tx, entered) = std_mpsc::channel();

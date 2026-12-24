@@ -64,8 +64,9 @@ fn logged(body: impl FnOnce()) -> Vec<String> {
     log.lines()
 }
 
-/// The first loss is told at once, later ones at most every 5 s, and what is left when the
-/// subscription goes. No warning is lost and none repeats a count.
+/// The first loss is told at once, without a number that would read as all there is to it. Counts
+/// follow at most every 5 s, and what is left when the subscription goes: every loss is counted in
+/// exactly one of them.
 #[test]
 fn an_overflow_warning_names_the_port_and_counts_and_is_rate_limited() {
     let start = Instant::now();
@@ -81,13 +82,13 @@ fn an_overflow_warning_names_the_port_and_counts_and_is_rate_limited() {
         assert_eq!(counters.snapshot().dropped, 6);
         assert_eq!(counters.snapshot().blocked, 0);
     });
-    let told: Vec<_> = lines
+    let port = |line: &String| line.contains("port=speed") && line.contains("ty=Seq");
+    assert!(lines.iter().all(port), "{lines:?}");
+    let (first, counted) = lines.split_first().expect("a first warning");
+    assert_first_loss(first);
+    let told: Vec<_> = counted
         .iter()
         .map(|line| {
-            assert!(
-                line.contains("port=speed") && line.contains("ty=Seq"),
-                "{line}"
-            );
             let field = |name: &str| {
                 let rest = line.split(name).nth(1).expect("field");
                 rest.split(' ').next().expect("value").to_owned()
@@ -95,11 +96,20 @@ fn an_overflow_warning_names_the_port_and_counts_and_is_rate_limited() {
             (field(" dropped="), field(" total="))
         })
         .collect();
-    let want = [("1", "1"), ("3", "4"), ("2", "6")];
+    let want = [("4", "4"), ("2", "6")];
     assert_eq!(
         told,
         want.map(|(a, b)| (a.to_owned(), b.to_owned())),
         "{lines:?}"
+    );
+}
+
+/// The line that says that samples are being dropped from now on.
+fn assert_first_loss(line: &str) {
+    assert!(line.contains("from now on"), "{line}");
+    assert!(
+        !line.contains("dropped=") && !line.contains("total="),
+        "{line}"
     );
 }
 
@@ -166,6 +176,29 @@ async fn a_fifo_hands_out_what_it_holds_before_it_ends() {
         let (sample, _) = ring.pop(None, None).await.expect("queued");
         assert_eq!(sample.payload.bytes(), [value]);
     }
+    assert!(ring.pop(None, None).await.is_none());
+}
+
+/// The engine pushes its last sample and lets the callback go just after the reader has found the
+/// queue empty: the reader has to look again, not end.
+#[tokio::test]
+async fn a_sample_pushed_as_the_stream_ends_is_not_lost() {
+    let ring = Arc::new(super::Ring::new(FIFO_CAPACITY));
+    let end = super::EndOfStream(Arc::clone(&ring));
+    let pushing = Arc::clone(&ring);
+    let last = move || {
+        let sample = Sample {
+            key: Key::output("d", "a", "out", "Seq"),
+            payload: vec![7],
+            attachment: None,
+            timestamp: None,
+        };
+        pushing.push(sample.into());
+        drop(end);
+    };
+    *ring.found_empty.lock().expect("hook") = Some(Box::new(last));
+    let (sample, _) = ring.pop(None, None).await.expect("the last sample");
+    assert_eq!(sample.payload.bytes(), [7]);
     assert!(ring.pop(None, None).await.is_none());
 }
 
@@ -257,8 +290,8 @@ fn overflow_is_reported<S>(declare: impl FnOnce(&Arc<dyn Engine>, &Key, Key) -> 
     assert_eq!(lines.len(), 2, "{lines:?}");
     let port = |line: &String| line.contains("port=speed ") && line.contains("ty=Seq ");
     assert!(lines.iter().all(port), "{lines:?}");
-    assert!(lines[0].contains(" dropped=1 total=1 "), "{lines:?}");
-    assert!(lines[1].contains(" dropped=43 total=44 "), "{lines:?}");
+    assert_first_loss(&lines[0]);
+    assert!(lines[1].contains(" dropped=44 total=44 "), "{lines:?}");
 }
 
 #[tokio::test]

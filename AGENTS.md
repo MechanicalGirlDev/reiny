@@ -105,7 +105,7 @@ Design record: `docs/design/operations.md` (its own judgement criterion, hence i
 - **`@launch` is transport presence, not readiness.** Deployment readiness requires every declared endpoint to be opened and an explicit `ready()` call. Startup synchronization must use the declared connections, not type-wide discovery.
 - **A restart delay is a deadline, not a sleep.** The owner keeps it in `retries` so stop and control requests stay responsive; `deployment/owner/attempts.rs` decides the delay and when to give up.
 - **Subscriber presence is `reiny/v3/<domain>/<own namespace>/@in/<input port>/<T>/@sub`** — it identifies the receiver's declared input, independently of its exact output-source list. Unlike a publisher's token it is skipped (not refused) on an engine without liveliness: it changes nothing about how the subscription behaves. `LinkEngine` mirrors the peer's `flags::SUB` into the same facet.
-- **The receive-buffer counters are the only signal there is.** `SubscriberStats { received, dropped, blocked }` (`blocked` is always 0) plus a `warn!` (Fifo: rate-limited, with port and count; ring: one-shot); nothing goes on the bus and `reiny topic hz` does not show them (the CLI can only count *its own* buffer).
+- **The receive-buffer counters are the only signal there is.** `SubscriberStats { received, dropped, blocked }` (`blocked` is always 0) plus a `warn!` (Fifo: at the first loss with the port, then rate-limited with counts; ring: one-shot); nothing goes on the bus and `reiny topic hz` does not show them (the CLI can only count *its own* buffer).
 - **Bridge routes stay declared.** Neither `@sub` discovery nor peer Hello metadata creates a route; Hello supplies fingerprints, not endpoint authority.
 
 ## Conventions & gotchas
