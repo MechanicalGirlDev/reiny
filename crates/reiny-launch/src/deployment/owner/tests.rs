@@ -14,6 +14,8 @@ mod readiness;
 #[cfg(unix)]
 mod rejected_apply;
 #[cfg(unix)]
+mod retiring;
+#[cfg(unix)]
 mod task_report;
 
 struct NoProcesses;
