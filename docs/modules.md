@@ -566,7 +566,7 @@ The value counts for everything of that module that blocks: `command` puts,
 queries and replies. The price is that a link which only stalls, as on Wi-Fi, is
 closed sooner, and what is sent meanwhile is lost although `put` returns `Ok`.
 With a 100 Hz `command` beside a 500 KB/s `sensor` stream and a 6 s stall,
-nothing was lost with the default, and 212 to 310 of about 600 samples with
+nothing was lost with the default, and about 200 to 350 of 600 samples with
 500 ms. A component host cannot set it: its `zenoh_config` accepts only connect
 and listen endpoints and multicast scouting.
 
@@ -1177,6 +1177,42 @@ for whatever reason: a signal to the owner, a `stop` of an older reiny, a
 This does not concern a first `apply`, a deployment that had stopped or failed
 before the `apply` began, or one whose tasks ended normally.
 
+### When the state cannot be saved
+
+The owner writes `.reiny/state.json` on a thread of its own, so a disk that is slow
+or does not answer holds back neither a stop nor failure handling.
+
+- A disk that keeps up has each change before modules are asked to stop and before
+  anyone is told of it. One that takes more than 100 ms is not waited for again
+  until it has caught up, so `Ready` and `Completed` can then be reported before
+  they are recorded.
+- A write that fails, on a full or read-only disk, ends the deployment while it is
+  running: the first change of state that cannot be written, such as one module
+  exiting, stops all modules, whatever their `on_failure`.
+- The owner's log, `.reiny/owner.log`, is written on a thread of its own as well.
+  Lines that do not fit in its queue while the disk does not answer, or that cannot
+  be written, are dropped, and the log says how many once it takes lines again. At
+  its end the owner waits up to 1 s for the log.
+- That the deployment has stopped is reported only once it is recorded. The owner
+  waits up to 10 s. After that, or after a write that fails, `reiny stop` exits
+  with 1 and says `stopped, but the state could not be saved`: the modules have
+  ended, and `.reiny/state.json` still shows an earlier state.
+- While something is unwritten, no module is restarted and an `apply` waits. After
+  10 s without progress it is refused.
+- An `apply` writes the state once more before it changes anything. If that fails,
+  the `apply` is refused with `the state cannot be saved, so nothing was changed`
+  and the deployment goes on as before.
+- Where the owner runs inside a longer-lived process and ends while the disk still
+  holds a write, the deployment's lock is kept until that write has returned: it
+  would otherwise land on the state of a new owner.
+- A start does not sync what it writes (a module's bindings, the plan that was
+  taken over). The one exception is the reservation of a remote host, which must be
+  on disk before SSH is run: the owner waits up to 10 s for it and otherwise does
+  not start the host. A `reiny stop` that arrives meanwhile waits that long too.
+- Not covered: the bindings and the plan are still written, without the sync, on
+  the owner's loop. A file system on which such a `write`, or creating a directory
+  or a module's log file, blocks still holds a start or an `apply`.
+
 ### Cancelling `apply`
 
 Ctrl+C during an `apply` (or `run`) that started the deployment stops everything
@@ -1249,6 +1285,20 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   ends when the owner is gone while its host goes on.
 - If a module `exec`s another program after it opened its context, the watching
   ends with it and the new program keeps running.
+- The SDK watches the pipe on a high descriptor number (1000; with a lower limit
+  of open files the first of 500, 250, 125 and so on that it allows), so that a
+  second `close` of a number the program had for a file of its own does not hit
+  it. A program that closes or replaces that descriptor all the same (`closefrom`,
+  `close_range`, `dup2`) **keeps running** when the owner is gone.
+- That differs from 0.12.0 for a program that closes **only the high numbers**
+  after opening its context, such as `close_range(16, ..)`: 0.12.0 watched a low
+  number, so it stopped such a module and could still start an owned child. Now
+  the module keeps running, with a warning, and `spawn_owned_child` fails and
+  says that the descriptor was closed.
+- An owned child gets the pipe on that high number. A Node wrapper hands it on to
+  what it starts, so an SDK program further down stops with the owner too. To
+  leave such a program out, run `delete process.env.REINY_OWNER_LEASE` in the
+  wrapper before it starts it.
 - Programs that a module starts after it has opened its context do not get it,
   and so keep running.
 

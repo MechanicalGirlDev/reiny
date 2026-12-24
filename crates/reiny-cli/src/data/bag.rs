@@ -16,6 +16,8 @@
     clippy::many_single_char_names
 )]
 
+mod queue;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -101,6 +103,8 @@ fn record(args: &RecordArgs) -> Result<()> {
     if args.ready_json {
         return record_registered(args);
     }
+    // Set by the owner of a deployment for its modules, which it kills 2 s after a stop.
+    let managed = std::env::var_os("REINY_MODULE_REPORT").is_some();
     let bindings = args.bus.bindings()?;
     let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
@@ -113,12 +117,15 @@ fn record(args: &RecordArgs) -> Result<()> {
         schemas.insert(key.clone(), (fqn, set));
     }
     let (runtime, cloudy) = args.bus.context(session, bindings.clone())?;
-    let subscriber = record_subscriber(&runtime, &cloudy, &bindings, &domain, &fingerprints)?;
+    let inputs = record_inputs(&cloudy, &bindings, &domain, &fingerprints)?;
     let out = args
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.mcap", utc_stamp(now_unix_nanos()))));
 
+    if managed {
+        keep_earlier(&out)?;
+    }
     let file = std::io::BufWriter::new(
         std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?,
     );
@@ -127,23 +134,27 @@ fn record(args: &RecordArgs) -> Result<()> {
         mcap::WriteOptions::new().compression(Some(mcap::Compression::Zstd)),
     )
     .map_err(anyhow::Error::msg)?;
-    let mut state = RecordChannels {
-        writer,
-        channels: BTreeMap::new(),
-        schemas,
-        fingerprints,
+    let mut sink = McapSink {
+        state: RecordChannels {
+            writer,
+            channels: BTreeMap::new(),
+            schemas,
+            fingerprints,
+        },
+        contracts,
+        filter: Filter::new(&args.types, &args.from, &args.exclude_types),
     };
 
-    let filter = Filter::new(&args.types, &args.from, &args.exclude_types);
-    let mut count: u64 = 0;
-
-    // Leave on Ctrl+C or --duration.
+    // Leave on Ctrl+C, --duration or a stop of the module.
     let stop = Arc::new(AtomicBool::new(false));
+    let module_stopping = Arc::new(AtomicBool::new(false));
     {
         let cloudy = Arc::clone(&cloudy);
         let stop = Arc::clone(&stop);
+        let module_stopping = Arc::clone(&module_stopping);
         runtime.spawn(async move {
             cloudy.shutdown().await;
+            module_stopping.store(true, Ordering::SeqCst);
             stop.store(true, Ordering::SeqCst);
         });
     }
@@ -157,39 +168,166 @@ fn record(args: &RecordArgs) -> Result<()> {
         .map(|s| Instant::now() + Duration::from_secs_f64(s));
 
     tracing::info!(out = %out.display(), domain = %domain, "recording; Ctrl+C to stop");
-    while !stop.load(Ordering::SeqCst) {
-        if let Some(d) = deadline
-            && Instant::now() >= d
-        {
-            break;
+    let shown = out.display().to_string();
+    let outcome = queue::run(
+        runtime.handle(),
+        inputs,
+        &mut sink,
+        move || stop.load(Ordering::SeqCst) || deadline.is_some_and(|at| Instant::now() >= at),
+        move || managed && module_stopping.load(Ordering::SeqCst),
+        queue::LIMITS,
+        move |written| give_up(&shown, written),
+    );
+
+    let queue::Outcome { written, dropped } = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            say(&format!("{} — incomplete file: {error:#}", out.display()));
+            return Err(error.context(format!("incomplete file: {}", out.display())));
         }
-        match subscriber.recv_timeout(Duration::from_millis(100)) {
-            Ok((key, sample)) => {
-                let log = now_unix_nanos();
-                let pubt = sample.timestamp.unwrap_or(log);
-                let latched = contracts[&key].replay == Replay::Last;
-                if write_sample(
-                    &mut state,
-                    &key,
-                    &sample.payload,
-                    sample.schema,
-                    log,
-                    pubt,
-                    latched,
-                    &filter,
-                )? {
-                    count += 1;
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => break, // the channel is disconnected.
+    };
+    tracing::info!(messages = written, dropped, out = %out.display(), "recording finished");
+    if dropped == 0 {
+        say(&format!(
+            "{} — {written} messages, 0 dropped",
+            out.display()
+        ));
+        return Ok(());
+    }
+    say(&format!(
+        "{} — complete file, {dropped} samples lost ({written} messages written)",
+        out.display()
+    ));
+    // Not all that arrived is in the file: a script must be able to tell.
+    bail!("complete file, {dropped} samples lost: {}", out.display())
+}
+
+/// Print a line; one that cannot be written must not end the recorder another way.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stdout(), "{line}");
+}
+
+/// Say that the file is incomplete and end the process: the thread that writes it does not
+/// return. The lines go from a thread of their own, as the output may be a file on the disk that
+/// hangs.
+fn give_up(out: &str, written: u64) -> ! {
+    use std::io::Write;
+    let line = format!(
+        "{out} — incomplete file: the disk did not take the rest in time ({written} messages \
+         written)"
+    );
+    let error = format!("incomplete file: {out}");
+    let (said, saying) = std::sync::mpsc::sync_channel::<()>(0);
+    std::thread::spawn(move || {
+        let _said = said;
+        say(&line);
+        let _ = writeln!(std::io::stderr(), "{error}");
+    });
+    // Short: a deployment that is stopping kills soon after.
+    let _ = saying.recv_timeout(Duration::from_millis(100));
+    std::process::exit(1)
+}
+
+/// A deployment starts a module that failed again, with the same `--out`: what an earlier start
+/// left there is moved to the first free `<name>.<n>.<extension>` instead of being written over.
+fn keep_earlier(out: &std::path::Path) -> Result<()> {
+    // Behind a link, the file it points to is kept and the link stays.
+    let out = match out.canonicalize() {
+        Ok(out) => out,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("looking at {}", out.display())),
+    };
+    if !out
+        .metadata()
+        .is_ok_and(|found| found.is_file() && found.len() > 0)
+    {
+        return Ok(());
+    }
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = out
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let mut number = 1_u32;
+    let kept = loop {
+        let kept = out.with_file_name(format!("{stem}.{number}{extension}"));
+        if kept.symlink_metadata().is_err() {
+            break kept;
         }
+        number += 1;
+    };
+    std::fs::rename(&out, &kept)
+        .with_context(|| format!("keeping {} as {}", out.display(), kept.display()))?;
+    tracing::info!(out = %out.display(), kept = %kept.display(), "an earlier recording is kept");
+    Ok(())
+}
+
+/// The recording's file.
+struct McapSink {
+    state: RecordChannels<std::io::BufWriter<std::fs::File>>,
+    contracts: BTreeMap<String, reiny::bindings::EndpointContract>,
+    filter: Filter,
+}
+
+impl queue::Sink for McapSink {
+    fn write(&mut self, key: &str, sample: reiny::RawEnvelope) -> Result<bool> {
+        let log = now_unix_nanos();
+        let pubt = sample.timestamp.unwrap_or(log);
+        let latched = self.contracts[key].replay == Replay::Last;
+        write_sample(
+            &mut self.state,
+            key,
+            &sample.payload,
+            sample.schema,
+            log,
+            pubt,
+            latched,
+            &self.filter,
+        )
     }
 
-    state.writer.finish().map_err(anyhow::Error::msg)?;
-    tracing::info!(messages = count, out = %out.display(), "recording finished");
-    println!("{} — {count} messages", out.display());
-    Ok(())
+    fn finish(&mut self) -> Result<()> {
+        self.state.writer.finish().context("finishing the file")?;
+        Ok(())
+    }
+}
+
+/// A declared input of the recording.
+struct RecorderInput {
+    subscriber: reiny::RawSubscriber,
+    domain: String,
+    contract: reiny::bindings::EndpointContract,
+}
+
+impl RecorderInput {
+    fn item(&self, sample: reiny::RawEnvelope) -> queue::Item {
+        let key = format!(
+            "{KEY_ROOT}/{}/{}/@out/{}/{}",
+            self.domain,
+            sample.source,
+            sample.source_port,
+            crate::bus::topic_type(&self.contract)
+        );
+        (key, sample)
+    }
+}
+
+impl queue::Input for RecorderInput {
+    async fn next(&mut self) -> Option<queue::Item> {
+        let sample = self.subscriber.recv().await?;
+        Some(self.item(sample))
+    }
+
+    fn waiting(&mut self) -> Option<queue::Item> {
+        let sample = self.subscriber.try_recv()?;
+        Some(self.item(sample))
+    }
+
+    fn seen(&self) -> (u64, u64) {
+        let stats = self.subscriber.stats();
+        (stats.received, stats.dropped)
+    }
 }
 
 /// This is transport tooling, not a compiled application port: registration and schema
@@ -568,15 +706,13 @@ fn record_contracts(
     Ok(contracts)
 }
 
-fn record_subscriber(
-    runtime: &tokio::runtime::Runtime,
+fn record_inputs(
     cloudy: &reiny::ModuleContext,
     bindings: &reiny::bindings::ModuleBindings,
     domain: &str,
     fingerprints: &BTreeMap<String, u64>,
-) -> Result<std::sync::mpsc::Receiver<(String, reiny::RawEnvelope)>> {
-    let (sender, subscriber) = std::sync::mpsc::sync_channel(256);
-    let mut receivers = Vec::new();
+) -> Result<Vec<RecorderInput>> {
+    let mut inputs = Vec::new();
     for (name, port) in &bindings.inputs {
         let (_, keys) = input_keys(bindings, domain, name, PortKind::Stream, None)?;
         let expected = fingerprints[&keys[0]];
@@ -584,28 +720,14 @@ fn record_subscriber(
             keys.iter().all(|key| fingerprints[key] == expected),
             "declared input sources disagree on schema fingerprint"
         );
-        let input = cloudy.raw_input(name, &port.contract.type_name, expected)?;
-        receivers.push((port.contract.clone(), input));
-    }
-    cloudy.ready()?;
-    for (contract, mut input) in receivers {
-        let sender = sender.clone();
-        let domain = domain.to_owned();
-        runtime.spawn(async move {
-            while let Some(sample) = input.recv().await {
-                let key = format!(
-                    "{KEY_ROOT}/{domain}/{}/@out/{}/{}",
-                    sample.source,
-                    sample.source_port,
-                    crate::bus::topic_type(&contract)
-                );
-                if sender.send((key, sample)).is_err() {
-                    break;
-                }
-            }
+        inputs.push(RecorderInput {
+            subscriber: cloudy.raw_input(name, &port.contract.type_name, expected)?,
+            domain: domain.to_owned(),
+            contract: port.contract.clone(),
         });
     }
-    Ok(subscriber)
+    cloudy.ready()?;
+    Ok(inputs)
 }
 
 /// Write one sample into the MCAP, creating the channel (and its schema, if any) the first time a key
@@ -639,7 +761,7 @@ fn write_sample<W: std::io::Write + std::io::Seek>(
             Some((fqn, subset)) => state
                 .writer
                 .add_schema(fqn, "protobuf", subset)
-                .map_err(anyhow::Error::msg)?,
+                .context("writing the file")?,
             None => 0,
         };
         let mut meta: BTreeMap<String, String> = BTreeMap::new();
@@ -661,7 +783,7 @@ fn write_sample<W: std::io::Write + std::io::Seek>(
         let id = state
             .writer
             .add_channel(schema_id, key, "protobuf", &meta)
-            .map_err(anyhow::Error::msg)?;
+            .context("writing the file")?;
         state.channels.insert(key.to_string(), (id, 0));
         id
     };
@@ -685,7 +807,7 @@ fn write_sample<W: std::io::Write + std::io::Seek>(
             },
             payload,
         )
-        .map_err(anyhow::Error::msg)?;
+        .context("writing the file")?;
     Ok(true)
 }
 

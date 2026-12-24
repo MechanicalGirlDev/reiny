@@ -244,7 +244,7 @@ pub(super) fn one_module(
 }
 
 /// One more module per `(name, script)`, otherwise like the first one.
-fn add_modules(prepared: &mut PreparedDeployment, others: &[(&str, &str)]) {
+pub(super) fn add_modules(prepared: &mut PreparedDeployment, others: &[(&str, &str)]) {
     for (name, script) in others {
         let mut node = prepared.nodes[0].clone();
         node.namespace = format!("{}/{name}", prepared.deployment);

@@ -7,8 +7,10 @@ mod execution;
 mod ownership;
 mod verification;
 pub(super) use execution::Gate;
+#[cfg(test)]
+pub(super) use ownership::persist;
 pub use ownership::{RemoteOwnership, RemoteTreeCleanup, reconcile_remote, remote_ownership};
-pub(super) use ownership::{persist, refuse_unresolved};
+pub(super) use ownership::{persist_later, refuse_unresolved, reserve};
 
 /// Explicit preinstalled remote files and pinned SSH server identity.
 ///

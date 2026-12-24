@@ -150,6 +150,38 @@ reiny bag play walk.mcap --module-bindings "$BINDINGS" \
   --map 'reiny/v3/lab/robot/@out/state/RobotState=state' --rate 0.5 --loop
 ```
 
+`bag record` holds up to 256 MiB of samples for a disk that falls behind; each
+input's own buffer of 256 samples comes on top. The memory grows only as these
+fill. With large samples a disk stall is covered for a shorter time (at 100 MB/s
+for under 3 s), and 4 inputs of 1 MB samples can take about 1.3 GB: give image
+inputs `buffer: { latest: 1 }`.
+
+After Ctrl+C or `--duration` it writes what it holds, for at most 10 s, and
+completes the file; if the disk has not done that within 15 s, it exits with an
+error and the file is incomplete. A second Ctrl+C changes nothing. **When a
+deployment stops the recorder** there is less time: it writes for at most 1 s and
+gives up on the file 1.8 s after the stop, as the owner kills it at 2 s.
+
+The last line says which of three ends it was:
+
+| last line | the file | exit |
+|---|---|---|
+| `<file> — N messages, 0 dropped` | complete | 0 |
+| `<file> — complete file, M samples lost (N messages written)` | complete, with holes | 1 |
+| `<file> — incomplete file: <why>` | may not be readable | 1 |
+
+`M` counts the samples that reached the recorder and are not in the file. A
+sample lost before that, at the sender or on the way (the default `qos` drops
+under congestion), is not seen, so `0 dropped` does not mean that everything
+published is in the file.
+
+**In a deployment `--out` is never written over.** A file that is already there
+and not empty is first renamed to `<name>.1.<extension>`, or `.2` and so on, the
+first number that is free: after `run.mcap` was recorded on two days, `run.1.mcap`
+holds the first day and `run.mcap` the second. So `restart: on_failure` after an
+exit 1 keeps what was recorded. Nothing deletes these files; watch the disk.
+Run by hand, `bag record` replaces an existing `--out` as before.
+
 Repeat `--map recorded-key=output` for every selected recorded channel and
 declared replay output. The exact recorded namespace and port are retained in
 MCAP metadata; replay never chooses an output by protobuf type. Missing,

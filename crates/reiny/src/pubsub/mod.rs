@@ -10,9 +10,11 @@
 //! from the bus (a viewer, a recorder) rather than naming them in code. They stop short of decoding.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use prost::Message;
@@ -706,18 +708,38 @@ impl RawSubscriber {
     pub async fn recv(&mut self) -> Option<RawEnvelope> {
         loop {
             let sample = self.core.recv(|_| true).await?;
-            let schema = attachment_fingerprint(sample.attachment.as_deref());
-            if self.expected_schema.is_some() && schema != self.expected_schema {
-                continue;
+            if let Some(envelope) = self.envelope(sample) {
+                return Some(envelope);
             }
-            return Some(RawEnvelope {
-                schema,
-                source_port: sample.key.port()?.to_owned(),
-                source: sample.key.source.unwrap_or_default(),
-                payload: sample.payload.into_bytes(),
-                timestamp: sample.timestamp,
-            });
         }
+    }
+
+    /// The next sample that is here already, without waiting for one. Unlike
+    /// [`recv`](Self::recv) it gives them also once shutdown was requested: for a program that
+    /// has to keep what had arrived, as `reiny bag record` does.
+    #[doc(hidden)]
+    pub fn try_recv(&mut self) -> Option<RawEnvelope> {
+        loop {
+            let sample = self.core.try_recv(|_| true)?;
+            if let Some(envelope) = self.envelope(sample) {
+                return Some(envelope);
+            }
+        }
+    }
+
+    /// `None` for a sample of another schema than this input's.
+    fn envelope(&self, sample: Delivery) -> Option<RawEnvelope> {
+        let schema = attachment_fingerprint(sample.attachment.as_deref());
+        if self.expected_schema.is_some() && schema != self.expected_schema {
+            return None;
+        }
+        Some(RawEnvelope {
+            schema,
+            source_port: sample.key.port()?.to_owned(),
+            source: sample.key.source.unwrap_or_default(),
+            payload: sample.payload.into_bytes(),
+            timestamp: sample.timestamp,
+        })
     }
 
     /// What the receive buffer has done so far ([`Subscriber::stats`]).
@@ -963,6 +985,22 @@ impl Core {
     /// Cancel-safe: a sample is taken off a channel or out of `held` only by the branch that
     /// returns or stores it, with no await in between.
     async fn recv(&mut self, decodes: Decodes) -> Option<Delivery> {
+        self.take_next(decodes, true).await
+    }
+
+    /// What [`recv`](Self::recv) would hand out without waiting, whether shutdown was requested
+    /// or not.
+    fn try_recv(&mut self, decodes: Decodes) -> Option<Delivery> {
+        // Polled once and dropped, which being cancel-safe allows. Unconstrained: a spent
+        // cooperative budget must not look like an empty buffer.
+        let next = tokio::task::unconstrained(self.take_next(decodes, false));
+        match std::pin::pin!(next).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(sample) => sample,
+            Poll::Pending => None,
+        }
+    }
+
+    async fn take_next(&mut self, decodes: Decodes, until_shutdown: bool) -> Option<Delivery> {
         let Self {
             ring,
             engine,
@@ -983,7 +1021,7 @@ impl Core {
             let ready = releasable(queued.as_ref(), held);
             tokio::select! {
                 biased;
-                () = shutdown.wait() => return None,
+                () = shutdown.wait(), if until_shutdown => return None,
                 // The cue that a publisher appeared. Ask that id for its most recent value, once.
                 event = recv_presence(presence.as_mut()), if !*presence_done => {
                     match event {
@@ -1219,6 +1257,45 @@ mod tests {
             payload: payload.into(),
             attachment,
             timestamp: None,
+        }
+    }
+
+    /// `recv` gives nothing more once shutdown is requested; `try_recv` still hands out what had
+    /// arrived, from either kind of buffer, and never waits.
+    #[tokio::test]
+    async fn what_had_arrived_can_be_taken_after_a_shutdown() {
+        for latest in [None, Some(4)] {
+            let bus = Arc::new(crate::engine::Local::new());
+            let receiver = crate::engine::conformance::cloudy(bus.clone(), "receiver").await;
+            let key = Key::output(receiver.domain(), "sender", "state", State::TYPE_NAME);
+            let mut subscriber = RawSubscriber::declare(
+                &receiver.engine,
+                receiver.shutdown_handle(),
+                State::TYPE_NAME,
+                vec![key.clone()],
+                false,
+                latest,
+                None,
+            )
+            .expect("subscriber");
+            assert!(subscriber.try_recv().is_none(), "nothing has arrived");
+            let publisher = bus.publisher(&key, &Qos::DEFAULT).expect("publisher");
+            publisher.put(vec![1], None).expect("put");
+            publisher.put(vec![2], None).expect("put");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while subscriber.stats().received < 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("arrival");
+            receiver.shutdown_now();
+            assert!(subscriber.recv().await.is_none());
+            for wanted in [1, 2] {
+                let sample = subscriber.try_recv().expect("waiting sample");
+                assert_eq!(sample.payload, [wanted]);
+            }
+            assert!(subscriber.try_recv().is_none());
         }
     }
 

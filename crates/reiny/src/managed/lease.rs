@@ -16,11 +16,14 @@ use crate::shutdown::Shutdown;
 const OWNER_LEASE_ENV: &str = "REINY_OWNER_LEASE";
 /// How long the process may take to end after its owner is gone: the grace of `reiny stop`.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+/// Where the watched duplicate goes: far above the numbers a program gets for its own files, so
+/// that closing one of those a second time does not hit it. Below 1024, for `select`.
+const WATCHED_NUMBER: RawFd = 1000;
 
 struct Lease {
-    /// A duplicate, so that closing the inherited number does not end the watching. A program
-    /// can still close or replace any number, so the pipe is checked against device and inode
-    /// before its end counts.
+    /// A duplicate on a high number, so that closing the inherited number, or a number the
+    /// program had itself, does not end the watching. A program can still close or replace any
+    /// number, so the pipe is checked against device and inode before its end counts.
     pipe: File,
     device: u64,
     inode: u64,
@@ -114,6 +117,11 @@ pub(crate) fn owner_is_gone() -> bool {
     lease().is_some_and(|lease| lease.ended())
 }
 
+/// Whether the program closed the watched descriptor, which an owned child would need.
+pub(crate) fn closed() -> bool {
+    lease().is_some_and(|lease| lease.pipe.metadata().is_err())
+}
+
 /// Hand the lease on to an owned child, the only program of ours that gets it.
 pub(crate) fn pass_on(command: &mut tokio::process::Command) {
     let Some(lease) = lease() else {
@@ -145,14 +153,9 @@ fn claim(value: &str) -> Result<Lease, String> {
     };
     let (inherited, device, inode) = parse()
         .ok_or_else(|| format!("{OWNER_LEASE_ENV}={value} is not <descriptor>:<device>:<inode>"))?;
-    // SAFETY: duplicating only reads the descriptor table; a closed number is an error.
-    let duplicate = unsafe { libc::fcntl(inherited, libc::F_DUPFD_CLOEXEC, 3) };
-    if duplicate < 0 {
-        let error = std::io::Error::last_os_error();
-        return Err(format!("descriptor {inherited}: {error}"));
-    }
-    // SAFETY: `fcntl` has just created the descriptor, and nothing else owns it.
-    let pipe = File::from(unsafe { OwnedFd::from_raw_fd(duplicate) });
+    let pipe = duplicate_high(inherited)
+        .map(File::from)
+        .map_err(|error| format!("descriptor {inherited}: {error}"))?;
     if !is_pipe(&pipe, device, inode) {
         return Err(format!("descriptor {inherited} is not the owner's pipe"));
     }
@@ -166,6 +169,25 @@ fn claim(value: &str) -> Result<Lease, String> {
         inode,
         shutdowns: Mutex::default(),
     })
+}
+
+/// Duplicate `inherited`, close-on-exec, to `WATCHED_NUMBER` or above. Where that fails, as
+/// with a lower limit of open files (256 is usual on macOS), to half of it, and so on.
+fn duplicate_high(inherited: RawFd) -> std::io::Result<OwnedFd> {
+    let mut lowest = WATCHED_NUMBER;
+    loop {
+        lowest = lowest.max(3);
+        // SAFETY: duplicating only reads the descriptor table; a closed number is an error.
+        let duplicate = unsafe { libc::fcntl(inherited, libc::F_DUPFD_CLOEXEC, lowest) };
+        if duplicate >= 0 {
+            // SAFETY: `fcntl` has just created the descriptor, and nothing else owns it.
+            return Ok(unsafe { OwnedFd::from_raw_fd(duplicate) });
+        }
+        if lowest == 3 {
+            return Err(std::io::Error::last_os_error());
+        }
+        lowest /= 2;
+    }
 }
 
 fn is_pipe(file: &File, device: u64, inode: u64) -> bool {
