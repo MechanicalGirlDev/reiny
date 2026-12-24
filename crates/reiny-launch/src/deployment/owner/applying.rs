@@ -123,6 +123,7 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::Read;
     use std::net::TcpListener;
     use std::sync::mpsc::{SyncSender, sync_channel};
 
@@ -131,7 +132,6 @@ mod tests {
     use super::*;
     use crate::ModuleObserver;
     use crate::deployment::IO_TIMEOUT;
-    use crate::deployment::client::decode_response;
 
     struct NoProcesses;
 
@@ -184,9 +184,11 @@ mod tests {
         Ok((client, sender))
     }
 
-    fn refusal(owner: &Owner<'_>, client: &mut TcpStream) -> Result<String> {
-        let answer = decode_response(client, &owner.status.owner_generation);
-        Ok(format!("{:#}", answer.err().context("apply accepted")?))
+    /// The reply as it was sent; reading it ends when the owner drops the connection.
+    fn answer(client: &mut TcpStream) -> Result<String> {
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply)?;
+        Ok(String::from_utf8_lossy(&reply).into_owned())
     }
 
     #[test]
@@ -199,7 +201,7 @@ mod tests {
 
         owner.advance_apply(&AtomicBool::new(false));
 
-        let error = refusal(&owner, &mut client)?;
+        let error = answer(&mut client)?;
         assert!(error.contains("was stopped"), "{error}");
         assert!(cancel.check().is_err(), "the verification goes on");
         Ok(())
@@ -225,7 +227,7 @@ mod tests {
 
         owner.advance_apply(&AtomicBool::new(false));
 
-        let error = refusal(&owner, &mut client)?;
+        let error = answer(&mut client)?;
         assert!(error.contains("was suspended"), "{error}");
         Ok(())
     }
