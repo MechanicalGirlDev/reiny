@@ -33,6 +33,7 @@ mod rpc;
 mod shared;
 mod startup;
 mod stop;
+mod withdrawal;
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const DOMAIN: &str = "managed";

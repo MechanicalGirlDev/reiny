@@ -3,8 +3,8 @@ use std::process::Stdio;
 
 use super::lease::OwnerLease;
 use super::{
-    Arc, ChildWrapper, Command, CommandWrap, Context, Instant, PathBuf, PreparedModule, Result,
-    atomic_json,
+    Arc, ChildWrapper, Command, CommandWrap, Context, Duration, Instant, PathBuf, PreparedModule,
+    Result, atomic_json,
 };
 
 /// Allocates one monotonic generation sequence for both process modes.
@@ -89,6 +89,7 @@ impl ProcessLauncher {
                 ProcessObservation::Module {
                     report_path,
                     started: Instant::now(),
+                    withdrawn_since: None,
                 },
             )
             .with_context(|| format!("spawning module {}", node.namespace))?;
@@ -115,6 +116,8 @@ pub(super) enum ProcessObservation {
     Module {
         report_path: PathBuf,
         started: Instant,
+        /// Since when every observation has found that the process withdrew its readiness.
+        withdrawn_since: Option<Instant>,
     },
     Hosted,
 }
@@ -161,11 +164,45 @@ impl OwnedProcess {
             ProcessObservation::Module {
                 report_path,
                 started,
+                ..
             } => Ok((report_path, *started)),
             ProcessObservation::Hosted => {
                 anyhow::bail!("hosted process entered legacy observation")
             }
         }
+    }
+
+    /// Note whether this observation found that the process withdrew its readiness, and
+    /// return for how long every one has.
+    pub(super) fn withdrawn_for(&mut self, withdrawn: bool) -> Option<Duration> {
+        let ProcessObservation::Module {
+            withdrawn_since, ..
+        } = &mut self.observation
+        else {
+            return None;
+        };
+        if withdrawn {
+            Some(withdrawn_since.get_or_insert_with(Instant::now).elapsed())
+        } else {
+            *withdrawn_since = None;
+            None
+        }
+    }
+
+    /// Make the process, and what has been seen of it, `by` older.
+    #[cfg(test)]
+    pub(super) fn age(&mut self, by: Duration) -> Result<()> {
+        if let ProcessObservation::Module {
+            started,
+            withdrawn_since,
+            ..
+        } = &mut self.observation
+        {
+            for instant in std::iter::once(started).chain(withdrawn_since) {
+                *instant = instant.checked_sub(by).context("clock too young")?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn terminate(&mut self) -> Result<()> {

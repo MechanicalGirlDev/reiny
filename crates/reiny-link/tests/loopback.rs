@@ -4,9 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // tests may fail by panicking
 
+use std::future::Future;
 use std::time::Duration;
 
-use reiny_link::transport::{Stream, Transport, Udp};
+use reiny_link::transport::{Moved, Stream, Transport, Udp};
 use reiny_link::{
     CallError, Host, HostEvent, HostLink, MessageType, PortDirection, PortType, Service,
     StaticPort, wire,
@@ -475,4 +476,60 @@ async fn named_endpoints_over_udp_loopback() {
     let b = Udp::bind("127.0.0.1:0").await.unwrap();
     let peer = b.local_addr().unwrap();
     exercise_named(a.with_peer(peer), b).await;
+}
+
+/// A carrier of its own that has only `send` and `recv`.
+struct Plain<T>(Stream<T>);
+
+impl<T> Transport for Plain<T>
+where
+    Stream<T>: Transport,
+{
+    const DATAGRAM: bool = false;
+
+    fn send(&mut self, bytes: &[u8]) -> impl Future<Output = std::io::Result<()>> + Send {
+        self.0.send(bytes)
+    }
+
+    fn recv(&mut self, buf: &mut [u8]) -> impl Future<Output = std::io::Result<usize>> + Send {
+        self.0.recv(buf)
+    }
+}
+
+#[tokio::test]
+async fn a_carrier_with_only_send_and_recv_works() {
+    let (a, b) = tokio::io::duplex(4096);
+    exercise(Plain(Stream(a)), Plain(Stream(b))).await;
+}
+
+/// What a buffering stream holds back has to be flushed out of it.
+#[tokio::test]
+async fn a_buffered_stream_is_flushed() {
+    let (a, b) = tokio::io::duplex(4096);
+    let buffered = |s| Stream(tokio::io::BufStream::new(s));
+    exercise(buffered(a), buffered(b)).await;
+}
+
+/// `Host` receives through `Transport::exchange`, which must pin the peer as `recv` does.
+#[tokio::test]
+async fn an_exchange_over_udp_ignores_strangers() {
+    let bind = || tokio::net::UdpSocket::bind("127.0.0.1:0");
+    let (peer, stranger) = (bind().await.unwrap(), bind().await.unwrap());
+    let udp = Udp::bind("127.0.0.1:0").await.unwrap();
+    let addr = udp.local_addr().unwrap();
+    let mut udp = udp.with_peer(peer.local_addr().unwrap());
+    stranger.send_to(b"stranger", addr).await.unwrap();
+    peer.send_to(b"peer", addr).await.unwrap();
+    let mut buf = [0; 16];
+    let moved = udp.exchange(&[], &mut buf, true).await.unwrap();
+    assert_eq!(moved, Moved::Received(4));
+    assert_eq!(&buf[..4], b"peer");
+
+    // With both possible, the caller says which goes first.
+    peer.send_to(b"again", addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let moved = udp.exchange(b"out", &mut buf, false).await.unwrap();
+    assert_eq!(moved, Moved::Sent(3));
+    let moved = udp.exchange(b"out", &mut buf, true).await.unwrap();
+    assert_eq!(moved, Moved::Received(5));
 }

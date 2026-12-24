@@ -83,7 +83,7 @@ pub(super) async fn guarded<T>(
     poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
             Ok(Poll::Ready(result)) => Poll::Ready(
-                result.map_err(|error| HostError::new(code, Some(id), error.to_string())),
+                result.map_err(|error| HostError::new(code, Some(id), format!("{error:#}"))),
             ),
             Ok(Poll::Pending) => Poll::Pending,
             Err(_) => Poll::Ready(Err(HostError::new(

@@ -196,7 +196,7 @@ impl ComponentContext {
     /// state under the port registry lock.
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
-        self.inner.shutdown.is_triggered()
+        self.inner.is_shutdown()
     }
 
     /// Wait for the host's retained cooperative shutdown signal.

@@ -41,7 +41,10 @@ impl Component for TestComponent {
             self.id = ctx.id().to_owned();
             self.record(Stage::Prepare);
             match self.behavior {
-                Behavior::PrepareError => anyhow::bail!("prepare failure"),
+                Behavior::PrepareError => {
+                    let cause = anyhow::anyhow!("no such device");
+                    return Err(cause.context("prepare failure"));
+                }
                 Behavior::PreparePanic => std::panic::resume_unwind(Box::new("prepare panic")),
                 Behavior::PrepareWait => {
                     self.gate.wait_for(|open| *open).await?;
