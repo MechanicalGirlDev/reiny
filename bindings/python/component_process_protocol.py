@@ -8,7 +8,7 @@ BUDGET = 20
 LIBRARY_SHA = "8e8341ada1f5b8399d5413ba42074ae48daffc24ff6bf028d2fcdce157816b6c"
 HEADER_SHA = "0da53f184e959be3e343a66f365875527d5db2611c256d6346829765e15519e6"
 HERE = Path(__file__).resolve().parent
-COMPATIBILITY = {"reiny_release": "0.11.0", "bindings_version": 3,
+COMPATIBILITY = {"reiny_release": "0.12.0", "bindings_version": 3,
                  "report_version": 3, "fingerprint_version": 2, "named_key_epoch": 3}
 FACTORY = {"factory": "foreign", "revision": "1"}
 

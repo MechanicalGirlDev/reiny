@@ -353,6 +353,13 @@ impl ModuleContext {
             !ports.children.contains_key(name),
             "owned child '{name}' already spawned"
         );
+        // Said here: the spawn would only answer `Bad file descriptor`.
+        #[cfg(unix)]
+        anyhow::ensure!(
+            !super::lease::closed(),
+            "this program closed the descriptor of the deployment owner's pipe (as `close_range` \
+             and `closefrom` do), which an owned child inherits"
+        );
         let child_dir = directory.join(name);
         std::fs::create_dir(&child_dir).context("creating fresh owned child runtime directory")?;
         let bindings_path = child_dir.join("bindings.json");
