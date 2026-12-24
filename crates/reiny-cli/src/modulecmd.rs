@@ -35,8 +35,8 @@ const STATUS_NOTICE: Duration = Duration::from_secs(5);
 const STATUS_REACH: Duration = Duration::from_secs(5);
 
 /// The owner's answer or, without one, the last record. What that record is worth is said on
-/// stderr unless no owner holds the root.
-fn observe(root: &Path) -> Result<DeploymentStatus> {
+/// stderr unless no owner holds the root, and then the second value is `true`.
+fn observe(root: &Path) -> Result<(DeploymentStatus, bool)> {
     let began = Instant::now();
     // The owner that took the question and left it unanswered, and whether one holds the root.
     let (silent, owned) = loop {
@@ -44,7 +44,7 @@ fn observe(root: &Path) -> Result<DeploymentStatus> {
             Some(client) => {
                 let _notice = notice_of_a_slow_answer();
                 match client.status_within(STATUS_WAIT) {
-                    Ok(state) => return Ok(state),
+                    Ok(state) => return Ok((state, false)),
                     Err(error) => {
                         tracing::debug!(%error, "no answer from the deployment owner");
                         timed_out(&error).then_some(client)
@@ -104,7 +104,8 @@ fn observe(root: &Path) -> Result<DeploymentStatus> {
             eprintln!("reiny status: cannot tell whether the deployment owner runs: {error:#}");
         }
     }
-    record.context("deployment has no recorded state")
+    let record = record.context("deployment has no recorded state")?;
+    Ok((record, !matches!(owned, Ok(false))))
 }
 
 /// Say that the answer is still awaited, unless the returned sender is dropped before.
@@ -134,13 +135,17 @@ fn timed_out(error: &anyhow::Error) -> bool {
 
 pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
-    let state = observe(&root)?;
+    let (state, unsure) = observe(&root)?;
     if json {
-        print_json(&state)
+        print_json(&state)?;
     } else {
         println!("{}", serde_json::to_string_pretty(&state)?);
-        Ok(())
     }
+    // A script must not take an old record for the state of now. stderr has said why.
+    if unsure {
+        std::process::exit(1);
+    }
+    Ok(())
 }
 
 pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {

@@ -136,6 +136,16 @@ fn errors(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// An old record must not pass for the state of now.
+#[test]
+fn a_silent_owner_exits_1() -> Result<()> {
+    let owner = Owner::silent()?;
+    let (output, _) = status(&owner.root)?;
+    ensure!(output.status.code() == Some(1), "{:?}", output.status);
+    record(&output)?;
+    Ok(())
+}
+
 #[test]
 fn a_silent_owner_is_named() -> Result<()> {
     let owner = Owner::silent()?;
