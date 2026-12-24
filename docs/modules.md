@@ -1086,6 +1086,16 @@ needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
 again has those 2 s to call `ready()` again.
 
+The SDK also ends a module whose **transport has closed under it**: a callback of
+the engine panicked, or the program closed the session it had handed to reiny.
+Such a module can no longer be reached, `reiny stop` included. It requests
+shutdown, logs `the transport closed: ...`, withdraws the readiness as after any
+fault, and `run_with` returns an error, so `restart` acts as set. The rule above
+applies: a cleanup that takes more than 2 s ends the module `Failed` without a
+restart, and about 4 s after the fault it is killed. Release the motors first. A
+network that is only lost for a while does not do this: the module stays
+`Degraded`. A program started without module bindings has no `@stop` and goes on.
+
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the
 SDK, and when the SDK cannot write the mark, which the module logs: the report

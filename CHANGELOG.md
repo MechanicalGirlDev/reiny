@@ -389,20 +389,6 @@ keys, fingerprints, manifests and launcher flags are unchanged. No aliases.
 
 - A `LinkEngine` presence watcher that panics no longer keeps the watchers after
   it from being told, so they hear `Left` when that panic closes the link.
-- A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
-  `Local` and a link. Before, delivery stopped while publishing still returned
-  `Ok`, peers kept seeing the module and it stayed `ready`. Now the zenoh session
-  is closed (a session handed to `Zenoh::from_session` too), or the iceoryx2
-  engine is closed: publishing, declaring and querying fail, presence is
-  withdrawn and the other callbacks are dropped, so their streams end. What
-  happens to the process then follows the rules there were: a module that drops a
-  port after its stream ends shuts down, and `restart` decides; one that keeps
-  its ports stays, `Degraded`. `reiny stop` cannot reach such a zenoh module
-  through its closed session: it is killed after the 2 s of grace without its
-  cleanup, which ran before.
-- A link is closed, and its presence withdrawn, after a callback panic also when
-  the log cannot be written or a write to it never returns. A zenoh session is
-  closed then too, and whoever delivered on its own thread gets it back.
 - A latched subscriber no longer follows queued live samples with an older
   retained value, or repeats one of them. While a live sample of a source waits to
   be received, its retained reply is held, and delivered only if that sample is

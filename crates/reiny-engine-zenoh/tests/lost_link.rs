@@ -150,3 +150,42 @@ async fn a_cut_longer_than_the_lease_keeps_the_callbacks() {
     }
     assert!(!dropped.load(Ordering::SeqCst), "dropped after the cut");
 }
+
+/// A program may open and close sessions of its own. Only the one it handed to reiny takes the
+/// responders with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_session_reiny_was_given_takes_the_responder_with_it() {
+    let given = open("[]", &[]).await;
+    let engine = Zenoh::from_session(given.clone());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let held = Held(Arc::clone(&dropped));
+    let _responder = engine
+        .respond(
+            &Key::module("own", Some("module"), "@stop"),
+            Box::new(move |_| {
+                let _held = &held;
+            }),
+        )
+        .expect("responder");
+
+    for _ in 0..2 {
+        let own = open("[]", &[]).await;
+        own.close().await.expect("close");
+    }
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "dropped by another session"
+    );
+
+    given.close().await.expect("close");
+    let gone = async {
+        while !dropped.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    assert!(
+        timeout(WAIT, gone).await.is_ok(),
+        "kept by a closed session"
+    );
+}
