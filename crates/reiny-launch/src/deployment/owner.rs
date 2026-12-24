@@ -810,8 +810,8 @@ impl Owner<'_> {
         if self.hosted.is_some() {
             return self.stop_hosted();
         }
-        // What is being stopped already ends first; a failure there keeps nobody running.
-        let finished = self.finish_retiring();
+        // What a fault's stops held back is asked now; a failure there keeps nobody running.
+        let finished = self.retire_all_now();
         self.retries.clear();
         let names: Vec<_> = self.children.keys().cloned().collect();
         let stopped = self.stop_names(&names);

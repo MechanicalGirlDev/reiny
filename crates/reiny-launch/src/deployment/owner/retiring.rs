@@ -210,16 +210,22 @@ impl<'a> Owner<'a> {
                 Holds::ToItsEnd => true,
             });
         if !waiting {
-            let healthy: Vec<_> = self
-                .children
-                .keys()
-                .filter(|name| !self.retiring.contains(name))
-                .cloned()
-                .collect();
-            for name in healthy {
-                self.begin_stopping(&name, None, Holds::Nothing)?;
-            }
+            self.begin_stopping_the_rest()?;
             self.retiring.suspension = Some(Suspension::Everyone);
+        }
+        Ok(())
+    }
+
+    /// Have every module that is not being stopped yet stopped, too.
+    fn begin_stopping_the_rest(&mut self) -> Result<()> {
+        let rest: Vec<_> = self
+            .children
+            .keys()
+            .filter(|name| !self.retiring.contains(name))
+            .cloned()
+            .collect();
+        for name in rest {
+            self.begin_stopping(&name, None, Holds::Nothing)?;
         }
         Ok(())
     }
@@ -228,7 +234,12 @@ impl<'a> Owner<'a> {
     fn show_stopping(&mut self) {
         match self.retiring.suspension {
             Some(Suspension::Everyone) => self.status.phase = DeploymentPhase::Stopping,
-            _ if !self.retiring.modules.is_empty() => self.status.phase = DeploymentPhase::Degraded,
+            // A stop has said `Stopping` already, and it stays.
+            _ if !self.retiring.modules.is_empty()
+                && self.status.phase != DeploymentPhase::Stopping =>
+            {
+                self.status.phase = DeploymentPhase::Degraded;
+            }
             _ => {}
         }
     }
@@ -304,6 +315,20 @@ impl<'a> Owner<'a> {
             errors.join("; ")
         );
         Ok(())
+    }
+
+    /// Bring what is being stopped to its end for a stop, which goes first: whoever was
+    /// waiting for that end is asked now.
+    pub(super) fn retire_all_now(&mut self) -> Result<()> {
+        if !self.retiring.busy() {
+            return Ok(());
+        }
+        let rest = self.begin_stopping_the_rest();
+        if self.retiring.suspending() {
+            self.retiring.suspension = Some(Suspension::Everyone);
+        }
+        self.status.phase = DeploymentPhase::Stopping;
+        rest.and(self.finish_retiring())
     }
 
     /// Bring what is being stopped to its end, for the paths that still block.
