@@ -87,6 +87,7 @@ impl Deployment {
 /// A line that cannot be written is lost, and nothing else: `tracing` would otherwise report
 /// it with `eprintln!`, which panics on the same disk.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs /dev/full and dd")]
 fn a_log_that_cannot_be_written_ends_no_module() -> Result<()> {
     let mut deployment = logging_into_a_pipe("report")?;
     deployment.log.as_mut().context("log")?.break_off();
@@ -100,6 +101,7 @@ fn a_log_that_cannot_be_written_ends_no_module() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs /dev/full and dd")]
 fn a_log_that_hangs_holds_back_neither_a_fault_nor_a_stop() -> Result<()> {
     let deployment = logging_into_a_pipe("report")?;
     Log::hang(deployment.root.path())?;
@@ -110,6 +112,7 @@ fn a_log_that_hangs_holds_back_neither_a_fault_nor_a_stop() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs /dev/full and dd")]
 fn a_log_that_hangs_does_not_keep_a_deployment_from_being_suspended() -> Result<()> {
     let deployment = logging_into_a_pipe("suspend_deployment")?;
     let healthy = deployment.pid("healthy")?;
@@ -127,6 +130,7 @@ fn a_log_that_hangs_does_not_keep_a_deployment_from_being_suspended() -> Result<
 /// An owner that ends with an error says so last. It waits for its log, but not for ever,
 /// and a log that takes nothing does not change how it ends.
 #[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs /dev/full and dd")]
 fn an_owner_ends_although_its_last_line_cannot_be_written() -> Result<()> {
     let root = tempfile::tempdir()?;
     let _log = Log::pipe(root.path())?;
