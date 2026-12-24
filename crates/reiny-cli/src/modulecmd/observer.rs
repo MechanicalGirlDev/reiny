@@ -139,10 +139,8 @@ mod tests {
         anyhow::anyhow!("{error}")
     }
 
-    /// The whole way the owner asks, over a real session: `Ok` only when a module has
-    /// answered, and at once, also while an earlier request on the session gets none.
-    #[test]
-    fn a_stop_request_is_ok_only_when_the_module_answered() -> Result<()> {
+    /// A session that reaches nothing but itself.
+    fn alone() -> Result<zenoh::Session> {
         let mut config = zenoh::Config::default();
         config
             .insert_json5("scouting/multicast/enabled", "false")
@@ -150,18 +148,88 @@ mod tests {
         config
             .insert_json5("listen/endpoints", "[]")
             .map_err(failed)?;
-        let session = zenoh::open(config).wait().map_err(failed)?;
-        // What a module would be: the queries arrive here and are answered by hand.
-        let module = session
-            .declare_queryable(format!("{KEY_ROOT}/test/node/@stop"))
-            .wait()
-            .map_err(failed)?;
+        zenoh::open(config).wait().map_err(failed)
+    }
+
+    fn observing(session: &zenoh::Session) -> Result<BusObserver> {
         let bus = BusObserver::new("test".into());
         bus.install(BTreeMap::from([(
             "node".into(),
             (String::new(), session.clone()),
         )]))?;
-        let observer = Arc::new(Bounded::new(bus, LIMITS, Arc::default()));
+        Ok(bus)
+    }
+
+    /// `true` only while the module holds its readiness token.
+    #[test]
+    fn ready_is_the_readiness_token_of_the_module() -> Result<()> {
+        let session = alone()?;
+        let bus = observing(&session)?;
+        ensure!(!bus.ready("node")?, "no token yet");
+        let token = session
+            .liveliness()
+            .declare_token(format!("{KEY_ROOT}/test/node/@ready"))
+            .wait()
+            .map_err(failed)?;
+        ensure!(bus.ready("node")?, "the token");
+        token.undeclare().wait().map_err(failed)?;
+        ensure!(!bus.ready("node")?, "the token is gone");
+        ensure!(bus.ready("other").is_err(), "an unknown module");
+        Ok(())
+    }
+
+    /// A session per module, with the configuration of its provider, kept while that is
+    /// unchanged.
+    #[test]
+    fn opening_keeps_the_session_of_an_unchanged_provider() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("bin"))?;
+        std::fs::create_dir(root.join("node"))?;
+        std::fs::write(root.join("bin/idle"), "#!/bin/sh\n")?;
+        std::fs::write(
+            root.join("alone.json5"),
+            "{ scouting: { multicast: { enabled: false } }, listen: { endpoints: [] } }",
+        )?;
+        std::fs::write(
+            root.join("node/main.yaml"),
+            "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+        )?;
+        std::fs::write(
+            root.join("main.yaml"),
+            "version: 3\ndeployment: test-open\nproviders:\n  process:\n    type: process\n    \
+             bin_dir: bin\n    zenoh_config: alone.json5\nin: {}\nout: {}\nmodules:\n  node:\n    \
+             source: node\n    in: {}\n    out: {}\n",
+        )?;
+        let mut prepared = reiny_launch::DeploymentPlan::load(root, false)?.prepare()?;
+        let namespace = prepared.nodes[0].namespace.clone();
+        let bus = BusObserver::new(prepared.domain.clone());
+        let id = |bus: &BusObserver| Ok::<_, anyhow::Error>(bus.session(&namespace)?.zid());
+
+        bus.install(bus.open(&prepared)?)?;
+        let first = id(&bus)?;
+        bus.install(bus.open(&prepared)?)?;
+        ensure!(id(&bus)? == first, "opened again for nothing");
+        ensure!(
+            BusObserver::new("other".into()).open(&prepared).is_err(),
+            "another domain"
+        );
+        prepared.nodes[0].provider.zenoh_config = Some(root.join("absent.json5"));
+        ensure!(bus.open(&prepared).is_err(), "the changed configuration");
+        Ok(())
+    }
+
+    /// The whole way the owner asks, over a real session: `Ok` only when a module has
+    /// answered, and at once, also while an earlier request on the session gets none.
+    #[test]
+    fn a_stop_request_is_ok_only_when_the_module_answered() -> Result<()> {
+        let session = alone()?;
+        // What a module would be: the queries arrive here and are answered by hand.
+        let module = session
+            .declare_queryable(format!("{KEY_ROOT}/test/node/@stop"))
+            .wait()
+            .map_err(failed)?;
+        let observer = Arc::new(Bounded::new(observing(&session)?, LIMITS, Arc::default()));
         let ask = || {
             let observer = Arc::clone(&observer);
             std::thread::spawn(move || observer.request_stop("node"))
