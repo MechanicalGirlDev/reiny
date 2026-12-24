@@ -431,6 +431,7 @@ fn releasing_a_port_of_a_ready_module_requests_its_shutdown() {
 }
 
 #[test]
+#[expect(clippy::panic, reason = "the fault under test")]
 fn a_closed_transport_shuts_the_session_down() {
     let engine: Arc<dyn reiny::engine::Engine> = Arc::new(reiny::engine::Local::new());
     let bindings = prepared("foreign", "rust");
