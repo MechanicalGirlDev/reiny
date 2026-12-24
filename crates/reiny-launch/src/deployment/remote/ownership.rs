@@ -88,6 +88,8 @@ pub(in crate::deployment) fn persist(
         cfg!(target_os = "linux"),
         "durable remote ownership currently requires Linux"
     );
+    #[cfg(test)]
+    super::super::io::held::wait(root);
     let cache = root.join(".reiny");
     let directory = cache.join("remote-ownership");
     private_directory(&directory)?;

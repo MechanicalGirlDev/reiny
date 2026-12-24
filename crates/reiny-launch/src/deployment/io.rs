@@ -36,6 +36,8 @@ pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("state path has no parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(temporary.as_file_mut(), value)?;
+    #[cfg(test)]
+    held::wait(path);
     temporary.as_file().sync_all()?;
     temporary
         .persist(path)
@@ -137,5 +139,39 @@ pub(super) fn reply(mut stream: TcpStream, result: Result<DeploymentStatus>) {
     })();
     if let Err(error) = result {
         tracing::debug!(%error, "owner client disconnected before response");
+    }
+}
+
+/// The `fsync` of a file below a held directory does not return, as on a disk that does
+/// not answer.
+#[cfg(test)]
+pub(super) mod held {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static RELEASED: Condvar = Condvar::new();
+
+    pub(in crate::deployment) struct Hold(PathBuf);
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            held.retain(|directory| directory != &self.0);
+            RELEASED.notify_all();
+        }
+    }
+
+    pub(in crate::deployment) fn hold(directory: &Path) -> Hold {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        held.push(directory.to_owned());
+        Hold(directory.to_owned())
+    }
+
+    pub(in crate::deployment) fn wait(path: &Path) {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.iter().any(|directory| path.starts_with(directory)) {
+            held = RELEASED.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
