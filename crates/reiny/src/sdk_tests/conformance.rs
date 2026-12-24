@@ -505,9 +505,9 @@ pub async fn exercise(a: ModuleContext, b: ModuleContext) {
     }
     assert!(kept[0] > 1, "the oldest were dropped, got {}", kept[0]);
     assert!(kept.windows(2).all(|w| w[0] < w[1]), "the order stays");
-    let stats = unread.stats();
+    let counted = unread.stats();
     assert_eq!(
-        stats.received - stats.dropped,
+        counted.received - counted.dropped,
         kept.len() as u64,
         "every sample was either kept or counted as dropped"
     );

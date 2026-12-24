@@ -489,6 +489,17 @@ Local queues sends without a bound; Link reports a full send buffer as an
 error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
+
+A `fifo` input holds up to 256 samples, in order. When the module reads it more
+slowly than it is filled, or not at all, the oldest sample is dropped to make
+room, for every `qos`, `command` included. The module logs a warning with the
+port name and the number lost, at most one every 5 s; `stats().dropped` counts
+all of them. Nothing waits for the reader, because that would also hold back
+whatever else the module receives, the request of `reiny stop` among it.
+`command` keeps a publisher from dropping under congestion on the way; it does
+not promise that the application sees the sample. A command that is sent once
+can be lost in a full queue: send it as an RPC and check the reply.
+
 With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
 default `wait_before_close`) when a peer hangs, such as a suspended process or a
 host that stops reading. Zenoh then closes that link and the put returns `Ok`.
@@ -553,10 +564,9 @@ and listen endpoints and multicast scouting.
 In a routed component host one put serves both paths. Readers on other hosts get
 the Zenoh policy, so a `command` put can block as described above. Readers on
 the same host are served by the Local queue, which `qos` does not affect: it is
-unbounded, and `sensor` does not drop there. One thread delivers it, so a slow
-reader with the default `fifo` buffer stops delivery between all components of
-the host, also on unrelated streams, while the queue grows. Give such a reader
-`buffer: { latest: 1 }`. The same holds in a `transport: local` host.
+unbounded, and `sensor` does not drop there. One thread delivers it and does not
+wait for a reader: a slow one with `fifo` loses its oldest samples, as described
+above. The same holds in a `transport: local` host.
 
 ### What `retention: last` and `replay: last` promise
 
@@ -565,8 +575,8 @@ subscriber that starts late gets the last value, while the publisher is still
 running. Values are not numbered, so:
 
 - the subscriber may see a value twice;
-- with `buffer: { latest: n }`, several sources, a restart of the publisher, or
-  just after joining, it can in rare cases miss a newer value or end on an older
+- when the receive buffer overflows, with several sources, after a restart of
+  the publisher, or just after joining, it can in rare cases miss a newer value or end on an older
   one, until that source publishes again.
 
 Use it for state, not for commands. A command that is sent once (stop, start,

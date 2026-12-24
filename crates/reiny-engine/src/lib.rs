@@ -11,8 +11,9 @@
 //!
 //! - **reiny owns the receive buffers.** An engine only calls a callback per sample / event / query,
 //!   and it must call them from a **non-async thread** (which is what zenoh does; `Local` uses a
-//!   dedicated one). reiny's callbacks only push onto a channel, and a full Fifo blocks the engine's
-//!   thread (exactly as zenoh's `FifoChannel` does).
+//!   dedicated one). reiny's callbacks only push onto a buffer and never wait for its reader: a
+//!   full one drops its oldest sample. A callback that blocks holds up the engine's thread, with
+//!   every subscription and `@stop` on it.
 //! - **Dropping a [`Guard`] undeclares.** A subscriber / token / responder disappears with its handle.
 //! - **Everything but [`Engine::alive`] is synchronous.** `await` on a zenoh 1.x builder is equivalent
 //!   to `ready(wait())`, so making it async buys nothing. The only thing that really waits is
