@@ -574,28 +574,16 @@ impl Owner<'_> {
                 self.remote.is_empty(),
                 "remote apply requires stopping and exact-generation reconciliation"
             );
-            self.stop_all()?;
-            super::remote::refuse_unresolved(&self.desired.root)?;
-            self.hosted = None;
         }
-        let removed: Vec<_> = self
-            .children
-            .keys()
-            .filter(|name| {
-                !prepared.nodes.iter().any(|node| {
-                    &node.namespace == *name
-                        && self
-                            .status
-                            .modules
-                            .get(*name)
-                            .and_then(|status| status.actual_fingerprint.as_ref())
-                            == Some(&node.fingerprint)
-                })
-            })
-            .cloned()
-            .collect();
-        if let Err(error) = self.retire(&removed, &prepared) {
-            self.resume_observing();
+        // Written before anything is stopped: an apply whose plan cannot be recorded is
+        // rejected while the running deployment is untouched.
+        let record = self.cache.join("prepared.json");
+        replace_json(&record, &prepared)?;
+        if let Err(error) = self.make_way(&prepared) {
+            if let Err(restore) = replace_json(&record, &self.desired) {
+                let restore = format!("{restore:#}");
+                tracing::error!(error = %restore, "could not restore the record of the running plan");
+            }
             return Err(error);
         }
         // Stopping what the plan replaces takes a while, in which a stop may arrive.
@@ -617,17 +605,39 @@ impl Owner<'_> {
         self.publish()
     }
 
+    /// Stop what `prepared` replaces and hand observation over to it.
+    fn make_way(&mut self, prepared: &PreparedDeployment) -> Result<()> {
+        if self.hosted.is_some() || !prepared.components.is_empty() {
+            self.stop_all()?;
+            super::remote::refuse_unresolved(&self.desired.root)?;
+            self.hosted = None;
+        }
+        let removed: Vec<_> = self
+            .children
+            .keys()
+            .filter(|name| {
+                !prepared.nodes.iter().any(|node| {
+                    &node.namespace == *name
+                        && self
+                            .status
+                            .modules
+                            .get(*name)
+                            .and_then(|status| status.actual_fingerprint.as_ref())
+                            == Some(&node.fingerprint)
+                })
+            })
+            .cloned()
+            .collect();
+        self.retire(&removed, prepared)
+            .inspect_err(|_| self.resume_observing())
+    }
+
     /// Stop the `removed` processes and hand observation over to `prepared`.
     fn retire(&mut self, removed: &[String], prepared: &PreparedDeployment) -> Result<()> {
         self.stop_names(removed)?;
         // Stop with the old observer registry: removed namespaces and replaced
         // providers may no longer be reachable through the new configuration.
-        self.observer.configure(prepared)?;
-        replace_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
-            if let Err(error) = self.observer.configure(&self.desired) {
-                tracing::error!(%error, "could not restore the observer of the running plan");
-            }
-        })
+        self.observer.configure(prepared)
     }
 
     /// `stop_names` leaves the phase at `Stopping`, in which `observe` does nothing.

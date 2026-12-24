@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### An `apply` whose plan cannot be recorded leaves the deployment running
+
+- The owner writes `.reiny/prepared.json` before it stops anything. When only that
+  file could not be written, `apply` failed after the modules or hosts to be replaced
+  had been stopped, and they stayed stopped.
+
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
 - It reported `deployment has no live owner: removing owner endpoint ...`. It now says
