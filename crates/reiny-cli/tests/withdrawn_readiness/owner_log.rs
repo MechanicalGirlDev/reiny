@@ -1,5 +1,5 @@
-//! The owner's log is on the disk of the deployment. A test holds it as a pipe: with its
-//! reader gone, it is a log that cannot be written.
+//! The owner's log is on the disk of the deployment. A test holds it as a pipe: filled, it
+//! is a log on a disk that does not answer; with its reader gone, one that cannot be written.
 
 use super::*;
 
@@ -18,6 +18,17 @@ impl Log {
             .write(true)
             .open(&path)?;
         Ok(Self(Some(ends)))
+    }
+
+    /// Fill the pipe, so that the next write waits.
+    fn hang(root: &Path) -> Result<()> {
+        let filled = Command::new("dd")
+            .args(["if=/dev/zero", "bs=1", "oflag=nonblock", "status=none"])
+            .arg(format!("of={}", root.join(".reiny/owner.log").display()))
+            .stderr(Stdio::null())
+            .status()?;
+        ensure!(!filled.success(), "the pipe took everything");
+        Ok(())
     }
 
     /// Close the only reader: every write fails from here on.
@@ -86,4 +97,29 @@ fn a_log_that_cannot_be_written_ends_no_module() -> Result<()> {
     std::fs::create_dir(deployment.root.path().join(".reiny/stop-request"))?;
     let full = std::fs::File::options().write(true).open("/dev/full")?;
     deployment.stops_with_cleanup(full.into())
+}
+
+#[test]
+fn a_log_that_hangs_holds_back_neither_a_fault_nor_a_stop() -> Result<()> {
+    let deployment = logging_into_a_pipe("report")?;
+    Log::hang(deployment.root.path())?;
+
+    deployment.ends_the_faulty_module_only()?;
+
+    deployment.stops_with_cleanup(Stdio::null())
+}
+
+#[test]
+fn a_log_that_hangs_does_not_keep_a_deployment_from_being_suspended() -> Result<()> {
+    let deployment = logging_into_a_pipe("suspend_deployment")?;
+    let healthy = deployment.pid("healthy")?;
+    Log::hang(deployment.root.path())?;
+
+    deployment.fail()?;
+
+    deployment.wait_for(|status| status.phase == DeploymentPhase::Suspended)?;
+    assert!(!alive(deployment.pid("port-dropped")?)?);
+    assert!(!alive(healthy)?);
+    assert!(deployment.root.path().join("healthy.cleaned").exists());
+    Ok(())
 }
