@@ -125,7 +125,13 @@ Two built-in provider types ship today:
 
 There is no plugin mechanism for external providers. A child module may rename
 the root's provider slots through its call's `providers` map
-(`child_slot: root_slot`), but it can't define new providers.
+(`child_slot: root_slot`), but it can't define new providers. `child_slot` has to
+be a slot the called module uses, itself or through a module below it (`run`
+or `resources`); any other is an error, so a misspelling can't leave a module
+on the provider it inherits. A `component` runs on the root's `component_hosts`
+and names no slot; `resources` beside it do. `bundle` renames the executables'
+slots to `__bundle_N` and leaves the mappings as they were, so a call whose
+module uses such a slot is not checked.
 
 ## Composite modules
 
@@ -489,6 +495,16 @@ Local queues sends without a bound; Link reports a full send buffer as an
 error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
+
+With Zenoh, an input with the default `fifo` that the module does not read, or
+reads more slowly than it is filled, can keep `reiny stop` from reaching the
+module. Once 256 samples wait, the thread that received the next one waits for the
+reader, and the stop request arrives on those same threads. The module is then
+killed without cleanup, although `reiny stop` reports success. This needs neither
+a hung peer nor a broken network. Read every input until the process ends, also
+during a slow startup and during cleanup, or give the input
+`buffer: { latest: 1 }`, which keeps only the newest sample and drops the others.
+
 With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
 default `wait_before_close`) when a peer hangs, such as a suspended process or a
 host that stops reading. Zenoh then closes that link and the put returns `Ok`.
@@ -509,6 +525,9 @@ let server = tokio::spawn(serve(requests));        // replies
 module.shutdown().await;
 motors.release(); // first: do not join `control` or `server` before this
 ```
+
+This shape helps only if the stop arrives: every input must be read as described
+above, in all of these tasks.
 
 The release must not need anything the putting or replying task holds, such as a
 lock or the motor driver itself. It is no guarantee either: give the hardware a
@@ -992,7 +1011,7 @@ text in `Event::Error` and compares
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
 | `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
 | `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
-| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. |
+| `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
 | `reiny new` / `init` / `add` | Scaffold a leaf module, or add a local schema dependency. |
@@ -1139,6 +1158,41 @@ carry data:
 Component deployments (`component_hosts`) are an exception: a changed `apply`
 stops every host before the owner admits the new plan. If that plan then fails,
 nothing that ran before it is still running.
+
+### Stopping during an `apply`
+
+`reiny stop` (or `DeploymentClient::stop`) wins over an `apply` in progress.
+
+- While the `apply` is still preparing, or waiting for readiness, it is cancelled
+  as by Ctrl+C: running builders are reaped and it exits 130. This covers a first
+  `apply` too, although `stop` then reports that the deployment has no live owner.
+- The cleanup of a failed or cancelled `apply` that stops its deployment uses the
+  same stop, so it cancels another `apply` that is being prepared. Ending the owner
+  of tasks that completed is not such a stop, and nor is the cleanup after the owner
+  is gone.
+- With `--prepared`, the deployment is known only once the plan has been read. A
+  stop before that is not seen, and the `apply` may start the deployment again. For
+  a file that is a short moment; in `prepare | apply` it is the whole preparation.
+- While the owner verifies the new plan, the running deployment is served as
+  usual. A `suspend_deployment` failure in that time refuses the `apply`.
+- While the owner stops the processes that the plan replaces, it answers nothing
+  until they have ended, up to about 4 s. A stop sent then is handled right after,
+  before anything is started. Restarts and `on_failure` wait for the same time, so
+  a `suspend_deployment` failure in it stops everything only after the new
+  processes have started.
+
+Before it sends its request, `reiny stop` waits for nothing on the disk but the
+owner's endpoint, so it
+also works on a file system that cannot be written. It says that the deployment may
+still be running when its owner does not confirm the stop. A stop sent to an owner
+that does not answer stays with it and is carried out when it goes on.
+
+An `apply` that began while the deployment was running starts nothing if that
+deployment has stopped or failed by the time the new plan is handed to the owner,
+for whatever reason: a signal to the owner, a `stop` of an older reiny, a
+`suspend_deployment` failure. It fails with the reason, and the next `apply` works.
+This does not concern a first `apply`, a deployment that had stopped or failed
+before the `apply` began, or one whose tasks ended normally.
 
 ### Cancelling `apply`
 

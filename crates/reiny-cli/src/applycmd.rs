@@ -13,8 +13,12 @@ use reiny_launch::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+mod running;
 mod spare;
+mod stopped;
+use running::Running;
 use spare::Plan;
+use stopped::StopWatch;
 
 use crate::control::Control;
 use crate::modulecmd::{OwnerReady, Rendezvous};
@@ -61,9 +65,20 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         .prepared
         .is_none()
         .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
+    // Read once: a pipe gives its bytes only once.
+    let file = args.prepared.map(|path| {
+        std::fs::read(&path).with_context(|| format!("reading prepared file {}", path.display()))
+    });
+    let root = match &file {
+        Some(Ok(bytes)) => stopped::root(None, Some(bytes)),
+        Some(Err(_)) => None,
+        None => stopped::root(args.path.as_deref(), None),
+    };
+    let watch = StopWatch::start(root.as_deref(), &control)?;
+    let running = Running::at(root.as_deref());
     let prepared = (|| {
-        if let Some(path) = args.prepared {
-            PreparedDeployment::load_file(&path)
+        if let Some(bytes) = file {
+            PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
         } else {
             let path = args.path.as_deref().unwrap_or(Path::new("."));
             let plan = preparecmd::load(path, &args.build, &control)?;
@@ -74,9 +89,13 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         Ok(prepared) => prepared,
         Err(error) => {
             let error = control.failure(error);
-            let error = match spare::unsent(described.as_deref(), &control) {
+            // A stopped deployment is not one that this apply leaves running.
+            let spared = (!watch.stopped())
+                .then(|| spare::unsent(described.as_deref(), &control))
+                .flatten();
+            let error = match spared {
                 Some(spared) => spared.annotate(error),
-                None => error,
+                None => watch.annotate(error),
             };
             return failed(&protocol, error);
         }
@@ -86,7 +105,8 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         args.detach,
         args.control_stdin,
         timeout,
-        &control,
+        &watch,
+        &running,
         &protocol,
     )
 }
@@ -103,9 +123,11 @@ fn apply(
     detach: bool,
     controlled: bool,
     timeout: Duration,
-    control: &Control,
+    watch: &StopWatch,
+    running: &Running,
     protocol: &Protocol,
 ) -> Result<()> {
+    let control = watch.control();
     protocol.emit(&ApplyEvent::ApplyStarted {
         deployment: prepared.deployment.clone(),
     })?;
@@ -126,8 +148,9 @@ fn apply(
                 "controlled apply requires a new owner; stop the existing deployment first"
             );
         }
+        watch.check()?;
+        running.check(&prepared.root, existing.as_ref())?;
         client = existing;
-        control.check()?;
         if let Some(existing) = &client {
             send_plan(existing, prepared, &mut plan, &runtime, control, protocol)?;
         } else {
@@ -151,7 +174,7 @@ fn apply(
             detach,
             timeout,
             &runtime,
-            control,
+            watch,
             protocol,
         )?;
         if detach {
@@ -175,17 +198,22 @@ fn apply(
         stopped = final_state.phase == DeploymentPhase::Stopped;
         Ok(())
     })();
+    watch.settle();
+    // The cleanup below stops the deployment itself.
+    watch.hand_over();
     // A controlled owner never survives any return path, even natural task completion.
     let mut result = result.map_err(|error| control.failure(error));
     // A deployment this apply did not start can outlive its failure or cancellation.
     // `owner` is set only when this process started it, under the owner's exclusive lock.
     let spared = match &client {
-        Some(client) if owner.is_none() && result.is_err() => {
+        Some(client) if owner.is_none() && result.is_err() && !watch.stopped() => {
             spare::spare(|| client.status(), control, &prepared.root, &plan)
         }
         _ => None,
     };
-    if spared.is_none() && (!detach || result.is_err()) {
+    // `reiny stop` is already stopping a deployment that this apply did not start.
+    let stopped_elsewhere = watch.stopped() && owner.is_none();
+    if spared.is_none() && !stopped_elsewhere && (!detach || result.is_err()) {
         let running = client.as_ref().filter(|_| !stopped);
         result = stop_and_reap(result, running, owner.as_mut(), control);
     }
@@ -197,6 +225,7 @@ fn apply(
     if let Some(spared) = &spared {
         result = result.map_err(|error| spared.annotate(error));
     }
+    result = result.map_err(|error| watch.annotate(error));
     finish(protocol, result)
 }
 
@@ -275,9 +304,10 @@ fn observe_ready(
     detach: bool,
     timeout: Duration,
     runtime: &tokio::runtime::Runtime,
-    control: &Control,
+    watch: &StopWatch,
     protocol: &Protocol,
 ) -> Result<(DeploymentStatus, Option<TerminalSubscription>)> {
+    let control = watch.control();
     // Register before Ready is exposed: another authenticated client may
     // immediately stop the owner and remove its listening endpoint.
     let stop_started = || match owner {
@@ -303,6 +333,7 @@ fn observe_ready(
         move || waited.wait_ready(timeout),
         stop_started,
     )?;
+    watch.hand_over();
     control.active(|| {
         protocol.emit(&ApplyEvent::Ready {
             status: ready.clone(),
