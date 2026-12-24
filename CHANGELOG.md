@@ -13,21 +13,25 @@
   owner, a `stop` of an older reiny, a `suspend_deployment` failure. It used to
   start everything again and exit 0.
 - The cleanup of a failed or cancelled `apply`, and `DeploymentClient::stop`, cancel
-  an `apply` that is being prepared.
+  an `apply` that is being prepared. Ending the owner of tasks that completed does
+  not.
 - The owner verifies a new plan away from its loop, so `status`, failure handling
   and `stop` go on meanwhile. A stop refuses the `apply`, and nothing is started
   after it. It also refuses one that was still stopping the replaced processes.
-- A `suspend_deployment` failure during the verification refuses the `apply`.
+- A `suspend_deployment` failure, or a failure of the deployment as a whole, during
+  the verification refuses the `apply`.
 - A `wait_ready` from another client during the verification answers for the
   deployment that is running.
 - `reiny stop` says that the deployment may still be running when its owner does
   not confirm the stop, and no longer promises what a preparing `apply` will do. A
-  stop that another one overtook reports success.
+  stop that another one overtook reports success. A stop sent to an owner that does
+  not answer stays with it and is carried out when it goes on.
 - `apply --prepared` reads the plan once, so a plan from a pipe is watched for a
   stop too.
 - New in `reiny_launch`: `stop(root)`, `StopNotice` and
-  `PreparedDeployment::from_slice`. A stop leaves a note in `.reiny/stop-request`
-  without waiting for it.
+  `PreparedDeployment::from_slice`. A stop leaves a note in `.reiny/stop-request`.
+  It sends its request without waiting for the note, and then waits up to 5 s for
+  the note to be written.
 - Mixed versions: an older `reiny stop` leaves no note, so it does not cancel a
   preparation early; the `apply` still starts nothing if the deployment was running
   when it began. An older `apply` ignores the note and can start the deployment
