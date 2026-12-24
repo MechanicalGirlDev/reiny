@@ -114,7 +114,9 @@ mod remote;
 mod state_writer;
 mod status;
 mod stop_notice;
-pub use client::{DeploymentClient, StopSubscription, TerminalSubscription, last_status, stop};
+pub use client::{
+    DeploymentClient, StopSubscription, TerminalSubscription, last_status, root_is_owned, stop,
+};
 use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
     receive, replace_json, reply, write_frame,

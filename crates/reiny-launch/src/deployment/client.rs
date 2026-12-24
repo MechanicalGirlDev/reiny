@@ -285,8 +285,14 @@ fn without_endpoint(root: &Path) -> anyhow::Error {
     }
 }
 
-/// Whether some process holds the root's owner lock at this moment.
-fn root_is_owned(root: &Path) -> Result<bool> {
+/// Whether some process holds the root's owner lock at this moment. Neither waits nor
+/// writes anything.
+///
+/// # Errors
+/// The lock file is there but cannot be opened or asked.
+/// Shared with `reiny-cli`, not part of the API.
+#[doc(hidden)]
+pub fn root_is_owned(root: &Path) -> Result<bool> {
     let file = match OpenOptions::new()
         .read(true)
         .open(root.join(".reiny/owner.lock"))
@@ -393,6 +399,10 @@ mod tests {
     /// root, does not notice the difference.
     #[test]
     fn a_lock_that_cannot_be_written_still_says_whether_it_is_held() -> Result<()> {
+        let empty = tempfile::tempdir()?;
+        assert!(!root_is_owned(empty.path())?);
+        assert!(std::fs::read_dir(empty.path())?.next().is_none());
+
         let root = tempfile::tempdir()?;
         std::fs::create_dir(root.path().join(".reiny"))?;
         let path = root.path().join(".reiny/owner.lock");

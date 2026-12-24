@@ -1,3 +1,6 @@
+use std::fs::TryLockError;
+use std::time::Duration;
+
 use super::{
     Connection, Context, Control, DeploymentStatus, ErrorKind, FileLock, IO_TIMEOUT, Instant,
     MAX_FRAME, OpenOptions, Path, Read, Request, Response, Result, Serialize, TcpStream, Write,
@@ -15,14 +18,42 @@ pub(super) fn private_directory(path: &Path) -> Result<()> {
 }
 
 pub(super) fn lock_file(path: &Path) -> Result<FileLock> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path)?;
-    FileLock::new(file)
-        .with_context(|| format!("deployment already has an owner ({})", path.display()))
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match FileLock::new(open()?) {
+            Ok(lock) => return Ok(lock),
+            // `root_is_owned` holds the lock shared for a moment: wait that out. An owner
+            // holds it exclusively and is refused at once.
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline && no_owner(&open()?)? => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("deployment already has an owner ({})", path.display())
+                });
+            }
+        }
+    }
+}
+
+/// Whether nobody holds `file` exclusively.
+fn no_owner(file: &std::fs::File) -> Result<bool> {
+    match file.try_lock_shared() {
+        Ok(()) => {
+            file.unlock()?;
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 pub(super) fn nonce() -> Result<String> {
@@ -151,6 +182,36 @@ pub(super) fn reply(mut stream: TcpStream, result: Result<DeploymentStatus>) {
     })();
     if let Err(error) = result {
         tracing::debug!(%error, "owner client disconnected before response");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::lock_file;
+
+    /// `root_is_owned` holds the lock shared for a moment. An owner that starts then must
+    /// not take that for another owner; another owner is still refused at once.
+    #[test]
+    fn a_reader_does_not_keep_an_owner_out_and_an_owner_does() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let reader = file.reopen()?;
+        reader.try_lock_shared()?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            reader.unlock()
+        });
+        let lock = lock_file(file.path())?;
+        release
+            .join()
+            .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+
+        let asked = Instant::now();
+        assert!(lock_file(file.path()).is_err());
+        assert!(asked.elapsed() < Duration::from_millis(500));
+        drop(lock);
+        Ok(())
     }
 }
 
