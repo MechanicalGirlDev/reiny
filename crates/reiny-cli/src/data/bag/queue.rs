@@ -2,13 +2,13 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, mpsc as std_mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use reiny::RawEnvelope;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 /// A sample and the key it came on.
 pub(super) type Item = (String, RawEnvelope);
@@ -17,6 +17,8 @@ pub(super) type Item = (String, RawEnvelope);
 pub(super) trait Input: Send + 'static {
     /// The next sample; `None` once no more can come. Cancel-safe.
     fn next(&mut self) -> impl Future<Output = Option<Item>> + Send;
+    /// A sample that is here already, also once [`next`](Self::next) gives no more.
+    fn waiting(&mut self) -> Option<Item>;
     /// How many samples have arrived here, and how many of them the input's own buffer has thrown
     /// away.
     fn seen(&self) -> (u64, u64);
@@ -38,6 +40,10 @@ pub(super) struct Limits {
     pub(super) drain: Duration,
     /// And for completing the file, after that.
     pub(super) finish: Duration,
+    /// A deployment that is stopping kills 2 s after it asked: what is left of the drain then,
+    pub(super) grace_drain: Duration,
+    /// and when to give up on the file, counted from the same moment.
+    pub(super) grace_end: Duration,
 }
 
 /// 256 MiB holds no fewer samples than the 256 of before, up to 1 MiB each, so it loses no more
@@ -47,6 +53,9 @@ pub(super) const LIMITS: Limits = Limits {
     bytes: 256 << 20,
     drain: Duration::from_secs(10),
     finish: Duration::from_secs(5),
+    // The complete file comes first: the rest of the 2 s is for completing it.
+    grace_drain: Duration::from_secs(1),
+    grace_end: Duration::from_millis(1800),
 };
 
 /// What a recording came to.
@@ -66,6 +75,8 @@ const QUIET: Duration = Duration::from_millis(100);
 const PAST_THE_STOP: u64 = 16;
 /// How often the threads look up from waiting.
 const TICK: Duration = Duration::from_millis(20);
+/// How many samples that came too late are thrown away between two looks.
+const DISCARD_AT_ONCE: usize = 1024;
 
 /// A sample on its way to the disk, holding its share of the byte limit.
 struct Queued {
@@ -90,32 +101,48 @@ impl Tally {
     }
 }
 
-/// Move samples from one input into the queue, waiting while the queue holds `most` bytes.
+/// Move samples from one input into the queue, waiting while the queue holds `most` bytes, then
+/// report what was seen and hold the input until the file is complete.
 async fn feed<I: Input>(
     mut input: I,
     queue: std_mpsc::Sender<Queued>,
     room: Arc<Semaphore>,
     most: usize,
     mut stopping: watch::Receiver<bool>,
-) -> Tally {
+    report: oneshot::Sender<Tally>,
+    mut completed: watch::Receiver<bool>,
+) {
     let mut handed = 0;
     let mut at_stop: Option<(u64, u64)> = None;
+    // `next` gives no more, as after a stop of the module: what is here already is still taken.
+    let mut only_waiting = false;
     loop {
         if let Some((arrived, _)) = at_stop
             && handed + input.seen().1 >= arrived + PAST_THE_STOP
         {
             break;
         }
-        let next = tokio::select! {
-            biased;
-            _ = stopping.changed(), if at_stop.is_none() => {
-                at_stop = Some(input.seen());
-                continue;
+        let next = if only_waiting {
+            input.waiting()
+        } else {
+            tokio::select! {
+                biased;
+                _ = stopping.changed(), if at_stop.is_none() => {
+                    at_stop = Some(input.seen());
+                    continue;
+                }
+                next = input.next() => next,
+                () = tokio::time::sleep(QUIET), if at_stop.is_some() => None,
             }
-            next = input.next() => next,
-            () = tokio::time::sleep(QUIET), if at_stop.is_some() => None,
         };
-        let Some(item) = next else { break };
+        let Some(item) = next else {
+            if only_waiting {
+                break;
+            }
+            only_waiting = true;
+            at_stop.get_or_insert_with(|| input.seen());
+            continue;
+        };
         handed += 1;
         // A sample larger than the whole limit takes all of it, and goes alone.
         let cost = (item.1.payload.len() + SAMPLE_OVERHEAD).min(most);
@@ -133,11 +160,26 @@ async fn feed<I: Input>(
             break; // the writer has stopped taking
         }
     }
+    drop(queue);
     let (arrived, evicted) = at_stop.unwrap_or_else(|| input.seen());
-    Tally {
+    let _ = report.send(Tally {
         arrived,
         evicted,
         handed,
+    });
+    // The input is held until the file is complete: a released port ends the module, and the
+    // owner of a deployment then gives it 2 s. What still arrives is thrown away, as a full
+    // buffer could hold up the engine's thread, `@stop` with it.
+    loop {
+        for _ in 0..DISCARD_AT_ONCE {
+            if input.waiting().is_none() {
+                break;
+            }
+        }
+        tokio::select! {
+            _ = completed.changed() => break,
+            () = tokio::time::sleep(TICK) => {}
+        }
     }
 }
 
@@ -161,13 +203,15 @@ fn wait_until(over: &AtomicBool, mut ready: impl FnMut() -> bool) -> bool {
 }
 
 /// Write what the inputs deliver into the sink until `stop` says so, then what is already here.
-/// `give_up` is called, with the number written, when the disk does not take that within the
-/// limits; it is not expected to return to a working recording.
+/// `hurry` says that a deployment is stopping, which leaves less time. `give_up` is called, with
+/// the number written, when the disk does not take that within the limits; it is not expected to
+/// return to a working recording.
 pub(super) fn run<I: Input>(
     runtime: &Handle,
     inputs: Vec<I>,
     sink: &mut impl Sink,
     stop: impl Fn() -> bool + Send + 'static,
+    hurry: impl Fn() -> bool + Send + 'static,
     limits: Limits,
     give_up: impl FnOnce(u64) + Send + 'static,
 ) -> Result<Outcome> {
@@ -176,41 +220,68 @@ pub(super) fn run<I: Input>(
     let most = limits.bytes.min(Semaphore::MAX_PERMITS);
     let room = Arc::new(Semaphore::new(most));
     let (stopping, stopped) = watch::channel(false);
+    // Sent once the file is complete, and dropped on the way out by an error.
+    let (complete, completed) = watch::channel(false);
     let inputs: Vec<_> = inputs
         .into_iter()
         .map(|input| {
-            let (queue, room, stopped) = (queue.clone(), Arc::clone(&room), stopped.clone());
-            runtime.spawn(feed(input, queue, room, most, stopped))
+            let (queue, room) = (queue.clone(), Arc::clone(&room));
+            let (report, tally) = oneshot::channel();
+            let task = runtime.spawn(feed(
+                input,
+                queue,
+                room,
+                most,
+                stopped.clone(),
+                report,
+                completed.clone(),
+            ));
+            (task, tally)
         })
         .collect();
     drop(queue);
 
     let written = Arc::new(AtomicU64::new(0));
-    let drain_until = Arc::new(OnceLock::new());
+    let drain_until = Arc::new(Mutex::new(None::<Instant>));
     let over = Arc::new(AtomicBool::new(false));
     let _over = Over(Arc::clone(&over));
     // A thread of its own watches for the stop: this one can be stuck in a write.
     {
         let (written, drain_until) = (Arc::clone(&written), Arc::clone(&drain_until));
         std::thread::spawn(move || {
-            if !wait_until(&over, stop) {
+            if !wait_until(&over, || stop() || hurry()) {
                 return;
             }
-            let until = Instant::now() + limits.drain;
-            let _ = drain_until.set(until);
+            let set = |at: Instant| {
+                *drain_until.lock().unwrap_or_else(PoisonError::into_inner) = Some(at);
+            };
+            let mut until = Instant::now() + limits.drain;
+            let mut end = until + limits.finish;
+            set(until);
             let _ = stopping.send(true);
-            let last = until + limits.finish;
-            if wait_until(&over, || Instant::now() >= last) {
+            let mut hurried = false;
+            let late = wait_until(&over, || {
+                if !hurried && hurry() {
+                    hurried = true;
+                    let now = Instant::now();
+                    until = until.min(now + limits.grace_drain);
+                    end = end.min(now + limits.grace_end);
+                    set(until);
+                }
+                Instant::now() >= end
+            });
+            if late {
                 give_up(written.load(Ordering::SeqCst));
             }
         });
     }
 
+    let draining = || {
+        let until = *drain_until.lock().unwrap_or_else(PoisonError::into_inner);
+        until.is_none_or(|until| Instant::now() < until)
+    };
     let mut taken = 0;
-    while drain_until
-        .get()
-        .is_none_or(|until| Instant::now() < *until)
-    {
+    while draining() {
         match queued.recv_timeout(TICK) {
             Ok(Queued {
                 item: (key, sample),
@@ -228,12 +299,21 @@ pub(super) fn run<I: Input>(
     // What is still queued goes, and frees the room the inputs may be waiting for.
     drop(queued);
     let (mut lost, mut handed) = (0, 0);
-    for input in inputs {
-        let tally = runtime.block_on(input)?;
+    let mut tasks = Vec::new();
+    for (task, tally) in inputs {
+        let tally = runtime
+            .block_on(tally)
+            .context("an input of the recorder ended without its count")?;
         lost += tally.lost();
         handed += tally.handed;
+        tasks.push(task);
     }
     sink.finish()?;
+    // The inputs go now, not before.
+    let _ = complete.send(true);
+    for task in tasks {
+        runtime.block_on(task)?;
+    }
     Ok(Outcome {
         written: written.load(Ordering::SeqCst),
         dropped: lost + handed - taken,
@@ -267,6 +347,34 @@ mod tests {
         endless: bool,
         closes: bool,
         bytes: usize,
+        /// Handed out only by [`Input::waiting`], as what is left once `next` gives no more.
+        left_over: u64,
+        /// Set when the input is dropped.
+        released: Released,
+        /// Counts the calls of [`Input::waiting`].
+        looked: Arc<AtomicU64>,
+    }
+
+    #[derive(Default)]
+    struct Released(Arc<AtomicBool>);
+
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Fake {
+        fn item(&self) -> Item {
+            let sample = RawEnvelope {
+                payload: vec![0; self.bytes],
+                source: "a".into(),
+                source_port: "out".into(),
+                schema: None,
+                timestamp: None,
+            };
+            ("key".into(), sample)
+        }
     }
 
     fn input(at_hand: u64) -> Fake {
@@ -280,6 +388,9 @@ mod tests {
             endless: false,
             closes: false,
             bytes: 100,
+            left_over: 0,
+            released: Released::default(),
+            looked: Arc::default(),
         }
     }
 
@@ -294,14 +405,16 @@ mod tests {
                 std::future::pending::<()>().await;
             }
             self.given.fetch_add(1, Ordering::SeqCst);
-            let sample = RawEnvelope {
-                payload: vec![0; self.bytes],
-                source: "a".into(),
-                source_port: "out".into(),
-                schema: None,
-                timestamp: None,
-            };
-            Some(("key".into(), sample))
+            Some(self.item())
+        }
+
+        fn waiting(&mut self) -> Option<Item> {
+            self.looked.fetch_add(1, Ordering::SeqCst);
+            if self.left_over == 0 {
+                return None;
+            }
+            self.left_over -= 1;
+            Some(self.item())
         }
 
         fn seen(&self) -> (u64, u64) {
@@ -323,6 +436,10 @@ mod tests {
         finished: Arc<AtomicBool>,
         leaves_out: bool,
         fails: bool,
+        /// An input's flag, read when the file is completed.
+        watched: Arc<AtomicBool>,
+        released_early: Arc<AtomicBool>,
+        completing: Duration,
     }
 
     impl Sink for Disk {
@@ -342,6 +459,9 @@ mod tests {
         }
 
         fn finish(&mut self) -> Result<()> {
+            std::thread::sleep(self.completing);
+            let released = self.watched.load(Ordering::SeqCst);
+            self.released_early.store(released, Ordering::SeqCst);
             self.finished.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -351,7 +471,13 @@ mod tests {
         bytes: 1 << 20,
         drain: Duration::from_secs(5),
         finish: Duration::from_secs(5),
+        grace_drain: Duration::from_millis(100),
+        grace_end: Duration::from_millis(500),
     };
+
+    fn never() -> bool {
+        false
+    }
 
     fn after(wait: Duration) -> impl Fn() -> bool + Send + 'static {
         let at = Instant::now() + wait;
@@ -365,6 +491,7 @@ mod tests {
             inputs,
             &mut disk,
             after(Duration::from_millis(50)),
+            never,
             limits,
             |_| panic!("gave up"),
         )
@@ -571,6 +698,111 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_when_next_gives_no_more_is_written() {
+        let source = Fake {
+            closes: true,
+            left_over: 5,
+            unseen_by_the_reader: 5,
+            ..input(3)
+        };
+        assert_eq!(record(vec![source], Disk::default(), ROOMY), came_to(8, 0));
+    }
+
+    /// What goes on arriving does not keep the recording open.
+    #[test]
+    fn what_waits_is_taken_only_up_to_the_count_at_the_stop() {
+        let source = Fake {
+            closes: true,
+            left_over: 1_000_000,
+            unseen_by_the_reader: 5,
+            ..input(3)
+        };
+        let outcome = record(vec![source], Disk::default(), ROOMY);
+        assert_eq!(outcome, came_to(8 + PAST_THE_STOP, 0));
+    }
+
+    /// A released port ends a module of a deployment, which is then killed 2 s later.
+    #[test]
+    fn the_inputs_are_held_until_the_file_is_complete() {
+        let source = input(10);
+        let released = Arc::clone(&source.released.0);
+        let looked = Arc::clone(&source.looked);
+        let disk = Disk {
+            watched: Arc::clone(&released),
+            completing: Duration::from_millis(200),
+            ..Disk::default()
+        };
+        let early = Arc::clone(&disk.released_early);
+        record(vec![source], disk, ROOMY);
+        assert!(!early.load(Ordering::SeqCst), "released before the file");
+        assert!(released.load(Ordering::SeqCst), "kept for good");
+        // What arrives meanwhile is thrown away, so that a full buffer holds nobody up.
+        assert!(looked.load(Ordering::SeqCst) > 3, "not looked at");
+    }
+
+    /// Run `source` over a slow disk, stop at 50 ms and have the deployment stop at `hurry`.
+    fn hurried(hurry: Duration) -> (Outcome, Duration) {
+        let disk = Disk {
+            per_write: Duration::from_millis(10),
+            ..Disk::default()
+        };
+        let runtime = Runtime::new().unwrap();
+        let mut disk = disk;
+        let began = Instant::now();
+        let outcome = run(
+            runtime.handle(),
+            vec![input(1_000)],
+            &mut disk,
+            after(Duration::from_millis(50)),
+            after(hurry),
+            ROOMY,
+            |_| panic!("gave up"),
+        )
+        .expect("recording");
+        assert!(disk.finished.load(Ordering::SeqCst), "the file is complete");
+        (outcome, began.elapsed())
+    }
+
+    #[test]
+    fn a_deployment_that_stops_leaves_the_drain_less_time() {
+        // From the start, and into a drain that is under way.
+        for hurry in [Duration::from_millis(50), Duration::from_millis(400)] {
+            let (outcome, took) = hurried(hurry);
+            assert!(took < hurry + Duration::from_secs(1), "{took:?}");
+            assert!(outcome.dropped > 0, "{outcome:?}");
+            assert_eq!(outcome.written + outcome.dropped, 1_000);
+        }
+    }
+
+    #[test]
+    fn a_disk_that_hangs_under_a_stopping_deployment_is_given_up_in_time() {
+        let (release, gate) = mpsc::channel::<()>();
+        let (gave_up, told) = mpsc::channel();
+        let mut disk = Disk {
+            gate: Some(gate),
+            ..Disk::default()
+        };
+        let recording = std::thread::spawn(move || {
+            let runtime = Runtime::new().unwrap();
+            run(
+                runtime.handle(),
+                vec![input(10)],
+                &mut disk,
+                after(Duration::from_millis(50)),
+                after(Duration::from_millis(50)),
+                ROOMY,
+                move |written| {
+                    let _ = gave_up.send(written);
+                },
+            )
+        });
+        let written = told.recv_timeout(Duration::from_secs(2));
+        drop(release);
+        recording.join().unwrap().expect("recording");
+        assert_eq!(written, Ok(0), "given up within the grace");
+    }
+
+    #[test]
     fn a_disk_that_hangs_does_not_keep_the_stop_from_working() {
         let (release, gate) = mpsc::channel::<()>();
         let (gave_up, told) = mpsc::channel();
@@ -591,6 +823,7 @@ mod tests {
                 vec![input(10)],
                 &mut disk,
                 stop,
+                never,
                 limits,
                 move |written| {
                     let _ = gave_up.send(written);
@@ -610,11 +843,11 @@ mod tests {
             fails: true,
             ..Disk::default()
         };
-        let never = || false;
         let error = run(
             runtime.handle(),
             vec![input(1)],
             &mut disk,
+            never,
             never,
             ROOMY,
             |_| {},
@@ -634,7 +867,8 @@ mod tests {
             runtime.handle(),
             vec![source],
             &mut disk,
-            || false,
+            never,
+            never,
             ROOMY,
             |_| {},
         );

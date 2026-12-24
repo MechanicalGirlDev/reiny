@@ -103,6 +103,8 @@ fn record(args: &RecordArgs) -> Result<()> {
     if args.ready_json {
         return record_registered(args);
     }
+    // Set by the owner of a deployment for its modules, which it kills 2 s after a stop.
+    let managed = std::env::var_os("REINY_MODULE_REPORT").is_some();
     let bindings = args.bus.bindings()?;
     let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
@@ -140,13 +142,16 @@ fn record(args: &RecordArgs) -> Result<()> {
         filter: Filter::new(&args.types, &args.from, &args.exclude_types),
     };
 
-    // Leave on Ctrl+C or --duration.
+    // Leave on Ctrl+C, --duration or a stop of the module.
     let stop = Arc::new(AtomicBool::new(false));
+    let module_stopping = Arc::new(AtomicBool::new(false));
     {
         let cloudy = Arc::clone(&cloudy);
         let stop = Arc::clone(&stop);
+        let module_stopping = Arc::clone(&module_stopping);
         runtime.spawn(async move {
             cloudy.shutdown().await;
+            module_stopping.store(true, Ordering::SeqCst);
             stop.store(true, Ordering::SeqCst);
         });
     }
@@ -166,6 +171,7 @@ fn record(args: &RecordArgs) -> Result<()> {
         inputs,
         &mut sink,
         move || stop.load(Ordering::SeqCst) || deadline.is_some_and(|at| Instant::now() >= at),
+        move || managed && module_stopping.load(Ordering::SeqCst),
         queue::LIMITS,
         move |written| {
             tracing::error!(
@@ -226,9 +232,8 @@ struct RecorderInput {
     contract: reiny::bindings::EndpointContract,
 }
 
-impl queue::Input for RecorderInput {
-    async fn next(&mut self) -> Option<queue::Item> {
-        let sample = self.subscriber.recv().await?;
+impl RecorderInput {
+    fn item(&self, sample: reiny::RawEnvelope) -> queue::Item {
         let key = format!(
             "{KEY_ROOT}/{}/{}/@out/{}/{}",
             self.domain,
@@ -236,7 +241,19 @@ impl queue::Input for RecorderInput {
             sample.source_port,
             crate::bus::topic_type(&self.contract)
         );
-        Some((key, sample))
+        (key, sample)
+    }
+}
+
+impl queue::Input for RecorderInput {
+    async fn next(&mut self) -> Option<queue::Item> {
+        let sample = self.subscriber.recv().await?;
+        Some(self.item(sample))
+    }
+
+    fn waiting(&mut self) -> Option<queue::Item> {
+        let sample = self.subscriber.try_recv()?;
+        Some(self.item(sample))
     }
 
     fn seen(&self) -> (u64, u64) {
