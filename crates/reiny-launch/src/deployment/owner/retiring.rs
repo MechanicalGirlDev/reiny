@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::Scope;
 
+use super::readiness::WITHDREW;
 use super::{
     BTreeMap, Context, DeploymentPhase, Duration, FailurePolicy, Instant, ModuleObserver,
     OwnedProcess, Owner, Result, STOP_GRACE, TICK, ensure,
@@ -26,17 +27,28 @@ pub(super) struct Retiring<'a> {
 /// How far a `suspend_deployment` has come.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suspension {
-    /// The faulty modules that suspend the deployment are being stopped.
-    Faulty,
+    /// The faulty modules are being stopped, since the pass that suspended the deployment.
+    Faulty(Option<Instant>),
     /// Every module has been asked.
     Everyone,
+}
+
+/// What the healthy modules of a suspended deployment wait for from a module being stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// From a healthy one, nothing.
+    Nothing,
+    /// From a faulty one, its end or one grace of the suspension, whichever comes first: it
+    /// may need them to end, and one that hangs must not keep them running.
+    OneGrace,
+    /// From a faulty `suspend_deployment` one, its end.
+    ToItsEnd,
 }
 
 struct Leaving {
     /// Why it failed; `None` for a healthy module stopped with the deployment.
     reason: Option<String>,
-    /// The healthy modules of a suspended deployment are asked only once it is gone.
-    holds: bool,
+    holds: Holds,
     /// When it is killed; `None` until it has been asked.
     kill_at: Option<Instant>,
     /// Disconnects when the request is over.
@@ -105,10 +117,12 @@ impl<'a> Owner<'a> {
             .context("missing failed desired module")?
             .run
             .on_failure;
-        let holds = policy == FailurePolicy::SuspendDeployment;
-        if holds {
+        let holds = if policy == FailurePolicy::SuspendDeployment {
             self.suspend(name, reason);
-        }
+            Holds::ToItsEnd
+        } else {
+            Holds::OneGrace
+        };
         self.begin_stopping(name, Some(reason.to_owned()), holds)?;
         self.show_stopping();
         self.ask_the_unasked(Instant::now())
@@ -117,13 +131,13 @@ impl<'a> Owner<'a> {
     /// A `suspend_deployment` module has failed for `error`.
     pub(super) fn suspend(&mut self, name: &str, error: &str) {
         if !self.retiring.suspending() {
-            self.retiring.suspension = Some(Suspension::Faulty);
+            self.retiring.suspension = Some(Suspension::Faulty(None));
             self.status.error = Some(format!("{name}: {error}"));
             self.retries.clear();
         }
     }
 
-    fn begin_stopping(&mut self, name: &str, reason: Option<String>, holds: bool) -> Result<()> {
+    fn begin_stopping(&mut self, name: &str, reason: Option<String>, holds: Holds) -> Result<()> {
         let name = name.to_owned();
         self.forget_losses(&[&name]);
         let module = self.status.modules.get_mut(&name);
@@ -148,21 +162,7 @@ impl<'a> Owner<'a> {
             return Ok(());
         }
         let reaped = self.reap_due(now);
-        // The healthy modules wait for the faulty ones that suspend, and for no others.
-        if self.retiring.suspension == Some(Suspension::Faulty)
-            && !self.retiring.modules.values().any(|leaving| leaving.holds)
-        {
-            let others: Vec<_> = self
-                .children
-                .keys()
-                .filter(|name| !self.retiring.contains(name))
-                .cloned()
-                .collect();
-            for name in others {
-                self.begin_stopping(&name, None, false)?;
-            }
-            self.retiring.suspension = Some(Suspension::Everyone);
-        }
+        let suspended = self.ask_the_healthy_when_due(now);
         match self.retiring.suspension {
             Some(Suspension::Everyone) if self.retiring.modules.is_empty() => {
                 self.retiring.suspension = None;
@@ -172,7 +172,51 @@ impl<'a> Owner<'a> {
         }
         let saved = self.ask_the_unasked(now);
         self.hear_answers(now);
-        saved.and(reaped)
+        suspended.and(saved).and(reaped)
+    }
+
+    /// In a suspension the healthy modules are asked once every faulty one that suspends
+    /// has ended, and every other faulty one has ended or has had one grace.
+    fn ask_the_healthy_when_due(&mut self, now: Instant) -> Result<()> {
+        let Some(Suspension::Faulty(since)) = self.retiring.suspension else {
+            return Ok(());
+        };
+        let since = since.unwrap_or(now);
+        self.retiring.suspension = Some(Suspension::Faulty(Some(since)));
+        // A module that reported a fault and has not ended is faulty too. It is asked with
+        // the faulty ones, so that it has the healthy ones while it ends.
+        let reported: Vec<_> = self
+            .children
+            .iter()
+            .filter(|(name, it)| !self.retiring.contains(name) && it.has_withdrawn())
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in reported {
+            self.stop_failed(&name, WITHDREW)?;
+        }
+        let grace_over = now >= since + STOP_GRACE;
+        let waiting = self
+            .retiring
+            .modules
+            .values()
+            .any(|leaving| match leaving.holds {
+                Holds::Nothing => false,
+                Holds::OneGrace => !grace_over,
+                Holds::ToItsEnd => true,
+            });
+        if !waiting {
+            let healthy: Vec<_> = self
+                .children
+                .keys()
+                .filter(|name| !self.retiring.contains(name))
+                .cloned()
+                .collect();
+            for name in healthy {
+                self.begin_stopping(&name, None, Holds::Nothing)?;
+            }
+            self.retiring.suspension = Some(Suspension::Everyone);
+        }
+        Ok(())
     }
 
     /// `Stopping` once everything is being stopped, `Degraded` while only a part is.
@@ -255,6 +299,22 @@ impl<'a> Owner<'a> {
             errors.join("; ")
         );
         Ok(())
+    }
+
+    /// What fails a wait for `Ready` at once: a module being stopped for a fault while
+    /// others go on. With nothing else to go on, as in a suspension, the wait is answered
+    /// when the stop has ended, so that its caller finds nothing left running.
+    pub(super) fn failing(&self) -> Option<String> {
+        let goes_on = !self.retiring.suspending()
+            && (!self.retries.is_empty()
+                || self
+                    .children
+                    .keys()
+                    .any(|name| !self.retiring.contains(name)));
+        let mut faults = self.retiring.modules.iter();
+        let (name, reason) =
+            faults.find_map(|(name, leaving)| Some((name, leaving.reason.as_ref()?)))?;
+        goes_on.then(|| format!("{name}: {reason}"))
     }
 
     /// Bring what is being stopped to its end, for the paths that still block.
