@@ -1,10 +1,13 @@
 //! A `fifo` input that is not read must not keep anything else from the module: `@stop` still
 //! arrives, so the cleanup runs. Zenoh delivers on a couple of receive threads that all sessions
-//! of a process share, so a callback that waits on one of them can hold up every link.
+//! of a process share, so a callback that waits on one of them can hold up every link. So can
+//! one that logs: writing a line may block, or panic.
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::time::timeout;
@@ -33,6 +36,70 @@ macro_rules! message {
 }
 message!(UnreadLeft, 0x1E);
 message!(UnreadRight, 0x2E);
+message!(BlockedLog, 0x3E);
+message!(PanickingLog, 0x4E);
+
+/// Standard output as the log of these tests sees it: a pipe that nobody reads for lines about
+/// [`BlockedLog`], a full disk for those about [`PanickingLog`], and fine for all others.
+struct Sink;
+
+static UNBLOCKED: AtomicBool = AtomicBool::new(false);
+/// The thread that wrote, or tried to write, each line that could not be written.
+static WROTE: Mutex<Vec<(&str, String)>> = Mutex::new(Vec::new());
+
+impl Sink {
+    fn note(kind: &'static str) {
+        let thread = std::thread::current().name().unwrap_or("?").to_owned();
+        let mut wrote = WROTE.lock().unwrap_or_else(PoisonError::into_inner);
+        wrote.push((kind, thread));
+    }
+
+    fn writer_of(kind: &str) -> Option<String> {
+        let wrote = WROTE.lock().unwrap_or_else(PoisonError::into_inner);
+        let line = wrote.iter().find(|(of, _)| *of == kind);
+        line.map(|(_, thread)| thread.clone())
+    }
+}
+
+impl Write for Sink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(bytes);
+        if line.contains("BlockedLog") {
+            Self::note("blocked");
+            while !UNBLOCKED.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        } else if line.contains("PanickingLog") {
+            Self::note("panicked");
+            panic!("no space left on device");
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Lets the blocked write go when the test ends, however it ends.
+struct Unblock;
+
+impl Drop for Unblock {
+    fn drop(&mut self) {
+        UNBLOCKED.store(true, Ordering::Release);
+    }
+}
+
+/// One log for the whole test binary: the engine's threads know only the global one.
+fn install_log() {
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(|| Sink)
+        .try_init();
+}
+
+/// The two tests share the log, and whatever writes it.
+static LOG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const DOMAIN: &str = "unread";
 const WAIT: Duration = Duration::from_secs(5);
@@ -129,6 +196,31 @@ async fn stop_arrives_while_two_inputs_on_direct_links_are_not_read() {
 /// Behind a router everything a module receives shares one link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_arrives_while_one_input_behind_a_router_is_not_read() {
+    unread_behind_a_router::<UnreadLeft>(None).await;
+}
+
+/// Standard output is a pipe that nobody reads: the overflow warning cannot be written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_arrives_while_the_overflow_warning_blocks() {
+    let _log = LOG.lock().await;
+    install_log();
+    unread_behind_a_router::<BlockedLog>(Some("blocked")).await;
+}
+
+/// The disk is full: writing the overflow warning panics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_arrives_while_the_overflow_warning_panics() {
+    let _log = LOG.lock().await;
+    install_log();
+    unread_behind_a_router::<PanickingLog>(Some("panicked")).await;
+}
+
+/// Overflow an input of `T` that is not read, then stop the module. With `log`, the warning about
+/// it must have been tried, and not on a thread that receives.
+async fn unread_behind_a_router<T>(log: Option<&str>)
+where
+    T: MessageType + prost::Message + Default + Clone + Send + Sync + 'static,
+{
     let (router, endpoint) = hub("router");
     let session = connected("client", &endpoint);
     let left = connected("client", &endpoint);
@@ -139,15 +231,14 @@ async fn stop_arrives_while_one_input_behind_a_router_is_not_read() {
     let left = context(&left, "left").await;
     peers::wait_peers(&router, 1).await;
 
-    let from_left = left.publisher::<UnreadLeft>().build().expect("publisher");
-    let unread_left = module.subscriber::<UnreadLeft>().build().expect("input");
+    let from_left = left.publisher::<T>().build().expect("publisher");
+    let unread_left = module.subscriber::<T>().build().expect("input");
+    let _unblock = Unblock;
     tokio::time::sleep(Duration::from_millis(700)).await;
 
     timeout(WAIT, async {
-        let mut seq = 0;
         while unread_left.stats().received <= FIFO {
-            seq += 1;
-            from_left.send(UnreadLeft { seq }).await.expect("send");
+            from_left.send(T::default()).await.expect("send");
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
@@ -155,4 +246,18 @@ async fn stop_arrives_while_one_input_behind_a_router_is_not_read() {
     .expect("the input overflows");
 
     stop_arrives(&owner, &module).await;
+
+    if let Some(kind) = log {
+        let writer = timeout(WAIT, async {
+            loop {
+                if let Some(thread) = Sink::writer_of(kind) {
+                    return thread;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the warning is written");
+        assert_eq!(writer, "reiny-log");
+    }
 }
