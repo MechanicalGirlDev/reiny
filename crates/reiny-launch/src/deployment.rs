@@ -25,6 +25,16 @@ use crate::prepared::{PreparedDeployment, PreparedModule};
 const TICK: Duration = Duration::from_millis(20);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const START_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether anything in `desired` has `on_failure: suspend_deployment`. A change to a running
+/// deployment that fails then stops everything, whatever it is that fails.
+fn suspends_anywhere(desired: &PreparedDeployment) -> bool {
+    let modules = desired.nodes.iter().map(|node| &node.run.on_failure);
+    let hosts = desired.component_hosts.values();
+    modules
+        .chain(hosts.map(|host| &host.spec.on_failure))
+        .any(|policy| *policy == FailurePolicy::SuspendDeployment)
+}
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;

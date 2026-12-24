@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::super::PreparedDeployment;
+use super::super::{PreparedDeployment, suspends_anywhere};
 use protocol::{HostOutcome, Milliseconds};
 
 use super::{
@@ -65,33 +65,6 @@ pub(super) fn suspends(desired: &PreparedDeployment, name: &str) -> bool {
 }
 
 impl Hosted {
-    /// The graph being admitted does not fit together, or its hosts are out of reach.
-    pub(super) fn reject(
-        &mut self,
-        desired: &PreparedDeployment,
-        deployment: &mut DeploymentStatus,
-        name: &str,
-        error: &str,
-    ) -> Result<()> {
-        // As between processes: with `suspend_deployment` anywhere, a mismatch next to
-        // running hosts stops them all, not only the new end.
-        if !self.kept.is_empty()
-            && desired
-                .component_hosts
-                .keys()
-                .any(|host| suspends(desired, host))
-        {
-            record(deployment, name, error)?;
-            return self.stop_all(
-                desired,
-                deployment,
-                StopReason::DeploymentFailure,
-                DeploymentPhase::Suspended,
-            );
-        }
-        self.fail(desired, deployment, name, error)
-    }
-
     /// Stop the hosts being admitted and leave the kept ones running.
     fn abandon_admission(
         &mut self,
@@ -136,23 +109,23 @@ impl Hosted {
                     DeploymentPhase::Failed,
                 )
             }
+            // A replacement failed: the new hosts are stopped, or everything is.
             Admission::Preparing | Admission::Committing | Admission::Activating
-                if !self.kept.contains(name) && !suspends(desired, name) =>
+                if !self.kept.contains(name) =>
             {
-                self.abandon_admission(desired, deployment)
+                if suspends_anywhere(desired) {
+                    self.suspend(desired, deployment)
+                } else {
+                    self.abandon_admission(desired, deployment)
+                }
             }
-            // An admitted or kept host, and any host that stops the deployment.
+            // A host that runs: its own policy decides.
             Admission::Preparing
             | Admission::Committing
             | Admission::Activating
             | Admission::Active => {
                 if suspends(desired, name) {
-                    self.stop_all(
-                        desired,
-                        deployment,
-                        StopReason::DeploymentFailure,
-                        DeploymentPhase::Suspended,
-                    )
+                    self.suspend(desired, deployment)
                 } else {
                     deployment.phase = DeploymentPhase::Degraded;
                     self.stop_one(deployment, name)
@@ -160,6 +133,19 @@ impl Hosted {
             }
             Admission::Aborting(_) | Admission::Finished => Ok(()),
         }
+    }
+
+    fn suspend(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+    ) -> Result<()> {
+        self.stop_all(
+            desired,
+            deployment,
+            StopReason::DeploymentFailure,
+            DeploymentPhase::Suspended,
+        )
     }
 
     pub(in crate::deployment) fn stop_all(

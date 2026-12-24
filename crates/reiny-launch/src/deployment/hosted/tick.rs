@@ -56,7 +56,7 @@ impl Hosted {
                     )?;
                 } else if let Err(error) = self.advance(desired, deployment) {
                     let name = self.lagging(desired)?;
-                    self.reject(desired, deployment, &name, &format!("{error:#}"))?;
+                    self.fail(desired, deployment, &name, &format!("{error:#}"))?;
                 }
             }
             Admission::Aborting(final_phase) if self.children.is_empty() => {

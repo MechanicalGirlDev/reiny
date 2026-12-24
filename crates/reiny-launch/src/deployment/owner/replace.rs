@@ -1,6 +1,6 @@
 //! A changed `apply` of a component deployment that leaves some hosts running.
 
-use super::applying::Since;
+use super::applying::{STOPPED, Since};
 use super::{
     Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, atomic_json, digest, hosted,
 };
@@ -11,10 +11,13 @@ impl Owner<'_> {
     pub(super) fn replace_hosts(
         &mut self,
         prepared: &PreparedDeployment,
-        _since: &Since,
+        since: &Since,
     ) -> Result<bool> {
         // A host that has just exited must not count as running.
         self.observe_hosted()?;
+        if let Some(reason) = self.overtaken(since) {
+            anyhow::bail!(reason);
+        }
         if let Some(reason) = hosted::restarts_every_component_host(&self.status, prepared) {
             tracing::warn!("apply restarts every component host: {reason}");
             return Ok(false);
@@ -39,9 +42,20 @@ impl Owner<'_> {
             self.publish()?;
             std::thread::park_timeout(TICK);
         }
-        if self.hosted.as_ref().is_some_and(hosted::Hosted::abandoned) {
+        // Retiring takes a while, in which a stop may arrive or a kept host may end the
+        // deployment.
+        let stopped = (since.interrupted)();
+        if stopped || self.hosted.as_ref().is_some_and(hosted::Hosted::abandoned) {
+            if stopped {
+                self.stop_all()?;
+                self.status.phase = DeploymentPhase::Stopped;
+                self.publish()?;
+            }
             self.observer.configure(&self.desired)?;
             atomic_json(&self.cache.join("prepared.json"), &self.desired)?;
+            if stopped {
+                anyhow::bail!(STOPPED);
+            }
             anyhow::bail!(
                 "the deployment stopped while its hosts were being replaced, and nothing new was \
                  started: {}",

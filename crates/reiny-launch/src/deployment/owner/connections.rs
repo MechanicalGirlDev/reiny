@@ -1,7 +1,8 @@
 //! What the owner does when connected modules cannot exchange what they declare.
 
 use super::super::contracts::{Mismatch, connection_mismatches, inputs_pass};
-use super::{BTreeSet, DeploymentPhase, FailurePolicy, Owner, Result};
+use super::super::suspends_anywhere;
+use super::{BTreeSet, DeploymentPhase, Owner, Result};
 
 impl Owner<'_> {
     pub(super) fn all_modules_ready(&self) -> bool {
@@ -68,11 +69,7 @@ impl Owner<'_> {
         if mismatches.is_empty() {
             return Ok(false);
         }
-        let suspend = self
-            .desired
-            .nodes
-            .iter()
-            .any(|node| node.run.on_failure == FailurePolicy::SuspendDeployment);
+        let suspend = suspends_anywhere(&self.desired);
         if let Some(kept) = &self.kept_by_apply {
             let only_kept = |mismatch: &Mismatch| mismatch.modules.iter().all(|m| kept.contains(m));
             if !(all_ready && mismatches.iter().any(only_kept)) {
