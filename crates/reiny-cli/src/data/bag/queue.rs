@@ -259,6 +259,10 @@ mod tests {
         /// What [`Input::seen`] says, beyond what is at hand.
         unseen_by_the_reader: u64,
         evicted: u64,
+        /// Given without having been counted as arrived, as a retained value is.
+        retained: u64,
+        /// Arrivals the test adds while the recording runs.
+        late: Arc<AtomicU64>,
         endless: bool,
         closes: bool,
         bytes: usize,
@@ -270,6 +274,8 @@ mod tests {
             at_hand,
             unseen_by_the_reader: 0,
             evicted: 0,
+            retained: 0,
+            late: Arc::default(),
             endless: false,
             closes: false,
             bytes: 100,
@@ -302,7 +308,8 @@ mod tests {
                 return (self.given.load(Ordering::SeqCst), 0);
             }
             let arrived = self.at_hand + self.evicted + self.unseen_by_the_reader;
-            (arrived, self.evicted)
+            let late = self.late.load(Ordering::SeqCst);
+            (arrived + late - self.retained, self.evicted)
         }
     }
 
@@ -463,18 +470,49 @@ mod tests {
         assert_eq!(record(vec![input(10)], disk, ROOMY), came_to(0, 0));
     }
 
-    /// A retained value is handed over without having been counted as arrived.
+    /// Record `source` over a disk that is stuck until well after the stop, with room for two
+    /// samples, so that the input still holds nearly everything when the stop is asked for.
+    fn stopped_while_stuck(source: Fake, then: impl FnOnce()) -> Outcome {
+        let (release, gate) = mpsc::channel::<()>();
+        let disk = Disk {
+            gate: Some(gate),
+            ..Disk::default()
+        };
+        let limits = Limits {
+            bytes: 2 * (source.bytes + SAMPLE_OVERHEAD),
+            ..ROOMY
+        };
+        let recording = std::thread::spawn(move || record(vec![source], disk, limits));
+        std::thread::sleep(Duration::from_millis(300));
+        then();
+        drop(release);
+        recording.join().unwrap()
+    }
+
+    /// A retained value is handed over without having been counted as arrived: it neither cuts
+    /// the drain short nor hides a loss.
     #[test]
     fn a_retained_value_does_not_count_against_the_rest() {
         let source = Fake {
-            evicted: 0,
-            unseen_by_the_reader: 0,
+            retained: 1,
             ..input(10)
         };
-        let disk = Disk::default();
-        let written = Arc::clone(&disk.written);
-        let outcome = record(vec![source], disk, ROOMY);
-        assert_eq!((outcome.dropped, written.load(Ordering::SeqCst)), (0, 10));
+        assert_eq!(stopped_while_stuck(source, || {}), came_to(10, 0));
+        let source = Fake {
+            retained: 1,
+            evicted: 5,
+            ..input(10)
+        };
+        assert_eq!(stopped_while_stuck(source, || {}), came_to(10, 5));
+    }
+
+    /// The stop is what was asked for, not when the input got round to it.
+    #[test]
+    fn arrivals_after_a_stop_are_not_counted_while_the_input_waits_for_room() {
+        let source = input(10);
+        let late = Arc::clone(&source.late);
+        let outcome = stopped_while_stuck(source, move || late.store(1_000, Ordering::SeqCst));
+        assert_eq!(outcome, came_to(10, 0));
     }
 
     #[test]
