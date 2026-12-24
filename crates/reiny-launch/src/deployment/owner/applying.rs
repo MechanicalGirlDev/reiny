@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use super::super::{reply, validate_prepared};
+use super::super::{atomic_json, reply, validate_prepared};
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopNotice, hosted};
 use crate::CancelToken;
 
@@ -14,6 +14,9 @@ pub(super) const STOPPED: &str =
 const SUSPENDED: &str =
     "the deployment was suspended during this apply; nothing was started, apply again";
 const FAILED: &str = "the deployment failed during this apply; nothing was started, apply again";
+const UNSAVABLE: &str = "the state cannot be saved, so nothing was changed";
+const UNWRITABLE: &str = "the deployment state cannot be saved: the disk does not answer; nothing was \
+     changed";
 
 pub(super) struct Apply {
     stream: TcpStream,
@@ -27,6 +30,8 @@ pub(super) struct Apply {
 enum Plan {
     Queued(Box<PreparedDeployment>),
     Verifying(Receiver<Result<PreparedDeployment>>),
+    /// Verified. The disk is asked whether it takes writes before anything relies on it.
+    Probing(Box<PreparedDeployment>, Receiver<Result<()>>),
 }
 
 impl Apply {
@@ -76,32 +81,71 @@ impl Owner<'_> {
             Some(_) if !apply.failed => return apply.refuse(FAILED),
             _ => {}
         }
-        let verified = match apply.plan {
+        // Adopting a plan writes files, which would hold the loop on a disk that does not
+        // answer.
+        if self.writer.behind() {
+            if self.writer.stalled() {
+                return apply.refuse(UNWRITABLE);
+            }
+            self.applies.push_front(apply);
+            return;
+        }
+        let prepared = match apply.plan {
             Plan::Queued(prepared) => match verify(*prepared, apply.cancel.clone()) {
                 Ok(receiver) => {
                     apply.plan = Plan::Verifying(receiver);
-                    None
+                    return self.applies.push_front(apply);
                 }
                 // The deployment that runs is not at fault, and goes on.
                 Err(error) => return reply(apply.stream, Err(error)),
             },
             Plan::Verifying(ref receiver) => match receiver.try_recv() {
-                Ok(verified) => Some(verified),
-                Err(TryRecvError::Empty) => None,
+                Ok(Ok(prepared)) => {
+                    apply.plan = Plan::Probing(Box::new(prepared), self.probe());
+                    return self.applies.push_front(apply);
+                }
+                Ok(Err(error)) => return reply(apply.stream, Err(error)),
+                Err(TryRecvError::Empty) => return self.applies.push_front(apply),
                 Err(TryRecvError::Disconnected) => {
-                    Some(Err(anyhow::anyhow!("plan verification panicked")))
+                    return reply(
+                        apply.stream,
+                        Err(anyhow::anyhow!("plan verification panicked")),
+                    );
+                }
+            },
+            Plan::Probing(prepared, answer) => match answer.try_recv() {
+                Ok(Ok(())) => *prepared,
+                Ok(Err(error)) => return reply(apply.stream, Err(error.context(UNSAVABLE))),
+                Err(missing) => {
+                    // A newer state may have taken the place of the probe: ask again.
+                    let answer = match missing {
+                        TryRecvError::Empty => answer,
+                        TryRecvError::Disconnected => self.probe(),
+                    };
+                    apply.plan = Plan::Probing(prepared, answer);
+                    return self.applies.push_front(apply);
                 }
             },
         };
-        let Some(verified) = verified else {
-            self.applies.push_front(apply);
-            return;
-        };
         let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
-        let result = verified
-            .and_then(|prepared| self.adopt(prepared, &interrupted))
+        let result = self
+            .adopt(prepared, &interrupted)
             .map(|()| self.status.clone());
         reply(apply.stream, result);
+    }
+
+    /// Write the recorded state again. Whether that works is told to the caller alone: a
+    /// failure refuses an `apply` and leaves the owner as it was.
+    fn probe(&self) -> Receiver<Result<()>> {
+        let (sender, answer) = std::sync::mpsc::sync_channel(1);
+        let state = self.published.as_ref().unwrap_or(&self.status).clone();
+        self.writer
+            .write(self.cache.join("state.json"), move |path| {
+                // Nobody listens once the apply is refused.
+                sender.send(atomic_json(path, &state)).ok();
+                Ok(())
+            });
+        answer
     }
 }
 
@@ -132,7 +176,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::sync::mpsc::{SyncSender, sync_channel};
+    use std::time::{Duration, Instant};
 
     use reiny_core::host_protocol::StopReason;
 
@@ -198,6 +244,36 @@ mod tests {
         Ok(String::from_utf8_lossy(&reply).into_owned())
     }
 
+    /// A newer state takes the place of a probe that the writer has not begun, and that
+    /// probe then answers nobody. The disk must be asked again, not taken to be fine.
+    #[test]
+    fn a_probe_that_was_replaced_unanswered_is_asked_again() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
+        verification.send(Ok(prepared))?;
+        let stop = AtomicBool::new(false);
+        owner.advance_apply(&stop);
+        let Some(Plan::Probing(_, probe)) = owner.applies.front_mut().map(|it| &mut it.plan) else {
+            anyhow::bail!("the disk was not asked");
+        };
+        // What the writer does to a replaced write: it drops it unrun.
+        *probe = sync_channel(1).1;
+        let _refused = crate::deployment::io::held::refuse(&owner.desired.root);
+
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while !owner.applies.is_empty() {
+            anyhow::ensure!(Instant::now() < deadline, "the apply is never answered");
+            owner.advance_apply(&stop);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let error = answer(&mut client)?;
+        assert!(error.contains(UNSAVABLE), "{error}");
+        Ok(())
+    }
+
     #[test]
     fn a_stop_note_refuses_the_apply_and_cancels_its_verification() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -236,7 +312,7 @@ mod tests {
         let prepared = empty(root.path())?;
         let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
         let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
-        let mut hosted = hosted::Hosted::new(&prepared, 1)?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1, Arc::clone(&owner.writer))?;
         hosted.stop_all(
             &prepared,
             &mut owner.status,
@@ -261,7 +337,7 @@ mod tests {
         let prepared = empty(root.path())?;
         let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
         let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
-        let mut hosted = hosted::Hosted::new(&prepared, 1)?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1, Arc::clone(&owner.writer))?;
         hosted.stop_all(
             &prepared,
             &mut owner.status,

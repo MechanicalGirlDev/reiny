@@ -259,7 +259,9 @@ fn send_plan(
                     biased;
                     reply = &mut receiver => reply,
                     () = control.cancelled() => {
-                        eprintln!("apply was cancelled; waiting for the owner to answer");
+                        crate::warn(format_args!(
+                            "apply was cancelled; waiting for the owner to answer"
+                        ));
                         receiver.await
                     }
                 }
@@ -471,7 +473,7 @@ fn interruptible<T: Send + 'static>(
             biased;
             () = control.cancelled() => {
                 if let Err(error) = on_cancel() {
-                    eprintln!("cancelling owner request: {error:#}");
+                    crate::warn(format_args!("cancelling owner request: {error:#}"));
                 }
                 control.check().and_then(|()| anyhow::bail!("cancelled owner request"))
             },

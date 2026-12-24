@@ -1,0 +1,522 @@
+//! A disk that does not answer: the `fsync` of the state never returns. Modules are asked
+//! and killed all the same.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::thread::JoinHandle;
+
+use reiny_core::bindings::{MODULE_BINDINGS_VERSION, MODULE_REPORT_VERSION};
+use tempfile::TempDir;
+
+use super::failed_starts::{add_modules, one_module};
+use super::*;
+use crate::deployment::io::held::{Hold, Refusal, hold, refuse};
+use crate::deployment::lock_file;
+use crate::deployment::{DeploymentClient, last_status};
+use crate::{FailurePolicy, RunSpec};
+
+/// What the stop of a module that does not listen takes: its grace, and some slack.
+const USUAL: Duration = Duration::from_secs(5);
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Every module stays ready, except that `module` loses it when the test says so.
+#[derive(Default)]
+struct Observed {
+    lost: AtomicBool,
+}
+
+impl ModuleObserver for Observed {
+    fn ready(&self, namespace: &str) -> Result<bool> {
+        Ok(!(namespace.ends_with("/module") && self.lost.load(Ordering::Acquire)))
+    }
+
+    fn request_stop(&self, _namespace: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A script that reports its readiness, as the SDK does, and then runs `body`.
+fn reporting(body: &str) -> Result<String> {
+    let report = serde_json::to_string(&ModuleReport {
+        version: MODULE_REPORT_VERSION,
+        fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
+        namespace: "%s".into(),
+        endpoint_namespace: "%s".into(),
+        inputs: BTreeMap::new(),
+        outputs: BTreeMap::new(),
+    })?;
+    ensure!(MODULE_BINDINGS_VERSION > 0, "launcher flags");
+    // The launcher's first flag is `--name`, so `$1` is the namespace.
+    Ok(format!(
+        "printf '{report}' \"$1\" \"$1\" > \"$REINY_MODULE_REPORT.tmp\" && \
+         mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\"; {body}"
+    ))
+}
+
+/// An owner serving `module`, which ends once a file `die` exists, and two others.
+struct Served {
+    root: TempDir,
+    prepared: PreparedDeployment,
+    stop: Arc<AtomicBool>,
+    observed: &'static Observed,
+    ended: Receiver<()>,
+    owner: Option<JoinHandle<Result<()>>>,
+    client: DeploymentClient,
+    /// `module` first.
+    pids: Vec<u32>,
+    held: Option<Hold>,
+    refused: Option<Refusal>,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.held = None;
+        self.stop.store(true, Ordering::Release);
+        if let Some(owner) = self.owner.take() {
+            drop(owner.join());
+        }
+    }
+}
+
+impl Served {
+    fn start(configure: impl FnOnce(&mut RunSpec)) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let waiting = reporting("while [ ! -e die ]; do sleep 0.02; done; exit 1")?;
+        let sleeping = reporting("exec sleep 600")?;
+        let mut prepared = one_module(root.path(), &waiting, configure)?;
+        add_modules(&mut prepared, &[("one", &sleeping), ("two", &sleeping)]);
+        prepared.nodes[1].run.on_failure = FailurePolicy::Report;
+        prepared.nodes[2].run.on_failure = FailurePolicy::Report;
+        let observed: &'static Observed = Box::leak(Box::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sender, ended) = sync_channel(1);
+        let owner = {
+            let (prepared, stop) = (prepared.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let result = crate::deployment::serve(prepared, observed, &stop, &|| Ok(()));
+                sender.send(()).ok();
+                result
+            })
+        };
+        let deadline = Instant::now() + PATIENCE;
+        let (client, pids) = loop {
+            ensure!(
+                Instant::now() < deadline,
+                "the deployment did not get ready"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            let Some(client) = DeploymentClient::find(&prepared.root)? else {
+                continue;
+            };
+            let status = client.status()?;
+            let recorded = last_status(&prepared.root)?;
+            if recorded.is_none_or(|it| it.phase != DeploymentPhase::Ready) {
+                continue;
+            }
+            let pids: Vec<_> = prepared
+                .nodes
+                .iter()
+                .filter_map(|node| status.modules[&node.namespace].pid)
+                .collect();
+            break (client, pids);
+        };
+        Ok(Self {
+            root,
+            prepared,
+            stop,
+            observed,
+            ended,
+            owner: Some(owner),
+            client,
+            pids,
+            held: None,
+            refused: None,
+        })
+    }
+
+    /// From here on no `fsync` of the deployment's files returns.
+    fn disk_stops_answering(&mut self) {
+        self.held = Some(hold(&self.prepared.root));
+    }
+
+    /// From here on every `fsync` of the deployment's files fails.
+    fn disk_refuses_writes(&mut self) {
+        self.refused = Some(refuse(&self.prepared.root));
+    }
+
+    /// An `apply` of `plan` fails, saying `reason`, and nothing else changes.
+    fn refuses(&self, plan: &PreparedDeployment, reason: &str) -> Result<()> {
+        let answer = self.client.apply(plan);
+        let error = format!("{:#}", answer.err().context("applied")?);
+        // Time for the owner to go round its loop, where a failure of its own would end it.
+        std::thread::sleep(Duration::from_millis(500));
+        ensure!(
+            self.pids.iter().all(|pid| alive(*pid)),
+            "a module was stopped after: {error}"
+        );
+        assert_eq!(self.client.status()?.phase, DeploymentPhase::Ready);
+        assert!(error.contains(reason), "{error}");
+        Ok(())
+    }
+
+    fn die(&self) -> Result<()> {
+        Ok(std::fs::write(self.root.path().join("die"), "")?)
+    }
+
+    fn stop_in_background(&self) -> Result<Receiver<Result<DeploymentStatus>>> {
+        let client = self.client.clone();
+        let (sender, answer) = sync_channel(1);
+        std::thread::Builder::new().spawn(move || drop(sender.send(client.stop())))?;
+        Ok(answer)
+    }
+
+    /// `reiny stop`, which ends the modules and says that it could not record that.
+    fn stops_without_a_record(&self) -> Result<()> {
+        let answer = self.stop_in_background()?;
+        gone(&self.pids, USUAL)?;
+        let answer = answer.recv_timeout(PATIENCE).context("no answer")?;
+        let error = format!("{:#}", answer.err().context("told that it is recorded")?);
+        assert!(
+            error.starts_with("stopped, but the state could not be saved"),
+            "{error}"
+        );
+        // Its locks are free for the next `apply` soon after.
+        self.ended.recv_timeout(USUAL).context("the owner")?;
+        Ok(())
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
+}
+
+fn gone(pids: &[u32], within: Duration) -> Result<()> {
+    let deadline = Instant::now() + within;
+    while pids.iter().any(|pid| alive(*pid)) {
+        let left: Vec<_> = pids.iter().filter(|pid| alive(**pid)).collect();
+        ensure!(Instant::now() < deadline, "still alive: {left:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stop_ends_the_modules_while_the_disk_does_not_answer() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.disk_stops_answering();
+    served.stops_without_a_record()
+}
+
+#[test]
+fn a_termination_ends_the_modules_while_the_disk_does_not_answer() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.disk_stops_answering();
+
+    served.stop.store(true, Ordering::Release);
+
+    gone(&served.pids, USUAL)?;
+    served.ended.recv_timeout(PATIENCE).context("the owner")?;
+    Ok(())
+}
+
+#[test]
+fn a_reported_fault_and_then_a_stop_work_while_the_disk_does_not_answer() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let status = served.client.status()?;
+    let module = &status.modules[&served.prepared.nodes[0].namespace];
+    let mark = served
+        .prepared
+        .root
+        .join(".reiny/generations")
+        .join(&status.owner_generation)
+        .join(module.generation.to_string())
+        .join("report.json.withdrawn");
+    served.disk_stops_answering();
+
+    served.observed.lost.store(true, Ordering::Release);
+    std::fs::write(mark, "")?;
+
+    gone(&served.pids[..1], USUAL)?;
+    served.stops_without_a_record()
+}
+
+#[test]
+fn a_suspending_failure_ends_every_module_while_the_disk_does_not_answer() -> Result<()> {
+    let mut served = Served::start(|run| run.on_failure = FailurePolicy::SuspendDeployment)?;
+    served.disk_stops_answering();
+
+    served.die()?;
+
+    gone(&served.pids, USUAL)
+}
+
+/// A start writes files too, and the loop that did it would not hear a stop again.
+#[test]
+fn a_restart_that_falls_due_while_the_disk_does_not_answer_keeps_a_stop_working() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.disk_stops_answering();
+
+    served.die()?;
+    gone(&served.pids[..1], USUAL)?;
+    // A module started now would stay.
+    std::fs::remove_file(served.root.path().join("die"))?;
+    // Longer than the first restart waits.
+    std::thread::sleep(Duration::from_secs(3));
+
+    let namespace = &served.prepared.nodes[0].namespace;
+    assert_eq!(served.client.status()?.modules[namespace].pid, None);
+    served.stops_without_a_record()
+}
+
+#[test]
+fn an_apply_is_refused_while_the_disk_does_not_answer() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.disk_stops_answering();
+
+    let answer = served.client.apply(&served.prepared);
+
+    let error = format!("{:#}", answer.err().context("apply accepted")?);
+    assert!(error.contains("cannot be saved"), "{error}");
+    assert!(served.pids.iter().all(|pid| alive(*pid)));
+    served.stops_without_a_record()
+}
+
+/// A disk that is only slow: whoever is told that the deployment stopped finds it recorded.
+#[test]
+fn a_stop_is_recorded_before_it_is_answered_when_the_disk_is_slow() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    // A foreground `apply` waits for the end this way.
+    let subscription = served.client.watch_terminal()?;
+    let (sender, told) = sync_channel(1);
+    std::thread::Builder::new().spawn(move || sender.send(subscription.wait()).ok())?;
+    served.disk_stops_answering();
+    let answer = served.stop_in_background()?;
+    gone(&served.pids, USUAL)?;
+    assert!(
+        answer.recv_timeout(Duration::from_secs(1)).is_err(),
+        "answered before the state was saved"
+    );
+    assert!(told.try_recv().is_err(), "told before the state was saved");
+
+    served.held = None;
+
+    let status = answer.recv_timeout(PATIENCE).context("no answer")??;
+    assert_eq!(status.error, None);
+    let recorded = last_status(&served.prepared.root)?.context("no record")?;
+    assert_eq!(recorded.phase, DeploymentPhase::Stopped);
+    told.recv_timeout(PATIENCE).context("not told")??;
+    Ok(())
+}
+
+/// A disk that answers with an error, as when it is full or was remounted read-only: a
+/// directory in the place of the state file makes every write of it fail.
+fn state_cannot_be_written(served: &Served) -> Result<()> {
+    let state = served.prepared.root.join(".reiny/state.json");
+    std::fs::remove_file(&state)?;
+    Ok(std::fs::create_dir(state)?)
+}
+
+#[test]
+fn a_stop_that_cannot_be_recorded_says_that_everything_stopped() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    state_cannot_be_written(&served)?;
+
+    served.stops_without_a_record()
+}
+
+/// A `.reiny` that takes no changes keeps the endpoint file, too. A directory in its place
+/// cannot be removed either, and the client has read it already.
+#[test]
+fn a_stop_that_cannot_remove_the_endpoint_says_that_everything_stopped() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    let endpoint = served.prepared.root.join(".reiny/control.json");
+    std::fs::remove_file(&endpoint)?;
+    std::fs::create_dir(&endpoint)?;
+
+    served.stops_without_a_record()
+}
+
+/// While nothing is being stopped, a state that cannot be written still ends the deployment.
+#[test]
+fn a_state_that_cannot_be_written_ends_the_deployment() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    state_cannot_be_written(&served)?;
+
+    served.die()?;
+
+    gone(&served.pids, USUAL)?;
+    served.ended.recv_timeout(PATIENCE).context("the owner")?;
+    Ok(())
+}
+
+/// Starting a module writes files on the owner's loop: none of them is synced there.
+#[test]
+fn a_restart_whose_files_are_not_synced_keeps_a_stop_working() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    // The state is still saved; only the files of a new generation are never synced.
+    served.held = Some(hold(&served.prepared.root.join(".reiny/generations")));
+    served.die()?;
+    gone(&served.pids[..1], USUAL)?;
+    std::fs::remove_file(served.root.path().join("die"))?;
+    let namespace = served.prepared.nodes[0].namespace.clone();
+    let deadline = Instant::now() + PATIENCE;
+    served.pids[0] = loop {
+        ensure!(Instant::now() < deadline, "not restarted");
+        std::thread::sleep(Duration::from_millis(10));
+        if let Some(pid) = served.client.status()?.modules[&namespace].pid {
+            break pid;
+        }
+    };
+
+    let answer = served.stop_in_background()?;
+
+    gone(&served.pids, USUAL)?;
+    let status = answer.recv_timeout(PATIENCE).context("no answer")??;
+    assert_eq!(status.phase, DeploymentPhase::Stopped);
+    Ok(())
+}
+
+/// Taking over a plan saves it on the owner's loop, which must not wait for a sync either.
+#[test]
+fn an_apply_whose_plan_is_not_synced_keeps_a_stop_working() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.held = Some(hold(&served.prepared.root.join(".reiny/prepared.json")));
+
+    let (client, plan) = (served.client.clone(), served.prepared.clone());
+    let (sender, applied) = sync_channel(1);
+    std::thread::Builder::new().spawn(move || sender.send(client.apply(&plan)).ok())?;
+
+    applied.recv_timeout(PATIENCE).context("apply")??;
+    let answer = served.stop_in_background()?;
+    gone(&served.pids, USUAL)?;
+    let status = answer.recv_timeout(PATIENCE).context("no answer")??;
+    assert_eq!(status.phase, DeploymentPhase::Stopped);
+    Ok(())
+}
+
+/// The owner does not end before the record of its end is written.
+#[test]
+fn a_termination_is_recorded_before_the_owner_ends_when_the_disk_is_slow() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.disk_stops_answering();
+    served.stop.store(true, Ordering::Release);
+    gone(&served.pids, USUAL)?;
+    assert!(
+        served.ended.recv_timeout(Duration::from_secs(1)).is_err(),
+        "ended before the state was saved"
+    );
+
+    served.held = None;
+
+    served.ended.recv_timeout(PATIENCE).context("the owner")?;
+    let recorded = last_status(&served.prepared.root)?.context("no record")?;
+    assert_eq!(recorded.phase, DeploymentPhase::Stopped);
+    Ok(())
+}
+
+const UNSAVABLE: &str = "the state cannot be saved, so nothing was changed";
+
+/// A failed `apply` leaves the running deployment alone, also when the disk fails it.
+#[test]
+fn an_apply_on_a_disk_that_cannot_be_written_leaves_the_modules_running() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let plan = served.prepared.clone();
+    served.disk_refuses_writes();
+
+    served.refuses(&plan, UNSAVABLE)?;
+
+    // Nothing is left of it once the disk takes writes again.
+    served.refused = None;
+    served.client.apply(&plan)?;
+    served.disk_refuses_writes();
+    served.stops_without_a_record()
+}
+
+#[test]
+fn a_changed_plan_replaces_nothing_while_the_disk_cannot_be_written() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let mut plan = served.prepared.clone();
+    plan.nodes[1].fingerprint = "changed".into();
+    served.disk_refuses_writes();
+
+    served.refuses(&plan, UNSAVABLE)?;
+
+    served.stops_without_a_record()
+}
+
+#[test]
+fn a_refused_plan_stops_nothing_while_the_disk_cannot_be_written() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let mut plan = served.prepared.clone();
+    plan.nodes[1].executable = served.root.path().join("missing");
+    served.disk_refuses_writes();
+
+    // Refused for what is wrong with it: the disk is not asked about a plan like this.
+    served.refuses(&plan, "missing")?;
+
+    served.stops_without_a_record()
+}
+
+#[test]
+fn an_apply_over_a_state_file_that_cannot_be_written_stops_nothing() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    let plan = served.prepared.clone();
+    state_cannot_be_written(&served)?;
+
+    served.refuses(&plan, UNSAVABLE)?;
+
+    served.stops_without_a_record()
+}
+
+/// The write the disk still holds would land on whatever a new owner has saved meanwhile.
+#[test]
+fn no_new_owner_starts_while_a_write_of_the_last_one_is_held() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.disk_stops_answering();
+    served.stops_without_a_record()?;
+    let lock = served.prepared.root.join(".reiny/owner.lock");
+    assert!(lock_file(&lock).is_err(), "a new owner may start");
+
+    served.held = None;
+
+    let deadline = Instant::now() + PATIENCE;
+    while lock_file(&lock).is_err() {
+        ensure!(Instant::now() < deadline, "the lock is kept");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// The endpoint is published after the record of the new owner, so that no client reads
+/// the record of the one before.
+#[test]
+fn an_owner_does_not_listen_before_its_first_record_is_saved() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let prepared = one_module(root.path(), &reporting("exec sleep 600")?, |_| {})?;
+    let held = hold(&prepared.root.join(".reiny/state.json"));
+    let observed: &'static Observed = Box::leak(Box::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let owner = {
+        let (prepared, stop) = (prepared.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || crate::deployment::serve(prepared, observed, &stop, &|| Ok(())))
+    };
+    let endpoint = prepared.root.join(".reiny/control.json");
+    std::thread::sleep(Duration::from_millis(500));
+    let early = endpoint.exists();
+
+    drop(held);
+
+    let deadline = Instant::now() + PATIENCE;
+    while !endpoint.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let listened = endpoint.exists();
+    stop.store(true, Ordering::Release);
+    owner
+        .join()
+        .map_err(|_| anyhow::anyhow!("the owner panicked"))??;
+    assert!(!early, "listening before the record is saved");
+    assert!(listened, "never listened");
+    Ok(())
+}
