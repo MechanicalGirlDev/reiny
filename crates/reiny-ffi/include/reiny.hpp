@@ -122,6 +122,11 @@ public:
     }
     void ready() const { check(reiny_session_ready(get())); }
     void shutdown() const { check(reiny_session_shutdown(get())); }
+    bool is_shutdown() const {
+        uint8_t requested = 0;
+        check(reiny_session_is_shutdown(get(), &requested));
+        return requested != 0;
+    }
 };
 
 class LocalBus : public Handle {
