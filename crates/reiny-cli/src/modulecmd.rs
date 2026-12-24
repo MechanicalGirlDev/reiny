@@ -49,10 +49,10 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         match reiny_launch::root_is_owned(&root) {
             Ok(true) => compare_with_record(path, &root)?,
             Ok(false) => {}
-            Err(error) => eprintln!(
+            Err(error) => crate::warn(format_args!(
                 "warning: the owner lock cannot be read: {error:#}; stopping without \
                  comparing the names"
-            ),
+            )),
         }
     }
     let state = reiny_launch::stop(&root)?;
@@ -88,7 +88,7 @@ fn compare_with_record(manifest: &Path, root: &Path) -> Result<()> {
         return Ok(());
     }
     if let Some(warning) = refuse_another_deployment(manifest, root, || Ok(record?.deployment))? {
-        eprintln!("warning: {warning}");
+        crate::warn(format_args!("warning: {warning}"));
     }
     Ok(())
 }

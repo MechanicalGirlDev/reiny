@@ -197,6 +197,13 @@ impl Harness {
         Ok(())
     }
 
+    /// A directory in the place of the state file makes every write of it fail.
+    pub(super) fn state_cannot_be_written(&self) -> Result<()> {
+        let state = self.prepared.root.join(".reiny/state.json");
+        std::fs::remove_file(&state)?;
+        Ok(std::fs::create_dir(state)?)
+    }
+
     pub(super) fn stop(&mut self) -> Result<DeploymentStatus> {
         let status = self.client.stop()?;
         if let Some(owner) = self.lifetime.owner.take() {

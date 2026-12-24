@@ -64,10 +64,24 @@ pub(super) fn nonce() -> Result<String> {
 }
 
 pub(super) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json(path, value, true)
+}
+
+/// `atomic_json` without the `fsync`, for a file that nothing reads after a crash. The owner's
+/// loop writes such files when it starts processes, and must not wait for the disk there.
+pub(super) fn replace_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    write_json(path, value, false)
+}
+
+fn write_json(path: &Path, value: &impl Serialize, synced: bool) -> Result<()> {
     let parent = path.parent().context("state path has no parent")?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(temporary.as_file_mut(), value)?;
-    temporary.as_file().sync_all()?;
+    if synced {
+        #[cfg(test)]
+        held::wait(path)?;
+        temporary.as_file().sync_all()?;
+    }
     temporary
         .persist(path)
         .map_err(|error| error.error)
@@ -197,6 +211,62 @@ mod tests {
         assert!(lock_file(file.path()).is_err());
         assert!(asked.elapsed() < Duration::from_millis(500));
         drop(lock);
+        Ok(())
+    }
+}
+
+/// The `fsync` of a file below a held directory does not return, as on a disk that does
+/// not answer; below a refused one it fails, as on a full disk.
+#[cfg(test)]
+pub(super) mod held {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Condvar, Mutex, PoisonError};
+
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static RELEASED: Condvar = Condvar::new();
+    static REFUSED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(in crate::deployment) struct Refusal(PathBuf);
+
+    impl Drop for Refusal {
+        fn drop(&mut self) {
+            let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+            refused.retain(|directory| directory != &self.0);
+        }
+    }
+
+    pub(in crate::deployment) fn refuse(directory: &Path) -> Refusal {
+        let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+        refused.push(directory.to_owned());
+        Refusal(directory.to_owned())
+    }
+
+    pub(in crate::deployment) struct Hold(PathBuf);
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+            held.retain(|directory| directory != &self.0);
+            RELEASED.notify_all();
+        }
+    }
+
+    pub(in crate::deployment) fn hold(directory: &Path) -> Hold {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        held.push(directory.to_owned());
+        Hold(directory.to_owned())
+    }
+
+    pub(super) fn wait(path: &Path) -> std::io::Result<()> {
+        let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+        if refused.iter().any(|directory| path.starts_with(directory)) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        drop(refused);
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        while held.iter().any(|directory| path.starts_with(directory)) {
+            held = RELEASED.wait(held).unwrap_or_else(PoisonError::into_inner);
+        }
         Ok(())
     }
 }

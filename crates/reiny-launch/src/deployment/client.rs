@@ -7,7 +7,7 @@ use super::stop_notice::Note;
 use super::{
     Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind, IO_TIMEOUT,
     OpenOptions, Path, PathBuf, PreparedDeployment, Request, Response, Result, START_GRACE,
-    STATUS_VERSION, TcpStream, bail, ensure, read_frame, write_frame,
+    STATUS_VERSION, TcpStream, UNSAVED, bail, ensure, read_frame, write_frame,
 };
 
 /// An authenticated connection capability for one owner incarnation.
@@ -109,6 +109,10 @@ impl DeploymentClient {
     fn finish_stop(&self, sent: Result<TcpStream>) -> Result<DeploymentStatus> {
         sent.and_then(|stream| self.answer(stream))
             .or_else(|error| {
+                // The owner's own word that everything has ended.
+                if error.to_string().starts_with(UNSAVED) {
+                    return Err(error);
+                }
                 // Another stop may have ended the owner before it answered this one.
                 if let Some(status) = self.ended_stopped() {
                     return Ok(status);
