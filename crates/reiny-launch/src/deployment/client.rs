@@ -280,6 +280,11 @@ impl DeploymentClient {
 }
 
 /// Whether nothing listens where the request was to go.
+///
+/// Windows also refuses a connection while the queue of the listener is full (see its
+/// `listen`). An owner that has not taken 128 connections would count as gone there, and
+/// `DeploymentClient::stop` would leave no note; it still says that the deployment may be
+/// running, and `reiny stop` notes every stop. Read, not tried.
 fn refused(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
