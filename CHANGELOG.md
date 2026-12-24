@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### A deployment owner is no longer held up by the bus
+
+- A bus call that does not return no longer blocks the owner. A readiness query is
+  given up after 3 s (the module counts as not ready until the bus answers), a stop
+  request after 3 s, the opening of a session after 30 s. A stop cuts a hanging open
+  short after 1 s.
+- When a stop request gets no answer, the owner ends the lease of that one module. A
+  module built on the SDK then shuts down with its own cleanup, so a bus that hangs
+  does not cost it. Each module now has a lease pipe of its own.
+- The owner no longer closes its bus sessions when it ends, so a peer that does not
+  answer cannot delay its exit.
+- A module's answer to a stop request now reaches the owner at once, also while
+  another holder of the key does not answer.
+- When the owner gives up before `apply` has heard from it, `apply` says why.
+- What stays: a stop request that the owner gave up on may still be sent later, when
+  the bus moves again, and can then reach a module that has been restarted since. A
+  `reiny stop` that never reached the owner makes a later `apply` whose sessions take
+  more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
+
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
 - It reported `deployment has no live owner: removing owner endpoint ...`. It now says

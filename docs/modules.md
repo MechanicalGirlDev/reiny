@@ -1266,8 +1266,8 @@ started, as under `nohup`, stays ignored by it and by its modules.
 ### When the bus does not answer the owner
 
 The owner asks for readiness and for a cooperative stop over the bus, and waits for each
-answer only so long: 3 s for readiness, 3 s for a stop, 30 s for the sessions of a new
-plan. An answer that comes later is ignored.
+answer only so long: 3 s for readiness, 3 s for a stop, 30 s for each session that a
+plan needs. An answer that comes later is ignored.
 
 - The first query without an answer holds the owner for those 3 s; `status` and a stop wait
   as long.
@@ -1275,24 +1275,31 @@ plan. An answer that comes later is ignored.
   running; it is `Ready` again with the next answer. A module that is starting runs into
   its start deadline. `owner.log` says when the bus stopped answering and when it
   answered again; `status` shows only that readiness was lost.
-- A module that does not acknowledge a stop in time is killed as usual, without its own
-  cleanup.
+- When a stop request gets no answer, the owner ends that module's lease (see [When the
+  owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
+  its own cleanup, within the usual two seconds. Other modules, and all modules on Windows,
+  are killed after them, as before.
 - A fault is seen through the mark that the module's SDK leaves beside its report, so it
   is still acted on. A module built with an SDK that leaves none is only `Degraded`.
 - During an `apply` that needs new sessions, `status` is not answered until they are
-  open, 30 s at most. A stop cuts that wait short after 1 s.
+  open, 30 s at most for each. A stop cuts that wait short after 1 s.
 - A stop request that the owner gave up on may still leave it later, when the bus moves
   again, and it names the module, not the process: a module restarted in between can
   receive it and shut down.
 - At most 8 stop requests of one module are left hanging. A further one is not sent, and
-  that module is killed as usual.
+  that module's lease ends at once.
+- A `reiny stop` whose request never reached the living owner leaves its note behind. Every
+  later `apply` whose sessions take more than 1 s to open then fails with `a stop was asked
+  for`, and modules that it had already replaced stay `Stopped`. Run `reiny stop`, then
+  `apply`.
 
 ### When the owner is gone
 
 SIGKILL cannot be handled, SIGQUIT is not, and an owner can crash. On Unix the
-modules then notice by themselves: each inherits the read end of a pipe whose
-only write end the owner holds, and its end of file can only mean that the owner
-process has ended. A stopped or slow owner and a network fault end nothing.
+modules then notice by themselves: each inherits the read end of a pipe of its own,
+whose only write end the owner holds. Its end of file means that the owner process
+has ended, or that the owner is stopping this module and its request over the bus
+got no answer. A stopped or slow owner and a network fault alone end nothing.
 
 - A module built on the SDK, in any language, requests shutdown, and its process
   exits two seconds later if it is still there, without running destructors or
