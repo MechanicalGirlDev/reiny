@@ -1099,6 +1099,10 @@ goes by the exit status. The rule above applies: a cleanup that takes more than
 is killed. Release the motors first. A network that is only lost for a while does
 not do this: the module stays `Degraded`.
 
+The mark beside the report, `<report>.withdrawn`, may hold a word that says why;
+today only `transport-closed`. A reader ignores a word it does not know and takes
+the file as a plain withdrawal.
+
 Close a session you handed to reiny after `run_with` has returned. A program that
 opened the `ModuleContext` itself drops it before it closes the session.
 
