@@ -1195,11 +1195,13 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   ends when the owner is gone while its host goes on.
 - If a module `exec`s another program after it opened its context, the watching
   ends with it and the new program keeps running.
-- A program that closes descriptors it did not open after it opened its context
-  stops all the same, as long as nothing else has taken the number by the time the
-  owner dies. If another file has, or `dup2` put one there, the module goes on,
-  and so it does if the watching was restarted after the close (`SIGSTOP` and
-  `SIGCONT`, a debugger, a handled signal).
+- The SDK watches the pipe on a high descriptor number (1000, or just below a
+  lower limit of open files), so that a second `close` of a number the program had
+  for a file of its own does not hit it. A program that closes or replaces that
+  descriptor all the same (`closefrom`, `close_range`, `dup2`) **keeps running**
+  when the owner is gone.
+- An owned child gets the pipe on that high number, which a Node wrapper hands on
+  to what it starts.
 - Programs that a module starts after it has opened its context do not get it,
   and so keep running.
 
