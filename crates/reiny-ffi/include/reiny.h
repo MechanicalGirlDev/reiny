@@ -27,8 +27,8 @@ extern "C" {
  * Byte inputs are borrowed for the call: NULL is allowed only with size 0.
  * All output pointers must be writable, aligned, and non-NULL.
  * Outputs are only changed on success; receive returns handle 0 on timeout and
- * once a stop was requested. To tell them apart call reiny_session_ready, which
- * fails after a stop was requested (docs/modules.md).
+ * once a stop was requested; reiny_session_is_shutdown tells them apart
+ * (docs/modules.md).
  *
  * Buffers are owned handles. Their data is read-only and NOT NUL terminated.
  * Pointers from buffer_data remain valid until that buffer is released.
