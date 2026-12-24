@@ -10,6 +10,9 @@
   cannot fetch one; write the full id.
 - `reiny-build` builds with `default-features = false`, with and without the
   `descriptors` feature.
+- `reiny status <file>` showed the deployment that runs in the file's directory
+  also when the file names another one. It now says so on stderr; the output is
+  unchanged.
 
 ### Modules stop when their deployment owner is gone
 

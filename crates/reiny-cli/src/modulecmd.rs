@@ -27,6 +27,18 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
         Some(client) => client.status()?,
         None => reiny_launch::last_status(&root)?.context("deployment has no recorded state")?,
     };
+    // The state is that of the directory, whatever the file declares.
+    if path.is_file()
+        && let Ok(named) = declared_deployment(path)
+        && named != state.deployment
+    {
+        eprintln!(
+            "warning: {} declares deployment '{named}', but this is the state of '{}', \
+             which ran last in its directory",
+            path.display(),
+            state.deployment
+        );
+    }
     if json {
         print_json(&state)
     } else {
@@ -45,6 +57,21 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&state)?);
         Ok(())
     }
+}
+
+fn declared_deployment(manifest: &Path) -> Result<String> {
+    /// Typed as the loader reads it: `deployment: 2` is the name "2".
+    #[derive(serde::Deserialize)]
+    struct Declared {
+        deployment: Option<String>,
+    }
+    let text = std::fs::read_to_string(manifest)?;
+    // The loader refuses a duplicate key anywhere, which the typed read would skip.
+    serde_yaml::from_str::<serde_yaml::Value>(&text)?;
+    serde_yaml::from_str::<Declared>(&text)?
+        .deployment
+        .filter(|name| !name.is_empty())
+        .context("it declares no `deployment`")
 }
 
 pub(crate) fn supervise(path: &Path) -> Result<()> {
