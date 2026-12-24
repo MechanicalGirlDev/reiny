@@ -253,6 +253,39 @@ mod tests {
         Ok(())
     }
 
+    /// A suspension is under way while its faulty modules are still being stopped.
+    #[test]
+    fn an_apply_verified_while_a_suspension_is_under_way_is_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
+        owner.suspend("module", "broken");
+        verification.send(Ok(prepared))?;
+
+        owner.advance_apply(&AtomicBool::new(false));
+
+        let error = answer(&mut client)?;
+        assert!(error.contains("was suspended"), "{error}");
+        Ok(())
+    }
+
+    /// An `apply` sent during a suspension asks for a new start, as one sent after it.
+    #[test]
+    fn an_apply_sent_while_a_suspension_is_under_way_is_not_refused_for_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let _client = TcpStream::connect(listener.local_addr()?)?;
+        owner.suspend("module", "broken");
+
+        owner.queue_apply(listener.accept()?.0, Box::new(prepared));
+
+        assert!(owner.applies.iter().all(|apply| apply.failed));
+        Ok(())
+    }
+
     /// The hosts of a suspending deployment take a while to end, during which the phase
     /// does not say yet that it is suspended.
     #[test]
