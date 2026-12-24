@@ -15,6 +15,14 @@ const SUSPENDED: &str =
     "the deployment was suspended during this apply; nothing was started, apply again";
 const FAILED: &str = "the deployment failed during this apply; nothing was started, apply again";
 
+/// What may have happened to the running deployment since an `apply` of it began.
+pub(super) struct Since<'a> {
+    /// Whether a `stop` or a signal has arrived.
+    pub(super) interrupted: &'a dyn Fn() -> bool,
+    /// Whether the deployment had already failed when the request arrived.
+    pub(super) failed: bool,
+}
+
 pub(super) struct Apply {
     stream: TcpStream,
     stops: StopNotice,
@@ -54,7 +62,7 @@ impl Owner<'_> {
     }
 
     /// How the deployment as a whole has failed, or is about to: `Suspended` or `Failed`.
-    fn failure(&self) -> Option<DeploymentPhase> {
+    pub(super) fn failure(&self) -> Option<DeploymentPhase> {
         let stopping_to = self.hosted.as_ref().and_then(hosted::Hosted::stopping_to);
         stopping_to
             .into_iter()
@@ -62,19 +70,30 @@ impl Owner<'_> {
             .find(|phase| matches!(phase, DeploymentPhase::Suspended | DeploymentPhase::Failed))
     }
 
+    /// Why an `apply` must not start anything (any more).
+    pub(super) fn overtaken(&self, since: &Since) -> Option<&'static str> {
+        if (since.interrupted)() {
+            return Some(STOPPED);
+        }
+        match self.failure() {
+            Some(DeploymentPhase::Suspended) if !since.failed => Some(SUSPENDED),
+            Some(_) if !since.failed => Some(FAILED),
+            _ => None,
+        }
+    }
+
     /// Take the oldest `apply` one step further.
     pub(super) fn advance_apply(&mut self, stop: &AtomicBool) {
-        let failure = self.failure();
         let Some(mut apply) = self.applies.pop_front() else {
             return;
         };
-        if stop.load(Ordering::Acquire) || apply.stops.arrived() {
-            return apply.refuse(STOPPED);
-        }
-        match failure {
-            Some(DeploymentPhase::Suspended) if !apply.failed => return apply.refuse(SUSPENDED),
-            Some(_) if !apply.failed => return apply.refuse(FAILED),
-            _ => {}
+        let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
+        let since = Since {
+            interrupted: &interrupted,
+            failed: apply.failed,
+        };
+        if let Some(reason) = self.overtaken(&since) {
+            return apply.refuse(reason);
         }
         let verified = match apply.plan {
             Plan::Queued(prepared) => match verify(*prepared, apply.cancel.clone()) {
@@ -98,8 +117,12 @@ impl Owner<'_> {
             return;
         };
         let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
+        let since = Since {
+            interrupted: &interrupted,
+            failed: apply.failed,
+        };
         let result = verified
-            .and_then(|prepared| self.adopt(prepared, &interrupted))
+            .and_then(|prepared| self.adopt(prepared, &since))
             .map(|()| self.status.clone());
         reply(apply.stream, result);
     }

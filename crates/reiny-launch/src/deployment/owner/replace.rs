@@ -1,5 +1,6 @@
 //! A changed `apply` of a component deployment that leaves some hosts running.
 
+use super::applying::Since;
 use super::{
     Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, atomic_json, digest, hosted,
 };
@@ -7,7 +8,11 @@ use super::{
 impl Owner<'_> {
     /// Replace the affected component hosts. `false` if no host can stay, which leaves the
     /// plan to the caller, to be applied to the whole deployment.
-    pub(super) fn replace_hosts(&mut self, prepared: &PreparedDeployment) -> Result<bool> {
+    pub(super) fn replace_hosts(
+        &mut self,
+        prepared: &PreparedDeployment,
+        _since: &Since,
+    ) -> Result<bool> {
         // A host that has just exited must not count as running.
         self.observe_hosted()?;
         if let Some(reason) = hosted::restarts_every_component_host(&self.status, prepared) {

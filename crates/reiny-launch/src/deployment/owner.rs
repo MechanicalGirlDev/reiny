@@ -509,15 +509,15 @@ impl Owner<'_> {
     fn apply(&mut self, mut prepared: PreparedDeployment) -> Result<()> {
         prepared.root = std::fs::canonicalize(&prepared.root)?;
         validate_prepared(&prepared, &CancelToken::default())?;
-        self.adopt(prepared, &|| false)
+        let since = applying::Since {
+            interrupted: &|| false,
+            failed: self.failure().is_some(),
+        };
+        self.adopt(prepared, &since)
     }
 
-    /// Adopt a verified plan. `interrupted` says whether a stop has arrived meanwhile.
-    fn adopt(
-        &mut self,
-        prepared: PreparedDeployment,
-        interrupted: &dyn Fn() -> bool,
-    ) -> Result<()> {
+    /// Adopt a verified plan. `since` says what has happened meanwhile.
+    fn adopt(&mut self, prepared: PreparedDeployment, since: &applying::Since) -> Result<()> {
         ensure!(
             prepared.root == self.desired.root
                 && prepared.deployment == self.desired.deployment
@@ -534,7 +534,7 @@ impl Owner<'_> {
             );
             if self.hosted.is_some()
                 && !prepared.components.is_empty()
-                && self.replace_hosts(&prepared)?
+                && self.replace_hosts(&prepared, since)?
             {
                 return Ok(());
             }
@@ -563,7 +563,7 @@ impl Owner<'_> {
             return Err(error);
         }
         // Stopping what the plan replaces takes a while, in which a stop may arrive.
-        if interrupted() {
+        if (since.interrupted)() {
             self.stop_all()?;
             self.status.phase = DeploymentPhase::Stopped;
             self.publish()?;
