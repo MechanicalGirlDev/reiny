@@ -22,6 +22,10 @@ while it brings the robot to rest. A faulty module that hangs can delay the
 healthy ones by 2 s where they were asked at once before. See `docs/modules.md`,
 "CLI lifecycle".
 
+A `wait_ready` that fails for a module being stopped returns as the stop begins,
+as before, but `status` now answers meanwhile: read right after, it can still show
+`Stopping`.
+
 ### `reiny stop` works while an `apply` is in progress
 
 - A `reiny stop` while a repeated `apply` was still preparing (building, verifying)

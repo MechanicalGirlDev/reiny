@@ -1094,10 +1094,10 @@ here. So a faulty controller keeps its driver for up to 2 s, and a faulty module
 that hangs delays the healthy ones by 2 s at most. The deployment is `Stopping`
 once the healthy modules are asked, and `Suspended` when nothing runs.
 
-An `apply` that waits for readiness fails as soon as a module is stopped for a
-fault while others go on. In a suspension, and when nothing else is left, it
-fails when the stop has ended. `reiny stop`, `apply` and Ctrl+C wait until the
-modules being stopped have ended.
+`apply` does not wait for the stop to learn of it: a wait for readiness fails as
+soon as a module is stopped for a fault. `apply` itself then waits until the
+modules being stopped have ended before it decides what to leave behind.
+`reiny stop`, `apply` and Ctrl+C wait for them too.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the

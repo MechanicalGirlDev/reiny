@@ -76,6 +76,11 @@ impl<'a> Retiring<'a> {
     pub(super) fn busy(&self) -> bool {
         !self.modules.is_empty() || self.suspending()
     }
+    /// A module that is being stopped for a fault, with the reason.
+    pub(super) fn fault(&self) -> Option<String> {
+        let mut modules = self.modules.iter();
+        modules.find_map(|(name, it)| Some(format!("{name}: {}", it.reason.as_ref()?)))
+    }
 }
 
 fn request(observer: &dyn ModuleObserver, name: &str, answered: Sender<()>) {
@@ -299,22 +304,6 @@ impl<'a> Owner<'a> {
             errors.join("; ")
         );
         Ok(())
-    }
-
-    /// What fails a wait for `Ready` at once: a module being stopped for a fault while
-    /// others go on. With nothing else to go on, as in a suspension, the wait is answered
-    /// when the stop has ended, so that its caller finds nothing left running.
-    pub(super) fn failing(&self) -> Option<String> {
-        let goes_on = !self.retiring.suspending()
-            && (!self.retries.is_empty()
-                || self
-                    .children
-                    .keys()
-                    .any(|name| !self.retiring.contains(name)));
-        let mut faults = self.retiring.modules.iter();
-        let (name, reason) =
-            faults.find_map(|(name, leaving)| Some((name, leaving.reason.as_ref()?)))?;
-        goes_on.then(|| format!("{name}: {reason}"))
     }
 
     /// Bring what is being stopped to its end, for the paths that still block.

@@ -544,7 +544,7 @@ fn suspension_stays_latched_until_explicit_apply() -> Result<()> {
             .all(|module| module.pid.is_none())
     );
     assert!(client.wait_ready(DEADLINE).is_err());
-    assert_eq!(client.status()?.phase, DeploymentPhase::Suspended);
+    wait_phase(&client, DeploymentPhase::Suspended)?;
     client.apply(&prepared)?;
     let resumed = client.wait_ready(DEADLINE)?;
     assert!(resumed.modules[&namespace].generation > before.modules[&namespace].generation);
@@ -923,7 +923,7 @@ fn readiness_rejects_missing_named_output_even_when_its_type_exists() -> Result<
     receiver.run.args[5] = serde_json::to_string(&report)?;
     let client = harness.start(prepared)?;
     assert!(client.wait_ready(DEADLINE).is_err());
-    assert_eq!(client.status()?.phase, DeploymentPhase::Failed);
+    wait_phase(&client, DeploymentPhase::Failed)?;
     Ok(())
 }
 
@@ -940,7 +940,7 @@ fn every_fan_in_source_must_report_the_same_schema() -> Result<()> {
         let client = harness.start(prepared)?;
         if mismatch {
             assert!(client.wait_ready(DEADLINE).is_err());
-            assert_eq!(client.status()?.phase, DeploymentPhase::Failed);
+            wait_phase(&client, DeploymentPhase::Failed)?;
         } else {
             assert_eq!(client.wait_ready(DEADLINE)?.phase, DeploymentPhase::Ready);
         }
@@ -1093,7 +1093,8 @@ fn legacy_report_versions_and_fingerprint_versions_are_rejected() -> Result<()> 
         prepared.nodes[0].run.args[5] = serde_json::to_string(&report)?;
         let client = harness.start(prepared)?;
         assert!(client.wait_ready(DEADLINE).is_err());
-        assert_eq!(client.status()?.phase, DeploymentPhase::Failed);
+        // The wait fails as the stop begins.
+        wait_phase(&client, DeploymentPhase::Failed)?;
     }
     Ok(())
 }
@@ -1230,7 +1231,7 @@ fn incompatible_compiled_schemas_never_become_ready() -> Result<()> {
     let client = harness.start(prepared)?;
     // Then overall readiness fails and incompatible children are stopped.
     assert!(client.wait_ready(DEADLINE).is_err());
-    let status = client.status()?;
+    let status = wait_phase(&client, DeploymentPhase::Failed)?;
     assert_eq!(status.phase, DeploymentPhase::Failed);
     assert!(status.modules.values().all(|module| module.pid.is_none()));
     Ok(())
@@ -1271,7 +1272,7 @@ fn mismatched_report_identity_is_terminal() -> Result<()> {
     let client = harness.start(prepared)?;
     // Then readiness fails without accepting the other namespace's contract.
     assert!(client.wait_ready(DEADLINE).is_err());
-    assert_eq!(client.status()?.phase, DeploymentPhase::Failed);
+    wait_phase(&client, DeploymentPhase::Failed)?;
     Ok(())
 }
 

@@ -429,14 +429,11 @@ impl Owner<'_> {
 
     fn wait_outcome(&self, waiter: &Waiter) -> Option<Result<DeploymentStatus>> {
         match waiter.action {
-            // While modules are being stopped a wait for `Ready` does not time out: it
-            // ends at once or, bounded by their deadlines, with the stop.
-            Action::WaitReady { .. } if self.retiring.busy() => {
-                return self.failing().map(|fault| {
-                    Err(anyhow::anyhow!(
-                        "deployment {:?}: {fault}",
-                        self.status.phase
-                    ))
+            // A module being stopped for a fault fails a wait for `Ready` at once.
+            Action::WaitReady { .. } if self.retiring.fault().is_some() => {
+                return self.retiring.fault().map(|fault| {
+                    let phase = self.status.phase;
+                    Err(anyhow::anyhow!("deployment {phase:?}: {fault}"))
                 });
             }
             Action::WaitReady { .. } => match self.status.phase {
