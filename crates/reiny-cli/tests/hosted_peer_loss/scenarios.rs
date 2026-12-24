@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::fixture::{CONSUMER, Deployment, HOSTS, Net, PRODUCER, STEADY, rss_kib, signal, wait};
 
@@ -22,6 +22,9 @@ const TO_SOURCE: (&str, &str) = ("source", "recv:ack");
 const LONGEST_STALL: Duration = Duration::from_secs(3);
 /// One warning per source is expected; a warning per sample would exceed this at once.
 const LOG_GROWTH: u64 = 16 * 1024;
+/// What a kept host may grow while the peer is away. Normal growth stays below 1 MiB, and
+/// 1 MiB lost with every failed call passes this within the shortest absence.
+const RSS_GROWTH_KIB: u64 = 8 * 1024;
 
 fn setting(name: &str, default: u64) -> Result<u64> {
     std::env::var(name).map_or(Ok(default), |text| Ok(text.parse()?))
@@ -60,9 +63,9 @@ impl Kept {
                     "{host} is not running: {status}\n{}",
                     deployment.log_tail(host)
                 );
-                Ok(status["component_hosts"][host]["pid"]
+                status["component_hosts"][host]["pid"]
                     .as_u64()
-                    .unwrap_or_default())
+                    .with_context(|| format!("{host} has no process: {status}"))
             })
             .collect::<Result<Vec<_>>>()?;
         ensure!(
@@ -152,6 +155,12 @@ fn absent(net: &Net, deployment: &Deployment, case: &str) -> Result<()> {
         "calls to the absent peer neither succeed nor fail"
     );
     for (index, host) in [CONSUMER, STEADY].iter().enumerate() {
+        ensure!(
+            after.rss[index] <= before.rss[index] + RSS_GROWTH_KIB,
+            "{host} grew from {} to {} KiB",
+            before.rss[index],
+            after.rss[index]
+        );
         if after.log[index] > before.log[index] {
             println!("LOG case={case} {host}:\n{}", deployment.log_tail(host));
         }
@@ -228,14 +237,14 @@ pub(super) fn one_owner_loses_a_host() -> Result<()> {
 
     let crashing = Deployment::start(&net, "crashing", &[PRODUCER], false)?;
     back(&net, &main, "other-schema")?;
-    signal(net.events.pid("source").unwrap_or_default(), "-KILL")?;
+    signal(net.events.process("source")?, "-KILL")?;
     absent(&net, &main, "crash")?;
     drop(crashing);
 
     let silent = Deployment::start(&net, "silent", &[PRODUCER], false)?;
     back(&net, &main, "crash")?;
     // A peer that keeps its connection but neither reads nor writes, like a cut cable.
-    let pid = net.events.pid("source").unwrap_or_default();
+    let pid = net.events.process("source")?;
     signal(pid, "-STOP")?;
     let observed = absent(&net, &main, "silent");
     signal(pid, "-CONT")?;
@@ -244,7 +253,7 @@ pub(super) fn one_owner_loses_a_host() -> Result<()> {
 
     // Loss and return over and over, to see whether anything accumulates.
     for cycle in 1..=setting("REINY_PEER_LOSS_CYCLES", 2)? {
-        signal(net.events.pid("source").unwrap_or_default(), "-KILL")?;
+        signal(net.events.process("source")?, "-KILL")?;
         wait("the owner to see the crash", || {
             Ok(silent.status()?["component_hosts"][PRODUCER]["pid"].is_null())
         })?;
