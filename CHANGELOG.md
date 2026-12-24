@@ -2,13 +2,6 @@
 
 ## Unreleased
 
-### Docs: a binding module has to ask whether it is stopping
-
-`receive` returns nothing both on a timeout and on a requested stop. A loop in
-Python, Node, C or another binding that only receives again is killed without
-cleanup, although `reiny stop` reports success. Check your loops; see
-`docs/modules.md`, "A binding module has to ask whether it is stopping".
-
 ### Modules stop when their deployment owner is gone
 
 On Unix, a module built on the SDK now requests shutdown when the owner process
