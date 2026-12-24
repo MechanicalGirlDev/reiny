@@ -59,7 +59,7 @@ fn observe(root: &Path) -> Result<DeploymentStatus> {
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let record = reiny_launch::last_status(root)?;
+    let mut record = reiny_launch::last_status(root)?;
     match &owned {
         Ok(false) => {}
         Ok(true) => {
@@ -95,6 +95,10 @@ fn observe(root: &Path) -> Result<DeploymentStatus> {
                 (None, _) => "No status has been recorded yet.",
             };
             eprintln!("reiny status: {what}\n{why}\n{shown}");
+            // Its own record, and its process holds the root: it runs, answer or not.
+            if let Some(record) = &mut record {
+                record.owner_alive = pid.is_some();
+            }
         }
         Err(error) => {
             eprintln!("reiny status: cannot tell whether the deployment owner runs: {error:#}");

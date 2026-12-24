@@ -241,3 +241,12 @@ fn an_owner_that_cannot_be_asked_is_not_taken_for_gone() -> Result<()> {
     ensure!(!errors(&output).contains("a deployment owner is running"));
     Ok(())
 }
+
+/// The process runs, whether or not it answers.
+#[test]
+fn a_silent_owner_is_reported_alive() -> Result<()> {
+    let owner = Owner::silent()?;
+    let (output, _) = status(&owner.root)?;
+    ensure!(record(&output)?.owner_alive, "{}", errors(&output));
+    Ok(())
+}
