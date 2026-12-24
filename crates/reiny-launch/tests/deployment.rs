@@ -30,6 +30,8 @@ mod control_file;
 mod parallel_stop;
 #[path = "deployment/report_contract.rs"]
 mod report_contract;
+#[path = "deployment/stop_during_apply.rs"]
+mod stop_during_apply;
 #[cfg(unix)]
 #[path = "deployment/task_report.rs"]
 mod task_report;
