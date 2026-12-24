@@ -123,6 +123,9 @@ fn record(args: &RecordArgs) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.mcap", utc_stamp(now_unix_nanos()))));
 
+    if managed {
+        keep_earlier(&out)?;
+    }
     let file = std::io::BufWriter::new(
         std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?,
     );
@@ -192,6 +195,40 @@ fn record(args: &RecordArgs) -> Result<()> {
         "{dropped} messages that arrived are not in {}",
         out.display()
     );
+    Ok(())
+}
+
+/// A deployment starts a module that failed again, with the same `--out`: what an earlier start
+/// left there is moved to the first free `<name>.<n>.<extension>` instead of being written over.
+fn keep_earlier(out: &std::path::Path) -> Result<()> {
+    // Behind a link, the file it points to is kept and the link stays.
+    let out = match out.canonicalize() {
+        Ok(out) => out,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("looking at {}", out.display())),
+    };
+    if !out
+        .metadata()
+        .is_ok_and(|found| found.is_file() && found.len() > 0)
+    {
+        return Ok(());
+    }
+    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = out
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let mut number = 1_u32;
+    let kept = loop {
+        let kept = out.with_file_name(format!("{stem}.{number}{extension}"));
+        if kept.symlink_metadata().is_err() {
+            break kept;
+        }
+        number += 1;
+    };
+    std::fs::rename(&out, &kept)
+        .with_context(|| format!("keeping {} as {}", out.display(), kept.display()))?;
+    tracing::info!(out = %out.display(), kept = %kept.display(), "an earlier recording is kept");
     Ok(())
 }
 
