@@ -323,8 +323,9 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// cleans up after shutdown (makes hardware safe, say), keep its `JoinHandle` and await it inside
 /// `user`, on every way out of it.
 ///
-/// A module of a deployment also shuts down when the deployment owner is gone, and is ended two
-/// seconds later; see [`ModuleContext::open`].
+/// A module of a deployment also shuts down when the deployment owner is gone, or is stopping it
+/// and cannot ask it to over the bus, and is ended two seconds later; see
+/// [`ModuleContext::open`].
 pub fn run_with<F, Fut>(opts: RuntimeOptions, user: F) -> Result<()>
 where
     F: FnOnce(ModuleContext) -> Fut,

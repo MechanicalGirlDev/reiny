@@ -236,7 +236,7 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
         .name("reiny-owner-gone".into())
         .spawn(move || {
             cooperative.shut_down();
-            warn("the deployment owner is gone; stopping");
+            warn("the deployment owner is gone, or could not ask this module to stop; stopping");
         });
     if spawned.is_err() {
         lease.shut_down();

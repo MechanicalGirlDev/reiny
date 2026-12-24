@@ -249,8 +249,11 @@ impl Running {
     fn start(ready: Act, stop_request: Act) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         let plan = prepared(directory.path())?;
+        Self::serving(directory, plan, Stub::new(ready, stop_request))
+    }
+
+    fn serving(directory: tempfile::TempDir, plan: PreparedDeployment, stub: Stub) -> Result<Self> {
         let root = plan.root.clone();
-        let stub = Stub::new(ready, stop_request);
         let stop = Arc::new(AtomicBool::new(false));
         let observer = Bounded::new(stub.clone(), LIMITS, Arc::clone(&stop));
         let (listening, listens) = channel();
@@ -736,7 +739,6 @@ fn opening_sessions_is_given_up_for_a_stop() -> Result<()> {
     Ok(())
 }
 
-/// One line when the bus stops answering and one when it answers again, not one per query.
 /// A stop can come while the owner still ends the modules that a new plan replaces, before
 /// the sessions of that plan are asked for.
 #[test]
@@ -795,6 +797,7 @@ fn without_a_thread_there_is_no_answer() -> Result<()> {
     Ok(())
 }
 
+/// One line when the bus stops answering and one when it answers again, not one per query.
 #[test]
 fn a_silent_bus_is_logged_once_per_change() -> Result<()> {
     #[derive(Clone, Default)]
@@ -835,5 +838,194 @@ fn a_silent_bus_is_logged_once_per_change() -> Result<()> {
     let lines = |needle: &str| text.lines().filter(|line| line.contains(needle)).count();
     ensure!(lines("the bus does not answer") == 1, "{text}");
     ensure!(lines("the bus answers again") == 1, "{text}");
+    Ok(())
+}
+
+/// A module that cleans up when the lease of its owner ends, as one built on the SDK does,
+/// and notes that it did. It takes no notice of anything else.
+const CLEANS: &str = r#"#!/bin/sh
+trap '' TERM INT HUP
+printf '%s' "$1" > "$REINY_MODULE_REPORT.tmp" && mv "$REINY_MODULE_REPORT.tmp" "$REINY_MODULE_REPORT"
+cat "/proc/self/fd/${REINY_OWNER_LEASE%%:*}" > /dev/null
+: > "$2"
+"#;
+
+/// A module that fails once `<mark>.go` exists.
+const FAILS: &str = r#"#!/bin/sh
+printf '%s' "$1" > "$REINY_MODULE_REPORT.tmp" && mv "$REINY_MODULE_REPORT.tmp" "$REINY_MODULE_REPORT"
+while [ ! -e "$2.go" ]; do sleep 0.05; done
+exit 1
+"#;
+
+fn script(root: &Path, name: &str, text: &str) -> Result<PathBuf> {
+    let source = root.join(format!("{name}.source"));
+    std::fs::File::create(&source)?.write_all(text.as_bytes())?;
+    let executable = root.join("bundle").join(name);
+    ensure!(
+        std::process::Command::new("cp")
+            .args([&source, &executable])
+            .status()?
+            .success(),
+        "copying the module"
+    );
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+    Ok(executable)
+}
+
+/// The modules `names`, each running `CLEANS`, and with `failing` one more that can be made
+/// to fail and then suspends the deployment.
+fn cleaning(directory: &Path, names: &[&str], failing: bool) -> Result<PreparedDeployment> {
+    let mut plan = prepared(directory)?;
+    let template = plan.nodes.pop().context("the template")?;
+    let cleans = script(&plan.root, "cleans", CLEANS)?;
+    let fails = script(&plan.root, "fails", FAILS)?;
+    for name in names.iter().copied().chain(failing.then_some("failing")) {
+        let mut node = template.clone();
+        node.namespace = format!("{}/{name}", plan.deployment);
+        node.bindings.namespace.clone_from(&node.namespace);
+        node.bindings.endpoint_namespace.clone_from(&node.namespace);
+        let report = ModuleReport {
+            version: MODULE_REPORT_VERSION,
+            fingerprint_version: reiny::SCHEMA_FINGERPRINT_VERSION,
+            namespace: node.namespace.clone(),
+            endpoint_namespace: node.namespace.clone(),
+            inputs: BTreeMap::new(),
+            outputs: BTreeMap::new(),
+        };
+        node.run.args = vec![
+            serde_json::to_string(&report)?,
+            plan.root.join(name).display().to_string(),
+        ];
+        if name == "failing" {
+            node.executable.clone_from(&fails);
+            node.run.on_failure = FailurePolicy::SuspendDeployment;
+        } else {
+            node.executable.clone_from(&cleans);
+        }
+        plan.nodes.push(node);
+    }
+    Ok(plan)
+}
+
+/// The process of each module, once all of them are ready.
+fn all_ready(running: &Running) -> Result<BTreeMap<String, u32>> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = running.status(Duration::from_secs(12))?;
+        if status
+            .modules
+            .values()
+            .all(|module| module.phase == DeploymentPhase::Ready)
+        {
+            return status
+                .modules
+                .iter()
+                .map(|(name, module)| {
+                    let name = name.rsplit('/').next().context("name")?.to_owned();
+                    Ok((name, module.pid.context("no process")?))
+                })
+                .collect();
+        }
+        ensure!(Instant::now() < deadline, "not ready: {:?}", status.phase);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn gone(pids: &[u32]) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pids.iter().any(|pid| alive(*pid)) {
+        ensure!(Instant::now() < deadline, "the modules still run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+const THREE: [&str; 3] = ["a", "b", "c"];
+
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// `reiny stop`, and Ctrl+C at a foreground `apply`, which sends the same request.
+    Stop,
+    /// What the signal handlers of the owner do.
+    Signal,
+    Suspend,
+}
+
+/// How many of the three modules have cleaned up, when the owner stopped them `way` and no
+/// request was answered as `stop_request` says.
+fn cleaned_up(way: Way, stop_request: Act) -> Result<usize> {
+    let directory = tempfile::tempdir()?;
+    let plan = cleaning(directory.path(), &THREE, matches!(way, Way::Suspend))?;
+    let root = plan.root.clone();
+    let running = Running::serving(directory, plan, Stub::new(YES, stop_request))?;
+    let pids = all_ready(&running)?;
+    match way {
+        Way::Stop => {
+            let at = root.clone();
+            within(Duration::from_secs(60), "stop", move || {
+                reiny_launch::stop(&at)
+            })??;
+        }
+        Way::Signal => running.stop.store(true, Ordering::Release),
+        Way::Suspend => std::fs::write(root.join("failing.go"), "")?,
+    }
+    gone(&pids.values().copied().collect::<Vec<_>>())?;
+    Ok(THREE.iter().filter(|name| root.join(name).exists()).count())
+}
+
+fn cleans_up_without_an_answer(way: Way) -> Result<()> {
+    let cleaned = cleaned_up(way, HANG)?;
+    println!("TABLE cleanup-{way:?}-without-an-answer: {cleaned} of 3");
+    ensure!(cleaned == 3, "{cleaned} of 3 cleaned up");
+    Ok(())
+}
+
+#[test]
+fn a_stop_that_the_bus_swallows_still_lets_modules_clean_up() -> Result<()> {
+    cleans_up_without_an_answer(Way::Stop)
+}
+
+#[test]
+fn a_signal_to_the_owner_of_a_hanging_bus_still_lets_modules_clean_up() -> Result<()> {
+    cleans_up_without_an_answer(Way::Signal)
+}
+
+#[test]
+fn a_suspension_with_a_hanging_bus_still_lets_modules_clean_up() -> Result<()> {
+    cleans_up_without_an_answer(Way::Suspend)
+}
+
+/// A module that answered is ending on its own account: nothing else is done to it.
+#[test]
+fn a_module_that_answered_keeps_its_lease() -> Result<()> {
+    let cleaned = cleaned_up(Way::Stop, YES)?;
+    ensure!(cleaned == 0, "the lease of {cleaned} of 3 ended");
+    Ok(())
+}
+
+#[test]
+fn the_lease_of_one_module_ends_without_that_of_another() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plan = cleaning(directory.path(), &["a", "b"], false)?;
+    let root = plan.root.clone();
+    let mut next = plan.clone();
+    next.nodes[0].fingerprint = "next".into();
+    let running = Running::serving(directory, plan, Stub::new(YES, HANG))?;
+    let before = all_ready(&running)?;
+    let client = running.client.clone();
+    within(Duration::from_secs(60), "apply", move || {
+        client.apply(&next)
+    })??;
+    let after = all_ready(&running)?;
+    ensure!(
+        root.join("a").exists(),
+        "the replaced module did not clean up"
+    );
+    ensure!(
+        !root.join("b").exists(),
+        "the lease of the other module ended"
+    );
+    ensure!(after["b"] == before["b"] && alive(after["b"]));
+    ensure!(after["a"] != before["a"] && alive(after["a"]));
     Ok(())
 }

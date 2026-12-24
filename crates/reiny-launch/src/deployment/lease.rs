@@ -1,6 +1,7 @@
-//! The pipe by which modules learn that their owner is gone. The owner never writes to it and
-//! holds its only write end until the process ends, so that nothing but the end of that process
-//! closes it. See `docs/design/owner-gone.md`.
+//! The pipe by which a module learns that its owner is gone, one for each module. The owner
+//! never writes to it and holds its only write end until the process ends, so that the end of
+//! that process closes it. It closes one before that only to ask a module to stop whose stop
+//! request got no answer. See `docs/design/owner-gone.md`.
 
 #[cfg(unix)]
 use super::Context as _;
@@ -9,45 +10,30 @@ use super::{Command, Result};
 /// Read by the SDK, as `<descriptor>:<device>:<inode>` of the pipe's read end.
 const OWNER_LEASE_ENV: &str = "REINY_OWNER_LEASE";
 
+/// The write end of one module's pipe. Close-on-exec, so that no child of the owner holds it.
 #[cfg(unix)]
-pub(super) struct OwnerLease {
-    read: std::fs::File,
-    /// Close-on-exec, so that no child of the owner holds it.
-    _write: std::os::fd::OwnedFd,
-    device: u64,
-    inode: u64,
-}
+pub(super) struct OwnerLease(std::os::fd::OwnedFd);
 
 #[cfg(unix)]
 impl OwnerLease {
-    pub(super) fn new() -> Result<Self> {
-        use std::os::fd::OwnedFd;
+    /// A new pipe for the module that `command` starts: it inherits the read end and is told
+    /// which it is. The file returned with the lease is that end, to be held until the spawn.
+    pub(super) fn hand_to(command: &mut Command) -> Result<(Self, std::fs::File)> {
+        use std::os::fd::{AsRawFd, OwnedFd};
         use std::os::unix::fs::MetadataExt;
+        use std::os::unix::process::CommandExt;
 
-        let (read, write) = std::io::pipe().context("creating the pipe that modules watch")?;
+        let (read, write) = std::io::pipe().context("creating the pipe that a module watches")?;
         // `try_clone` never gives a standard stream's number, which a child's would overwrite.
         let read = std::fs::File::from(OwnedFd::from(read).try_clone()?);
         let pipe = read.metadata()?;
-        Ok(Self {
-            device: pipe.dev(),
-            inode: pipe.ino(),
-            _write: OwnedFd::from(write).try_clone()?,
-            read,
-        })
-    }
-
-    /// Let the module that `command` starts inherit the read end, and tell it which it is.
-    pub(super) fn hand_to(&self, command: &mut Command) {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::process::CommandExt;
-
-        let descriptor = self.read.as_raw_fd();
+        let descriptor = read.as_raw_fd();
         command.env(
             OWNER_LEASE_ENV,
-            format!("{descriptor}:{}:{}", self.device, self.inode),
+            format!("{descriptor}:{}:{}", pipe.dev(), pipe.ino()),
         );
-        // SAFETY: `fcntl` is async-signal-safe, and `self` holds the descriptor open beyond
-        // every spawn, which the owner makes on its own thread.
+        // SAFETY: `fcntl` is async-signal-safe, and the caller holds the descriptor open until
+        // the spawn is done, which the owner makes on its own thread.
         unsafe {
             command.pre_exec(move || {
                 if libc::fcntl(descriptor, libc::F_SETFD, 0) == -1 {
@@ -56,6 +42,21 @@ impl OwnerLease {
                 Ok(())
             });
         }
+        Ok((Self(OwnedFd::from(write).try_clone()?), read))
+    }
+
+    /// Whether any process still has the read end.
+    pub(super) fn is_read(&self) -> bool {
+        use std::os::fd::AsRawFd;
+
+        let mut poll = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd` and no waiting.
+        unsafe { libc::poll(&raw mut poll, 1, 0) };
+        poll.revents & libc::POLLERR == 0
     }
 }
 
@@ -65,12 +66,13 @@ pub(super) struct OwnerLease;
 
 #[cfg(not(unix))]
 impl OwnerLease {
-    pub(super) fn new() -> Result<Self> {
-        Ok(Self)
+    pub(super) fn hand_to(command: &mut Command) -> Result<(Self, ())> {
+        withhold(command);
+        Ok((Self, ()))
     }
 
-    pub(super) fn hand_to(&self, command: &mut Command) {
-        withhold(command);
+    pub(super) fn is_read(&self) -> bool {
+        false
     }
 }
 

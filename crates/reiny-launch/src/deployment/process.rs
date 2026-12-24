@@ -3,8 +3,8 @@ use std::process::Stdio;
 
 use super::lease::OwnerLease;
 use super::{
-    Arc, ChildWrapper, Command, CommandWrap, Context, Duration, Instant, PathBuf, PreparedModule,
-    Result, replace_json,
+    Arc, BTreeMap, ChildWrapper, Command, CommandWrap, Context, Duration, Instant, PathBuf,
+    PreparedModule, Result, replace_json,
 };
 
 /// Allocates one monotonic generation sequence for both process modes.
@@ -12,8 +12,11 @@ pub(super) struct ProcessLauncher {
     generation: u64,
     directory: PathBuf,
     runtime: Arc<tokio::runtime::Runtime>,
-    /// One for all modules of this owner; dropped only with it.
-    lease: OwnerLease,
+    /// The lease of each module's latest process, by namespace.
+    leases: BTreeMap<String, OwnerLease>,
+    /// Those of earlier processes that something still reads: as before, only the end of the
+    /// owner ends them.
+    earlier: Vec<OwnerLease>,
 }
 
 impl ProcessLauncher {
@@ -21,7 +24,8 @@ impl ProcessLauncher {
         Ok(Self {
             generation: 0,
             directory,
-            lease: OwnerLease::new()?,
+            leases: BTreeMap::new(),
+            earlier: Vec::new(),
             runtime: Arc::new(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -70,7 +74,6 @@ impl ProcessLauncher {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        self.lease.hand_to(&mut command);
         if let Some(directory) = &node.config_dir {
             command.env("REINY_CONFIG_DIR", directory);
         }
@@ -83,6 +86,7 @@ impl ProcessLauncher {
         for endpoint in &node.provider.connect {
             command.arg("--connect").arg(endpoint);
         }
+        let (lease, _read_end) = OwnerLease::hand_to(&mut command)?;
         let process = self
             .spawn(
                 command,
@@ -93,7 +97,22 @@ impl ProcessLauncher {
                 },
             )
             .with_context(|| format!("spawning module {}", node.namespace))?;
+        if let Some(replaced) = self.leases.insert(node.namespace.clone(), lease) {
+            self.earlier.push(replaced);
+        }
+        self.earlier.retain(OwnerLease::is_read);
         Ok((generation, process))
+    }
+
+    /// End the lease of the module `name`, whose process then learns that it is to stop without
+    /// being asked over the bus.
+    pub(super) fn end_lease(&mut self, name: &str) {
+        self.leases.remove(name);
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn earlier_leases(&self) -> usize {
+        self.earlier.len()
     }
 
     pub(super) fn spawn(
