@@ -194,3 +194,34 @@ async fn dropping_handle_requests_cleanup_without_an_explicit_stop() {
     .expect("drop cleanup deadline")
     .expect("final status");
 }
+
+#[tokio::test]
+#[expect(clippy::panic, reason = "the fault under test")]
+async fn a_closed_transport_fails_the_host() {
+    let bus: Arc<dyn Engine> = Arc::new(Local::new());
+    let (registry, mut records, _gate) = fixture(Behavior::Idle);
+    let handle = ComponentHost::launch(
+        registry,
+        options(bus.clone()),
+        vec![instance("app/peer", "peer")],
+    )
+    .expect("launch");
+    stage(&mut records, Stage::Run).await;
+
+    let key = crate::engine::Key::output("components", "app/peer", "fault", "Probe");
+    let _subscriber = bus
+        .subscribe(&key, Box::new(|_| panic!("the transport closes")))
+        .expect("subscriber");
+    bus.publisher(&key, &crate::Qos::DEFAULT)
+        .expect("publisher")
+        .put(vec![0], None)
+        .expect("put");
+
+    let (primary, _) = failure(terminal(&handle).await);
+    assert_eq!(primary.code, HostErrorCode::ReadinessLost);
+    assert!(
+        primary.message.contains("the transport closed"),
+        "{}",
+        primary.message
+    );
+}
