@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP};
 use super::*;
+use crate::FailurePolicy;
 
 struct AlwaysReady;
 
@@ -669,4 +670,56 @@ fn a_never_checked_module_is_stopped_with_its_mismatching_new_consumer() -> Resu
     graph.assert_rejected("controller")?;
     assert_eq!([graph.pid("module"), graph.pid("sensor")], others);
     graph.0.owner.stop_all()
+}
+
+/// Every module but the named one, which has lost its readiness.
+struct Unready(String);
+
+impl ModuleObserver for Unready {
+    fn ready(&self, namespace: &str) -> Result<bool> {
+        Ok(namespace != self.0)
+    }
+
+    fn request_stop(&self, _namespace: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The stop of a wrong connection also retires a module that reported a fault. That is not
+/// why the deployment stops, neither on record nor to whoever waits for it.
+#[test]
+fn a_wrong_connection_stays_the_reason_beside_a_module_that_reported_a_fault() -> Result<()> {
+    let mut graph = producing_beside_a_bystander()?;
+    let bystander = graph.namespace("bystander");
+    let nodes = graph.0.owner.desired.nodes.iter_mut();
+    for node in nodes.filter(|node| node.namespace == bystander) {
+        node.run.on_failure = FailurePolicy::SuspendDeployment;
+    }
+    apply_consumers(&mut graph, &["consumer"])?;
+    let owner = &mut graph.0.owner;
+    let generation = owner.status.modules[&bystander].generation;
+    let directory = owner.launcher.directory(generation);
+    std::fs::write(directory.join("report.json.withdrawn"), "")?;
+    owner.observer = Box::leak(Box::new(Unready(bystander.clone())));
+    owner.observe()?;
+    assert_eq!(
+        owner.status.modules[&bystander].phase,
+        DeploymentPhase::Degraded
+    );
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(IO_TIMEOUT))?;
+    owner.waiters.push(Waiter {
+        stream: listener.accept()?.0,
+        action: Action::WaitReady { timeout_ms: 60_000 },
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    });
+    graph.reports("consumer", 2)?;
+    graph.assert_everything_stopped(DeploymentPhase::Suspended);
+    let error = graph.0.owner.status.error.clone().unwrap_or_default();
+    assert!(error.contains("schema mismatch"), "{error}");
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut client, &mut answer)?;
+    assert!(answer.contains("schema mismatch"), "{answer}");
+    Ok(())
 }

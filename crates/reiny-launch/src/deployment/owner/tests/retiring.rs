@@ -969,3 +969,33 @@ fn a_stop_that_cannot_retire_a_reported_module_ends_everything_and_says_so() -> 
     assert!(deployment.owner.children.is_empty());
     Ok(())
 }
+
+/// What a stop itself does to the deployment is no reason to give a waiting client, and
+/// neither is a loss it had.
+#[test]
+fn a_waiting_client_is_not_given_a_module_as_the_reason_of_a_stop() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "camera", "driver"], &["a-logger"])?;
+    let camera = deployment.sibling("camera");
+    observer
+        .unready
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(camera);
+    withdraw_readiness(&mut deployment, observer, &["a-logger"])?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(IO_TIMEOUT))?;
+    deployment.owner.waiters.push(Waiter {
+        stream: listener.accept()?.0,
+        action: Action::WaitReady { timeout_ms: 60_000 },
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    });
+    deployment.owner.stop_all()?;
+    let answer = answer_of(client)?;
+    assert!(
+        answer.contains("deployment Stopping: not ready"),
+        "{answer}"
+    );
+    assert_eq!(deployment.owner.status.error, None);
+    Ok(())
+}
