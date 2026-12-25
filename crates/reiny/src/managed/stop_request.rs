@@ -35,8 +35,10 @@ pub(super) fn is_for_an_earlier_process(spawned: Option<&str>, request: Option<&
 pub(super) fn ignore(thread: std::thread::Builder, query: Box<dyn RawQuery>, key: Key) {
     // Beside the engine's thread: a reply may block, and so may the log.
     let answer = thread.spawn(move || {
+        // Before the log: a full pipe must not leave the owner without an answer.
+        let answered = query.reply(&key, b"ack".to_vec(), None);
         tracing::info!("ignored a stop request that the owner sent before it started this process");
-        if let Err(error) = query.reply(&key, b"ack".to_vec(), None) {
+        if let Err(error) = answered {
             tracing::warn!(%key, %error, "stop acknowledgement failed");
         }
     });
