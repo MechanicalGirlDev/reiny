@@ -62,7 +62,8 @@ pub struct DeploymentStatus {
     pub owner_generation: String,
     /// Informational owner PID.
     pub owner_pid: u32,
-    /// Whether this status was verified against the active owner.
+    /// Whether the process of the owner was running when this was read, which does not say
+    /// that it answered. `last_status` does not look and leaves it `false`.
     pub owner_alive: bool,
     /// Monotonic state revision for bounded event waits.
     pub revision: u64,

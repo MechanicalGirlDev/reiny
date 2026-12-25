@@ -134,6 +134,8 @@ fn main() -> Result<()> {
     {
         let mut harness = support::Harness::start(Fault::Healthy, false)?;
         harness.client.wait_ready(support::DEADLINE)?;
+        // As a foreground `run` waits for the end of its deployment.
+        let waiting = harness.client.watch_terminal()?;
         harness.state_cannot_be_written()?;
         let error = harness
             .stop()
@@ -143,6 +145,11 @@ fn main() -> Result<()> {
         assert!(
             format!("{error:#}").starts_with("stopped, but the state could not be saved"),
             "{error:#}"
+        );
+        let told = waiting.wait();
+        anyhow::ensure!(
+            told.is_err(),
+            "a waiter was told that it stopped, without a record: {told:?}"
         );
         println!("a stop that cannot be recorded ends every host: passed");
     }

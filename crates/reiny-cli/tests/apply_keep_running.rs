@@ -264,7 +264,18 @@ impl Deployment {
             "first apply: {}",
             stderr(&applied)
         );
+        self.wait_recorded()?;
         self.pid(&self.status()?, "healthy")
+    }
+
+    /// The owner answers before a slow disk has its record: wait for that, before a test
+    /// reads the record or puts something else in its place.
+    fn wait_recorded(&self) -> Result<()> {
+        wait_until("the record", || {
+            let told = self.status()?.revision;
+            Ok(reiny_launch::last_status(self.root.path())?
+                .is_some_and(|record| record.revision == told))
+        })
     }
 
     fn client(&self) -> Result<Option<DeploymentClient>> {
@@ -1495,8 +1506,11 @@ fn the_record_of_completed_tasks_refuses_nothing() -> Result<()> {
     let applied = deployment.apply(READY)?;
     ensure!(applied.status.success(), "apply: {}", stderr(&applied));
     let root = deployment.root.path();
-    let recorded = reiny_launch::last_status(root)?.context("no record")?;
-    assert_eq!(recorded.phase, DeploymentPhase::Completed);
+    // The owner may have answered before the record says so.
+    wait_until("the record of the completed tasks", || {
+        Ok(reiny_launch::last_status(root)?
+            .is_some_and(|record| record.phase == DeploymentPhase::Completed))
+    })?;
     write_other_manifest(&deployment)?;
 
     let stopped = reiny_in(&deployment, &["stop", "sim.yaml"]).output()?;
@@ -1528,6 +1542,7 @@ fn reach(deployment: &mut Deployment, phase: DeploymentPhase) -> Result<Option<u
     }
     signal("-KILL", &healthy.to_string())?;
     wait_until("the phase", || Ok(deployment.status()?.phase == phase))?;
+    deployment.wait_recorded()?;
     Ok(None)
 }
 
