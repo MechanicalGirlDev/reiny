@@ -163,10 +163,35 @@ impl Launch {
         }
     }
 
-    /// What the owner of a deployment sends to end a module.
+    /// Publish a sample of about `len` bytes. Its first 16 KiB do not compress, so that the disk
+    /// is written to for every such sample.
+    fn publish_large(&self, seq: u32, len: usize) {
+        let mut payload = Probe { seq }.encode_to_vec();
+        let mut filler = vec![0_u8; len];
+        let mut state = u64::from(seq) + 1;
+        for byte in filler.iter_mut().take(16 << 10) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = state.to_le_bytes()[0];
+        }
+        prost::encoding::bytes::encode(2, &filler, &mut payload);
+        self.fabric
+            .put(KEY, payload)
+            .attachment(self.fingerprint.to_le_bytes().to_vec())
+            .congestion_control(zenoh::qos::CongestionControl::Block)
+            .wait()
+            .expect("put");
+    }
+
+    /// What the owner of a deployment sends to end a module. The answer comes over the same
+    /// thread as the samples, so it says that the recorder still receives.
     fn stop(&self) {
         let replies = self.fabric.get(STOP).wait().expect("stop");
-        replies.recv().expect("an answer to the stop");
+        replies
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the stop")
+            .expect("an answer to the stop within 5 s");
     }
 }
 
@@ -223,8 +248,33 @@ fn a_stop_under_load_loses_nothing() {
     launch.stop();
     let output = recorder.wait_with_output().expect("record");
     let line = last_line(&output);
-    assert!(line.ends_with(" messages, 0 dropped"), "{line}");
+    assert!(line.ends_with("— 3000 messages, 0 dropped"), "{line}");
     assert!(output.status.success(), "{:?}", output.status);
+    let order: Vec<u32> = recorded(&launch.path("run.mcap"))
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect();
+    assert_eq!(order, (0..3_000).collect::<Vec<_>>());
+}
+
+/// `(seq, log time in unix ns)` of every message of the file, in the order of the file.
+fn recorded(file: &Path) -> Vec<(u32, u64)> {
+    let bytes = std::fs::read(file).expect("the recording");
+    mcap::MessageStream::new(&bytes)
+        .expect("mcap")
+        .map(|message| {
+            let message = message.expect("message");
+            let probe = Probe::decode(&*message.data).expect("probe");
+            (probe.seq, message.log_time)
+        })
+        .collect()
+}
+
+fn unix_nanos() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock");
+    u64::try_from(now.as_nanos()).expect("clock")
 }
 
 /// Under a deployment the recorder is started again with the same `--out`.
@@ -320,6 +370,22 @@ ssize_t write(int fd, const void *buffer, size_t count) {
 }
 "#;
 
+/// The disk of [`HANGING_DISK`], built for `launch`: the library to preload, and the file that
+/// makes the disk hang while it is there.
+#[cfg(target_os = "linux")]
+fn hanging_disk(launch: &Launch) -> (PathBuf, PathBuf) {
+    let (source, shim) = (launch.path("disk.c"), launch.path("disk.so"));
+    std::fs::write(&source, HANGING_DISK).expect("source");
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&shim, &source])
+        .arg("-ldl")
+        .status()
+        .expect("cc");
+    assert!(built.success());
+    (shim, launch.path("hold"))
+}
+
 /// A recorder of a deployment whose disk hangs from the moment its owner stops it: the recorder,
 /// the lines it prints, and the file that keeps the disk hanging.
 #[cfg(target_os = "linux")]
@@ -330,16 +396,8 @@ fn stopped_on_a_hanging_disk(
     std::io::Lines<BufReader<std::process::ChildStdout>>,
     PathBuf,
 ) {
-    let (source, shim) = (launch.path("disk.c"), launch.path("disk.so"));
-    std::fs::write(&source, HANGING_DISK).expect("source");
-    let built = Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .args([&shim, &source])
-        .arg("-ldl")
-        .status()
-        .expect("cc");
-    assert!(built.success());
-    let (hold, report) = (launch.path("hold"), launch.path("report.json"));
+    let (shim, hold) = hanging_disk(launch);
+    let report = launch.path("report.json");
     let env: [(&str, &Path); 3] = [
         ("LD_PRELOAD", &shim),
         ("HOLD", &hold),
@@ -352,6 +410,71 @@ fn stopped_on_a_hanging_disk(
     launch.stop();
     let lines = BufReader::new(recorder.stdout.take().expect("stdout")).lines();
     (recorder, lines, hold)
+}
+
+/// More than the queue holds arrives while the disk hangs: the recorder goes on receiving, the
+/// stop included, and says exactly how many it could not keep.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_queue_is_counted_and_does_not_hold_up_the_stop() {
+    let launch = Launch::new();
+    let (shim, hold) = hanging_disk(&launch);
+    let env: [(&str, &Path); 2] = [("LD_PRELOAD", &shim), ("HOLD", &hold)];
+    let recorder = launch.record(&launch.path("run.mcap"), &[], &env);
+    std::fs::write(&hold, "").expect("hold");
+    for seq in 0..300 {
+        launch.publish_large(seq, 1 << 20);
+    }
+    launch.stop();
+    std::thread::sleep(Duration::from_millis(200));
+    std::fs::remove_file(&hold).expect("release");
+    let output = recorder.wait_with_output().expect("record");
+    let line = last_line(&output);
+    let (lost, written) = line
+        .split_once("— complete file, ")
+        .and_then(|(_, rest)| rest.strip_suffix(" messages written)"))
+        .and_then(|rest| rest.split_once(" samples lost ("))
+        .unwrap_or_else(|| panic!("{line}: {output:?}"));
+    let (lost, written): (u32, u32) = (lost.parse().unwrap(), written.parse().unwrap());
+    assert_eq!(lost + written, 300, "{line}");
+    assert!((44..=299).contains(&lost), "{line}");
+    assert_eq!(output.status.code(), Some(1));
+    // What was kept is what came first, in its order.
+    let kept: Vec<u32> = recorded(&launch.path("run.mcap"))
+        .into_iter()
+        .map(|(seq, _)| seq)
+        .collect();
+    assert_eq!(kept, (0..written).collect::<Vec<_>>());
+}
+
+/// The log time of a sample is when it arrived, not when the disk got to it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sample_is_logged_at_the_time_it_arrived() {
+    let launch = Launch::new();
+    let (shim, hold) = hanging_disk(&launch);
+    let env: [(&str, &Path); 2] = [("LD_PRELOAD", &shim), ("HOLD", &hold)];
+    let recorder = launch.record(&launch.path("run.mcap"), &[], &env);
+    std::fs::write(&hold, "").expect("hold");
+    launch.publish_large(0, 2 << 20);
+    std::thread::sleep(Duration::from_millis(300));
+    let published = unix_nanos();
+    for seq in 1..6 {
+        launch.publish_large(seq, 100);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    std::fs::remove_file(&hold).expect("release");
+    launch.stop();
+    let output = recorder.wait_with_output().expect("record");
+    let line = last_line(&output);
+    assert!(line.ends_with("— 6 messages, 0 dropped"), "{line}");
+    for (seq, logged) in recorded(&launch.path("run.mcap")).into_iter().skip(1) {
+        let after = Duration::from_nanos(logged.saturating_sub(published));
+        assert!(
+            after < Duration::from_secs(2),
+            "{seq} logged {after:?} late"
+        );
+    }
 }
 
 /// The owner kills 2 s after its stop. A disk that answers before that still gets a complete
