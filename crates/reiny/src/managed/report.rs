@@ -27,6 +27,9 @@ impl Announced {
     /// Readiness that leaves a `mark` when withdrawn, or else shuts the module down through
     /// the signal beside it; `None` without a report to put it beside.
     pub(super) fn new(token: Guard, mark: Option<(PathBuf, Shutdown)>) -> Self {
+        if let Some((mark, _)) = &mark {
+            unmarked::published(mark);
+        }
         Self {
             _token: token,
             mark,
@@ -38,20 +41,26 @@ impl Drop for Announced {
     fn drop(&mut self) {
         // The token is a field, so it goes only after this.
         // Appending, as the mark may already say why.
-        if let Some((mark, shutdown)) = &self.mark
-            && let Err(error) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(mark)
+        let Some((mark, shutdown)) = &self.mark else {
+            return;
+        };
+        // Counted also where the mark can be written.
+        let last = unmarked::withdrawn(mark);
+        if let Err(error) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(mark)
         {
             // First: a log that does not drain must not keep it from being started.
-            unmarked::end_unless_ready_again(mark, shutdown);
+            if let Some(last) = last {
+                unmarked::end_unless_ready_again(mark, shutdown, last);
+            }
             tracing::warn!(
                 path = %mark.display(),
                 %error,
                 "cannot mark the withdrawal of readiness, which the owner would take for a \
-                 lost connection; unless this module ends or is ready again, it stops itself \
-                 in 2 s and is ended 2 s later"
+                 lost connection; if no context of this module is ready and none becomes so, \
+                 it stops itself in 2 s and is ended 2 s later"
             );
         }
     }
@@ -121,9 +130,6 @@ impl ModuleContext {
         let token =
             self.engine
                 .declare_alive(&Key::module(&self.domain, Some(&self.id), READY_CHUNK))?;
-        if let Some(mark) = &mark {
-            unmarked::published(mark);
-        }
         let mark = mark.map(|mark| (mark, self.shutdown.clone()));
         ports.ready = Some(Announced::new(token, mark));
         Ok(())

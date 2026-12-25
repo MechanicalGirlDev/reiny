@@ -8,8 +8,10 @@
   learns of that from a file the module leaves beside its report; where that file
   could not be created (a read-only or deleted directory, a quota, no free inode),
   the module stayed `Degraded` for good. The SDK now does what the owner would
-  have done: after 2 s it requests shutdown, and 2 s later it ends the process
-  with status 1. `restart` applies to such an exit, unlike to a stop by the owner.
+  have done: once no context of the process is ready, after 2 s it requests
+  shutdown, and 2 s later it ends the process, and its owned children, with
+  status 1. A closed transport with a mark that cannot be written had no limit for
+  the cleanup; it now has about 4 s. `restart` applies to such an exit, unlike to a stop by the owner.
   A lost network never does this.
 
 ### A foreground `run` or `apply` of components fails when its stop is not recorded

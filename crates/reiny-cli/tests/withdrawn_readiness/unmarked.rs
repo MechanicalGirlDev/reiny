@@ -86,7 +86,10 @@ fn an_owned_child_goes_with_a_module_that_ends_itself() -> Result<()> {
     let child = deployment.pid("child")?;
     let deadline = Instant::now() + PATIENCE;
     while alive(child) {
-        ensure!(Instant::now() < deadline, "the child is left running");
+        if Instant::now() >= deadline {
+            kill(child)?;
+            anyhow::bail!("the child is left running");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())

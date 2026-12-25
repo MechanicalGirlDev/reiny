@@ -11,55 +11,67 @@ use crate::shutdown::Shutdown;
 
 /// How long the owner gives a module that withdrew its readiness to end or be ready again.
 const WITHDRAWN_GRACE: Duration = Duration::from_secs(2);
-/// How long a module has to end once it is asked to, as under a stop of the owner.
-const EXIT_GRACE: Duration = Duration::from_secs(2);
 
-/// How often readiness has been published under each mark: one that is published again in
-/// time, also by another context of this process, ends nothing.
-static PUBLISHED: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+/// The contexts of this process that are, or were, ready under one mark.
+#[derive(Default)]
+struct Readiness {
+    /// How many are ready: the owner sees the module ready while one of them is.
+    living: usize,
+    /// How often one has become ready: a module that was ready again in the grace is not
+    /// ended, also when it has withdrawn that readiness since.
+    published: u64,
+}
 
-fn count(mark: &Path) -> u64 {
-    let published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
-    published.get(mark).copied().unwrap_or_default()
+static READINESS: Mutex<BTreeMap<PathBuf, Readiness>> = Mutex::new(BTreeMap::new());
+
+fn readiness<T>(mark: &Path, of: impl FnOnce(&mut Readiness) -> T) -> T {
+    let mut all = READINESS.lock().unwrap_or_else(PoisonError::into_inner);
+    of(all.entry(mark.to_owned()).or_default())
 }
 
 pub(super) fn published(mark: &Path) {
-    let mut published = PUBLISHED.lock().unwrap_or_else(PoisonError::into_inner);
-    *published.entry(mark.to_owned()).or_default() += 1;
+    readiness(mark, |readiness| {
+        readiness.living += 1;
+        readiness.published += 1;
+    });
 }
 
-/// End this process unless it has ended, or published readiness again, in the time the owner
-/// would have given it. Cleanup runs, as `shutdown` is requested first.
-pub(super) fn end_unless_ready_again(mark: &Path, shutdown: &Shutdown) {
-    let before = count(mark);
+/// One context lets its readiness go. `Some` if none is left, to be handed to
+/// [`end_unless_ready_again`].
+pub(super) fn withdrawn(mark: &Path) -> Option<u64> {
+    readiness(mark, |readiness| {
+        readiness.living = readiness.living.saturating_sub(1);
+        (readiness.living == 0).then_some(readiness.published)
+    })
+}
+
+/// End this process unless it has ended, or published readiness again since `last`, in the time
+/// the owner would have given it. Cleanup runs, as `shutdown` is requested first.
+pub(super) fn end_unless_ready_again(mark: &Path, shutdown: &Shutdown, last: u64) {
     let (mark, shutdown) = (mark.to_owned(), shutdown.clone());
     let watching = std::thread::Builder::new()
         .name("reiny-unmarked".into())
         .spawn(move || {
             std::thread::sleep(WITHDRAWN_GRACE);
-            if count(&mark) != before {
+            if readiness(&mark, |readiness| readiness.published) != last {
                 return;
             }
-            // Beside this thread, which keeps the time: a stop hook must not hold back the
-            // forced exit.
-            let asking = shutdown.clone();
-            let asked = std::thread::Builder::new()
-                .name("reiny-unmarked-stop".into())
-                .spawn(move || asking.give_up());
-            if asked.is_err() {
-                shutdown.give_up();
-            }
-            std::thread::sleep(EXIT_GRACE);
-            end(&mark);
+            super::owned::stop_then_end(
+                "reiny-unmarked-stop",
+                move || shutdown.give_up(),
+                || (),
+                move || end(&mark),
+            );
         });
     if let Err(error) = watching {
         tracing::error!(%error, "this module cannot end itself; stop it by hand");
     }
 }
 
+/// With the owned children, as when the owner stops the module's process group.
 #[cfg(not(test))]
 fn end(_mark: &Path) {
-    super::owned::leave(1);
+    super::owned::exit_now(1);
 }
 
 /// Tests share one process, which must go on.

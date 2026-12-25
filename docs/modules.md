@@ -1081,10 +1081,12 @@ itself within the 2 s a stop allows:
 
 Where the SDK cannot leave the mark (the report directory has become read-only or
 was deleted, a quota, no free inode), the owner cannot tell this from a lost
-connection, so the SDK does it itself: unless the process has ended or called
-`ready()` again within 2 s, it requests shutdown, so that the cleanup runs, and
-ends the process 2 s later (`_exit`, status 1); `run_with` returns an error if
-the program returns in between. To the owner this is a process that ends by itself,
+connection, so the SDK does it itself once no context of the process is ready:
+unless the process has ended or one has called `ready()` again within 2 s, it
+requests shutdown, so that the cleanup runs, and 2 s later kills the owned
+children and ends the process (`_exit`, status 1); `run_with` returns an error if
+the program returns in between. This holds for a closed transport as well, whose
+cleanup had no limit there before: it now has about 4 s. To the owner this is a process that ends by itself,
 not one it stopped: `restart` applies to it, while a module that the owner has to
 stop stays down. `on_failure: suspend_deployment` acts. Known limit: a task with
 its own loop, as in Python or C, that returns 0 once it is asked to counts as

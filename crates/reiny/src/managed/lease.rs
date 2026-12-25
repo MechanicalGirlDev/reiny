@@ -14,8 +14,6 @@ use crate::shutdown::Shutdown;
 
 /// `<descriptor>:<device>:<inode>` of the pipe, set by the owner for the modules it starts.
 const OWNER_LEASE_ENV: &str = "REINY_OWNER_LEASE";
-/// How long the process may take to end after its owner is gone: the grace of `reiny stop`.
-const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Where the watched duplicate goes: far above the numbers a program gets for its own files, so
 /// that closing one of those a second time does not hit it. Below 1024, for `select`.
 const WATCHED_NUMBER: RawFd = 1000;
@@ -230,19 +228,12 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
         return;
     }
     let cooperative = Arc::clone(lease);
-    // Beside this thread, which keeps the time: neither a stop hook nor a full log pipe may
-    // hold back the forced exit.
-    let spawned = std::thread::Builder::new()
-        .name("reiny-owner-gone".into())
-        .spawn(move || {
-            cooperative.shut_down();
-            warn("the deployment owner is gone; stopping");
-        });
-    if spawned.is_err() {
-        lease.shut_down();
-    }
-    std::thread::sleep(EXIT_GRACE);
-    // Only this process ends. Owned children built on the SDK watch the pipe themselves; other
-    // owned children and ordinary subprocesses remain.
-    super::owned::leave(1)
+    super::owned::stop_then_end(
+        "reiny-owner-gone",
+        move || cooperative.shut_down(),
+        || warn("the deployment owner is gone; stopping"),
+        // Only this process ends. Owned children built on the SDK watch the pipe themselves;
+        // other owned children and ordinary subprocesses remain.
+        || super::owned::leave(1),
+    );
 }

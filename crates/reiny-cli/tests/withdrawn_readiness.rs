@@ -53,6 +53,10 @@ fn module() {
     let (Some(mode), Some(root)) = (argument("mode="), argument("root=")) else {
         return;
     };
+    if std::env::args().any(|argument| argument == "alone=yes") {
+        // SAFETY: `setsid` changes only the session and group of this process.
+        assert!(unsafe { libc::setsid() } > 0, "no session of its own");
+    }
     if mode.starts_with("own-") {
         own_session(&mode, &PathBuf::from(root));
         return;
@@ -79,6 +83,8 @@ fn blocked_host(options: RuntimeOptions, root: &Path) {
         let program = cloudy.artifact("child").expect("child");
         let mut command = tokio::process::Command::new(program);
         command.arg(format!("root={}", root.display()));
+        // As a driver that detaches: nothing but this module knows it then.
+        command.arg("alone=yes");
         let mut child = cloudy
             .spawn_owned_child("driver", &mut command, &directory)
             .expect("child");
