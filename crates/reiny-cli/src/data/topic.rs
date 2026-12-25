@@ -381,7 +381,7 @@ fn list(args: &ListArgs) -> Result<()> {
         |r| &mut r.srvs,
     );
     if rows.is_empty() {
-        out!("(no live publishers, subscribers or servers in domain {domain})");
+        result!("(no live publishers, subscribers or servers in domain {domain})");
         return Ok(());
     }
 
@@ -399,7 +399,7 @@ fn list(args: &ListArgs) -> Result<()> {
     let w_pub = width(|r| &r.pubs, 3);
     let w_listen = width(|r| &r.subs, 3);
     if show_domain {
-        out!(
+        result!(
             "{:<w_dom$}  {:<w_ty$}  {:<w_pub$}  {:<w_listen$}  SRV",
             "DOMAIN",
             "TYPE_NAME",
@@ -407,7 +407,7 @@ fn list(args: &ListArgs) -> Result<()> {
             "SUB"
         );
     } else {
-        out!(
+        result!(
             "{:<w_ty$}  {:<w_pub$}  {:<w_listen$}  SRV",
             "TYPE_NAME",
             "PUB",
@@ -421,9 +421,9 @@ fn list(args: &ListArgs) -> Result<()> {
             Roles::cell(&roles.srvs),
         );
         if show_domain {
-            out!("{d:<w_dom$}  {t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
+            result!("{d:<w_dom$}  {t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
         } else {
-            out!("{t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
+            result!("{t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
         }
     }
     Ok(())
@@ -532,61 +532,53 @@ fn rate(args: &RateArgs, mode: Mode) -> Result<()> {
 }
 
 fn print_rates(series: &BTreeMap<String, Series>, mode: Mode, ty: &str) -> Result<bool> {
+    use std::fmt::Write as _;
+
     if series.is_empty() {
         return crate::output::follow(format_args!("{ty}: no messages yet"));
     }
     let mut table = String::new();
     let w_src = series.keys().map(String::len).max().unwrap_or(0).max(6);
-    macro_rules! row {
-        ($($arg:tt)*) => {{
-            table.push_str(&format!($($arg)*));
-            table.push('\n');
-        }};
-    }
     match mode {
         Mode::Hz => {
-            row!(
+            writeln!(
+                table,
                 "{:<w_src$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>6}",
-                "source",
-                "rate",
-                "min",
-                "max",
-                "std dev",
-                "window"
-            );
+                "source", "rate", "min", "max", "std dev", "window"
+            )?;
             for (source, s) in series {
                 if let Some(h) = s.hz() {
-                    row!(
+                    writeln!(
+                        table,
                         "{source:<w_src$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>6}",
                         format!("{:.1} Hz", h.rate),
                         fmt_dur(h.min),
                         fmt_dur(h.max),
                         fmt_dur(h.std_dev),
                         s.len()
-                    );
+                    )?;
                 } else {
-                    row!("{source:<w_src$}  (need 2+ messages)");
+                    writeln!(table, "{source:<w_src$}  (need 2+ messages)")?;
                 }
             }
         }
         Mode::Bw => {
-            row!(
+            writeln!(
+                table,
                 "{:<w_src$}  {:>12}  {:>10}  {:>6}",
-                "source",
-                "rate",
-                "mean msg",
-                "window"
-            );
+                "source", "rate", "mean msg", "window"
+            )?;
             for (source, s) in series {
                 if let Some(b) = s.bw() {
-                    row!(
+                    writeln!(
+                        table,
                         "{source:<w_src$}  {:>12}  {:>10}  {:>6}",
                         format!("{}/s", fmt_bytes(b.bytes_per_sec)),
                         fmt_bytes(b.mean_size),
                         s.len()
-                    );
+                    )?;
                 } else {
-                    row!("{source:<w_src$}  (need 2+ messages)");
+                    writeln!(table, "{source:<w_src$}  (need 2+ messages)")?;
                 }
             }
         }
@@ -740,10 +732,10 @@ fn node_list(args: &ListArgs) -> Result<()> {
         }
     }
     if ids.is_empty() {
-        out!("(no live launches in domain {domain})");
+        result!("(no live launches in domain {domain})");
     }
     for id in ids {
-        out!("{id}");
+        result!("{id}");
     }
     Ok(())
 }
@@ -776,12 +768,12 @@ fn node_info(id: &str, bus: &BusArgs) -> Result<()> {
     let subs = chunked(SUB_CHUNK)?;
     let srvs = chunked(SERVICE_CHUNK)?;
     if !alive && pubs.is_empty() && subs.is_empty() && srvs.is_empty() {
-        out!("{id}: not found in domain {domain}");
+        result!("{id}: not found in domain {domain}");
         return Ok(());
     }
-    out!("{id}{}", if alive { "" } else { "  (no @launch token)" });
+    result!("{id}{}", if alive { "" } else { "  (no @launch token)" });
     for (label, types) in [("pub", &pubs), ("sub", &subs), ("srv", &srvs)] {
-        out!("{label} : {}", Roles::cell(types));
+        result!("{label} : {}", Roles::cell(types));
     }
     Ok(())
 }

@@ -24,7 +24,7 @@ pub(crate) fn check(path: Option<&Path>) -> Result<()> {
     {
         if let Some(plan) = reiny_launch::check_manifest(&manifest)? {
             let (deployment, executables, resources) = plan.summary();
-            out!(
+            result!(
                 "deployment: {deployment} ({executables} executable modules, {resources} resources)"
             );
         }
@@ -38,11 +38,11 @@ pub(crate) fn check(path: Option<&Path>) -> Result<()> {
     }
     let resolution = reiny_build::describe(schema_dir)?;
 
-    out!("reiny check — {}", resolution.manifest_path().display());
-    out!("mode: {}", resolution.mode().label());
+    result!("reiny check — {}", resolution.manifest_path().display());
+    result!("mode: {}", resolution.mode().label());
     let schema_crates = resolution.schema_crates();
     if !schema_crates.is_empty() {
-        out!("schema crates ({}):", schema_crates.len());
+        result!("schema crates ({}):", schema_crates.len());
         for c in &schema_crates {
             let part = format!(" [schema.schema_crates.{}]", c.name);
             let deps = if c.depends_on.is_empty() {
@@ -50,21 +50,21 @@ pub(crate) fn check(path: Option<&Path>) -> Result<()> {
             } else {
                 format!(" — depends on {}", c.depends_on.join(", "))
             };
-            out!("  {}{part}{deps}", c.crate_name);
+            result!("  {}{part}{deps}", c.crate_name);
         }
     }
     if resolution.has_config() {
-        out!("config: schema.config present (typed cloudy.config())");
+        result!("config: schema.config present (typed cloudy.config())");
     }
 
     let services = resolution.services();
     if !services.is_empty() {
-        out!();
-        out!("services ({}):", services.len());
+        result!();
+        result!("services ({}):", services.len());
         let w_name = services.iter().map(|s| s.name.len()).max().unwrap_or(0);
         let w_req = services.iter().map(|s| s.request.len()).max().unwrap_or(0);
         for s in &services {
-            out!(
+            result!(
                 "  {:<w_name$}  {:<w_req$} ({})  ->  {} ({})",
                 s.name,
                 s.request,
@@ -76,10 +76,10 @@ pub(crate) fn check(path: Option<&Path>) -> Result<()> {
     }
 
     let types = resolution.types();
-    out!();
-    out!("types ({}):", types.len());
+    result!();
+    result!("types ({}):", types.len());
     if types.is_empty() {
-        out!("  (none)");
+        result!("  (none)");
         return Ok(());
     }
 
@@ -95,7 +95,7 @@ pub(crate) fn check(path: Option<&Path>) -> Result<()> {
             .owner
             .as_deref()
             .map_or_else(String::new, |o| format!("  ({o})"));
-        out!(
+        result!(
             "  {:<w_alias$}  {:<w_msg$}  ->  reiny/v3/<domain>/<namespace>/@out/<port>/{:<w_topic$}  [{:<w_mod$}]  {}{owner}",
             t.alias,
             t.message,

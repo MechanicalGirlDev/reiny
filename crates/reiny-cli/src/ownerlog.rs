@@ -41,7 +41,7 @@ pub(crate) fn finish() {
 }
 
 /// Standard error by a descriptor of its own: a write that hangs holds no lock that an
-/// `err!` elsewhere would take.
+/// `eprintln!` elsewhere would take.
 fn standard_error() -> io::Result<File> {
     #[cfg(unix)]
     let owned = std::os::fd::AsFd::as_fd(&io::stderr()).try_clone_to_owned()?;

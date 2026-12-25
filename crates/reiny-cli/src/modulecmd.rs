@@ -146,7 +146,7 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     if json {
         print_json(&state)?;
     } else {
-        out!("{}", serde_json::to_string_pretty(&state)?);
+        result!("{}", serde_json::to_string_pretty(&state)?);
     }
     // A script must not take an old record for the state of now. stderr has said why.
     if unsure {
@@ -155,7 +155,7 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
+pub(crate) fn stop(path: &Path, _json: bool) -> Result<()> {
     let root = root_dir(path)?;
     // Decided before anything is noted or sent, so that a refused stop cancels no `apply`.
     // Only the record of a running owner is compared, and in doubt it stops: what a crash
@@ -173,12 +173,9 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         }
     }
     let state = reiny_launch::stop(&root)?;
-    if json {
-        print_json(&state)
-    } else {
-        out!("{}", serde_json::to_string_pretty(&state)?);
-        Ok(())
-    }
+    // The stop is done: what cannot be written is dropped. It is JSON with `--json` or without.
+    out!("{}", serde_json::to_string_pretty(&state)?);
+    Ok(())
 }
 
 /// Refuse, or warn, as the record of the running owner says. A deployment that ended is
@@ -424,7 +421,7 @@ pub(crate) fn root_dir(path: &Path) -> Result<PathBuf> {
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
-    out!("{}", serde_json::to_string_pretty(value)?);
+    result!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 

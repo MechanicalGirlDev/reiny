@@ -323,9 +323,9 @@ fn capabilities(json: bool) -> Result<()> {
         controlled_apply: true,
     };
     if json {
-        out!("{}", serde_json::to_string(&capabilities)?);
+        result!("{}", serde_json::to_string(&capabilities)?);
     } else {
-        out!("{}", serde_json::to_string_pretty(&capabilities)?);
+        result!("{}", serde_json::to_string_pretty(&capabilities)?);
     }
     Ok(())
 }
@@ -373,7 +373,7 @@ where
     if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(level)
         .with_writer(writer)
-        // A line that cannot be written is lost. `tracing` would say so with `err!`,
+        // A line that cannot be written is lost. `tracing` would say so with `eprintln!`,
         // which panics when standard error is what takes no writes.
         .log_internal_errors(false)
         .try_init()

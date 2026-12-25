@@ -985,6 +985,15 @@ text in `Event::Error` and compares
 
 ## CLI lifecycle
 
+If standard output cannot be written, a reader that has gone (`| head`) leaves the
+exit code as it is, while any other write error makes a command whose output is its
+result (`status`, `plan`, `check`, `list`, `info`, `call`, `echo` and the like) exit
+with 1 and the reason on standard error, unless its code is not 0 anyway; `apply`,
+`run` and `stop` drop what they cannot write. The event stream of `--events` is read
+by a program and is not dropped: when that reader goes away, a first `apply` stops
+the whole deployment at its next event, with its cleanup. While nobody reads the
+output (a full pipe), Ctrl+C has no effect: use `reiny stop`.
+
 | Command | Effect |
 | --- | --- |
 | `reiny capabilities --json` | Report the exact CLI version and supported preparation, prepared-file, apply, builder and controlled-apply protocols. |

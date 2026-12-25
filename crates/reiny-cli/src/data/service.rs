@@ -82,7 +82,7 @@ fn list(bus: &BusArgs) -> Result<()> {
             .to_string(),
     )?;
     if srvs.is_empty() {
-        out!("(no live servers in domain {domain})");
+        result!("(no live servers in domain {domain})");
         return Ok(());
     }
     let schemas = collect_schemas_all(&session, &reiny::engine::Key::all(&domain).to_string());
@@ -116,9 +116,9 @@ fn list(bus: &BusArgs) -> Result<()> {
         .max()
         .unwrap_or(0)
         .max(8);
-    out!("{:<w_ty$}  ->  {:<w_resp$}  SRV", "TYPE_NAME", "RESPONSE");
+    result!("{:<w_ty$}  ->  {:<w_resp$}  SRV", "TYPE_NAME", "RESPONSE");
     for (ty, (resp, servers)) in &rows {
-        out!("{ty:<w_ty$}  ->  {resp:<w_resp$}  {}", servers.join(" "));
+        result!("{ty:<w_ty$}  ->  {resp:<w_resp$}  {}", servers.join(" "));
     }
     Ok(())
 }
@@ -197,14 +197,14 @@ fn call(args: &CallArgs) -> Result<()> {
                 sample.key_expr().as_str() == key,
                 "service reply came from a different endpoint"
             );
-            out!(
-                "{}",
-                decode_reply(
-                    &resp_codec,
-                    &sample.payload().to_bytes(),
-                    attachment_u64(sample)
-                )?
-            );
+            let answer = decode_reply(
+                &resp_codec,
+                &sample.payload().to_bytes(),
+                attachment_u64(sample),
+            )?;
+            crate::output::follow(format_args!("{answer}")).context(
+                "the service was called and only its answer is lost: do not call it again blindly",
+            )?;
             Ok(())
         }
         Err(e) => bail!("{}", error_reply(&e.payload().to_bytes())),
