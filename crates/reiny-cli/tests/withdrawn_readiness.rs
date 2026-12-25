@@ -8,6 +8,8 @@
 
 #[path = "withdrawn_readiness/owner_log.rs"]
 mod owner_log;
+#[path = "withdrawn_readiness/unmarked.rs"]
+mod unmarked;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -199,6 +201,13 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
         }
         "port-dropped" => drop(output),
         "ends" => return Ok(()),
+        // Asked to stop, it cleans up and returns as after any stop.
+        "port-dropped-heeds" => {
+            drop(output);
+            cloudy.shutdown().await;
+            std::fs::write(root.join(format!("{mode}.cleaned")), "")?;
+            return Ok(());
+        }
         other => panic!("unknown mode {other}"),
     }
     std::future::pending().await
