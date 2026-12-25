@@ -89,6 +89,8 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
 - SIGTERM and SIGHUP end a recording as Ctrl+C does. Before, they left a file that
   could not be read. A SIGHUP that is ignored (`nohup`) stays ignored.
 - A recorder whose transport closes under it says so and exits 1.
+- A `--ready-json` recorder that was stopped ends after 15 s also when its disk
+  hangs.
 - `--ready-json` records as before, without the queue, the count and the last
   line. It too keeps an existing `--out` and ends on SIGTERM and SIGHUP.
 
