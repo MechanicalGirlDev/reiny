@@ -3,9 +3,10 @@
 
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SendError, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
-use super::super::{atomic_json, replace_json, reply, validate_prepared};
+use super::super::{atomic_json, reply, validate_prepared};
+use super::plan_record::StagedPlan;
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopNotice, hosted};
 use crate::CancelToken;
 
@@ -17,7 +18,6 @@ const FAILED: &str = "the deployment failed during this apply; nothing was start
 const UNSAVABLE: &str = "the state cannot be saved, so nothing was changed";
 const UNWRITABLE: &str = "the deployment state cannot be saved: the disk does not answer; nothing was \
      changed";
-const UNRECORDABLE: &str = "the new plan cannot be recorded, so nothing was changed";
 
 pub(super) struct Apply {
     stream: TcpStream,
@@ -33,8 +33,8 @@ enum Plan {
     Verifying(Receiver<Result<PreparedDeployment>>),
     /// Verified. The disk is asked whether it takes writes before anything relies on it.
     Probing(Box<PreparedDeployment>, Receiver<Result<()>>),
-    /// Being written to `prepared.json`, before anything is stopped for it.
-    Recording(Box<PreparedDeployment>, Receiver<Result<()>>),
+    /// Being written beside the record, before anything is stopped for it.
+    Staging(Box<PreparedDeployment>, Receiver<Result<StagedPlan>>),
 }
 
 impl Apply {
@@ -56,34 +56,9 @@ impl Owner<'_> {
     }
 
     pub(super) fn refuse_applies(&mut self, reason: &str) {
-        for apply in std::mem::take(&mut self.applies) {
-            self.refuse(apply, reason);
+        for apply in self.applies.drain(..) {
+            apply.refuse(reason);
         }
-    }
-
-    fn refuse(&self, apply: Apply, reason: &str) {
-        // The plan that was recorded ahead is not taken over.
-        if matches!(apply.plan, Plan::Recording(..)) {
-            drop(self.record_plan(&self.desired));
-        }
-        apply.refuse(reason);
-    }
-
-    /// Have `plan` written to `prepared.json` on the writer's thread: a disk that does not
-    /// take it must not hold the loop.
-    fn record_plan(&self, plan: &PreparedDeployment) -> Receiver<Result<()>> {
-        let (sender, answer) = std::sync::mpsc::sync_channel(1);
-        let plan = plan.clone();
-        self.writer
-            .write(self.cache.join("prepared.json"), move |path| {
-                // Nobody listens when the running plan is put back. Nothing reads the file,
-                // so a failure to do that is only told.
-                if let Err(SendError(Err(error))) = sender.send(write_plan(path, &plan)) {
-                    tracing::warn!(error = %format!("{error:#}"), "the running plan is not on record");
-                }
-                Ok(())
-            });
-        answer
     }
 
     /// How the deployment as a whole has failed, or is about to: `Suspended` or `Failed`.
@@ -102,25 +77,23 @@ impl Owner<'_> {
             return;
         };
         if stop.load(Ordering::Acquire) || apply.stops.arrived() {
-            return self.refuse(apply, STOPPED);
+            return apply.refuse(STOPPED);
         }
         match failure {
-            Some(DeploymentPhase::Suspended) if !apply.failed => {
-                return self.refuse(apply, SUSPENDED);
-            }
-            Some(_) if !apply.failed => return self.refuse(apply, FAILED),
+            Some(DeploymentPhase::Suspended) if !apply.failed => return apply.refuse(SUSPENDED),
+            Some(_) if !apply.failed => return apply.refuse(FAILED),
             _ => {}
         }
         // Adopting a plan writes files, which would hold the loop on a disk that does not
         // answer.
         if self.writer.behind() {
             if self.writer.stalled() {
-                return self.refuse(apply, UNWRITABLE);
+                return apply.refuse(UNWRITABLE);
             }
             self.applies.push_front(apply);
             return;
         }
-        let prepared = match apply.plan {
+        let (prepared, staged) = match apply.plan {
             Plan::Queued(prepared) => match verify(*prepared, apply.cancel.clone()) {
                 Ok(receiver) => {
                     apply.plan = Plan::Verifying(receiver);
@@ -145,8 +118,8 @@ impl Owner<'_> {
             },
             Plan::Probing(prepared, answer) => match answer.try_recv() {
                 Ok(Ok(())) => {
-                    let recorded = self.record_plan(&prepared);
-                    apply.plan = Plan::Recording(prepared, recorded);
+                    let staged = self.stage_plan(&prepared);
+                    apply.plan = Plan::Staging(prepared, staged);
                     return self.applies.push_front(apply);
                 }
                 Ok(Err(error)) => return reply(apply.stream, Err(error.context(UNSAVABLE))),
@@ -160,22 +133,22 @@ impl Owner<'_> {
                     return self.applies.push_front(apply);
                 }
             },
-            // The writer has caught up, so the record has been tried.
-            Plan::Recording(prepared, recorded) => match recorded.try_recv() {
-                Ok(Ok(())) => *prepared,
+            // The writer has caught up, so the plan has been tried.
+            Plan::Staging(prepared, answer) => match answer.try_recv() {
+                Ok(Ok(staged)) => (*prepared, staged),
                 Ok(Err(error)) => {
-                    return reply(apply.stream, Err(error.context(UNRECORDABLE)));
+                    return reply(apply.stream, Err(error.context("nothing was changed")));
                 }
-                Err(_) => return reply(apply.stream, Err(anyhow::anyhow!("{UNRECORDABLE}"))),
+                Err(_) => {
+                    return reply(apply.stream, Err(anyhow::anyhow!("nothing was changed")));
+                }
             },
         };
         let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
         let result = self
-            .adopt(prepared, &interrupted)
+            .adopt(prepared, staged, &interrupted)
             .map(|()| self.status.clone());
-        if result.is_err() {
-            drop(self.record_plan(&self.desired));
-        }
+        self.discard_plan();
         reply(apply.stream, result);
     }
 
@@ -192,14 +165,6 @@ impl Owner<'_> {
             });
         answer
     }
-}
-
-/// Not synced, as nowhere a plan is taken over: nothing reads it after a crash.
-fn write_plan(path: &std::path::Path, plan: &PreparedDeployment) -> Result<()> {
-    // Tests choose what the disk answers to this write.
-    #[cfg(test)]
-    super::super::io::held::wait(&path.with_extension("write"))?;
-    replace_json(path, plan)
 }
 
 /// Check `prepared` away from the owner's loop: it reads every byte of every bundle.

@@ -9,7 +9,7 @@ use super::{BTreeMap, Context, Duration, FileLock, Instant, Path, PathBuf, Resul
 /// How long the loop gives a disk that keeps up, before it goes on without it.
 const PATIENCE: Duration = Duration::from_millis(100);
 /// How long the owner waits for a disk where it cannot go on without it.
-const SAVE_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const SAVE_LIMIT: Duration = Duration::from_secs(10);
 
 type Job = Box<dyn FnOnce(&Path) -> Result<()> + Send>;
 
@@ -171,6 +171,15 @@ impl StateWriter {
     }
 
     /// The error of a write that failed, told once.
+    /// The failed write that [`Self::failure`] has yet to tell, which stays for it.
+    pub(super) fn failing(&self) -> Option<String> {
+        self.0
+            .queue()
+            .error
+            .as_ref()
+            .map(|error| format!("{error:#}"))
+    }
+
     pub(super) fn failure(&self) -> Result<()> {
         match self.0.queue().error.take() {
             Some(error) => Err(error),

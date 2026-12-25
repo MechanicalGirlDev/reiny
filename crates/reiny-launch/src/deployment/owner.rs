@@ -558,13 +558,15 @@ impl Owner<'_> {
     fn apply(&mut self, mut prepared: PreparedDeployment) -> Result<()> {
         prepared.root = std::fs::canonicalize(&prepared.root)?;
         validate_prepared(&prepared, &CancelToken::default())?;
-        self.adopt(prepared, &|| false)
+        let staged = self.stage_plan(&prepared).recv()??;
+        self.adopt(prepared, staged, &|| false)
     }
 
     /// Adopt a verified plan. `interrupted` says whether a stop has arrived meanwhile.
     fn adopt(
         &mut self,
         prepared: PreparedDeployment,
+        staged: plan_record::StagedPlan,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<()> {
         ensure!(
@@ -606,11 +608,19 @@ impl Owner<'_> {
             return Err(error);
         }
         // Stopping what the plan replaces takes a while, in which a stop may arrive.
+        let recorded = if interrupted() {
+            Ok(())
+        } else {
+            self.commit_plan(staged, interrupted)
+        };
         if interrupted() {
             self.stop_all()?;
             self.status.phase = DeploymentPhase::Stopped;
             self.publish()?;
             anyhow::bail!(applying::STOPPED);
+        }
+        if let Err(error) = recorded {
+            return self.give_up(error);
         }
         self.desired = prepared;
         self.install_desired_status();
@@ -621,6 +631,17 @@ impl Owner<'_> {
         self.status.phase = DeploymentPhase::Starting;
         self.reconcile()?;
         self.observe()?;
+        // A disk that takes neither the files of a start nor the state leaves the plan half
+        // taken over, and `publish` would tell only this `apply` of it.
+        if self.start_failed() {
+            self.note()?;
+            self.writer.flush();
+            if let Some(error) = self.writer.failing() {
+                return self.give_up(anyhow::anyhow!(
+                    "the new plan cannot be started and the state cannot be saved: {error}"
+                ));
+            }
+        }
         self.publish()
     }
 
@@ -630,6 +651,28 @@ impl Owner<'_> {
         // Stop with the old observer registry: removed namespaces and replaced
         // providers may no longer be reachable through the new configuration.
         self.observer.configure(prepared)
+    }
+
+    /// The plan could be neither kept nor taken over as a whole: stop everything.
+    fn give_up(&mut self, reason: anyhow::Error) -> Result<()> {
+        self.stop_all()?;
+        self.status.phase = DeploymentPhase::Failed;
+        self.status.error = Some(format!("{reason:#}"));
+        self.note()?;
+        Err(reason)
+    }
+
+    /// Whether something of the plan just taken over has no process because of a failure.
+    fn start_failed(&self) -> bool {
+        self.status
+            .modules
+            .values()
+            .any(|module| module.phase == DeploymentPhase::Failed)
+            || self
+                .status
+                .component_hosts
+                .values()
+                .any(|host| host.error.is_some())
     }
 
     /// `stop_names` leaves the phase at `Stopping`, in which `observe` does nothing.
@@ -1157,6 +1200,7 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
 mod applying;
 mod attempts;
 mod connections;
+mod plan_record;
 mod readiness;
 #[cfg(test)]
 mod tests;
