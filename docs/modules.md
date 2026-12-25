@@ -1214,10 +1214,15 @@ or does not answer holds back neither a stop nor failure handling.
   Lines that do not fit in its queue while the disk does not answer, or that cannot
   be written, are dropped, and the log says how many once it takes lines again. At
   its end the owner waits up to 1 s for the log.
+- Every other state may be reported before it is recorded: the owner gives the disk
+  100 ms. After an owner that was killed, `reiny status` can show an earlier state
+  than it showed before.
 - That the deployment has stopped is reported only once it is recorded. The owner
   waits up to 10 s. After that, or after a write that fails, `reiny stop` exits
   with 1 and says `stopped, but the state could not be saved`: the modules have
-  ended, and `.reiny/state.json` still shows an earlier state.
+  ended, and `.reiny/state.json` still shows an earlier state. `reiny status` is
+  the exception: after an `apply` that a stop interrupted, it can show `stopped`
+  while the record is still on its way, or has failed.
 - While something is unwritten, no module is restarted and an `apply` waits. After
   10 s without progress it is refused.
 - An `apply` writes the state once more before it changes anything. If that fails,

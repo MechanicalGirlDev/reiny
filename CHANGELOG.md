@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A foreground `run` or `apply` of components fails when its stop is not recorded
+
+- A component deployment told those who wait that it had stopped before it wrote
+  the last record. When that write failed, `reiny stop` failed as it should, but a
+  foreground `run` or `apply` ended with success.
+
 ### Breaking: `reiny status` exits 1 when the owner does not answer
 
 - An owner that lived but did not answer made `reiny status` wait 30 s in silence and
