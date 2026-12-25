@@ -61,7 +61,12 @@ fn a_deaf_module_that_cannot_mark_its_withdrawal_is_ended() -> Result<()> {
 
 #[test]
 fn a_module_that_cannot_mark_its_withdrawal_is_asked_to_stop_first() -> Result<()> {
-    let (deployment, _module) = fails_once_withdrawn("port-dropped-heeds")?;
+    let (deployment, module) = fails_once_withdrawn("port-dropped-heeds")?;
+
+    // `run_with` returned an error, on which this program panics: it did not end as after
+    // any stop, and was not cut off either.
+    let error = module.error.context("no reason")?;
+    assert!(error.contains("exit status: 101"), "{error}");
 
     assert!(
         deployment
@@ -71,4 +76,22 @@ fn a_module_that_cannot_mark_its_withdrawal_is_asked_to_stop_first() -> Result<(
             .exists()
     );
     Ok(())
+}
+
+/// Its one thread is busy, so nothing of the SDK stops the child for it.
+#[test]
+fn an_owned_child_goes_with_a_module_that_ends_itself() -> Result<()> {
+    let (deployment, _module) = fails_once_withdrawn("blocked-host")?;
+
+    let child = deployment.pid("child")?;
+    let deadline = Instant::now() + PATIENCE;
+    while alive(child) {
+        ensure!(Instant::now() < deadline, "the child is left running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
 }

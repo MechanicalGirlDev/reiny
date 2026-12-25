@@ -279,3 +279,63 @@ async fn a_module_that_is_ready_again_in_time_is_not_ended() {
     assert!(!ended(&module));
     drop(output);
 }
+
+/// Another context of this process, under the same report as `first`.
+async fn second_context(first: &Module) -> ModuleContext {
+    let bus = Arc::new(Watching {
+        local: Local::new(),
+        mark: first.directory.0.join(MARK),
+        token_gone: Seen::default(),
+        engine_gone: Seen::default(),
+    });
+    let mut binding = bindings(SENDER);
+    binding.outputs.insert(
+        "outgoing".to_owned(),
+        OutputBinding {
+            contract: contract("test.Probe"),
+        },
+    );
+    let mut options = options(bus, binding);
+    options.module_report_path = Some(first.directory.0.join("report.json"));
+    ModuleContext::open(options).await.expect("second")
+}
+
+fn withdraw(cloudy: &ModuleContext) {
+    cloudy.module.ports.lock().expect("ports").ready = None;
+}
+
+/// The owner sees the token of the other one, and would stop nothing.
+#[tokio::test]
+async fn an_unmarked_withdrawal_ends_nothing_while_another_context_is_ready() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    second.ready().expect("second ready");
+    std::fs::create_dir(module.directory.0.join(MARK)).expect("obstacle");
+
+    withdraw(&module.cloudy);
+    tokio::time::sleep(PAST_THE_END).await;
+    assert!(!ended(&module), "ended while a context is ready");
+
+    withdraw(&second);
+    tokio::time::sleep(PAST_THE_END).await;
+    assert!(ended(&module), "the last one is gone as well");
+}
+
+/// Without a port that goes, which would request the shutdown by itself.
+#[tokio::test]
+async fn a_module_that_cannot_mark_its_withdrawal_is_asked_to_stop_after_the_grace() {
+    let module = module(&["outgoing"]).await;
+    let _output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    std::fs::create_dir(module.directory.0.join(MARK)).expect("obstacle");
+
+    withdraw(&module.cloudy);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!module.cloudy.shutdown.is_triggered(), "asked early");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(module.cloudy.shutdown.is_triggered(), "never asked");
+}

@@ -58,7 +58,47 @@ fn module() {
         return;
     }
     let options = RuntimeOptions::from_args("module", ZenohOptions::default());
+    if mode == "blocked-host" {
+        blocked_host(options, &PathBuf::from(root));
+        return;
+    }
     reiny::run_with(options, |cloudy| serve(cloudy, mode, PathBuf::from(root))).expect("module");
+}
+
+/// A host that withdraws its readiness while the one thread that would act on it is blocked.
+fn blocked_host(options: RuntimeOptions, root: &Path) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let cloudy = ModuleContext::open(options).await.expect("module");
+        let directory = root.join("host-runtime");
+        std::fs::create_dir(&directory).expect("directory");
+        let program = cloudy.artifact("child").expect("child");
+        let mut command = tokio::process::Command::new(program);
+        command.arg(format!("root={}", root.display()));
+        let mut child = cloudy
+            .spawn_owned_child("driver", &mut command, &directory)
+            .expect("child");
+        child.wait_ready().await.expect("child ready");
+        cloudy.ready().expect("ready");
+        std::fs::write(
+            root.join("blocked-host.pid"),
+            std::process::id().to_string(),
+        )
+        .expect("pid");
+        while !root.join("fail").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Holds the only worker, on which the supervisor of the child would run.
+        tokio::spawn(async { std::thread::sleep(Duration::from_secs(60)) });
+        std::thread::sleep(Duration::from_millis(200));
+        drop(cloudy);
+        std::thread::sleep(Duration::from_secs(60));
+        drop(child);
+    });
 }
 
 /// The session the owner's arguments describe, opened by the program itself.
@@ -208,6 +248,9 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
         "port-dropped-heeds" => {
             drop(output);
             cloudy.shutdown().await;
+            // Longer than the SDK waits before it gives the module up: the port that went has
+            // requested the shutdown already.
+            tokio::time::sleep(Duration::from_secs(3)).await;
             std::fs::write(root.join(format!("{mode}.cleaned")), "")?;
             return Ok(());
         }
@@ -302,7 +345,7 @@ impl Deployment {
             if mode.starts_with("own-") && *mode != "own-stops-then-closes" {
                 manifest["run"]["kind"] = json!("task");
             }
-            if *mode == "host" {
+            if mode.ends_with("host") {
                 manifest["run"]["companions"] = json!(["child"]);
                 manifest["owned_children"] = json!({ "driver": { "outputs": ["value"] } });
             }
