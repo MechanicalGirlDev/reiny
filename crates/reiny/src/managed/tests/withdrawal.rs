@@ -907,3 +907,46 @@ async fn an_end_that_hangs_holds_up_no_other_release() {
 
     assert!(released.is_ok(), "the release waits for the end of another");
 }
+
+/// From now on no thread can be started for the file of `module`; with `hung`, the start does
+/// not even return until that sender goes.
+fn no_more_threads(module: &Module, hung: Option<std::sync::mpsc::Receiver<()>>) {
+    super::super::files::NO_THREADS
+        .lock()
+        .expect("threads")
+        .insert(module.directory.0.join(MARK), hung);
+}
+
+/// The thread of a mark is there since `ready`: ending it while idle would leave a driver
+/// that ignores the shutdown running, unmarked, where no thread can be started any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_is_marked_where_no_thread_can_be_started_any_more() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    no_more_threads(&module, None);
+
+    drop(output);
+
+    assert!(module.directory.0.join(MARK).exists(), "not marked");
+}
+
+/// Nor does a release wait for the start of a thread, which can hang: the motor stays on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_does_not_wait_for_a_thread_to_be_started() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("ready");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (hung, holding) = std::sync::mpsc::channel::<()>();
+    no_more_threads(&module, Some(holding));
+
+    let released = drop_aside(output).recv_timeout(Duration::from_secs(2));
+    drop(hung);
+
+    assert!(released.is_ok(), "the release waits for a thread");
+    assert!(module.directory.0.join(MARK).exists(), "not marked");
+}

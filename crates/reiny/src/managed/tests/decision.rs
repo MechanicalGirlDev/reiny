@@ -58,8 +58,6 @@ struct World {
     marked_since: bool,
     /// Seconds for which nobody has been ready and no mark has stood since the withdrawal.
     never_marked_for: u32,
-    /// No thread can be started to write a mark.
-    no_threads: bool,
 }
 
 /// How the disk answers the job at the head; no answer at all is a disk that hangs.
@@ -81,8 +79,6 @@ enum Move {
     /// A port or the context goes.
     Drop(usize),
     Second,
-    /// From now on no mark can even be asked for.
-    LoseThreads,
     /// The end that was decided is carried out.
     Exit,
 }
@@ -103,14 +99,13 @@ impl World {
 
     fn tell(&mut self, event: Event) {
         let now = self.now();
-        let mut state = std::mem::take(&mut self.state);
-        state.drive(event, now, |step| {
+        let mut step = self.state.step(event, now);
+        while step != Step::Nothing {
             assert!(
                 self.withdrew,
                 "(c) {step:?} without a withdrawal, as on a healthy first `ready` that hangs"
             );
             match step {
-                Step::Write if self.no_threads => return false,
                 Step::Write => self.queue.push(Job::Mark(false)),
                 Step::Remove => self.queue.push(Job::Remove),
                 Step::Ask => {
@@ -119,9 +114,8 @@ impl World {
                 Step::End => self.end_pending = true,
                 Step::Nothing => {}
             }
-            true
-        });
-        self.state = state;
+            step = self.state.step(Event::Tick, now);
+        }
     }
 
     fn moves(&self) -> Vec<Move> {
@@ -152,9 +146,6 @@ impl World {
         // Carried out at once in reality: time does not pass first, other events may.
         if self.seconds < HORIZON && !self.end_pending {
             moves.push(Move::Second);
-        }
-        if !self.no_threads && self.seconds == 0 {
-            moves.push(Move::LoseThreads);
         }
         moves
     }
@@ -196,7 +187,6 @@ impl World {
                     world.tell(Event::GivenUp);
                 }
             }
-            Move::LoseThreads => world.no_threads = true,
             Move::Exit => {
                 world.end_pending = false;
                 if world.state.still_ends() {
@@ -264,12 +254,6 @@ impl World {
     }
 
     fn check(&self, path: &[Move]) {
-        let writes = self.queue.iter().filter(|job| matches!(job, Job::Mark(_)));
-        assert_eq!(
-            self.state.unanswered(),
-            writes.count(),
-            "(g) the state waits for a write that is not on its way: {path:?}"
-        );
         if self.anyone_ready() && self.mark == Some(true) {
             assert!(
                 self.remove_failed || self.queue.contains(&Job::Remove),
@@ -322,7 +306,6 @@ fn no_order_of_events_ends_a_ready_module_or_leaves_an_unready_one() {
         asked_at: None,
         marked_since: false,
         never_marked_for: 0,
-        no_threads: false,
     };
     let mut seen = HashMap::new();
 

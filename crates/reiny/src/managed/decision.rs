@@ -70,42 +70,15 @@ pub(super) enum Step {
 }
 
 impl State {
-    /// Take in `event`, and have `carry_out` do everything that follows from it. It returns
-    /// `false` where it could not: a write that no thread can be started for.
-    pub(super) fn drive(
-        &mut self,
-        event: Event,
-        now: Duration,
-        mut carry_out: impl FnMut(Step) -> bool,
-    ) {
-        let mut step = self.step(event, now);
-        while step != Step::Nothing {
-            let next = if step == Step::Write && !carry_out(step) {
-                Event::NotWritten
-            } else {
-                if step != Step::Write {
-                    carry_out(step);
-                }
-                Event::Tick
-            };
-            step = self.step(next, now);
-        }
-    }
-
     /// Looked at once more right before the process ends: not if a context has become ready
     /// since that was decided.
     pub(super) fn still_ends(&self) -> bool {
         self.ended
     }
 
-    /// How many writes of the mark it waits for.
-    #[cfg(test)]
-    pub(super) fn unanswered(&self) -> usize {
-        self.unanswered
-    }
-
-    /// Take in `event`, and say what is to be done next.
-    fn step(&mut self, event: Event, now: Duration) -> Step {
+    /// Take in `event`, and say what is to be done. Call with [`Event::Tick`] until there is
+    /// nothing left to do.
+    pub(super) fn step(&mut self, event: Event, now: Duration) -> Step {
         match event {
             Event::Announced => {
                 *self = Self {

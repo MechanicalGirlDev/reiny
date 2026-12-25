@@ -4,8 +4,9 @@
 
 ### The end of a module that cannot mark its withdrawal
 
-- Where no thread can be started to write a mark, what follows from that (asking the
-  program to stop, or the end) is no longer left out.
+- The process is ended no sooner than 2 s after the program was asked to stop. Where a
+  mark stood and was removed late, the request came at 4 s or later and the end 0.1 s
+  after it.
 - A context that becomes ready while the end is about to be carried out keeps the
   process.
 
