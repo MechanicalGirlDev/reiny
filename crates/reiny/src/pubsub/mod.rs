@@ -13,12 +13,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prost::Message;
 use tokio::sync::Notify;
 
 use crate::bus_metadata::{RawPresence, attachment_fingerprint, declare_schema, fingerprint};
+use crate::deferred_log;
 use crate::engine::{
     self, Callback, Delivery, DeliveryResult, Engine, Guard, Key, Payload, QueryParams,
     RawPublisher, RawQuery, RawReplies, SUB_CHUNK,
@@ -28,12 +29,18 @@ use crate::{Durability, History, MessageType, Qos, Result};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+#[path = "buffer_tests.rs"]
+mod buffer_tests;
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 #[path = "latched_tests.rs"]
 mod latched_tests;
 mod shared;
 
 /// The depth of the default receive buffer (Fifo). The same as zenoh's `API_DATA_RECEPTION_CHANNEL_SIZE`.
 const FIFO_CAPACITY: usize = 256;
+/// An overflowing fifo warns at most once per this long.
+const OVERFLOW_WARNING_EVERY: Duration = Duration::from_secs(5);
 /// How long a latched query waits before giving up. The same as zenoh's `get` default.
 const LATCHED_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -148,7 +155,10 @@ fn declare_latch(
             };
             // Carry the same fingerprint the live path does. Without it, only latched replies would slip past the check.
             if let Err(e) = query.reply_payload(&reply_key, payload, fingerprint(schema)) {
-                tracing::warn!(key = %reply_key, error = %e, "latched reply failed");
+                let key = reply_key.clone();
+                deferred_log::write(move || {
+                    tracing::warn!(key = %key, error = %e, "latched reply failed");
+                });
             }
         }),
     )
@@ -252,7 +262,7 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
         let core = Core::declare(
             engine,
             shutdown,
-            T::TYPE_NAME,
+            (mine.port().unwrap_or_default(), T::TYPE_NAME),
             sources,
             latched,
             latest,
@@ -296,32 +306,74 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
 
 /// What a subscriber's receive buffer has done since it was declared.
 ///
-/// Both buffers are quiet by design: the bounded default FIFO **blocks the engine's
-/// receive thread** when it fills (which stalls every subscription in the launch), and
-/// [`crate::bindings::ReceiveBuffer::Latest`]'s ring never blocks but throws the oldest sample away instead.
-/// Neither leaves a trace, so these counters — with the one-shot `warn!` beside them — are the only
-/// way to learn that "the robot freezes now and then" is a full buffer.
+/// No buffer ever holds up the engine's receive thread: a full one throws its oldest sample away,
+/// whatever the publisher's `QoS`. These counters, with the `warn!` beside them, are how to notice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubscriberStats {
     /// Samples the engine handed to this subscriber's buffer (the dropped ones included).
     pub received: u64,
-    /// Samples the ring threw away because it was full (`latest(n)` only).
+    /// Samples thrown away because the buffer was full.
     pub dropped: u64,
-    /// Times the engine's thread had to wait on a full Fifo (the default buffer only).
+    /// Always 0: no buffer makes the engine's thread wait. Kept so that existing code compiles.
     pub blocked: u64,
 }
 
 /// The counters behind [`SubscriberStats`], shared with the engine's callback.
-#[derive(Default)]
 struct Counters {
     received: AtomicU64,
     dropped: AtomicU64,
-    blocked: AtomicU64,
-    /// Whether the one-shot warning has already gone out.
+    /// Whether the ring's one-shot warning has already gone out.
     warned: AtomicBool,
+    /// What a fifo has not reported yet.
+    overflow: Mutex<Overflow>,
+    /// The subscription, as the warnings name it.
+    port: String,
+    ty: String,
+}
+
+/// The rate limit of a fifo's warning, without a timer.
+#[derive(Default)]
+struct Overflow {
+    warned_at: Option<Instant>,
+    unreported: u64,
+}
+
+/// What a fifo's warning has to say.
+enum Due {
+    /// Samples are being dropped from now on. How many is not known yet.
+    Started,
+    /// This many were dropped since the last count.
+    Dropped(u64),
+}
+
+impl Overflow {
+    /// Count one dropped sample, and say what warning is due.
+    fn add(&mut self, now: Instant) -> Option<Due> {
+        self.unreported += 1;
+        let Some(warned_at) = self.warned_at else {
+            self.warned_at = Some(now);
+            return Some(Due::Started);
+        };
+        if now.saturating_duration_since(warned_at) < OVERFLOW_WARNING_EVERY {
+            return None;
+        }
+        self.warned_at = Some(now);
+        Some(Due::Dropped(std::mem::take(&mut self.unreported)))
+    }
 }
 
 impl Counters {
+    fn new(port: &str, ty: &str) -> Self {
+        Self {
+            received: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            warned: AtomicBool::new(false),
+            overflow: Mutex::default(),
+            port: port.to_owned(),
+            ty: ty.to_owned(),
+        }
+    }
+
     fn note_received(&self) {
         self.received.fetch_add(1, Ordering::Relaxed);
     }
@@ -330,62 +382,72 @@ impl Counters {
         SubscriberStats {
             received: self.received.load(Ordering::Relaxed),
             dropped: self.dropped.load(Ordering::Relaxed),
-            blocked: self.blocked.load(Ordering::Relaxed),
+            blocked: 0,
         }
     }
 
-    /// Count a full buffer and say so **once**. Warning per sample buries the log; warning never is
-    /// how a stall stays unexplained — the same trade the fingerprint-mismatch warning already makes.
-    fn note_full(&self, ty: &str, dropping: bool) {
-        let counter = if dropping {
-            &self.dropped
-        } else {
-            &self.blocked
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        if self.warned.swap(true, Ordering::Relaxed) {
-            return;
-        }
-        if dropping {
-            tracing::warn!(
-                ty,
-                "receive ring is full; dropping the oldest sample. Read faster or raise `.latest(n)`"
-            );
-        } else {
-            tracing::warn!(
-                ty,
-                capacity = FIFO_CAPACITY,
-                "receive buffer is full; the engine's thread is blocked, which stalls every \
-                 subscription in this launch. Read faster or use `.latest(n)`"
-            );
+    /// A `latest(n)` ring threw a sample away, as it is meant to: say so **once**.
+    fn note_evicted(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        if !self.warned.swap(true, Ordering::Relaxed) {
+            let ty = self.ty.clone();
+            deferred_log::write(move || {
+                tracing::warn!(
+                    ty = %ty,
+                    "receive ring is full; dropping the oldest sample. Read faster or raise \
+                     `.latest(n)`"
+                );
+            });
         }
     }
-}
 
-/// The receive channel: a FIFO that blocks when full, or a ring that drops the oldest sample.
-/// `Subscriber<T>` stays independent of the selected buffer type.
-enum Chan {
-    Fifo(flume::Receiver<Delivery>),
-    Ring(Arc<Ring>),
-}
-
-impl Chan {
-    /// The next sample, with its latched record. Both are cancel-safe (no value already taken out is
-    /// held across an await point).
-    async fn recv(
-        &self,
-        queued: Option<&Queued>,
-        expected: Option<u64>,
-    ) -> Option<(Delivery, Option<Taken>)> {
-        match self {
-            // A Fifo never drops a sample, so its record is the oldest one of the route.
-            Self::Fifo(rx) => {
-                let sample = rx.recv_async().await.ok()?;
-                let mut queued = queued.map(|queued| lock(queued));
-                let taken = record_taken(queued.as_deref_mut(), expected, &sample);
-                Some((sample, taken))
+    /// A fifo threw its oldest sample away: one the module was meant to see.
+    fn note_overflow(&self, now: Instant) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        let due = lock(&self.overflow).add(now);
+        match due {
+            Some(Due::Started) => {
+                let (port, ty) = (self.port.clone(), self.ty.clone());
+                deferred_log::write(move || {
+                    tracing::warn!(
+                        port = %port,
+                        ty = %ty,
+                        capacity = FIFO_CAPACITY,
+                        "input buffer is full; from now on its oldest samples are dropped, and a \
+                         later warning counts them. Read it faster, or use `.latest(n)` if only \
+                         the newest matter"
+                    );
+                });
             }
-            Self::Ring(ring) => Some(ring.pop(queued, expected).await),
+            Some(Due::Dropped(dropped)) => self.warn_overflow(dropped),
+            None => {}
+        }
+    }
+
+    fn warn_overflow(&self, dropped: u64) {
+        let (port, ty) = (self.port.clone(), self.ty.clone());
+        let total = self.dropped.load(Ordering::Relaxed);
+        deferred_log::write(move || {
+            tracing::warn!(
+                port = %port,
+                ty = %ty,
+                dropped,
+                total,
+                capacity = FIFO_CAPACITY,
+                "input buffer is full; its oldest samples were dropped. Read it faster, or use \
+                 `.latest(n)` if only the newest matter"
+            );
+        });
+    }
+}
+
+impl Drop for Counters {
+    /// What was dropped since the last warning would otherwise never be reported.
+    fn drop(&mut self) {
+        let overflow = self.overflow.get_mut();
+        let rest = std::mem::take(&mut overflow.unwrap_or_else(PoisonError::into_inner).unreported);
+        if rest > 0 {
+            self.warn_overflow(rest);
         }
     }
 }
@@ -401,11 +463,29 @@ fn record_taken(
         .and_then(|queued| queued.take(&sample.key))
 }
 
-/// A ring of the most recent n samples. Drops the oldest when full.
+/// The receive buffer: a ring of the most recent n samples, which drops the oldest when full.
+/// The default `fifo` holds [`FIFO_CAPACITY`] of them, `latest(n)` n.
 struct Ring {
     queue: Mutex<VecDeque<Delivery>>,
     capacity: usize,
     notify: Notify,
+    /// No sample can arrive any more (see [`EndOfStream`]).
+    ended: AtomicBool,
+    /// Runs once, right after a reader has found the queue empty: a test puts the last sample and
+    /// the end of the stream exactly there.
+    #[cfg(test)]
+    found_empty: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// Held by a fifo's engine callback: once the engine lets that go, the stream ends when the queue
+/// is empty.
+struct EndOfStream(Arc<Ring>);
+
+impl Drop for EndOfStream {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::Release);
+        self.0.notify.notify_one();
+    }
 }
 
 impl Ring {
@@ -414,6 +494,9 @@ impl Ring {
             queue: Mutex::new(VecDeque::with_capacity(capacity)),
             capacity,
             notify: Notify::new(),
+            ended: AtomicBool::new(false),
+            #[cfg(test)]
+            found_empty: Mutex::default(),
         }
     }
 
@@ -433,23 +516,37 @@ impl Ring {
 
     /// Take the oldest sample together with its record: an eviction in between would take the
     /// record of another sample. The records are locked first, as the engine's callback does.
+    /// `None` once the stream has ended. Cancel-safe: no value already taken out is held across an
+    /// await point.
     async fn pop(
         &self,
         queued: Option<&Queued>,
         expected: Option<u64>,
-    ) -> (Delivery, Option<Taken>) {
+    ) -> Option<(Delivery, Option<Taken>)> {
         loop {
             // Register the waiter before looking at the queue — a push arriving in between is not missed.
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // The flag is read before the queue is looked at, never after. The last sample is
+            // pushed before the stream ends, so "ended, and then empty" means that nothing is left.
+            // The other way round, that push and the end can both fall between the look and the
+            // read, and the sample is lost.
+            let ended = self.ended.load(Ordering::Acquire);
             {
                 let mut queued = queued.map(|queued| lock(queued));
                 let sample = lock(&self.queue).pop_front();
                 if let Some(sample) = sample {
                     let taken = record_taken(queued.as_deref_mut(), expected, &sample);
-                    return (sample, taken);
+                    return Some((sample, taken));
                 }
+                #[cfg(test)]
+                if let Some(found_empty) = lock(&self.found_empty).take() {
+                    found_empty();
+                }
+            }
+            if ended {
+                return None;
             }
             notified.await;
         }
@@ -461,13 +558,22 @@ impl Ring {
 /// `recv` returns `None` on shutdown (Ctrl+C / SIGTERM / [`crate::ModuleContext::shutdown_now`]), so a
 /// `while let Some(m) = sub.recv().await` loop falls out of its own accord.
 ///
+/// # buffering
+///
+/// By default a subscriber holds up to 256 samples in order (`latest(n)`: the newest n). When the
+/// default buffer is full, its oldest sample is thrown away, with a warning that names the port;
+/// a later warning counts what was lost, and [`Subscriber::stats`] has the count at any time. This
+/// is so for `command` publishers as well: their `QoS` holds a publisher back on the way to the receiving process, not until the
+/// application has read. A command that is sent once can therefore be lost: send it as an RPC and
+/// check the reply.
+///
 /// # latched
 ///
 /// A latched input receives, per publisher, the live values in order and the publisher's retained
 /// value unless a live one supersedes it. A late subscriber gets that last value while the
 /// publisher is still running.
 ///
-/// This is for state, not for commands: with `latest(n)` buffering,
+/// This is for state, not for commands: when the receive buffer overflows, with
 /// several sources, a restart of the publisher, or just after joining, the subscriber can in rare
 /// cases miss a newer value or end on an older one. A command that is sent once (stop, start, mode
 /// change) belongs in an RPC whose reply is checked; `Ok` from a send is never a delivery receipt.
@@ -512,7 +618,7 @@ pub struct Subscriber<T> {
 
 impl<T> Subscriber<T> {
     /// What this subscriber's receive buffer has done so far. See [`SubscriberStats`] for why the
-    /// numbers matter — a non-zero `dropped` or `blocked` is a real problem, not a statistic.
+    /// numbers matter: a non-zero `dropped` means that the module did not see every sample.
     #[must_use]
     pub fn stats(&self) -> SubscriberStats {
         self.core.counters.snapshot()
@@ -568,11 +674,19 @@ impl RawSubscriber {
         each: Option<Each>,
     ) -> Result<Self> {
         let expected = input.map(|(_, schema)| schema);
+        let port = input.and_then(|(key, _)| key.port()).unwrap_or_default();
         let each = each.map(|each| -> Callback<Delivery> {
             Box::new(move |sample| each(envelope(expected, sample)))
         });
         let core = Core::declare(
-            engine, shutdown, ty, sources, latched, latest, expected, each,
+            engine,
+            shutdown,
+            (port, ty),
+            sources,
+            latched,
+            latest,
+            expected,
+            each,
         )?;
         let (presence, expected_schema) = match input {
             Some((key, schema)) => (
@@ -777,8 +891,8 @@ impl Handed {
 /// What a typed and a raw subscriber share: the subscription, its receive buffer, and latched's
 /// "presence first, then get" with latest-wins. It hands out samples; decoding is the layer above.
 struct Core {
-    chan: Chan,
-    /// Where samples go instead of `chan`.
+    ring: Arc<Ring>,
+    /// Where samples go instead of `ring`.
     handed: Option<Arc<Handed>>,
     /// The subscription handle (merely held; dropping it undeclares).
     _guard: Vec<Guard>,
@@ -798,7 +912,7 @@ struct Core {
     queried: HashSet<Key>,
     /// The sources a live sample has already been delivered from. A latched reply arriving later is dropped.
     seen: HashSet<Key>,
-    /// The live samples not yet taken out of `chan`, only when latched.
+    /// The live samples not yet taken out of `ring`, only when latched.
     queued: Option<Queued>,
     /// The latest reply of each route that has live samples waiting. Discarded when one of them
     /// is handed out, handed out itself when they are all gone without that.
@@ -811,18 +925,20 @@ struct Core {
 }
 
 impl Core {
-    /// Subscribe to resolved output keys behind a Fifo or a `latest` ring.
+    /// Subscribe to resolved output keys behind a Fifo or a `latest` ring. `name` is the port and
+    /// the type, for messages.
     #[allow(clippy::too_many_arguments)]
     fn declare(
         engine: &Arc<dyn Engine>,
         shutdown: Shutdown,
-        ty: &str,
+        name: (&str, &str),
         keys: Vec<Key>,
         latched: bool,
         latest: Option<usize>,
         expected: Option<u64>,
         each: Option<Callback<Delivery>>,
     ) -> Result<Self> {
+        let (port, ty) = name;
         let caps = engine.caps();
         if keys.iter().any(|key| key.source.is_none()) && !caps.wildcard_source {
             anyhow::bail!(
@@ -834,66 +950,50 @@ impl Core {
                 "subscriber of {ty}: this engine has no query / liveliness, which latched needs"
             );
         }
-        // reiny owns the receive buffer. The engine's callback only pushes onto it (and counts).
-        let counters = Arc::new(Counters::default());
-        let label = ty.to_string();
+        // reiny owns the receive buffer. The engine's callback only pushes onto it (and counts) and
+        // never waits: a full buffer gives up its oldest sample. Waiting would hold the engine's
+        // receive thread, on which `@stop` and every other subscription arrive.
+        let counters = Arc::new(Counters::new(port, ty));
         let queued = latched.then(Queued::default);
         let arriving = queued.clone();
-        let (chan, on_sample): (Chan, Callback<Delivery>) = if let Some(n) = latest {
-            let ring = Arc::new(Ring::new(n));
-            let sink = Arc::clone(&ring);
-            let counters = Arc::clone(&counters);
-            (
-                Chan::Ring(ring),
-                Box::new(move |s: Delivery| {
-                    counters.note_received();
-                    // Locked across the push, so that `recv` never sees the new sample with the
-                    // evicted one still counted: nothing would wake it to look again.
-                    let mut queued = arriving.as_ref().map(|queued| lock(queued));
-                    if let Some(queued) = queued.as_mut()
-                        && accepts(expected, &s)
-                    {
-                        queued.add(&s.key);
-                    }
-                    if let Some(evicted) = sink.push(s) {
-                        if let Some(queued) = queued.as_mut()
-                            && accepts(expected, &evicted)
-                        {
-                            queued.take(&evicted.key);
-                        }
-                        counters.note_full(&label, true);
-                    }
-                }),
-            )
-        } else {
-            let (tx, rx) = flume::bounded(FIFO_CAPACITY);
-            let counters = Arc::clone(&counters);
-            (
-                Chan::Fifo(rx),
-                Box::new(move |s: Delivery| {
-                    counters.note_received();
-                    if let Some(queued) = arriving.as_ref()
-                        && accepts(expected, &s)
-                    {
-                        lock(queued).add(&s.key);
-                    }
-                    // The behaviour is unchanged — a full buffer still blocks the engine's thread,
-                    // as zenoh's FifoChannel does. `try_send` runs first only so that it can be counted.
-                    if let Err(flume::TrySendError::Full(s)) = tx.try_send(s) {
-                        counters.note_full(&label, false);
-                        let _ = tx.send(s);
-                    }
-                }),
-            )
-        };
+        let ring = Arc::new(Ring::new(latest.unwrap_or(FIFO_CAPACITY)));
+        let fifo = latest.is_none();
+        // Only a fifo's stream ends with its callback.
+        let end = fifo.then(|| EndOfStream(Arc::clone(&ring)));
+        let sink = Arc::clone(&ring);
+        let counting = Arc::clone(&counters);
+        let on_sample: Arc<dyn Fn(Delivery) + Send + Sync> = Arc::new(move |s: Delivery| {
+            let _until_dropped = &end;
+            counting.note_received();
+            // Locked across the push, so that `recv` never sees the new sample with the evicted one
+            // still counted: nothing would wake it to look again.
+            let mut queued = arriving.as_ref().map(|queued| lock(queued));
+            if let Some(queued) = queued.as_mut()
+                && accepts(expected, &s)
+            {
+                queued.add(&s.key);
+            }
+            let Some(evicted) = sink.push(s) else { return };
+            if let Some(queued) = queued.as_mut()
+                && accepts(expected, &evicted)
+            {
+                queued.take(&evicted.key);
+            }
+            drop(queued);
+            if fifo {
+                counting.note_overflow(Instant::now());
+            } else {
+                counting.note_evicted();
+            }
+        });
         let handed = each.map(|each| {
             Arc::new(Handed {
                 each,
                 live: Mutex::default(),
             })
         });
-        let on_sample: Arc<dyn Fn(Delivery) + Send + Sync> = match &handed {
-            None => Arc::from(on_sample),
+        let on_sample = match &handed {
+            None => on_sample,
             Some(handed) => handed.callback(&counters, &keys, latched, expected),
         };
         let mut guards = Vec::new();
@@ -913,7 +1013,7 @@ impl Core {
 
         tracing::debug!(?keys, latched, latest = ?latest, "subscriber declared");
         Ok(Self {
-            chan,
+            ring,
             handed,
             _guard: guards,
             counters,
@@ -946,7 +1046,7 @@ impl Core {
     /// returns or stores it, with no await in between.
     async fn recv(&mut self, decodes: Decodes) -> Option<Delivery> {
         let Self {
-            chan,
+            ring,
             handed,
             engine,
             latched,
@@ -1023,7 +1123,7 @@ impl Core {
                         }
                     }
                 }
-                received = chan.recv(queued.as_ref(), *expected), if handed.is_none() => {
+                received = ring.pop(queued.as_ref(), *expected), if handed.is_none() => {
                     let (sample, taken) = received?; // channel closed
                     if sample.key.chunk.is_some()
                         || !keys.iter().any(|key| key.matches(&sample.key)) {
@@ -1232,7 +1332,7 @@ mod tests {
             let mut subscriber = Core::declare(
                 &receiver.engine,
                 receiver.shutdown_handle(),
-                State::TYPE_NAME,
+                ("state", State::TYPE_NAME),
                 vec![key.clone()],
                 true,
                 None,
@@ -1326,7 +1426,7 @@ mod tests {
             let mut subscriber = Core::declare(
                 &receiver.engine,
                 receiver.shutdown_handle(),
-                State::TYPE_NAME,
+                ("in", State::TYPE_NAME),
                 vec![key.clone()],
                 true,
                 None,
@@ -1489,8 +1589,8 @@ mod tests {
         );
     }
 
-    /// `latest(n)` keeps the newest n and drops the oldest — the opposite of the default Fifo, and the
-    /// reason a GUI reading a high-rate state at frame rate does not stall the whole launch.
+    /// `latest(n)` keeps the newest n and drops the oldest, as the default Fifo does at 256. A GUI
+    /// reading a high-rate state at frame rate wants a small n, not a queue of old values.
     #[tokio::test]
     async fn ring_keeps_the_newest_and_drops_the_oldest() {
         let ring = Ring::new(2);
@@ -1499,7 +1599,7 @@ mod tests {
         }
         let mut got = Vec::new();
         for _ in 0..2 {
-            let s = ring.pop(None, None).await.0;
+            let s = ring.pop(None, None).await.expect("sample").0;
             got.push(State::decode(s.payload.bytes()).unwrap().x);
         }
         assert_eq!(got, [3, 4], "the two newest, in order");
@@ -1517,7 +1617,7 @@ mod tests {
                 ring.push(sample(State { x: 9 }.encode_to_vec(), None));
             })
         };
-        let s = ring.pop(None, None).await.0;
+        let s = ring.pop(None, None).await.expect("sample").0;
         assert_eq!(State::decode(s.payload.bytes()).unwrap().x, 9);
         pusher.await.unwrap();
     }

@@ -595,14 +595,37 @@ error. Receive buffering and retained history remain separate from congestion.
 The former `reliable` profile spelling is rejected. RPC permits only the
 `default` profile; its request/response behavior is not a stream QoS policy.
 
-With Zenoh, an input with the default `fifo` that the module does not read, or
-reads more slowly than it is filled, can keep `reiny stop` from reaching the
-module. Once 256 samples wait, the thread that received the next one waits for the
-reader, and the stop request arrives on those same threads. The module is then
-killed without cleanup, although `reiny stop` reports success. This needs neither
-a hung peer nor a broken network. Read every input until the process ends, also
-during a slow startup and during cleanup, or give the input
-`buffer: { latest: 1 }`, which keeps only the newest sample and drops the others.
+A `fifo` input holds up to 256 samples, in order. When the module reads it more
+slowly than it is filled, or not at all, the oldest sample is dropped to make
+room, for every `qos`, `command` included. This also happens to a fast reader when
+more than 256 arrive in a burst before it gets to them. The module logs a warning with the
+port name at the first loss, without a number. The number follows with a loss at
+least 5 s later, or when the input is dropped, so one burst is not counted in the
+log until then, and not at all if the process is killed; `stats().dropped` has
+the count at any time. Nothing waits for the reader, because that would also hold back
+whatever else the module receives, the request of `reiny stop` among it.
+The warnings of the `reiny` crate are written on a thread of their own, not on the
+one the engine receives on. That thread can still be held up by what else runs
+there: the log lines of the engine itself (such as Zenoh's), a callback given to
+`raw_input_each` that logs, and a reply sent from it (`busy`, the retained value
+of `replay: last`, a schema).
+For a command of which only the newest value counts (a velocity, a joint target),
+give the input `buffer: { latest: 1 }` in the manifest of the **module that
+receives it**; the deployment that wires it cannot set this.
+
+```yaml
+in:
+  command: { type: Command, buffer: { latest: 1 } }
+```
+
+A full `fifo` is 256 / (sending rate) seconds old, and a reader that falls behind
+works through it in order. In one measurement, a driver that had paused for 3 s
+then handled 236 old commands one by one, up to 2.55 s old: the robot follows a
+motion of the past. With `latest: 1` it handles none of them.
+
+`command` keeps a publisher from dropping under congestion on the way; it does
+not promise that the application sees the sample. A command that is sent once
+can be lost in a full queue: send it as an RPC and check the reply.
 
 With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
 default `wait_before_close`) when a peer hangs, such as a suspended process or a
@@ -624,9 +647,6 @@ let server = tokio::spawn(serve(requests));        // replies
 module.shutdown().await;
 motors.release(); // first: do not join `control` or `server` before this
 ```
-
-This shape helps only if the stop arrives: every input must be read as described
-above, in all of these tasks.
 
 The release must not need anything the putting or replying task holds, such as a
 lock or the motor driver itself. It is no guarantee either: give the hardware a
@@ -671,10 +691,9 @@ and listen endpoints and multicast scouting.
 In a routed component host one put serves both paths. Readers on other hosts get
 the Zenoh policy, so a `command` put can block as described above. Readers on
 the same host are served by the Local queue, which `qos` does not affect: it is
-unbounded, and `sensor` does not drop there. One thread delivers it, so a slow
-reader with the default `fifo` buffer stops delivery between all components of
-the host, also on unrelated streams, while the queue grows. Give such a reader
-`buffer: { latest: 1 }`. The same holds in a `transport: local` host.
+unbounded, and `sensor` does not drop there. One thread delivers it and does not
+wait for a reader: a slow one with `fifo` loses its oldest samples, as described
+above. The same holds in a `transport: local` host.
 
 ### What `retention: last` and `replay: last` promise
 
@@ -683,8 +702,8 @@ subscriber that starts late gets the last value, while the publisher is still
 running. Values are not numbered, so:
 
 - the subscriber may see a value twice;
-- with `buffer: { latest: n }`, several sources, a restart of the publisher, or
-  just after joining, it can in rare cases miss a newer value or end on an older
+- when the receive buffer overflows, with several sources, after a restart of
+  the publisher, or just after joining, it can in rare cases miss a newer value or end on an older
   one, until that source publishes again.
 
 Use it for state, not for commands. A command that is sent once (stop, start,
@@ -832,7 +851,24 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
 - A `@stop` request makes the module begin to stop at once, and is acknowledged on
   the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
   keep the context until the cleanup is done: release the motors first, then drop
-  the context. The ack means "stop requested", not "process exited", and it can
+  the context. With a standard output that hangs, dropping it also waits up to
+  500 ms for the last warnings, so keep that order: motor, then log, then context.
+  A log pipe that hangs holds that drop up; a motor released before it is not
+  affected. In a `select!` loop, write `biased;` and put shutdown first, or an
+  input that is always ready can win against it again and again:
+
+  ```rust,ignore
+  loop {
+      tokio::select! {
+          biased;
+          () = cloudy.shutdown() => break,
+          Some(command) = commands.recv() => motor.drive(command),
+      }
+  }
+  motor.release(); // Before `cloudy` is dropped.
+  ```
+
+  The ack means "stop requested", not "process exited", and it can
   still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
@@ -1002,7 +1038,8 @@ session = Session.open(
     arguments.get("--zenoh-config"),
     arguments["--module-bindings"],
 )
-# The input `command` of type `Command`, as main.yaml declares it.
+# The input `command` of type `Command`, as main.yaml declares it. A driver wants
+# only the newest command: `buffer: { latest: 1 }` in that declaration.
 commands = session.subscriber("command", "Command", SCHEMA)
 motor = Motor()
 try:
@@ -1028,6 +1065,8 @@ finally:
 - `reiny stop` exits with success also when it had to kill the module. Whether the
   release ran shows in the module's own output (`stderr.log` below the module's
   directory in `.reiny/generations/`), not in the exit code.
+- Release the motor before you let go of the session: a log pipe that hangs can
+  hold up the end of the module.
 - A module that only sends asks in the same way.
 - The query is `is_shutdown()` in Python, Ruby and C++, `isShutdown()` in Node,
   Kotlin and Swift, `IsShutdown()` in C# and `reiny_session_is_shutdown` in C.
