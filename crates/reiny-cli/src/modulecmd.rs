@@ -155,7 +155,7 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stop(path: &Path, _json: bool) -> Result<()> {
+pub(crate) fn stop(path: &Path) -> Result<()> {
     let root = root_dir(path)?;
     // Decided before anything is noted or sent, so that a refused stop cancels no `apply`.
     // Only the record of a running owner is compared, and in doubt it stops: what a crash

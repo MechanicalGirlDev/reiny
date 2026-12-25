@@ -1,9 +1,20 @@
 use super::{
     BTreeMap, DeploymentClient, DeploymentPlan, IsTerminal, Path, Result, Serialize, print_json,
 };
+use anyhow::Context as _;
 
 pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
     let plan = DeploymentPlan::load(path, update)?;
+    let reported = report(&plan, json);
+    if update {
+        // Whatever fails now, the revisions have been taken.
+        reported.context("the lock file of the Git modules has been written")
+    } else {
+        reported
+    }
+}
+
+fn report(plan: &DeploymentPlan, json: bool) -> Result<()> {
     let current = DeploymentClient::find(&plan.workspace_path(""))?
         .map(|client| client.status())
         .transpose()?;
@@ -13,10 +24,10 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
             "stop the existing owner before changing deployment or domain"
         );
     }
-    let changes = planned_changes(&plan, current.as_ref());
+    let changes = planned_changes(plan, current.as_ref());
     if json {
         print_json(&PlanView {
-            declaration: &plan,
+            declaration: plan,
             changes: &changes,
         })?;
     } else {
@@ -70,7 +81,7 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
         for change in &changes {
             result!("  {}: {}", change.action, change.namespace);
         }
-        print_flow(&plan)?;
+        print_flow(plan)?;
     }
     Ok(())
 }

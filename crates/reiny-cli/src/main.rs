@@ -257,9 +257,10 @@ fn dispatch(command: Command) -> Result<()> {
             applycmd::apply_args(args)
         }
         Command::Status { path, json } => modulecmd::status(&path, json),
-        Command::Stop { path, json } => {
+        // The record is printed as JSON with `--json` or without.
+        Command::Stop { path, json: _ } => {
             init_tracing("info");
-            modulecmd::stop(&path, json)
+            modulecmd::stop(&path)
         }
         Command::Supervise { prepared } => {
             let log = ownerlog::start().context("starting the log thread")?;
