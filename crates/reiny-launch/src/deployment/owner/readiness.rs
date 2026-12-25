@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use super::super::process::Sight;
 use super::{Context, DeploymentPhase, Owner, Result, STOP_GRACE};
 
 /// Why a module that withdrew its readiness itself, and did not end, has failed.
@@ -11,8 +12,8 @@ pub(super) const WITHDREW: &str = "application withdrew its readiness";
 /// Whether the SDK left its mark beside `report`: it withdrew the readiness itself, after a
 /// fault or at the end of the module. A lost connection or a stalled process leaves none, and
 /// neither does an SDK older than the mark.
-pub(super) fn withdrawn(report: &Path) -> bool {
-    mark(report).exists()
+pub(super) fn mark_length(report: &Path) -> Option<u64> {
+    std::fs::metadata(mark(report)).ok().map(|it| it.len())
 }
 
 /// Whether the SDK said, by the name of a second file, that the transport closed under the
@@ -41,11 +42,12 @@ impl Owner<'_> {
         let process = process.context("missing owned process")?;
         if !self.retiring.busy() {
             let ready = self.observer.ready(name)?;
-            let withdrawn = !ready && !process.mark_is_old() && withdrawn(report);
+            let length = (!ready).then(|| mark_length(report)).flatten();
+            let withdrawn = length.is_some_and(|length| !process.is_old_mark(length));
             process.note_answer(ready, marked, withdrawn);
             return Ok((true, ready, withdrawn));
         }
-        let new = marked == Some(true) && process.had_no_mark();
+        let new = matches!(marked, Sight::Mark(length) if process.is_new_mark(length));
         let reported = process.has_withdrawn() || new;
         let phase = self.status.modules.get(name).map(|module| module.phase);
         let ready = phase == Some(DeploymentPhase::Ready) && !reported;

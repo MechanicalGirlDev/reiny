@@ -6,6 +6,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use std::io::Write as _;
+
 use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP};
 use super::*;
 use crate::FailurePolicy;
@@ -1048,7 +1050,12 @@ fn write_mark(deployment: &mut Deployment, name: &str) -> Result<()> {
     let namespace = deployment.sibling(name);
     let generation = deployment.owner.status.modules[&namespace].generation;
     let directory = deployment.owner.launcher.directory(generation);
-    std::fs::write(directory.join("report.json.withdrawn"), "")?;
+    // As the SDK does at each withdrawal.
+    let mut options = std::fs::OpenOptions::new();
+    let options = options.create(true).append(true);
+    options
+        .open(directory.join("report.json.withdrawn"))?
+        .write_all(b".")?;
     Ok(())
 }
 
@@ -1095,9 +1102,9 @@ fn a_mark_found_without_the_bus_stops_nothing_until_the_bus_is_asked() -> Result
 }
 
 /// A read that does not return for a long time.
-fn hanging(_: &std::path::Path) -> bool {
+fn hanging(report: &std::path::Path) -> Option<u64> {
     std::thread::sleep(Duration::from_secs(60));
-    true
+    report.to_str().map(|_| 1)
 }
 
 #[test]
@@ -1238,4 +1245,106 @@ fn a_mark_the_bus_has_only_just_said_ready_beside_still_counts() -> Result<()> {
     deployment.owner.observe()?;
     assert_eq!(status_of(&deployment, &faulty), DeploymentPhase::Stopping);
     deployment.owner.stop_all()
+}
+
+/// The mark is old, and then the module withdraws everything: whatever the SDK did to the
+/// mark, `change` has it, and the robot has to stop as it does without the old mark.
+fn withdraws_for_good_after_an_old_mark(change: fn(&mut Deployment) -> Result<()>) -> Result<()> {
+    let (mut deployment, observer) = running(&["driver"], &["module"])?;
+    let controller = deployment.sibling("module");
+    leave_mark(&mut deployment, "module")?;
+    change(&mut deployment)?;
+    set_unready(observer, &controller, true);
+    deployment.owner.observe()?;
+    deployment.age_of(&controller, STOP_GRACE)?;
+    until_suspended(&mut deployment)?;
+    assert_eq!(status_of(&deployment, &controller), DeploymentPhase::Failed);
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_after_an_old_mark_stops_the_deployment() -> Result<()> {
+    withdraws_for_good_after_an_old_mark(|deployment| write_mark(deployment, "module"))
+}
+
+/// The SDK empties the mark when the disk takes no more.
+#[test]
+fn a_withdrawal_that_a_full_disk_lets_only_empty_the_mark_counts() -> Result<()> {
+    withdraws_for_good_after_an_old_mark(|deployment| {
+        let namespace = deployment.sibling("module");
+        let generation = deployment.owner.status.modules[&namespace].generation;
+        let directory = deployment.owner.launcher.directory(generation);
+        std::fs::write(directory.join("report.json.withdrawn"), "")?;
+        Ok(())
+    })
+}
+
+/// The module became ready anew, which removes the mark, and then withdrew.
+#[test]
+fn a_mark_written_again_after_it_was_seen_gone_counts() -> Result<()> {
+    withdraws_for_good_after_an_old_mark(|deployment| {
+        let namespace = deployment.sibling("module");
+        let generation = deployment.owner.status.modules[&namespace].generation;
+        let directory = deployment.owner.launcher.directory(generation);
+        std::fs::remove_file(directory.join("report.json.withdrawn"))?;
+        look(deployment)?;
+        write_mark(deployment, "module")
+    })
+}
+
+#[test]
+fn a_withdrawal_after_an_old_mark_counts_while_another_module_is_stopped() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let marking = deployment.sibling("module");
+    leave_mark(&mut deployment, "module")?;
+    let requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    write_mark(&mut deployment, "module")?;
+    set_unready(observer, &marking, true);
+    look(&mut deployment)?;
+    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Degraded);
+    deployment.age_of(&marking, STOP_GRACE)?;
+    answer(&requests, "camera");
+    deployment.owner.finish_retiring()?;
+    deployment.owner.observe()?;
+    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Stopping);
+    deployment.owner.stop_all()
+}
+
+/// Two of three contexts closed: the mark grows, and one context keeps the module ready.
+#[test]
+fn a_second_context_closed_while_one_stays_ready_stops_nothing() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let controller = deployment.sibling("module");
+    leave_mark(&mut deployment, "module")?;
+    leave_mark(&mut deployment, "module")?;
+    withdraw(&mut deployment, observer, &["camera"])?;
+    look(&mut deployment)?;
+    deployment.age_of(&controller, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    let module = status(&deployment, "module");
+    assert_eq!(
+        (module.phase, &module.error),
+        (DeploymentPhase::Ready, &None)
+    );
+    deployment.owner.stop_all()
+}
+
+/// The same while the bus does not see the module: there is no ready to go by.
+#[test]
+fn a_mark_seen_gone_without_a_ready_and_written_again_counts() -> Result<()> {
+    let (mut deployment, observer) = running(&["driver"], &["module"])?;
+    let controller = deployment.sibling("module");
+    leave_mark(&mut deployment, "module")?;
+    set_unready(observer, &controller, true);
+    let generation = deployment.owner.status.modules[&controller].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    std::fs::remove_file(directory.join("report.json.withdrawn"))?;
+    look(&mut deployment)?;
+    write_mark(&mut deployment, "module")?;
+    deployment.owner.observe()?;
+    deployment.age_of(&controller, STOP_GRACE)?;
+    until_suspended(&mut deployment)?;
+    assert_eq!(status_of(&deployment, &controller), DeploymentPhase::Failed);
+    Ok(())
 }

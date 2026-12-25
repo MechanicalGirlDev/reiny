@@ -7,7 +7,6 @@ use super::{
     PreparedModule, Result, replace_json,
 };
 
-/// Allocates one monotonic generation sequence for both process modes.
 /// Read by the SDK, as `<owner>:<nanoseconds>` on the owner's monotonic clock: a stop request of
 /// this owner that is older was meant for an earlier process.
 const SPAWNED_ENV: &str = "REINY_SPAWNED";
@@ -35,6 +34,7 @@ fn spawned(_owner: &str) -> Option<String> {
     None
 }
 
+/// Allocates one monotonic generation sequence for both process modes.
 pub(super) struct ProcessLauncher {
     generation: u64,
     directory: PathBuf,
@@ -170,17 +170,26 @@ pub(super) struct OwnedProcess {
 /// leaves a mark just before it withdraws.
 const OLD_MARK: Duration = Duration::from_secs(1);
 
+/// What a look found beside a report.
+#[derive(Clone, Copy)]
+pub(super) enum Sight {
+    NotLooked,
+    NoMark,
+    /// A mark of this length, which grows with each withdrawal.
+    Mark(u64),
+}
+
 /// What has been seen of the mark beside a report while the bus said ready.
 #[derive(Clone, Copy)]
 pub(super) enum SeenMark {
     Unknown,
     /// There was none.
     Absent,
-    /// There since this time; not yet told apart from a withdrawal under way.
-    Beside(Instant),
-    /// Left behind, as by a context that was closed while another one is ready. It says
-    /// nothing about the module, and no later mark can be told from it.
-    Old,
+    /// There with this length since this time; not yet told apart from a withdrawal under way.
+    Beside(Instant, u64),
+    /// Left behind with this length, as by a context that was closed while another one is
+    /// ready. It says nothing about the module until it grows, or changes otherwise.
+    Old(u64),
 }
 
 pub(super) enum ProcessObservation {
@@ -257,35 +266,46 @@ impl OwnedProcess {
         )
     }
 
-    /// Note what the bus says. `marked` is what a look for the mark, made before that, found;
+    /// Note what the bus says. `sight` is what a look for the mark, made before that, found;
     /// `withdrawn` whether there is a mark that counts beside a module that is not ready.
-    pub(super) fn note_answer(&mut self, ready: bool, marked: Option<bool>, withdrawn: bool) {
+    pub(super) fn note_answer(&mut self, ready: bool, sight: Sight, withdrawn: bool) {
         let ProcessObservation::Module { mark, reported, .. } = &mut self.observation else {
             return;
         };
-        if !ready {
+        if ready {
+            *reported = false;
+        } else {
             *reported |= withdrawn;
-            return;
         }
-        *reported = false;
-        *mark = match (marked, *mark) {
-            (Some(false), _) => SeenMark::Absent,
-            (Some(true), SeenMark::Beside(since)) if since.elapsed() >= OLD_MARK => SeenMark::Old,
-            (Some(true), SeenMark::Unknown | SeenMark::Absent) => SeenMark::Beside(Instant::now()),
+        *mark = match (sight, *mark) {
+            // Whatever is there next is new, ready or not.
+            (Sight::NoMark, _) => SeenMark::Absent,
+            (Sight::Mark(length), SeenMark::Beside(since, was)) if ready && was == length => {
+                if since.elapsed() >= OLD_MARK {
+                    SeenMark::Old(was)
+                } else {
+                    SeenMark::Beside(since, was)
+                }
+            }
+            (Sight::Mark(length), SeenMark::Old(was)) if was == length => SeenMark::Old(was),
+            (Sight::Mark(length), _) if ready => SeenMark::Beside(Instant::now(), length),
             (_, seen) => seen,
         };
     }
 
-    /// Whether the mark beside the report is one that was left behind.
-    pub(super) fn mark_is_old(&self) -> bool {
-        self.seen_mark()
-            .is_some_and(|it| matches!(it, SeenMark::Old))
+    /// Whether a mark of `length` is the one that was left behind.
+    pub(super) fn is_old_mark(&self, length: u64) -> bool {
+        matches!(self.seen_mark(), Some(SeenMark::Old(was)) if was == length)
     }
 
-    /// Whether there was no mark when the bus last said ready, so that one found now is new.
-    pub(super) fn had_no_mark(&self) -> bool {
-        self.seen_mark()
-            .is_some_and(|it| matches!(it, SeenMark::Absent))
+    /// Whether a mark of `length` was not there when the bus last said ready. In doubt, when
+    /// no look came before that, it was.
+    pub(super) fn is_new_mark(&self, length: u64) -> bool {
+        match self.seen_mark() {
+            Some(SeenMark::Absent) => true,
+            Some(SeenMark::Beside(_, was) | SeenMark::Old(was)) => was != length,
+            Some(SeenMark::Unknown) | None => false,
+        }
     }
 
     fn seen_mark(&self) -> Option<SeenMark> {
@@ -331,7 +351,7 @@ impl OwnedProcess {
         } = &mut self.observation
         {
             let seen = match mark {
-                SeenMark::Beside(since) => Some(since),
+                SeenMark::Beside(since, _) => Some(since),
                 _ => None,
             };
             for instant in std::iter::once(started).chain(withdrawn_since).chain(seen) {

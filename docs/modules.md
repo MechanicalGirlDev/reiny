@@ -1429,9 +1429,12 @@ plan needs. An answer that comes later is ignored.
   as failed until the bus is asked again, as a mark alone does not tell a fault from one
   context of several being closed. A loss of readiness without a mark shows after the stop.
 - A mark that has stayed beside a `Ready` module for a second is an old one, as that of a
-  context that was closed while another one of its process is ready, and is not counted again:
-  a module that later loses its readiness for good is then `Degraded` and keeps running, like
-  one with a lost connection. In doubt about a mark the owner does not count it.
+  context that was closed while another one of its process is ready, and is not counted. Each
+  withdrawal adds a byte to the mark, so a module that later withdraws again is seen to have:
+  the longer mark counts like a first one. A module built with reiny 0.12.0 adds nothing: once
+  its mark is old, a later withdrawal for good leaves it `Degraded` and running, like a lost
+  connection, also with `suspend_deployment`. The same happens when the disk is too full to
+  take the byte of the first withdrawal. In doubt about a mark the owner does not count it.
 - With a bus that answers nothing, an owned child gets the end of its lease when its parent
   does, so a cleanup of the parent that needs the child can lose it.
 - `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about

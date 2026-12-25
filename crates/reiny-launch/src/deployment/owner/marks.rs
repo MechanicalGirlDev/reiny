@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-/// For each report that was looked at, whether there was a mark beside it.
-type Found = BTreeMap<PathBuf, bool>;
+use super::super::process::Sight;
+
+/// For each report that was looked at, the length of the mark beside it.
+type Found = BTreeMap<PathBuf, Option<u64>>;
 
 pub(super) struct Marks {
     ask: Sender<Vec<PathBuf>>,
@@ -19,15 +21,15 @@ pub(super) struct Marks {
 
 impl Marks {
     /// Look with `read`. Without a thread for it nothing is ever found, so no mark counts.
-    pub(super) fn new(read: fn(&Path) -> bool) -> Self {
+    pub(super) fn new(read: fn(&Path) -> Option<u64>) -> Self {
         let (ask, asked) = channel::<Vec<PathBuf>>();
         let (answer, answers) = channel();
         let looker = std::thread::Builder::new().name("reiny-marks".into());
         let spawned = looker.spawn(move || {
             for reports in asked {
                 let found = reports.into_iter().map(|it| {
-                    let marked = read(&it);
-                    (it, marked)
+                    let length = read(&it);
+                    (it, length)
                 });
                 if answer.send(found.collect()).is_err() {
                     break;
@@ -56,9 +58,13 @@ impl Marks {
         }
     }
 
-    /// Whether the last finished look found a mark beside `report`; `None` if it did not look.
-    pub(super) fn found(&self, report: &Path) -> Option<bool> {
-        self.found.get(report).copied()
+    /// What the last finished look found beside `report`.
+    pub(super) fn found(&self, report: &Path) -> Sight {
+        match self.found.get(report) {
+            None => Sight::NotLooked,
+            Some(None) => Sight::NoMark,
+            Some(Some(length)) => Sight::Mark(*length),
+        }
     }
 
     /// Wait for the look that is under way.

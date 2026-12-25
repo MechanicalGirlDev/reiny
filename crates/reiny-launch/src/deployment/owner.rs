@@ -167,7 +167,7 @@ impl<'a> Owner<'a> {
             waiters: Vec::new(),
             launcher,
             retiring: retiring::Retiring::new(observer),
-            marks: marks::Marks::new(readiness::withdrawn),
+            marks: marks::Marks::new(readiness::mark_length),
             applies: VecDeque::new(),
         };
         owner.install_desired_status();

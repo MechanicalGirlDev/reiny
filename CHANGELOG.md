@@ -28,8 +28,9 @@
   owner's loop.
 - **Changed:** a mark that has stayed beside a `Ready` module for a second, as that of
   one context of several that was closed, is not counted any more, also by a stop. Such a
-  module was stopped as `Failed` when it lost its connection. The cost: if it later
-  withdraws for good, it stays `Degraded` and is not stopped.
+  module was stopped as `Failed` when it lost its connection. Each withdrawal now adds a
+  byte to the mark, so a later withdrawal for good still counts. For a module built with
+  reiny 0.12.0 it does not: such a module then stays `Degraded` and is not stopped.
 - **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
   look at the time of a request: with a bus that is slow towards it, the module that
   replaces another one can be stopped by the request for the old one, also where 0.12.0
