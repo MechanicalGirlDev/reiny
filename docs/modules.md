@@ -1196,7 +1196,9 @@ or does not answer holds back neither a stop nor failure handling.
 - Every other state may be reported before it is recorded: the owner gives the disk
   100 ms. After an owner that was killed, `reiny status` can show an earlier state
   than it showed before.
-- That the deployment has stopped is reported only once it is recorded. The owner
+- That the deployment has stopped is reported only once it is recorded, except by
+  `reiny status`: after an `apply` that a stop interrupted, it can show `stopped`
+  while the record is still on its way, or has failed. The owner
   waits up to 10 s. After that, or after a write that fails, `reiny stop` exits
   with 1 and says `stopped, but the state could not be saved`: the modules have
   ended, and `.reiny/state.json` still shows an earlier state.
