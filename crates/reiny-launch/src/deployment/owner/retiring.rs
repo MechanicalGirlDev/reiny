@@ -325,9 +325,11 @@ impl<'a> Owner<'a> {
             .filter(|(name, it)| !self.retiring.contains(name) && it.has_withdrawn())
             .map(|(name, _)| name.clone())
             .collect();
-        reported.iter().fold(Ok(()), |result, name| {
-            result.and(self.stop_failed(name, WITHDREW))
-        })
+        let mut result = Ok(());
+        for name in reported {
+            result = result.and(self.stop_failed(&name, WITHDREW));
+        }
+        result
     }
 
     /// Bring what is being stopped to its end, for the paths that still block.
