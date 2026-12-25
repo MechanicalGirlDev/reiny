@@ -93,6 +93,19 @@ fn running_with(
 
 /// The modules `names` withdraw their readiness and have had their grace to end.
 fn withdraw(deployment: &mut Deployment, observer: &Recorded, names: &[&str]) -> Result<()> {
+    withdraw_readiness(deployment, observer, names)?;
+    for name in names {
+        deployment.age_of(&deployment.sibling(name), STOP_GRACE)?;
+    }
+    Ok(())
+}
+
+/// The modules `names` withdraw their readiness themselves; the owner has just seen it.
+fn withdraw_readiness(
+    deployment: &mut Deployment,
+    observer: &Recorded,
+    names: &[&str],
+) -> Result<()> {
     for name in names {
         let namespace = deployment.sibling(name);
         let generation = deployment.owner.status.modules[&namespace].generation;
@@ -104,11 +117,7 @@ fn withdraw(deployment: &mut Deployment, observer: &Recorded, names: &[&str]) ->
             .unwrap_or_else(PoisonError::into_inner);
         unready.insert(namespace);
     }
-    deployment.owner.observe()?;
-    for name in names {
-        deployment.age_of(&deployment.sibling(name), STOP_GRACE)?;
-    }
-    Ok(())
+    deployment.owner.observe()
 }
 
 /// Run the owner until the deployment is suspended.
@@ -858,6 +867,32 @@ fn an_owner_that_fails_during_the_stop_of_a_fault_leaves_the_driver_to_the_end()
     assert!(
         waited >= STOP_GRACE,
         "asked {waited:?} after the controller"
+    );
+    Ok(())
+}
+
+/// The owner stops a module that has reported a fault itself only after a grace. A stop
+/// within it must not take the others from that module.
+#[test]
+fn a_stop_lets_a_module_that_just_reported_its_fault_end_first() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    withdraw_readiness(&mut deployment, observer, &["a-logger"])?;
+    assert!(observer.asked("a-logger").is_none());
+    deployment.owner.stop_all()?;
+    let logger = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger);
+    assert!(
+        waited >= STOP_GRACE,
+        "asked {waited:?} after the faulty one"
+    );
+    assert_eq!(
+        status(&deployment, "a-logger").phase,
+        DeploymentPhase::Failed
+    );
+    assert_eq!(
+        status(&deployment, "a-logger").error.as_deref(),
+        Some(WITHDREW)
     );
     Ok(())
 }
