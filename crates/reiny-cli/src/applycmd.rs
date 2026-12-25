@@ -763,17 +763,24 @@ fn nonce() -> Result<String> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     /// An owner that needs a second to stop, and leaves `finished` if it was given it.
     fn owner(root: &Path, modules: usize) -> Result<Owner> {
+        let mut owner = owner_running(root, "sleep 1 && touch finished")?;
+        owner.modules = modules;
+        Ok(owner)
+    }
+
+    /// A process in the place of an owner, running the shell `script` in `root`.
+    fn owner_running(root: &Path, script: &str) -> Result<Owner> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let mut command = tokio::process::Command::new("sh");
-        command
-            .args(["-c", "sleep 1 && touch finished"])
-            .current_dir(root);
+        command.args(["-c", script]).current_dir(root);
         let mut command = CommandWrap::from(command);
         command.wrap(process_wrap::tokio::ProcessGroup::leader());
         let child = {
@@ -787,7 +794,7 @@ mod tests {
             prepared_path: PathBuf::new(),
             reaped: false,
             root: root.to_owned(),
-            modules,
+            modules: 0,
             stop_base: Duration::from_millis(100),
             accepted: true,
             announced: Arc::default(),
@@ -879,6 +886,100 @@ mod tests {
         stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default())?;
 
         assert!(asked.elapsed() < Duration::from_secs(5));
+        Ok(())
+    }
+
+    /// `reap` ends the lease before it waits: an owner may be waiting for exactly that.
+    #[test]
+    fn reap_ends_the_lease_before_it_waits() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let lease = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let (mut peer, _) = listener.accept()?;
+        let revoked = root.path().join("revoked");
+        let watcher = std::thread::spawn(move || -> std::io::Result<()> {
+            peer.read_to_end(&mut Vec::new())?;
+            std::fs::write(revoked, "")
+        });
+        let mut owner = owner_running(
+            root.path(),
+            "while [ ! -e revoked ]; do sleep 0.02; done; touch finished",
+        )?;
+        owner.lease = Some(lease);
+
+        owner.reap(Duration::from_secs(10))?;
+
+        assert!(
+            finished(root.path()),
+            "killed while it waited for the lease"
+        );
+        watcher
+            .join()
+            .map_err(|_| anyhow::anyhow!("the lease watcher"))??;
+        Ok(())
+    }
+
+    /// Stands in for the owner when [`Owner::start`] runs this test binary as one: its two
+    /// arguments are filters to the harness, and the first one selects this.
+    #[test]
+    #[expect(
+        non_snake_case,
+        reason = "the harness filters by the argument `__supervise`"
+    )]
+    fn stand_in__supervise() -> Result<()> {
+        let Ok(rendezvous) = std::env::var("REINY_OWNER_RENDEZVOUS") else {
+            return Ok(());
+        };
+        let rendezvous: Rendezvous = serde_json::from_str(&rendezvous)?;
+        let mut stream = std::net::TcpStream::connect(rendezvous.address)?;
+        let ready = OwnerReady {
+            nonce: rendezvous.nonce,
+            pid: std::process::id(),
+        };
+        writeln!(stream, "{}", serde_json::to_string(&ready)?)?;
+        let mut accepted = [0; 9];
+        stream.read_exact(&mut accepted)?;
+        // Until the lease ends, then a stop that takes a moment.
+        stream.read_to_end(&mut Vec::new())?;
+        std::thread::sleep(Duration::from_secs(1));
+        let prepared = std::env::args().next_back().context("the prepared file")?;
+        let root = Path::new(&prepared)
+            .ancestors()
+            .nth(3)
+            .context("the deployment root")?;
+        std::fs::write(root.join("finished"), "")?;
+        Ok(())
+    }
+
+    /// What `start` returns has its modules running or starting, so `Drop` gives it time.
+    #[test]
+    fn an_owner_that_start_returns_is_given_time_by_drop() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(directory.path())?;
+        std::fs::create_dir(root.join("bin"))?;
+        std::fs::create_dir(root.join("node"))?;
+        std::fs::write(root.join("bin/idle"), "#!/bin/sh\n")?;
+        std::fs::write(
+            root.join("node/main.yaml"),
+            "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+        )?;
+        std::fs::write(
+            root.join("main.yaml"),
+            "version: 3\ndeployment: test-accepted\nproviders:\n  process:\n    type: process\n    \
+             bin_dir: bin\nin: {}\nout: {}\nmodules:\n  node:\n    source: node\n    in: {}\n    out: {}\n",
+        )?;
+        let prepared = reiny_launch::DeploymentPlan::load(&root, false)?.prepare()?;
+        let owner = Owner::start(
+            &prepared,
+            true,
+            Duration::from_secs(60),
+            &Control::default(),
+            &Protocol::new(None),
+        )?;
+
+        drop(owner);
+
+        assert!(finished(&root), "the owner was killed at its work");
         Ok(())
     }
 }

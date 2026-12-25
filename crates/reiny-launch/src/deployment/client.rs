@@ -40,7 +40,9 @@ impl DeploymentClient {
     }
 
     /// The endpoint published under `root`, without asking its owner anything.
-    fn endpoint(root: &Path) -> Result<Option<Self>> {
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    pub fn endpoint(root: &Path) -> Result<Option<Self>> {
         let bytes = match std::fs::read(root.join(".reiny/control.json")) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -74,6 +76,21 @@ impl DeploymentClient {
     /// Read live state from the authenticated owner.
     pub fn status(&self) -> Result<DeploymentStatus> {
         self.request(Action::Status, Some(IO_TIMEOUT))
+    }
+
+    /// [`Self::status`], waiting this long for the answer.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    pub fn status_within(&self, wait: Duration) -> Result<DeploymentStatus> {
+        self.request(Action::Status, Some(wait))
+    }
+
+    /// The `owner_generation` of the owner that published this endpoint.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn owner_generation(&self) -> &str {
+        &self.control.owner_generation
     }
 
     /// Reconcile a prepared desired state, preserving unchanged processes.
