@@ -9,6 +9,7 @@ use reiny_core::bindings::{
     EndpointContract, ModuleBindings, PortEndpoint, PortReport, ResponseReport,
 };
 
+use crate::deferred_log;
 use crate::engine::{ChildEngineConfig, Guard, Key, RawQuery, STOP_CHUNK};
 use crate::{MessageType, ModuleContext, Result, Service, validate_segment};
 
@@ -79,6 +80,8 @@ impl Drop for ModuleRuntime {
         }
         // Last: the module is no longer ready and its children have been told to stop.
         self.stop_answers.wait(STOP_ANSWER_PATIENCE);
+        // What the subscriptions dropped before this still had to say would end with the process.
+        deferred_log::flush(LOG_PATIENCE);
     }
 }
 
@@ -324,6 +327,9 @@ impl Loss {
     }
 }
 
+/// How long the end of a module waits for log lines that are still to be written.
+const LOG_PATIENCE: Duration = Duration::from_millis(500);
+
 /// How long the end of a module waits, in total, for its answers to `@stop`.
 const STOP_ANSWER_PATIENCE: Duration = Duration::from_millis(100);
 
@@ -355,7 +361,7 @@ impl StopAnswers {
             }
         });
         if let Err(error) = thread {
-            tracing::warn!(%error, "stop acknowledgement failed");
+            deferred_log::write(move || tracing::warn!(%error, "stop acknowledgement failed"));
         }
     }
 
