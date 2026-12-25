@@ -21,8 +21,8 @@ mod queue;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -173,7 +173,9 @@ fn record(args: &RecordArgs) -> Result<()> {
         .map(|s| Instant::now() + Duration::from_secs_f64(s));
 
     tracing::info!(out = %out.display(), domain = %domain, "recording; Ctrl+C to stop");
-    let shown = out.display().to_string();
+    let late_file = created
+        .try_clone()
+        .with_context(|| format!("creating {}", out.display()))?;
     let outcome = queue::run(
         runtime.handle(),
         queue,
@@ -182,7 +184,7 @@ fn record(args: &RecordArgs) -> Result<()> {
         move || stop.load(Ordering::SeqCst) || deadline.is_some_and(|at| Instant::now() >= at),
         owner_stops.clone(),
         queue::LIMITS,
-        late(shown, owner_stops),
+        late(late_file, out.clone(), owner_stops),
     );
 
     let found = outfile::now_at(&created, &out);
@@ -316,18 +318,42 @@ fn say(line: &str) {
 /// stop: the line goes out before that, but the process stays, as a disk that answers meanwhile
 /// still gets a complete file.
 fn late(
-    out: String,
+    created: std::fs::File,
+    out: PathBuf,
     stopped_by_owner: impl FnOnce() -> bool + Send + 'static,
 ) -> impl FnOnce(u64) + Send + 'static {
     move |written| {
-        let stay = if stopped_by_owner() {
-            OUTLASTS_THE_KILL
+        // An owner kills soon after the line.
+        let (stay, patience) = if stopped_by_owner() {
+            (OUTLASTS_THE_KILL, Duration::from_millis(100))
         } else {
-            Duration::ZERO
+            (Duration::ZERO, LOOKUP)
         };
+        let out = name_when_late(created, out, patience);
         give_up(&out, written, stay)
     }
 }
+
+/// How the recording's file, created at `out`, is called by a recorder that gives up on a disk
+/// that does not answer: by the name it is under now if that can be told within `patience`, and
+/// never by one that may be another recorder's file.
+fn name_when_late(created: std::fs::File, out: PathBuf, patience: Duration) -> String {
+    let shown = format!("the file created as {}", out.display());
+    let (tell, told) = std::sync::mpsc::sync_channel(1);
+    // The directory may be on the disk that hangs.
+    std::thread::spawn(move || {
+        // Only unix can tell files apart.
+        if cfg!(unix)
+            && let Some(found) = outfile::now_at(&created, &out)
+        {
+            let _ = tell.send(found.display().to_string());
+        }
+    });
+    told.recv_timeout(patience).unwrap_or(shown)
+}
+
+/// How long a recorder that nobody is about to kill looks for the name of its file.
+const LOOKUP: Duration = Duration::from_secs(1);
 
 /// Longer than an owner waits before it kills, and an end for a recorder nobody kills.
 const OUTLASTS_THE_KILL: Duration = Duration::from_secs(5);
@@ -454,13 +480,19 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     stop_on_signals(&runtime, move || {
         interrupt.send_replace(true);
     })?;
+    let created = Arc::new(OnceLock::new());
+    runtime.spawn(bound_the_end(stopping.clone(), Arc::clone(&created)));
     let (session, _) = args.bus.open()?;
     let engine = reiny_engine_zenoh::Zenoh::from_session(session);
     let out = args
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.mcap", utc_stamp(now_unix_nanos()))));
-    let file = std::io::BufWriter::new(outfile::create(&out)?);
+    let file = outfile::create(&out)?;
+    if let Ok(same) = file.try_clone() {
+        let _ = created.set((same, out.clone()));
+    }
+    let file = std::io::BufWriter::new(file);
     let mut state = RecordChannels {
         writer: mcap::Writer::with_options(
             file,
@@ -471,7 +503,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         schemas: BTreeMap::new(),
         fingerprints: BTreeMap::new(),
     };
-    let mut registered = register_record(engine, bindings, contracts, domain, stop)?;
+    let mut registered = register_record(engine, bindings, contracts, domain, stop.clone())?;
     anyhow::ensure!(!*stopping.borrow(), "bag registration cancelled");
     record_event(&RecordEvent::BagReady {
         v: 1,
@@ -480,6 +512,8 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         sources: registered.contracts.len(),
     })?;
     let result = runtime.block_on(registered.record_pending(args, &mut state, &mut stopping));
+    // The end is bounded however the recording came to it.
+    stop.send_replace(true);
     // Even a rejected sample leaves an inspectable finalized file, but never a success sentinel.
     state.writer.finish().map_err(anyhow::Error::msg)?;
     let count = result?;
@@ -488,6 +522,35 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         messages: count,
     })?;
     Ok(())
+}
+
+/// A `--ready-json` recorder writes where it receives, and it catches the signals that would end
+/// it: from the stop on it has as long as [`queue::LIMITS`] gives, so that a disk that hangs does
+/// not leave only `kill -9`.
+async fn bound_the_end(
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+    created: Arc<OnceLock<(std::fs::File, PathBuf)>>,
+) {
+    if stopping.wait_for(|stop| *stop).await.is_err() {
+        return;
+    }
+    // Not a task: the runtime may be what waits for the disk.
+    std::thread::spawn(move || {
+        std::thread::sleep(queue::LIMITS.drain + queue::LIMITS.finish);
+        let name = created.get().and_then(|(file, out)| {
+            Some(name_when_late(file.try_clone().ok()?, out.clone(), LOOKUP))
+        });
+        // Stdout carries events only.
+        let line = format!(
+            "{} — incomplete file: the disk did not take the rest in time",
+            name.as_deref().unwrap_or("bag record")
+        );
+        aside(move || {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        });
+        std::process::exit(1)
+    });
 }
 
 fn register_record(
@@ -1419,8 +1482,32 @@ fn civil(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod ending_tests {
-    use super::Ending;
+    use super::{Ending, name_when_late, outfile};
+
+    #[test]
+    fn a_file_given_up_on_is_named_only_when_it_can_be_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("run.mcap");
+        let file = outfile::create(&out).unwrap();
+        // A test host under load is slower than any of the recorder's limits.
+        let patience = std::time::Duration::from_secs(30);
+        let name =
+            |file: &std::fs::File| name_when_late(file.try_clone().unwrap(), out.clone(), patience);
+        let as_created = format!("the file created as {}", out.display());
+        #[cfg(unix)]
+        {
+            assert_eq!(name(&file), out.display().to_string());
+            let _second = outfile::create(&out).unwrap();
+            assert_eq!(
+                name(&file),
+                dir.path().join("run.1.mcap").display().to_string()
+            );
+            std::fs::remove_file(dir.path().join("run.1.mcap")).unwrap();
+        }
+        assert_eq!(name(&file), as_created);
+    }
 
     #[test]
     fn the_last_line_says_what_is_missing() {

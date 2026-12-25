@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Failed modules are stopped side by side
+
+The deployment owner no longer stops modules that have failed one after another.
+It asks each at once and gives each its own deadline, goes on watching the
+others, and answers `reiny status` meanwhile: a module being stopped is
+`Stopping` with its reason, the deployment `Degraded`. Four modules that never
+finish their cleanup are gone after 2 s instead of 8 s.
+
+**A module has 2 s from its answer to the stop request to clean up, and at most
+4 s from the request.** Where several fail together, one that needs longer is now
+ended before it has finished. Stopping one after another left the later ones more
+time, so that a cleanup of 5 s could run to its end in all but the first.
+
+With `on_failure: suspend_deployment`, the healthy modules are now asked after
+every faulty module that suspends the deployment has ended, and every other
+faulty one has ended or 2 s have passed: a faulty controller keeps its driver
+while it brings the robot to rest. A faulty module that hangs can delay the
+healthy ones by 2 s where they were asked at once before. The healthy modules
+are asked at the same moment. `reiny stop`, a signal and every other end of the
+deployment also wait for the faulty modules that are being stopped before they
+ask the others, so such a stop can take up to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
+while the deployment is being suspended can be refused; apply again.
+
+A `wait_ready` that fails for a module being stopped returns as the stop begins,
+as before, but `status` now answers meanwhile: read right after, it can still show
+`Stopping`.
+
 ### A module that cannot mark its withdrawal ends itself
 
 - The owner stops a module that withdrew its readiness and goes on running. It
@@ -85,6 +112,8 @@ reports a failed write on standard error.
 - SIGTERM and SIGHUP end a recording as Ctrl+C does. Before, they left a file that
   could not be read. A SIGHUP that is ignored (`nohup`) stays ignored.
 - A recorder whose transport closes under it says so and exits 1.
+- A `--ready-json` recorder that was stopped ends after 15 s also when its disk
+  hangs.
 - `--ready-json` records as before, without the queue, the count and the last
   line. It too keeps an existing `--out` and ends on SIGTERM and SIGHUP.
 

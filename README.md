@@ -160,7 +160,7 @@ arrived.
 After Ctrl+C, SIGTERM, SIGHUP (a closed terminal; `nohup` still works) or
 `--duration` it writes what it holds, for at most 10 s, and completes the file; if
 the disk has not done that within 15 s, it exits with an error and the file is
-incomplete. A second signal changes nothing. `docker stop` kills after 10 s: give
+incomplete. The same 15 s hold for a `--ready-json` recorder. A second signal changes nothing. `docker stop` kills after 10 s: give
 it more (`-t 20`) where the disk can fall that far behind. **When a
 deployment stops the recorder** there is less time, as the owner kills it at 2 s:
 it writes what it holds for at most 1 s, then completes the file. If the file is
@@ -188,8 +188,12 @@ that is already there is first renamed to `<name>.1.<extension>`, or `.2` and so
 on, the first number that is free: after `run.mcap` was recorded on two days,
 `run.1.mcap` holds the first day and `run.mcap` the second. The newest is always
 `run.mcap`; a second recorder started with the same name while the first runs gets
-it, and the first names its file in its last line. Nothing deletes these files;
-watch the disk.
+it, and the first names its file in its last line. **Windows** does not follow a
+renamed file: there the first recorder names `--out`, which is then the second
+one's file, so give recorders that run at the same time different names. A
+recorder that gives up on a disk that does not answer, and cannot tell where its
+file is, calls it `the file created as <out>`. Nothing deletes these files; watch
+the disk.
 
 **Leave a recorder at `restart: manual`, the default.** With `on_failure` or
 `always` a recorder that ends by itself is started again and again: one with

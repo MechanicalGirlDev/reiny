@@ -141,7 +141,8 @@ impl ModuleContext {
     /// `each` runs on the thread the engine receives on, which every other subscription and
     /// `reiny stop` wait for. It must never block, wait for anyone who can block, do I/O, or
     /// write a log line (a pipe nobody reads blocks it). A panic in it ends the engine, as in
-    /// any callback.
+    /// any callback; for a retained value, which comes through `recv`, it unwinds out of `recv`
+    /// instead and the engine stays up.
     #[doc(hidden)]
     pub fn raw_input_each(
         &self,
