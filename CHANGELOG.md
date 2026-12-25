@@ -21,9 +21,11 @@
 ### Breaking: `bag record` keeps what arrived, and exits 1 when it could not
 
 - A disk that fell behind for longer than the input buffers covered lost samples
-  without a word, and the exit status was 0. The recorder now holds up to 256 MiB
-  of samples, writes them after Ctrl+C, `--duration` or a stop, and counts what
-  reached it and is not in the file. The memory grows only as the buffer fills.
+  without a word, and the exit status was 0. The recorder now takes every sample
+  as it arrives (the `buffer:` of an input does not apply), holds up to 256 MiB of
+  them for all inputs together, writes them after Ctrl+C, `--duration` or a stop,
+  and counts what reached it and is not in the file. The log time of a sample is
+  when it arrived, not when it was written.
 - The last line is `<file> — N messages, 0 dropped` (exit 0),
   `<file> — complete file, M samples lost (N messages written)` (exit 1) or
   `<file> — incomplete file: <why>` (exit 1). Update scripts that read
@@ -31,9 +33,15 @@
 - When a deployment stops the recorder, it writes for at most 1 s and then
   completes the file. 1.8 s after the stop it prints the `incomplete file` line if
   the file is not complete yet, and goes on until the owner kills it.
-- In a deployment, an `--out` that is already there and not empty is renamed to
-  `<name>.<n>.<extension>` instead of being written over, so `restart: on_failure`
-  keeps what was recorded. Nothing deletes these files.
+- An `--out` that is already there is renamed to `<name>.<n>.<extension>` instead
+  of being written over, also when started by hand. Nothing deletes these files.
+  Leave a recorder at `restart: manual`: with `on_failure` one that ends by itself,
+  with `--duration` or on a full disk, is started again and again.
+- SIGTERM and SIGHUP end a recording as Ctrl+C does. Before, they left a file that
+  could not be read. A SIGHUP that is ignored (`nohup`) stays ignored.
+- A recorder whose transport closes under it says so and exits 1.
+- `--ready-json` records as before, without the queue, the count and the last
+  line. It too keeps an existing `--out` and ends on SIGTERM and SIGHUP.
 
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
