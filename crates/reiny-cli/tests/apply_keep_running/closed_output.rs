@@ -38,21 +38,47 @@ impl Sink {
     }
 }
 
+/// A command whose output is its result keeps its code when the reader has gone, and does not
+/// end with 0 when the result could not be written for another reason.
+fn ends_as_a_result(sink: Sink, command: impl Fn() -> Command) -> Result<()> {
+    let usual = command().output()?.status.code();
+    let output = command().stdout(sink.stdio()?).output()?;
+    let said = stderr(&output);
+    let expected = match sink {
+        Sink::Full if usual == Some(0) => Some(1),
+        Sink::Gone | Sink::Full => usual,
+    };
+    assert_eq!(
+        output.status.code(),
+        expected,
+        "{:?} {sink:?}: {said}",
+        command()
+    );
+    if matches!(sink, Sink::Full) && usual == Some(0) {
+        assert!(
+            said.contains("writing to standard output"),
+            "{:?}: {said}",
+            command()
+        );
+    }
+    Ok(())
+}
+
 #[test]
-fn a_command_ends_as_it_would_with_an_output() -> Result<()> {
+fn a_result_that_cannot_be_written_is_not_a_success() -> Result<()> {
     let mut deployment = Deployment::new()?;
     deployment.describe(&[("healthy", Behaviour::Healthy)])?;
     let nowhere = deployment.root.path().join("nowhere");
     for sink in Sink::ALL {
-        for arguments in [["capabilities", "--json"], ["capabilities", "--json"]] {
-            let mut command = Command::new(BIN);
-            command.args(arguments);
-            assert_eq!(sink.code(command)?, Some(0), "{arguments:?} {sink:?}");
+        for arguments in [&["capabilities"][..], &["capabilities", "--json"][..]] {
+            ends_as_a_result(sink, || {
+                let mut command = Command::new(BIN);
+                command.args(arguments);
+                command
+            })?;
         }
-        for subcommand in ["check", "plan"] {
-            let code = sink.code(deployment.command(&[subcommand]))?;
-            let usual = deployment.command(&[subcommand]).output()?.status.code();
-            assert_eq!(code, usual, "{subcommand} {sink:?}");
+        for arguments in [&["check"][..], &["plan"][..], &["plan", "--json"][..]] {
+            ends_as_a_result(sink, || deployment.command(arguments))?;
         }
         // An error message that cannot be written leaves the failure what it is.
         let mut command = Command::new(BIN);
@@ -71,8 +97,7 @@ fn a_deployment_is_applied_shown_and_stopped_without_an_output() -> Result<()> {
         assert_eq!(sink.code(apply)?, Some(0), "apply {sink:?}");
         let pid = deployment.pid(&deployment.status()?, "healthy")?;
         for arguments in [&["status"][..], &["status", "--json"][..]] {
-            let code = sink.code(deployment.command(arguments))?;
-            assert_eq!(code, Some(0), "{arguments:?} {sink:?}");
+            ends_as_a_result(sink, || deployment.command(arguments))?;
         }
         let owner = deployment.status()?.owner_pid;
         let stop = sink.code(deployment.command(&["stop"]))?;

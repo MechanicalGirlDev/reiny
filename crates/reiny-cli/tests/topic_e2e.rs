@@ -450,6 +450,34 @@ fn topic_node_service_against_live_launch() {
         assert!(said.contains("writing to standard output"), "{said}");
     }
 
+    // A result is not written: 1 for a full disk, the usual code for a reader that has gone.
+    for args in [
+        &["topic", "list"][..],
+        &["node", "list"],
+        &["node", "info", "ctrl"],
+        &["service", "list"],
+        &["service", "call", "Add", r#"{"a": 1, "b": 2}"#],
+    ] {
+        let buffer = reiny::bindings::ReceiveBuffer::Fifo;
+        let into = |stdout: Stdio| reiny_into(args, buffer, reiny::bindings::Replay::Live, stdout);
+        let unread = into(std::io::pipe().unwrap().1.into());
+        let said = String::from_utf8_lossy(&unread.stderr);
+        assert_eq!(unread.status.code(), Some(0), "{args:?}: {said}");
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+            let output = into(full.unwrap().into());
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {said}");
+            assert!(
+                said.contains("writing to standard output"),
+                "{args:?}: {said}"
+            );
+            let called = said.contains("the service was called");
+            assert_eq!(called, args[1] == "call", "{args:?}: {said}");
+        }
+    }
+
     // The SDK, not a CLI-specific queue, implements latest buffering and retained replay.
     live.store(false, Ordering::SeqCst);
     let _retained = fab
