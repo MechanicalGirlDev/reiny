@@ -196,3 +196,4 @@ protobuf codec interoperability are not claimed.
 In `stats()`, `received` is every live sample that reached the subscription's receive buffer, those
 dropped later included, and `dropped` is the received samples that a full buffer threw
 away before they could be read; a retained value of `replay: last` is in neither.
+In one result `dropped` is never larger than `received`.

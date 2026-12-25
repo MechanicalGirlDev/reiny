@@ -248,6 +248,8 @@ impl Publisher {
 }
 
 /// What the receive buffer of a [`Subscription`] has done since it was opened.
+///
+/// In one result `dropped` is never larger than `received`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SubscriberStats {
     /// Every live sample that reached the subscription's receive buffer, those dropped later

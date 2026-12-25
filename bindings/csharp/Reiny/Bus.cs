@@ -116,6 +116,7 @@ public sealed class Publisher : Resource
 
 public sealed record Message(byte[] Payload, string Source, string SourcePort, ulong? Schema, ulong? Timestamp);
 
+/// <summary>In one result <c>Dropped</c> is never larger than <c>Received</c>.</summary>
 /// <param name="Received">Every live sample that reached the receive buffer, those dropped later
 /// included.</param>
 /// <param name="Dropped">The received samples that a full buffer threw away before they could be

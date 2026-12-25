@@ -60,6 +60,7 @@ REINY_API int32_t reiny_subscription_receive(reiny_handle subscription, uint64_t
  * *received is every live sample that reached it, those dropped later
  * included, and *dropped is the received samples that a full buffer threw away
  * before they could be read. A retained value of `replay: last` is in neither.
+ * *dropped of one call is never larger than its *received.
  * Does not wait for a receive in progress, and works after a shutdown. */
 REINY_API int32_t reiny_subscription_stats(reiny_handle subscription, uint64_t *received, uint64_t *dropped);
 REINY_API int32_t reiny_message_payload(reiny_handle message, reiny_handle *out);

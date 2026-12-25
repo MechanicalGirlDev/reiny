@@ -7,6 +7,7 @@ export interface Message {
   readonly timestamp: bigint | undefined;
 }
 
+/** In one result `dropped` is never larger than `received`. */
 export interface SubscriberStats {
   /** Every live sample that reached the receive buffer, those dropped later included. */
   readonly received: bigint;

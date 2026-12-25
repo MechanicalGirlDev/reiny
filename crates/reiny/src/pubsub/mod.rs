@@ -308,6 +308,8 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
 ///
 /// No buffer ever holds up the engine's receive thread: a full one throws its oldest sample away,
 /// whatever the publisher's `QoS`. These counters, with the `warn!` beside them, are how to notice.
+///
+/// In one result `dropped` is never larger than `received`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubscriberStats {
     /// Every live sample that reached the subscriber's receive buffer, those dropped later
@@ -327,9 +329,24 @@ struct Counters {
     warned: AtomicBool,
     /// What a fifo has not reported yet.
     overflow: Mutex<Overflow>,
+    /// Runs once, between the two reads of a snapshot: a test drops samples exactly there.
+    #[cfg(test)]
+    between_reads: Hook,
     /// The subscription, as the warnings name it.
     port: String,
     ty: String,
+}
+
+/// Where a test can act in the middle of what another thread could interleave with.
+#[cfg(test)]
+type Hook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+#[cfg(test)]
+fn run_once(hook: &Hook) {
+    let taken = lock(hook).take();
+    if let Some(run) = taken {
+        run();
+    }
 }
 
 /// The rate limit of a fifo's warning, without a timer.
@@ -370,6 +387,8 @@ impl Counters {
             dropped: AtomicU64::new(0),
             warned: AtomicBool::new(false),
             overflow: Mutex::default(),
+            #[cfg(test)]
+            between_reads: Hook::default(),
             port: port.to_owned(),
             ty: ty.to_owned(),
         }
@@ -379,17 +398,23 @@ impl Counters {
         self.received.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// `dropped` is never larger than `received`: it is read first, and every drop is counted
+    /// (`Release`) after the dropped sample was, so reading it (`Acquire`) makes those
+    /// samples visible to the second read. A sample is counted before it enters the buffer.
     fn snapshot(&self) -> SubscriberStats {
+        let dropped = self.dropped.load(Ordering::Acquire);
+        #[cfg(test)]
+        run_once(&self.between_reads);
         SubscriberStats {
             received: self.received.load(Ordering::Relaxed),
-            dropped: self.dropped.load(Ordering::Relaxed),
+            dropped,
             blocked: 0,
         }
     }
 
     /// A `latest(n)` ring threw a sample away, as it is meant to: say so **once**.
     fn note_evicted(&self) {
-        self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.dropped.fetch_add(1, Ordering::Release);
         if !self.warned.swap(true, Ordering::Relaxed) {
             let ty = self.ty.clone();
             deferred_log::write(move || {
@@ -404,7 +429,7 @@ impl Counters {
 
     /// A fifo threw its oldest sample away: one the module was meant to see.
     fn note_overflow(&self, now: Instant) {
-        self.dropped.fetch_add(1, Ordering::Relaxed);
+        self.dropped.fetch_add(1, Ordering::Release);
         let due = lock(&self.overflow).add(now);
         match due {
             Some(Due::Started) => {
@@ -475,7 +500,10 @@ struct Ring {
     /// Runs once, right after a reader has found the queue empty: a test puts the last sample and
     /// the end of the stream exactly there.
     #[cfg(test)]
-    found_empty: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    found_empty: Hook,
+    /// Runs once, right after a sample has become visible to whoever can drop it.
+    #[cfg(test)]
+    pushed: Hook,
 }
 
 /// Held by a fifo's engine callback: once the engine lets that go, the stream ends when the queue
@@ -498,6 +526,8 @@ impl Ring {
             ended: AtomicBool::new(false),
             #[cfg(test)]
             found_empty: Mutex::default(),
+            #[cfg(test)]
+            pushed: Mutex::default(),
         }
     }
 
@@ -511,6 +541,8 @@ impl Ring {
         };
         queue.push_back(sample);
         drop(queue);
+        #[cfg(test)]
+        run_once(&self.pushed);
         self.notify.notify_one();
         evicted
     }
