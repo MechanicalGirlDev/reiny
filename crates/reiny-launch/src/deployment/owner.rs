@@ -910,7 +910,7 @@ impl Owner<'_> {
         let stopping = self.retiring.busy();
         self.advance(Instant::now())?;
         // The phase was judged while the last stopped module was still there.
-        if stopping && !self.retiring.busy() && !self.retiring.suspending() && self.watching() {
+        if stopping && !self.retiring.busy() && self.watching() {
             self.judge_phase();
         }
         Ok(())
