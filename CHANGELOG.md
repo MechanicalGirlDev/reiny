@@ -24,9 +24,12 @@
   the module that has replaced the one it was meant for.
 - While a module is being stopped, the owner does not ask over the bus whether the
   others are ready; it still sees them end. A fault that their SDK marks shows at once,
-  and they are stopped for it once the bus is asked again. A mark that may be old, as
-  that of one context of several that was closed, is not counted. The marks are read
-  off the owner's loop.
+  and they are stopped for it once the bus is asked again. The marks are read off the
+  owner's loop.
+- **Changed:** a mark that has stayed beside a `Ready` module for a second, as that of
+  one context of several that was closed, is not counted any more, also by a stop. Such a
+  module was stopped as `Failed` when it lost its connection. The cost: if it later
+  withdraws for good, it stays `Degraded` and is not stopped.
 - **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
   look at the time of a request: with a bus that is slow towards it, the module that
   replaces another one can be stopped by the request for the old one, also where 0.12.0

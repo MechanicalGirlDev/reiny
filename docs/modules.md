@@ -1392,6 +1392,9 @@ applied, whether anything is running, and how to see and stop the deployment.
   killed this way leaves the owner running.
 - Windows: untested. A console sends Ctrl+C to every process attached to it,
   which can include an owner detached from an earlier command there.
+- In a container, `docker stop` sends SIGTERM, which gives no cleanup, with `run` as with
+  `apply`: start it with `--stop-signal SIGINT` (or an entry point that calls `reiny stop`
+  on TERM) and stop it with `docker stop -t 15`.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
@@ -1425,8 +1428,12 @@ plan needs. An answer that comes later is ignored.
   their SDK marks shows them `Degraded`, and a stop asks them first, but they are not stopped
   as failed until the bus is asked again, as a mark alone does not tell a fault from one
   context of several being closed. A loss of readiness without a mark shows after the stop.
-  Where the owner is in doubt whether a mark is new (the module has only just become ready, or
-  the disk does not answer), it does not count it.
+- A mark that has stayed beside a `Ready` module for a second is an old one, as that of a
+  context that was closed while another one of its process is ready, and is not counted again:
+  a module that later loses its readiness for good is then `Degraded` and keeps running, like
+  one with a lost connection. In doubt about a mark the owner does not count it.
+- With a bus that answers nothing, an owned child gets the end of its lease when its parent
+  does, so a cleanup of the parent that needs the child can lose it.
 - `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
   8 s while failed modules are still being stopped, as those go first. A stop does not wait
   for a readiness answer that is late: it gives the query up 0.3 s after it was made, so

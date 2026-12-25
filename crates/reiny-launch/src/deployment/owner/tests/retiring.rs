@@ -1036,6 +1036,14 @@ fn look(deployment: &mut Deployment) -> Result<()> {
     deployment.owner.observe()
 }
 
+/// A mark beside the ready module `name` for long enough to be an old one.
+fn leave_mark(deployment: &mut Deployment, name: &str) -> Result<()> {
+    write_mark(deployment, name)?;
+    look(deployment)?;
+    deployment.age_of(&deployment.sibling(name), Duration::from_secs(1))?;
+    deployment.owner.observe()
+}
+
 fn write_mark(deployment: &mut Deployment, name: &str) -> Result<()> {
     let namespace = deployment.sibling(name);
     let generation = deployment.owner.status.modules[&namespace].generation;
@@ -1049,8 +1057,7 @@ fn write_mark(deployment: &mut Deployment, name: &str) -> Result<()> {
 fn a_left_mark_says_nothing_while_another_module_is_stopped() -> Result<()> {
     let (mut deployment, observer) = running(&["camera"], &[])?;
     let marked = deployment.sibling("module");
-    write_mark(&mut deployment, "module")?;
-    look(&mut deployment)?;
+    leave_mark(&mut deployment, "module")?;
     withdraw(&mut deployment, observer, &["camera"])?;
     look(&mut deployment)?;
     deployment.age_of(&marked, STOP_GRACE)?;
@@ -1119,8 +1126,7 @@ fn a_disk_that_hangs_holds_neither_the_loop_nor_a_stop() -> Result<()> {
 fn a_ready_module_with_a_left_mark_runs_on_while_a_frozen_one_is_stopped() -> Result<()> {
     let (mut deployment, _observer) = running(&["driver"], &[])?;
     let (controller, driver) = (deployment.sibling("module"), deployment.sibling("driver"));
-    write_mark(&mut deployment, "module")?;
-    look(&mut deployment)?;
+    leave_mark(&mut deployment, "module")?;
     let _requests = hold_requests(&mut deployment);
     let generation = deployment.owner.status.modules[&driver].generation;
     let directory = deployment.owner.launcher.directory(generation);
@@ -1151,5 +1157,85 @@ fn a_ready_module_with_a_left_mark_runs_on_while_a_frozen_one_is_stopped() -> Re
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(begun.elapsed() >= STOP_GRACE, "{:?}", begun.elapsed());
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn a_ready_module_stays_ready_while_another_one_is_stopped() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let healthy = deployment.sibling("module");
+    let _requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    for _ in 0..3 {
+        deployment.owner.observe()?;
+        assert_eq!(status_of(&deployment, &healthy), DeploymentPhase::Ready);
+    }
+    assert_eq!(
+        status_of(&deployment, &deployment.sibling("camera")),
+        DeploymentPhase::Stopping
+    );
+    deployment.owner.stop_all()
+}
+
+fn set_unready(observer: &Recorded, namespace: &str, unready: bool) {
+    let mut set = observer
+        .unready
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if unready {
+        set.insert(namespace.to_owned());
+    } else {
+        set.remove(namespace);
+    }
+}
+
+/// It had lost its connection when the stop of another one began.
+#[test]
+fn a_degraded_module_with_an_old_mark_is_not_failed_after_it_recovers() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let lost = deployment.sibling("module");
+    leave_mark(&mut deployment, "module")?;
+    set_unready(observer, &lost, true);
+    deployment.owner.observe()?;
+    assert_eq!(status_of(&deployment, &lost), DeploymentPhase::Degraded);
+    let requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    set_unready(observer, &lost, false);
+    deployment.owner.observe()?;
+    deployment.age_of(&lost, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(status_of(&deployment, &lost), DeploymentPhase::Degraded);
+    answer(&requests, "camera");
+    deployment.owner.finish_retiring()?;
+    deployment.owner.observe()?;
+    assert_eq!(status_of(&deployment, &lost), DeploymentPhase::Ready);
+    deployment.owner.stop_all()
+}
+
+/// A stop asks a module that reported a fault first, and records it `Failed`.
+#[test]
+fn a_stop_does_not_take_an_old_mark_for_a_report() -> Result<()> {
+    let (mut deployment, observer) = running(&["driver"], &[])?;
+    let controller = deployment.sibling("module");
+    leave_mark(&mut deployment, "module")?;
+    set_unready(observer, &controller, true);
+    deployment.owner.observe()?;
+    deployment.owner.stop_all()?;
+    assert_ne!(status_of(&deployment, &controller), DeploymentPhase::Failed);
+    assert_asked_together(observer, &["module", "driver"])
+}
+
+/// The SDK leaves its mark just before it withdraws, so the bus may still say ready beside it.
+#[test]
+fn a_mark_the_bus_has_only_just_said_ready_beside_still_counts() -> Result<()> {
+    let (mut deployment, observer) = running(&[], &[])?;
+    let faulty = deployment.sibling("module");
+    write_mark(&mut deployment, "module")?;
+    look(&mut deployment)?;
+    set_unready(observer, &faulty, true);
+    deployment.owner.observe()?;
+    deployment.age_of(&faulty, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(status_of(&deployment, &faulty), DeploymentPhase::Stopping);
     deployment.owner.stop_all()
 }

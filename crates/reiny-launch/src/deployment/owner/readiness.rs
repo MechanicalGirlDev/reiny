@@ -41,11 +41,11 @@ impl Owner<'_> {
         let process = process.context("missing owned process")?;
         if !self.retiring.busy() {
             let ready = self.observer.ready(name)?;
-            let withdrawn = !ready && withdrawn(report);
+            let withdrawn = !ready && !process.mark_is_old() && withdrawn(report);
             process.note_answer(ready, marked, withdrawn);
             return Ok((true, ready, withdrawn));
         }
-        let new = marked == Some(true) && !process.has_left_mark();
+        let new = marked == Some(true) && process.had_no_mark();
         let reported = process.has_withdrawn() || new;
         let phase = self.status.modules.get(name).map(|module| module.phase);
         let ready = phase == Some(DeploymentPhase::Ready) && !reported;
