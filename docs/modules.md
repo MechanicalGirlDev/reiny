@@ -378,8 +378,8 @@ not add step execution to manifests or provide remote process supervision.
   through, also while a controller in another host is still parking.
 - A `reiny stop` while a host starts can leave `status` at `unresponsive` although the
   cleanup is complete (0.12.0 as well).
-- Send no command in `prepare`. It reaches a driver that stays, even when the
-  `apply` is then refused.
+- `send`, `call` and `reply` of a component are errors until its `run`, and
+  nothing is queued: a new host drives nothing while it prepares.
 - Put `on_failure: suspend_deployment` on every host. Once the hosts are running,
   only the setting of the host that fails counts: one on the driver does not stop
   it when the commanding host fails. This holds right after an `apply` too. A new

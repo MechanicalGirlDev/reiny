@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Breaking: a hosted component cannot send, call or reply before `run`
+
+`Publisher::send`, `RpcClient::call`, `Request::reply` and `reply_err` of a
+hosted component, and their byte-level forms, return an error that names the
+component until its `run` is admitted, also from a thread or a clone made in
+`prepare`. Nothing is queued: a latched publisher keeps no refused value.
+Before, they went out while the component prepared, to components that already
+ran, such as a driver that a replacement keeps. Open the ports in `prepare` and
+use them from `run`. A `stop` hook of a component that never ran cannot send
+either. Ports, subscriptions, request queues, presence and `ready` are
+unchanged.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its
