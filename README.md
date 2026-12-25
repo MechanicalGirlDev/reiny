@@ -183,6 +183,18 @@ sample lost before that, at the sender or on the way (the default `qos` drops
 under congestion), is not seen, so `0 dropped` does not mean that everything
 published is in the file.
 
+**A link that broke and came back is not seen.** A recorder that was frozen for
+8 s was missing 20006 of 26000 samples and ended with `0 dropped`, exit 0 and
+nothing in its log, also when the publisher had ended meanwhile. `0 dropped`
+counts what the recorder received and could not write, and the `transport closed`
+row does not cover this case. A recorder that is frozen (SIGSTOP, a debugger)
+also holds up publishers with `qos: command` for up to 5 s.
+
+In a deployment, `reiny stop` ending with 0 does not say that the recording is
+good: the recorder is killed after 2 s, and on a slow disk 994 of 9000 samples
+could be read afterwards. Look at the last line in the module's log, and at the
+file.
+
 **`--out` is never written over**, started by hand or by a deployment. A file
 that is already there is first renamed to `<name>.1.<extension>`, or `.2` and so
 on, the first number that is free: after `run.mcap` was recorded on two days,
