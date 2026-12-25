@@ -27,9 +27,9 @@ fn marked(marking: &Marking, within: Duration) -> bool {
     matches!(marking.recv_timeout(within), Ok(Ok(())))
 }
 
-fn marks_now(mark: &Path) -> bool {
+fn mark_job(mark: &Path) -> Option<Marking> {
     let path = mark.to_owned();
-    files::start(mark, move || files::create(&path)).is_ok_and(|marking| marked(&marking, LAST_TRY))
+    files::start(mark, move || files::create(&path)).ok()
 }
 
 /// The contexts of this process that are, or were, ready under one mark.
@@ -37,9 +37,11 @@ fn marks_now(mark: &Path) -> bool {
 struct Readiness {
     /// How many are ready: the owner sees the module ready while one of them is.
     living: usize,
-    /// How often one has become ready: a module that was ready again in the grace is not
-    /// ended, also when it has withdrawn that readiness since.
+    /// How often a report has been handed over to be written: a module that is becoming, or
+    /// has been, ready again is neither marked nor ended.
     published: u64,
+    /// Whether one of them was ever ready.
+    ever: bool,
 }
 
 static READINESS: Mutex<BTreeMap<PathBuf, Readiness>> = Mutex::new(BTreeMap::new());
@@ -49,10 +51,16 @@ fn readiness<T>(mark: &Path, of: impl FnOnce(&mut Readiness) -> T) -> T {
     of(all.entry(mark.to_owned()).or_default())
 }
 
-pub(super) fn published(mark: &Path) {
+/// A report is about to be written: called before it is queued, so that a mark queued later is
+/// seen to be out of date and one queued earlier is removed by it.
+pub(super) fn handed_over(mark: &Path) {
+    readiness(mark, |readiness| readiness.published += 1);
+}
+
+pub(super) fn announced(mark: &Path) {
     readiness(mark, |readiness| {
         readiness.living += 1;
-        readiness.published += 1;
+        readiness.ever = true;
     });
 }
 
@@ -62,6 +70,21 @@ pub(super) fn withdrawn(mark: &Path) -> Option<u64> {
     readiness(mark, |readiness| {
         readiness.living = readiness.living.saturating_sub(1);
         (readiness.living == 0).then_some(readiness.published)
+    })
+}
+
+/// A `ready` under way is being withdrawn before it has announced anything.
+pub(super) fn unannounced(mark: &Path) -> Option<u64> {
+    readiness(mark, |readiness| {
+        (readiness.living == 0).then_some(readiness.published)
+    })
+}
+
+/// A `ready` has failed. `Some` if the module was ready before and nobody is now: the report
+/// that it handed over has made nobody ready.
+pub(super) fn abandoned(mark: &Path) -> Option<u64> {
+    readiness(mark, |readiness| {
+        (readiness.living == 0 && readiness.ever).then_some(readiness.published)
     })
 }
 
@@ -80,14 +103,18 @@ pub(super) fn end_unless_ready_again(
         .name("reiny-unmarked".into())
         .spawn(move || {
             std::thread::sleep(WITHDRAWN_GRACE.saturating_sub(withdrawn.elapsed()));
-            let ready_again = readiness(&mark, |readiness| readiness.published) != last;
+            // Looked at again before every write of a mark and before the end.
+            let again = {
+                let mark = mark.clone();
+                move || readiness(&mark, |readiness| readiness.published) != last
+            };
             // A disk that was only slow has the mark by now.
             let late = |marking: &Option<Marking>| {
                 marking
                     .as_ref()
                     .is_some_and(|marking| marked(marking, Duration::ZERO))
             };
-            if ready_again || late(&marking) {
+            if again() || late(&marking) {
                 return;
             }
             super::owned::stop_then_end(
@@ -97,10 +124,20 @@ pub(super) fn end_unless_ready_again(
                 move || {
                     // Once more: the owner stops a module that it finds marked, and does not
                     // restart it. Ended here if it has not by then.
-                    if late(&marking) || marks_now(&mark) {
+                    let marked_now = late(&marking) || {
+                        // Queued under the lock: a report handed over later removes it.
+                        let again = readiness(&mark, |readiness| {
+                            (readiness.published == last).then(|| mark_job(&mark))
+                        });
+                        let Some(job) = again else { return };
+                        job.is_some_and(|job| marked(&job, LAST_TRY))
+                    };
+                    if marked_now {
                         std::thread::sleep(OWNER_STOP);
                     }
-                    end(&mark);
+                    if !again() {
+                        end(&mark);
+                    }
                 },
             );
         });

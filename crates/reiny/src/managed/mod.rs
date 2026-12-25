@@ -88,6 +88,8 @@ struct Ports {
     children: BTreeMap<String, owned::ChildState>,
     ready: Option<report::Announced>,
     admission: Option<Arc<()>>,
+    /// The mark of every `ready` that is writing its report now.
+    writing: Vec<PathBuf>,
 }
 
 struct Registration {
@@ -120,11 +122,18 @@ impl Drop for ManagedPort {
             drop(self.live.take());
             let admitted = ports.admission.take().is_some();
             let ready = ports.ready.take().is_some();
+            // A `ready` that is writing is withdrawn here: on a disk that hangs it does not
+            // come back, and nothing else would ask the module to stop.
+            let writing = ports.writing.first().cloned().filter(|_| !ready);
             if admitted {
                 self.shutdown.hosted_event(HostedEvent::ReadinessLost);
             }
-            if admitted || ready {
+            if admitted || ready || writing.is_some() {
                 self.shutdown.trigger();
+            }
+            drop(ports);
+            if let Some(mark) = writing {
+                report::withdraw(&mark, &self.shutdown, unmarked::unannounced(&mark));
             }
         }
     }

@@ -29,7 +29,7 @@ impl Announced {
     /// the signal beside it; `None` without a report to put it beside.
     pub(super) fn new(token: Guard, mark: Option<(PathBuf, Shutdown)>) -> Self {
         if let Some((mark, _)) = &mark {
-            unmarked::published(mark);
+            unmarked::announced(mark);
         }
         Self {
             _token: token,
@@ -41,47 +41,51 @@ impl Announced {
 impl Drop for Announced {
     fn drop(&mut self) {
         // The token is a field, so it goes only after this.
-        let Some((mark, shutdown)) = &self.mark else {
-            return;
-        };
-        let withdrawn = Instant::now();
-        // Counted also where the mark can be written.
-        let last = unmarked::withdrawn(mark);
-        // The program releases what it holds behind this, so a disk that hangs is left to it.
-        let patience = if shutdown.is_triggered() {
-            files::WHILE_STOPPING
-        } else {
-            files::PATIENCE
-        };
-        let marking = files::start(mark, {
-            let mark = mark.clone();
-            move || files::create(&mark)
-        });
-        let why = match &marking {
-            Ok(result) => match result.recv_timeout(patience) {
-                Ok(Ok(())) => return,
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => "the disk has not answered yet".to_owned(),
-            },
-            Err(error) => error.to_string(),
-        };
-        // First: a log that does not drain must not keep it from being started.
-        if let Some(last) = last {
-            unmarked::end_unless_ready_again(mark, shutdown, last, withdrawn, marking.ok());
+        if let Some((mark, shutdown)) = &self.mark {
+            // Counted also where the mark can be written.
+            withdraw(mark, shutdown, unmarked::withdrawn(mark));
         }
-        let mark = mark.clone();
-        let patience = patience.saturating_sub(withdrawn.elapsed());
-        files::log_aside(patience, move || {
-            tracing::warn!(
-                path = %mark.display(),
-                error = why,
-                "cannot mark the withdrawal of readiness, which the owner would take for a \
-                 lost connection; if no context of this module is ready and none becomes so, \
-                 it stops itself in 2 s and is ended 2 s later, or left to the owner if it \
-                 can be marked then"
-            );
-        });
     }
+}
+
+/// Mark the withdrawal of readiness. Where that cannot be done and `last` says that nobody is
+/// ready any more, the module ends itself.
+pub(super) fn withdraw(mark: &Path, shutdown: &Shutdown, last: Option<u64>) {
+    let withdrawn = Instant::now();
+    // The program releases what it holds behind this, so a disk that hangs is left to it.
+    let patience = if shutdown.is_triggered() {
+        files::WHILE_STOPPING
+    } else {
+        files::PATIENCE
+    };
+    let marking = files::start(mark, {
+        let mark = mark.to_owned();
+        move || files::create(&mark)
+    });
+    let why = match &marking {
+        Ok(result) => match result.recv_timeout(patience) {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "the disk has not answered yet".to_owned(),
+        },
+        Err(error) => error.to_string(),
+    };
+    // First: a log that does not drain must not keep it from being started.
+    if let Some(last) = last {
+        unmarked::end_unless_ready_again(mark, shutdown, last, withdrawn, marking.ok());
+    }
+    let mark = mark.to_owned();
+    let patience = patience.saturating_sub(withdrawn.elapsed());
+    files::log_aside(patience, move || {
+        tracing::warn!(
+            path = %mark.display(),
+            error = why,
+            "cannot mark the withdrawal of readiness, which the owner would take for a \
+             lost connection; if no context of this module is ready and none becomes so, \
+             it stops itself in 2 s and is ended 2 s later, or left to the owner if it \
+             can be marked then"
+        );
+    });
 }
 
 /// The mark beside `report`. The deployment owner looks for it under the same name.
@@ -122,7 +126,9 @@ impl ModuleContext {
     /// When the SDK withdraws the readiness itself (this context or a port handle is dropped, or
     /// an owned child is lost or ends), a deployment owner stops the process if it does not exit.
     /// Where the SDK cannot leave the mark that tells the owner so, it requests shutdown itself
-    /// and ends the process, without exit handlers, 2 s later.
+    /// and ends the process, without exit handlers, 2 s later. If the mark can be written at
+    /// that last moment, the owner is given 5 s to stop it first, so the process may live
+    /// about 9 s from the withdrawal.
     ///
     /// Waits for the disk as long as it takes to write the report, but only 500 ms once shutdown
     /// is requested.
@@ -130,12 +136,18 @@ impl ModuleContext {
         let path = self.module.report_path.as_deref();
         // What has been written to the report file by this call.
         let mut published = None;
+        // Whether this call is listed as writing, which a port dropped meanwhile looks at.
+        let mut writing = false;
         loop {
             let mut ports = self
                 .module
                 .ports
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            // Unlisted only under the lock that is then held until the module is announced.
+            if std::mem::take(&mut writing) {
+                ports.writing.pop();
+            }
             // The transport first: its mark must not be removed by the report published below.
             anyhow::ensure!(
                 !self.shutdown.is_triggered() && !self.shutdown.is_transport_closed(),
@@ -153,13 +165,32 @@ impl ModuleContext {
                 && published.as_ref() != Some(&report)
             {
                 // Handed over under the lock, so what marks a lost transport comes after it.
-                let publishing = files::start(&withdrawal_mark(path), {
+                let mark = withdrawal_mark(path);
+                unmarked::handed_over(&mark);
+                let publishing = files::start(&mark, {
                     let (path, report) = (path.to_owned(), report.clone());
                     move || publish_report(&path, &report)
                 })
                 .context("publishing the module report")?;
+                ports.writing.push(mark.clone());
+                writing = true;
                 drop(ports);
-                files::wait_unless_stopping(&publishing, &self.shutdown)??;
+                let written = files::wait_unless_stopping(&publishing, &self.shutdown);
+                if let Err(error) = written.and_then(|written| written) {
+                    self.module
+                        .ports
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .writing
+                        .pop();
+                    // A module that was ready before is left with nobody ready.
+                    if !self.shutdown.is_triggered()
+                        && let Some(last) = unmarked::abandoned(&mark)
+                    {
+                        withdraw(&mark, &self.shutdown, Some(last));
+                    }
+                    return Err(error);
+                }
                 published = Some(report);
                 continue;
             }
