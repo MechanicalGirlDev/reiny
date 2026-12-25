@@ -3,10 +3,11 @@
 //! deployment `Degraded` while only a part is being stopped) is decided here.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::Scope;
 
-use super::readiness::WITHDREW;
+use super::readiness::{self, WITHDREW};
 use super::{
     BTreeMap, Context, DeploymentPhase, Duration, FailurePolicy, Instant, ModuleObserver,
     OwnedProcess, Owner, Result, STOP_GRACE, TICK, ensure,
@@ -14,6 +15,8 @@ use super::{
 
 /// How long after it was asked a module is killed when the request never returns.
 const UNANSWERED: Duration = Duration::from_secs(4);
+/// How long a stop waits for the marks of the modules.
+const LAST_LOOK: Duration = Duration::from_millis(100);
 
 /// Sends one stop request and drops the sender once it is over, however it ended.
 pub(super) type Ask<'a> = Box<dyn Fn(String, Sender<()>) + 'a>;
@@ -305,6 +308,7 @@ impl<'a> Owner<'a> {
     /// being stopped for a fault end first, as they may need the healthy ones to come to
     /// rest. Nothing is started meanwhile, and the record says `Stopping`.
     pub(super) fn retire_before_stop(&mut self) -> Result<()> {
+        self.look_for_reports();
         let reported = |it: &OwnedProcess| it.has_withdrawn();
         if !self.retiring.busy() && !self.children.values().any(reported) {
             return Ok(());
@@ -319,6 +323,19 @@ impl<'a> Owner<'a> {
         // A suspension would ask the healthy modules after one grace.
         self.retiring.suspension = None;
         noted.and(reported).and(self.finish_retiring())
+    }
+
+    /// Read the marks once more: a module that reported its fault since the last observation
+    /// would be asked together with those it needs.
+    fn look_for_reports(&mut self) {
+        let reports = self.children.iter().filter_map(|(name, it)| {
+            Some((name.clone(), it.module_readiness().ok()?.0.to_owned()))
+        });
+        for name in marked(reports.collect(), readiness::withdrawn, LAST_LOOK) {
+            if let Some(process) = self.children.get_mut(&name) {
+                process.withdrawn_for(true);
+            }
+        }
     }
 
     /// A module that reported a fault and has not ended is faulty too. It is asked with the
@@ -350,4 +367,28 @@ impl<'a> Owner<'a> {
         // Whoever waits for this end is told before anything else happens.
         result.and(self.note())
     }
+}
+
+/// The names whose report `read` finds marked within `limit`. Each is read on a thread of
+/// its own, so that a disk that hangs keeps that thread and not the stop.
+pub(super) fn marked(
+    reports: Vec<(String, PathBuf)>,
+    read: fn(&Path) -> bool,
+    limit: Duration,
+) -> Vec<String> {
+    let (found, marks) = channel();
+    for (name, report) in reports {
+        let found = found.clone();
+        // Without a thread the module is not looked at, as without this look.
+        let _ =
+            std::thread::Builder::new().spawn(move || found.send(read(&report).then_some(name)));
+    }
+    drop(found);
+    let until = Instant::now() + limit;
+    std::iter::from_fn(|| {
+        let left = until.saturating_duration_since(Instant::now());
+        marks.recv_timeout(left).ok()
+    })
+    .flatten()
+    .collect()
 }

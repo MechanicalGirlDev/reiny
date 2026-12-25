@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP};
 use super::*;
 use crate::FailurePolicy;
+use crate::deployment::owner::retiring::marked;
 
 const WITHDREW: &str = "application withdrew its readiness";
 
@@ -998,4 +999,44 @@ fn a_waiting_client_is_not_given_a_module_as_the_reason_of_a_stop() -> Result<()
     );
     assert_eq!(deployment.owner.status.error, None);
     Ok(())
+}
+
+/// A report made at the same moment as a stop is one the owner has not observed yet.
+#[test]
+fn a_stop_looks_once_more_for_a_report_the_owner_has_not_seen() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let logger = deployment.sibling("a-logger");
+    let generation = deployment.owner.status.modules[&logger].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    std::fs::write(directory.join("report.json.withdrawn"), "")?;
+    deployment.owner.stop_all()?;
+    let logger = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger);
+    assert!(
+        waited >= STOP_GRACE,
+        "asked {waited:?} after the faulty one"
+    );
+    assert_eq!(
+        status(&deployment, "a-logger").error.as_deref(),
+        Some(WITHDREW)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mark_that_cannot_be_read_holds_up_neither_the_look_nor_the_other_marks() {
+    fn read(report: &std::path::Path) -> bool {
+        if report.ends_with("hangs") {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        report.ends_with("marked") || report.ends_with("hangs")
+    }
+    let reports = ["hangs", "marked", "unmarked"];
+    let reports = reports.map(|name| (name.to_owned(), name.into()));
+    let began = Instant::now();
+    let found = marked(reports.into(), read, Duration::from_secs(2));
+    let took = began.elapsed();
+    assert_eq!(found, ["marked"]);
+    assert!(took < Duration::from_secs(30), "the look took {took:?}");
 }
