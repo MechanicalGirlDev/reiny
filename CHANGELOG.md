@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### A disk that hangs no longer keeps a module from releasing what it holds
+
+- Releasing a port, dropping the context or losing an owned child wrote the mark of
+  the withdrawal on the program's own thread. On a disk that hangs that did not
+  return: a driver could not release its motors, `status` stayed `ready`, and
+  `reiny stop` killed it without its cleanup. The files and log lines of the SDK on
+  these ways are now written on threads of their own and waited for 500 ms at most,
+  100 ms once shutdown is requested.
+- `ready()` writes the report without holding the port lock, and gives up 500 ms
+  after shutdown is requested.
+- Before the SDK ends a module that could not mark its withdrawal, it tries the
+  mark once more. If that works, the owner stops the module and does not restart
+  it.
+- The `tracing` subscriber that `run_with` installs still writes on the thread that
+  logs.
+
 ### A module that cannot mark its withdrawal ends itself
 
 - The owner stops a module that withdrew its readiness and goes on running. It
