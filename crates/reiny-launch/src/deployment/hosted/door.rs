@@ -14,11 +14,15 @@ use super::super::IO_TIMEOUT;
 use super::super::lifelines::Lifelines;
 use super::channel::Channel;
 
-/// How many connections that have not authenticated are held. The oldest gives way.
+/// How many connections that have not authenticated are held. The oldest gives way, which
+/// may be the host's, so this is far above what a port meets: a host that is dropped does not
+/// come again.
 ///
 /// A silent one has no limit of its own: it keeps nobody waiting, and the bytes of the host
 /// can be long in coming, over SSH.
-const UNPROVEN: usize = 16;
+const UNPROVEN: usize = 128;
+/// How many are accepted at each look, so that a look stays short.
+const PER_LOOK: usize = 16;
 
 /// The listener of a session until its host is in. Dropped with every other connection.
 pub(super) struct Door {
@@ -26,6 +30,8 @@ pub(super) struct Door {
     waiting: Vec<Channel>,
     /// Why a connection was dropped, for the failure of a start that no host came to.
     turned_away: Option<String>,
+    /// How many were dropped because there was no room: the host may be one of them.
+    crowded_out: usize,
 }
 
 impl Door {
@@ -34,11 +40,18 @@ impl Door {
             listener,
             waiting: Vec::new(),
             turned_away: None,
+            crowded_out: 0,
         }
     }
 
-    pub(super) fn turned_away(&self) -> Option<&str> {
-        self.turned_away.as_deref()
+    pub(super) fn turned_away(&self) -> Option<String> {
+        if self.crowded_out == 0 {
+            return self.turned_away.clone();
+        }
+        Some(format!(
+            "{} connections that had not authenticated were dropped to make room for newer ones",
+            self.crowded_out
+        ))
     }
 
     /// Look at who is there, without waiting for anybody. The connection that has proved to be
@@ -49,7 +62,7 @@ impl Door {
         nonce: &Nonce,
         lifelines: &Lifelines,
     ) -> Result<Option<(Channel, Envelope<HostMessage>)>> {
-        for _ in 0..UNPROVEN {
+        for _ in 0..PER_LOOK {
             match self.listener.accept() {
                 Ok((stream, address)) => {
                     ensure!(address.ip().is_loopback(), "non-loopback host connection");
@@ -73,8 +86,9 @@ impl Door {
             }
         }
         // Only now: a proof that was waiting to be read is not pushed out by those after it.
-        self.waiting
-            .drain(..self.waiting.len().saturating_sub(UNPROVEN));
+        let over = self.waiting.len().saturating_sub(UNPROVEN);
+        self.waiting.drain(..over);
+        self.crowded_out += over;
         Ok(None)
     }
 }
@@ -185,6 +199,51 @@ mod tests {
         let strangers = (0..UNPROVEN).map(|_| TcpStream::connect(address));
         let _strangers = strangers.collect::<std::io::Result<Vec<_>>>()?;
         assert!(admitted(&mut door, &identity, SEEN)?);
+        Ok(())
+    }
+
+    /// `count` connections that say nothing, each taken in by the door.
+    fn crowd(
+        door: &mut Door,
+        identity: &SessionIdentity,
+        address: std::net::SocketAddr,
+        count: usize,
+    ) -> Result<Vec<TcpStream>> {
+        let mut strangers = Vec::new();
+        for index in 0..count {
+            strangers.push(TcpStream::connect(address)?);
+            if index % 8 == 7 || index + 1 == count {
+                assert!(!admitted(door, identity, Duration::from_millis(5))?);
+            }
+        }
+        Ok(strangers)
+    }
+
+    /// Sixteen that were there first, and sixteen that come while the proof is on its way, as
+    /// strangers do that dial again.
+    #[test]
+    fn a_late_host_among_silent_strangers_is_let_in() -> Result<()> {
+        let (mut door, address, identity, proof) = door()?;
+        let _first = crowd(&mut door, &identity, address, 16)?;
+        let mut host = TcpStream::connect(address)?;
+        assert!(!admitted(&mut door, &identity, SEEN)?);
+        let _again = crowd(&mut door, &identity, address, 16)?;
+        host.write_all(&proof)?;
+        assert!(admitted(&mut door, &identity, SEEN)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_that_is_crowded_out_leaves_a_reason_that_names_the_strangers() -> Result<()> {
+        let (mut door, address, identity, _) = door()?;
+        let _host = TcpStream::connect(address)?;
+        assert!(!admitted(&mut door, &identity, SEEN)?);
+        let _strangers = crowd(&mut door, &identity, address, 200)?;
+        // What is dropped for another reason afterwards does not hide it.
+        TcpStream::connect(address)?.write_all(&[0xff; 8])?;
+        assert!(!admitted(&mut door, &identity, SEEN)?);
+        let why = door.turned_away().unwrap_or_default();
+        assert!(why.contains("to make room"), "{why:?}");
         Ok(())
     }
 }
