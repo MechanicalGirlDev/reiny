@@ -36,7 +36,7 @@ impl Owner<'_> {
         self.status.error = None;
         self.status.phase = DeploymentPhase::Starting;
         let running = self.hosted.as_mut().context("missing hosted owner state")?;
-        running.retire(&mut self.status, keep.clone())?;
+        running.retire(&mut self.status, keep.clone(), &self.desired)?;
         while self.hosted.as_ref().is_some_and(hosted::Hosted::retiring) {
             self.observe_hosted()?;
             self.publish()?;

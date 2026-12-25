@@ -113,7 +113,7 @@ impl Hosted {
             Admission::Preparing | Admission::Committing | Admission::Activating
                 if !self.kept.contains(name) =>
             {
-                if suspends_anywhere(desired) {
+                if self.replaced_suspends || suspends_anywhere(desired) {
                     self.suspend(desired, deployment)
                 } else {
                     self.abandon_admission(desired, deployment)

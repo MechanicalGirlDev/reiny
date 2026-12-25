@@ -10,6 +10,7 @@ use super::{
     Admission, DeploymentPhase, DeploymentStatus, Hosted, Phase, START_GRACE, STOP_GRACE,
     StopReason,
 };
+use crate::deployment::suspends_anywhere;
 use crate::prepared::PreparedDeployment;
 
 /// Why applying `prepared` to the `running` component deployment restarts every component
@@ -102,7 +103,9 @@ impl Hosted {
         &mut self,
         deployment: &mut DeploymentStatus,
         keep: BTreeSet<String>,
+        replaced: &PreparedDeployment,
     ) -> Result<()> {
+        self.replaced_suspends = suspends_anywhere(replaced);
         self.admission = Admission::Active;
         self.kept = keep;
         let stop = (StopReason::Requested, Instant::now() + STOP_GRACE);

@@ -76,6 +76,9 @@ pub(super) struct Hosted {
     digest: String,
     /// Hosts of an earlier admission that a replacement leaves running.
     kept: BTreeSet<String>,
+    /// Whether the plan that a replacement takes the place of has a host that suspends the
+    /// deployment.
+    replaced_suspends: bool,
     writer: Arc<StateWriter>,
 }
 
@@ -94,6 +97,7 @@ impl Hosted {
             deadline: Instant::now() + START_GRACE,
             digest: super::digest(&serde_json::to_vec(prepared)?),
             kept: BTreeSet::new(),
+            replaced_suspends: false,
         })
     }
 
