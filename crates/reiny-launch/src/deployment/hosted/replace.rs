@@ -174,3 +174,113 @@ pub(super) fn settle(deployment: &mut DeploymentStatus) {
         DeploymentPhase::Ready
     };
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use anyhow::Result;
+    use reiny_core::host_protocol::HostPhase;
+    use serde_json::json;
+
+    use super::*;
+    use crate::deployment::ComponentHostStatus;
+    use crate::prepared::PreparedComponentHost;
+
+    /// Running hosts with these fingerprints.
+    fn running(hosts: &[(&str, &str)]) -> DeploymentStatus {
+        let host = |fingerprint: &str| ComponentHostStatus {
+            pid: Some(1),
+            generation: 1,
+            graph_generation: 1,
+            desired_fingerprint: fingerprint.to_owned(),
+            phase: HostPhase::Running,
+            error: None,
+            failure: None,
+            outcome: None,
+            exit: None,
+            cleanup_errors: Vec::new(),
+        };
+        DeploymentStatus {
+            version: 4,
+            root: PathBuf::new(),
+            deployment: "deployment".to_owned(),
+            domain: "domain".to_owned(),
+            owner_generation: "owner".to_owned(),
+            owner_pid: 1,
+            owner_alive: true,
+            revision: 1,
+            phase: DeploymentPhase::Ready,
+            modules: BTreeMap::new(),
+            component_hosts: hosts
+                .iter()
+                .map(|(name, fingerprint)| ((*name).to_owned(), host(fingerprint)))
+                .collect(),
+            components: BTreeMap::new(),
+            resources: BTreeMap::new(),
+            error: None,
+        }
+    }
+
+    /// A plan of hosts with these fingerprints and bundles.
+    fn plan(hosts: &[(&str, &str, &str)]) -> Result<PreparedDeployment> {
+        let mut planned = BTreeMap::new();
+        for (name, fingerprint, bundle) in hosts {
+            planned.insert(
+                (*name).to_owned(),
+                PreparedComponentHost {
+                    module_dir: PathBuf::new(),
+                    executable: PathBuf::new(),
+                    bundle_dir: PathBuf::from(bundle),
+                    spec: serde_json::from_value(json!({"provider": "p", "bin": "host"}))?,
+                    provider: serde_json::from_value(json!({"type": "process"}))?,
+                    instances: Vec::new(),
+                    fingerprint: (*fingerprint).to_owned(),
+                },
+            );
+        }
+        Ok(PreparedDeployment {
+            root: PathBuf::new(),
+            deployment: "deployment".to_owned(),
+            domain: "domain".to_owned(),
+            nodes: Vec::new(),
+            components: Vec::new(),
+            component_hosts: planned,
+            resources: BTreeMap::new(),
+        })
+    }
+
+    #[test]
+    fn hosts_that_all_change_with_a_shared_bin_dir_are_announced() -> Result<()> {
+        let now = running(&[("a", "1"), ("b", "1")]);
+
+        let shared = plan(&[("a", "2", "x"), ("b", "2", "x")])?;
+        let said = restarts_every_component_host(&now, &shared);
+        assert!(said.is_some_and(|said| said.contains("`bin_dir`")));
+
+        let one_stays = plan(&[("a", "2", "x"), ("b", "1", "x")])?;
+        assert_eq!(restarts_every_component_host(&now, &one_stays), None);
+        // Each with its own bundle, the user changed them all.
+        let apart = plan(&[("a", "2", "x"), ("b", "2", "y")])?;
+        assert_eq!(restarts_every_component_host(&now, &apart), None);
+        let single = running(&[("a", "1")]);
+        assert_eq!(
+            restarts_every_component_host(&single, &plan(&[("a", "2", "x")])?),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_host_that_changes_every_other_one_is_announced() -> Result<()> {
+        let now = running(&[("a", "1"), ("b", "1")]);
+
+        let said = restarts_every_component_host(&now, &plan(&[("a", "2", "x")])?);
+        assert!(said.is_some_and(|said| said.contains("component host b is removed")));
+
+        let kept = plan(&[("a", "1", "x")])?;
+        assert_eq!(restarts_every_component_host(&now, &kept), None);
+        Ok(())
+    }
+}

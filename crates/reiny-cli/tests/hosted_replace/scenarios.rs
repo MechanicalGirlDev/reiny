@@ -520,3 +520,29 @@ pub(super) fn a_plan_that_cannot_be_recorded_stops_no_host() -> Result<()> {
     println!("a plan that cannot be recorded stops no host: passed");
     Ok(())
 }
+
+/// Hosts that share a `bin_dir` share its bundle: one changed binary changes all of them,
+/// and `apply` says so before it stops any.
+pub(super) fn a_changed_shared_binary_restarts_every_host_and_says_so() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let layout = Layout::new(&HOSTS, false);
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    net.rebuild()?;
+
+    let said = live.change(&layout)?;
+
+    ensure!(
+        said.contains("restarts every component host") && said.contains("`bin_dir`"),
+        "nothing announced: {said}"
+    );
+    live.replaced(&before, &HOSTS)?;
+    println!("a changed shared binary restarts every host and says so: passed");
+    Ok(())
+}

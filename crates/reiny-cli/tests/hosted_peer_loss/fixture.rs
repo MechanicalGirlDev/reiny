@@ -175,6 +175,19 @@ pub(crate) struct Net {
 }
 
 impl Net {
+    /// Another build of the one binary that every host runs.
+    pub(crate) fn rebuild(&self) -> Result<()> {
+        let binary = self.scratch.path().join("bin/peer-host");
+        let next = binary.with_extension("next");
+        std::fs::copy(&binary, &next)?;
+        std::fs::File::options()
+            .append(true)
+            .open(&next)?
+            .write_all(b"\n")?;
+        std::fs::rename(&next, &binary)?;
+        Ok(())
+    }
+
     pub(crate) fn new() -> Result<Self> {
         let executable = std::env::current_exe()?;
         let scratch = tempfile::Builder::new()
