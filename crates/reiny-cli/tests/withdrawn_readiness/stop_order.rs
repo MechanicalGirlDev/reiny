@@ -5,7 +5,7 @@ use std::process::Child;
 
 use super::{
     BIN, Command, Context, Deployment, DeploymentPhase, Duration, Instant, ModuleContext, PATIENCE,
-    Path, PathBuf, Result, Sample, alive, ensure,
+    Path, PathBuf, Result, Sample, alive, ensure, hand_over,
 };
 
 /// How long the controller goes on once the record says `Stopping`: a driver that is asked
@@ -33,7 +33,7 @@ pub(super) async fn controller(cloudy: ModuleContext, root: PathBuf) -> reiny::R
     }
     cloudy.shutdown().await;
     std::fs::write(root.join("parking"), "")?;
-    std::fs::write(root.join("parked"), park(&root).await)?;
+    hand_over(&root.join("parked"), park(&root).await)?;
     Ok(())
 }
 
