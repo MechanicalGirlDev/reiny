@@ -726,3 +726,102 @@ async fn a_log_that_hangs_does_not_hold_up_the_release_of_a_port() {
 
     assert!(released.is_ok(), "the release waits for the log");
 }
+
+/// Keep the file thread of `module` busy until the returned sender goes.
+fn gate(module: &Module) -> std::sync::mpsc::Sender<()> {
+    let (open, shut) = std::sync::mpsc::channel::<()>();
+    drop(super::super::files::start(
+        &module.directory.0.join(MARK),
+        move || {
+            let _ = shut.recv_timeout(Duration::from_secs(20));
+        },
+    ));
+    open
+}
+
+/// B hands its report over, A withdraws while B is writing, B becomes ready, and A's mark
+/// hangs afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_that_was_writing_when_another_withdrew_is_not_ended() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    let before_report = gate(&module);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready());
+        std::thread::sleep(Duration::from_millis(200));
+        let before_mark = gate(&module);
+        withdraw(&module.cloudy);
+        drop(before_report);
+        writing.join().expect("join").expect("second ready");
+        std::thread::sleep(PAST_THE_LAST_END);
+        assert!(!ended(&module), "ended although B is ready");
+        drop(before_mark);
+    });
+    disk_idle(&module);
+    assert!(
+        !module.directory.0.join(MARK).exists(),
+        "a mark beside a ready report"
+    );
+}
+
+/// A withdrew on a disk that hangs, and B's report never gets written.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_never_returns_cancels_nothing() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    mark_hangs(&module);
+    withdraw(&module.cloudy);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready().is_ok());
+        std::thread::sleep(PAST_THE_END);
+        let asked = module.cloudy.shutdown.is_triggered();
+        let ended = ended(&module);
+        let _reader = mark_answers(&module);
+        writing.join().expect("join");
+        assert!(asked, "not asked to stop");
+        assert!(ended, "lives on with nobody ready");
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_ready_whose_token_cannot_be_declared_does_not_keep_the_module_alive() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    let before_report = gate(&module);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        withdraw(&module.cloudy);
+        // The report takes the place of the mark, and the port is gone after that.
+        second.module.ports.lock().expect("ports").outputs.clear();
+        second.module.ports.lock().expect("ports").outputs.insert(
+            "outgoing".to_owned(),
+            super::super::Registration {
+                contract: contract_report(&module),
+                transport_type: String::new(),
+                live: std::sync::Weak::new(),
+            },
+        );
+        drop(before_report);
+        assert!(!writing.join().expect("join"), "announced");
+    });
+    std::thread::sleep(PAST_THE_LAST_END);
+
+    let marked = module.directory.0.join(MARK).exists();
+    assert!(marked || ended(&module), "neither marked nor ended");
+}
+
+fn contract_report(module: &Module) -> reiny_core::bindings::PortReport {
+    let ports = module.cloudy.module.ports.lock().expect("ports");
+    ports.outputs["outgoing"].contract.clone()
+}

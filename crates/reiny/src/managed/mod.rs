@@ -26,6 +26,7 @@ pub(crate) mod lease;
 mod owned;
 pub(crate) use files::{PATIENCE, log_aside};
 pub(crate) use owned::exit_now;
+mod decision;
 mod files;
 mod ports;
 mod report;
@@ -133,7 +134,7 @@ impl Drop for ManagedPort {
             }
             drop(ports);
             if let Some(mark) = writing {
-                report::withdraw(&mark, &self.shutdown, unmarked::unannounced(&mark));
+                report::withdraw(&mark, &self.shutdown, decision::Event::Unannounced);
             }
         }
     }
