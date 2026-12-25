@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
@@ -295,4 +296,102 @@ fn a_file_that_could_not_be_written_is_called_incomplete() {
     assert!(line.contains("— incomplete file"), "{line}: {output:?}");
     assert!(line.contains("No space left"), "why: {line}");
     assert_eq!(output.status.code(), Some(1));
+}
+
+/// A disk that can be made to hang: while the file `$HOLD` is there, a write to a `.mcap` waits.
+#[cfg(target_os = "linux")]
+const HANGING_DISK: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+ssize_t write(int fd, const void *buffer, size_t count) {
+  static ssize_t (*real)(int, const void *, size_t);
+  if (!real) real = (ssize_t (*)(int, const void *, size_t))dlsym(RTLD_NEXT, "write");
+  const char *hold = getenv("HOLD");
+  char link[64], path[4096];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  ssize_t n = hold ? readlink(link, path, sizeof path) : 0;
+  if (n > 5 && memcmp(path + n - 5, ".mcap", 5) == 0)
+    while (access(hold, F_OK) == 0) usleep(10000);
+  return real(fd, buffer, count);
+}
+"#;
+
+/// A recorder of a deployment whose disk hangs from the moment its owner stops it: the recorder,
+/// the lines it prints, and the file that keeps the disk hanging.
+#[cfg(target_os = "linux")]
+fn stopped_on_a_hanging_disk(
+    launch: &Launch,
+) -> (
+    Child,
+    std::io::Lines<BufReader<std::process::ChildStdout>>,
+    PathBuf,
+) {
+    let (source, shim) = (launch.path("disk.c"), launch.path("disk.so"));
+    std::fs::write(&source, HANGING_DISK).expect("source");
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&shim, &source])
+        .arg("-ldl")
+        .status()
+        .expect("cc");
+    assert!(built.success());
+    let (hold, report) = (launch.path("hold"), launch.path("report.json"));
+    let env: [(&str, &Path); 3] = [
+        ("LD_PRELOAD", &shim),
+        ("HOLD", &hold),
+        ("REINY_MODULE_REPORT", &report),
+    ];
+    let mut recorder = launch.record(&launch.path("run.mcap"), &[], &env);
+    launch.publish(5, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&hold, "").expect("hold");
+    launch.stop();
+    let lines = BufReader::new(recorder.stdout.take().expect("stdout")).lines();
+    (recorder, lines, hold)
+}
+
+/// The owner kills 2 s after its stop. A disk that answers before that still gets a complete
+/// file, so the recorder says what stands and does not leave by itself yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disk_that_answers_late_still_gets_a_complete_file() {
+    let launch = Launch::new();
+    let (mut recorder, mut lines, hold) = stopped_on_a_hanging_disk(&launch);
+    let said = lines.next().expect("a line").expect("line");
+    assert!(said.contains("— incomplete file"), "{said}");
+    // Long enough for a recorder that gave up to be gone.
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(&hold).expect("release");
+    let rest: Vec<_> = lines.map(|line| line.expect("line")).collect();
+    let status = recorder.wait().expect("record");
+    assert!(
+        rest.last()
+            .is_some_and(|line| line.ends_with("— 5 messages, 0 dropped")),
+        "{rest:?}"
+    );
+    assert!(status.success(), "{status:?}");
+}
+
+/// With nobody to kill it, the recorder does not stay on a disk that never answers.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_disk_that_never_answers_does_not_keep_the_recorder() {
+    let launch = Launch::new();
+    let (mut recorder, _lines, _hold) = stopped_on_a_hanging_disk(&launch);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = recorder.try_wait().expect("record") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            recorder.kill().expect("kill");
+            panic!("the recorder is still there");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(1));
 }
