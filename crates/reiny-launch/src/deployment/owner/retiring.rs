@@ -305,15 +305,20 @@ impl<'a> Owner<'a> {
     /// being stopped for a fault end first, as they may need the healthy ones to come to
     /// rest. Nothing is started meanwhile, and the record says `Stopping`.
     pub(super) fn retire_before_stop(&mut self) -> Result<()> {
-        let reported = self.stop_the_reported();
-        if !self.retiring.busy() {
-            return reported;
+        let reported = |it: &OwnedProcess| it.has_withdrawn();
+        if !self.retiring.busy() && !self.children.values().any(reported) {
+            return Ok(());
         }
+        self.status.phase = DeploymentPhase::Stopping;
+        // Whoever waits is told why the deployment stops, before any module fails for it.
+        self.forget_losses(&[]);
+        let noted = self.note();
+        // While everyone is being suspended, a module's fault gives the deployment no reason.
+        self.retiring.suspension = Some(Suspension::Everyone);
+        let reported = self.stop_the_reported();
         // A suspension would ask the healthy modules after one grace.
         self.retiring.suspension = None;
-        self.status.phase = DeploymentPhase::Stopping;
-        let noted = self.note();
-        reported.and(noted).and(self.finish_retiring())
+        noted.and(reported).and(self.finish_retiring())
     }
 
     /// A module that reported a fault and has not ended is faulty too. It is asked with the
