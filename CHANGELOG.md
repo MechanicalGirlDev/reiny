@@ -18,9 +18,16 @@
 - A module's answer to a stop request now reaches the owner at once, also while
   another holder of the key does not answer.
 - When the owner gives up before `apply` has heard from it, `apply` says why.
-- What stays: a stop request that the owner gave up on may still be sent later, when
-  the bus moves again, and can then reach a module that has been restarted since. A
-  `reiny stop` that never reached the owner makes a later `apply` whose sessions take
+- A stop request says when the owner asked for it. A process that the same owner has
+  started since ignores it, so that a request that was slow on its way does not stop
+  the module that has replaced the one it was meant for.
+- While a module is being stopped, the owner does not ask over the bus whether the
+  others are ready; it still sees them end and sees the faults that their SDK marks.
+- **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
+  look at the time of a request: with a bus that is slow towards it, the module that
+  replaces another one can be stopped by the request for the old one, also where 0.12.0
+  did not do that. On Windows every request is obeyed, as before.
+- What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
   more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 
 ### Failed modules are stopped side by side

@@ -1019,11 +1019,68 @@ fn a_stop_request_is_given_up_after_2_s() {
     assert_eq!(LIMITS.stop, Duration::from_secs(2));
 }
 
+/// The SDK of the module `pid` reports a fault: it marks its report and is no longer ready.
+/// Returns once the owner has asked it to stop.
+fn fault(stub: &Stub, pid: u32) -> Result<Instant> {
+    let environment = std::fs::read(format!("/proc/{pid}/environ"))?;
+    let mut mark = environment
+        .split(|byte| *byte == 0)
+        .find_map(|it| it.strip_prefix(b"REINY_MODULE_REPORT="))
+        .map(|it| String::from_utf8_lossy(it).into_owned())
+        .context("the report of the module")?;
+    mark.push_str(".withdrawn");
+    std::fs::write(mark, b"")?;
+    stub.script().ready = Act::Say(false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stub.script().asked_stop == 0 {
+        ensure!(Instant::now() < deadline, "never asked to stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(Instant::now())
+}
+
+/// A module that takes no notice of anything.
+const DEAF: &str = r#"#!/bin/sh
+trap '' TERM INT HUP
+printf '%s' "$1" > "$REINY_MODULE_REPORT.tmp" && mv "$REINY_MODULE_REPORT.tmp" "$REINY_MODULE_REPORT"
+exec sleep 100
+"#;
+
+#[test]
+fn a_module_that_does_not_end_is_killed_on_time_on_a_silent_bus() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut plan = cleaning(directory.path(), &["a", "b"], false)?;
+    plan.nodes[0].executable = script(&plan.root, "deaf", DEAF)?;
+    let stub = Stub::new(YES, HANG);
+    let limits = Limits {
+        ready: Duration::from_secs(60),
+        ..LIMITS
+    };
+    let running = Running::serving_with(directory, plan, stub.clone(), limits)?;
+    let pids = all_ready(&running)?;
+    let asked = fault(&stub, pids["a"])?;
+    std::thread::sleep(Duration::from_millis(1500));
+    stub.script().ready = HANG;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while alive(pids["a"]) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let killed = (!alive(pids["a"])).then(|| asked.elapsed());
+    stub.script().ready = YES;
+    for held in std::mem::take(&mut stub.script().held) {
+        // A call that was given up has no receiver left.
+        let _ = held.send(true);
+    }
+    println!("TABLE silent bus, a module that does not end: gone after {killed:.1?}");
+    ensure!(killed.is_some(), "not killed while the bus was silent");
+    Ok(())
+}
+
 /// The module `a` is stopped for a fault, its request is never answered, and `silent` after
-/// the request the loop stands in a readiness query of `b` that does not return. The limit of
-/// that query is long, so that only what does not need the loop can happen meanwhile. With
-/// `replace_b` an `apply` that replaces `b`, and whose sessions never open, comes then: the
-/// limit of the query is the real one, or the `apply` would not be heard.
+/// the request the readiness queries stop returning. The limit of a query is long, so that
+/// nothing that waits for one can happen meanwhile. With `replace_b` an `apply` that replaces
+/// `b`, and whose sessions never open, comes then: the limit is the real one, or the `apply`
+/// would not be heard.
 fn cleans_up_while_the_loop_waits(silent: Duration, replace_b: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let plan = cleaning(directory.path(), &["a", "b"], false)?;
@@ -1047,22 +1104,7 @@ fn cleans_up_while_the_loop_waits(silent: Duration, replace_b: bool) -> Result<(
     next.nodes[1].fingerprint = "next".into();
     let running = Running::serving_with(directory, plan, stub.clone(), limits)?;
     let pids = all_ready(&running)?;
-    // The SDK of `a` reports a fault: it marks its report and is no longer ready.
-    let environment = std::fs::read(format!("/proc/{}/environ", pids["a"]))?;
-    let mut mark = environment
-        .split(|byte| *byte == 0)
-        .find_map(|it| it.strip_prefix(b"REINY_MODULE_REPORT="))
-        .map(|it| String::from_utf8_lossy(it).into_owned())
-        .context("the report of a")?;
-    mark.push_str(".withdrawn");
-    std::fs::write(mark, b"")?;
-    stub.script().ready = Act::Say(false);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while stub.script().asked_stop == 0 {
-        ensure!(Instant::now() < deadline, "never asked to stop");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let asked = Instant::now();
+    let asked = fault(&stub, pids["a"])?;
     std::thread::sleep(silent);
     stub.script().ready = HANG;
     let apply = replace_b.then(|| {

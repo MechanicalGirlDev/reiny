@@ -475,6 +475,9 @@ fn failed_and_lost_modules_are_listed_apart() -> Result<()> {
     let directory = deployment.owner.launcher.directory(generation);
     std::fs::write(directory.join("report.json"), "{}")?;
     lose(&mut deployment, switch)?;
+    // Nothing is asked over the bus while the failed one is being stopped.
+    deployment.owner.finish_retiring()?;
+    deployment.owner.observe()?;
     let failed = &deployment.owner.status.modules[&camera];
     let module = deployment.module();
     assert_eq!(

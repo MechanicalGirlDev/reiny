@@ -17,8 +17,6 @@ const WITHDREW: &str = "application withdrew its readiness";
 struct Recorded {
     unready: Mutex<BTreeSet<String>>,
     asked: Mutex<Vec<(String, Instant)>>,
-    /// The module whose readiness cannot be read.
-    unreadable: Mutex<Option<String>>,
     /// A request does not return before this many have been made, for 5 s at most.
     together: AtomicUsize,
     made: Condvar,
@@ -35,11 +33,6 @@ impl Recorded {
 
 impl ModuleObserver for Recorded {
     fn ready(&self, namespace: &str) -> Result<bool> {
-        let unreadable = self
-            .unreadable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        ensure!(unreadable.as_deref() != Some(namespace), "no answer");
         let unready = self.unready.lock().unwrap_or_else(PoisonError::into_inner);
         let mut breaks = self.breaks.lock().unwrap_or_else(PoisonError::into_inner);
         if unready.contains(namespace)
@@ -388,12 +381,17 @@ fn a_module_being_stopped_is_not_shown_ready_again() -> Result<()> {
 #[test]
 fn a_pass_that_fails_after_the_decision_leaves_nothing_running() -> Result<()> {
     let (mut deployment, observer) = running(&["camera"], &[])?;
-    let unreadable = deployment.sibling("module");
     withdraw(&mut deployment, observer, &["camera"])?;
-    *observer
-        .unreadable
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(unreadable);
+    // The report of the module that is looked at next cannot be read.
+    let unreadable = deployment.sibling("module");
+    let generation = deployment.owner.status.modules[&unreadable].generation;
+    let report = deployment
+        .owner
+        .launcher
+        .directory(generation)
+        .join("report.json");
+    std::fs::remove_file(&report)?;
+    std::fs::create_dir(&report)?;
     assert!(deployment.owner.observe().is_err());
     // Asked when it was found, not after the rest of the pass.
     assert!(observer.asked("camera").is_some());
@@ -860,4 +858,33 @@ fn an_owner_that_fails_during_the_stop_of_a_fault_leaves_the_driver_to_the_end()
         "asked {waited:?} after the controller"
     );
     Ok(())
+}
+
+/// It may have become ready since it was last asked.
+#[test]
+fn the_start_deadline_is_not_judged_while_the_bus_is_not_asked() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let starting = deployment.sibling("module");
+    withdraw(&mut deployment, observer, &["camera"])?;
+    // `camera` is stopped in the next pass, before this module is looked at.
+    let status = deployment.owner.status.modules.get_mut(&starting);
+    status.context("module")?.phase = DeploymentPhase::Starting;
+    deployment.age_of(&starting, Duration::from_secs(31))?;
+    deployment.owner.observe()?;
+    assert_eq!(status_of(&deployment, &starting), DeploymentPhase::Starting);
+    deployment.owner.stop_all()
+}
+
+fn status_of(deployment: &Deployment, namespace: &str) -> DeploymentPhase {
+    deployment.owner.status.modules[namespace].phase
+}
+
+#[test]
+fn a_fault_a_module_marks_is_seen_while_the_bus_is_not_asked() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let marking = deployment.sibling("module");
+    withdraw(&mut deployment, observer, &["camera"])?;
+    report_fault(&mut deployment, observer, "module")?;
+    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Degraded);
+    deployment.owner.stop_all()
 }

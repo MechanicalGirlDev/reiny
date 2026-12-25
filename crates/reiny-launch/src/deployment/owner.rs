@@ -1058,7 +1058,15 @@ impl Owner<'_> {
             return self.failed(name, &format!("{why}process exited: {exit}"), restart);
         }
         let (path, started) = process.module_readiness()?;
-        let ready = self.observer.ready(name)?;
+        // While something is being stopped the bus is not asked: the loop must not be waiting
+        // when a kill is due. What a module says without the bus is read all the same.
+        let asking = !self.retiring.busy();
+        let ready = if asking {
+            self.observer.ready(name)?
+        } else {
+            let phase = self.status.modules.get(name).map(|module| module.phase);
+            phase == Some(DeploymentPhase::Ready) && !readiness::withdrawn(path)
+        };
         let withdrawn = !ready && readiness::withdrawn(path);
         let node = self
             .desired
@@ -1097,7 +1105,7 @@ impl Owner<'_> {
             }
             None => {}
         }
-        let Some(error) = self.readiness_failure(name, overdue, withdrawn)? else {
+        let Some(error) = self.readiness_failure(name, overdue && asking, withdrawn)? else {
             return Ok(());
         };
         self.stop_failed(name, error)

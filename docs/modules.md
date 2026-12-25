@@ -1369,9 +1369,11 @@ plan needs. An answer that comes later is ignored.
 - When a stop request gets no answer, the owner ends that module's lease (see [When the
   owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
   its own cleanup, within the usual two seconds. The lease ends 2 s after the request whatever
-  else the owner is doing. A module that does not end is killed 4 s after the request, or
-  later when the owner is just waiting for a readiness answer (up to 3 s more).
+  else the owner is doing. A module that does not end is killed 4 s after the request.
   Other modules, and all modules on Windows, are killed after them, as before.
+- While a module is being stopped, the owner does not ask over the bus whether the others are
+  ready, so that nothing holds it up when the kill is due. It still sees them end, and sees a
+  fault that their SDK marks; a loss of readiness alone shows after the stop.
 - `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
   8 s while failed modules are still being stopped, as those go first. If the bus has only
   just fallen silent, the readiness query under way can add up to 3 s to the former.
