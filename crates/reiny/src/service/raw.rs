@@ -3,6 +3,7 @@
 use super::{CallError, DEFAULT_TIMEOUT, ENGINE_TIMEOUT_MARGIN, QUERY_CAPACITY, reply_err};
 use crate::Result;
 use crate::bus_metadata::{attachment_fingerprint, fingerprint};
+use crate::deferred_log;
 use crate::engine::{Engine, Guard, Key, QueryParams, RawQuery, SERVICE_CHUNK, Sample};
 use crate::shutdown::Shutdown;
 use reiny_core::BUSY;
@@ -131,7 +132,10 @@ impl ServerCore {
                     Err(flume::TrySendError::Disconnected(_)) => {}
                     Err(flume::TrySendError::Full(query)) => {
                         if let Some(n) = refusals.refused() {
-                            tracing::warn!(key = %query.key(), rejected = n, "request queue full: answering busy");
+                            let key = query.key().clone();
+                            deferred_log::write(move || {
+                                tracing::warn!(key = %key, rejected = n, "request queue full: answering busy");
+                            });
                         }
                         reply_err(query, BUSY.into());
                 }

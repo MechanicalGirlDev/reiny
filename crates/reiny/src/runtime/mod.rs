@@ -336,10 +336,11 @@ where
     Fut: Future<Output = Result<()>>,
 {
     if opts.install_tracing {
+        // A line that cannot be written is lost, and the failure is not reported: the report goes
+        // to standard error with `eprintln!`, which panics when that fails too, as on a full disk.
+        // That takes the logging thread with it, and a log in a cleanup would end the program.
         let _ = tracing_subscriber::fmt()
             .with_max_level(opts.max_level())
-            // A line that cannot be written is lost. Telling of that on stderr panics where
-            // stderr takes nothing either, and a log in a cleanup would end the program there.
             .log_internal_errors(false)
             .try_init();
     }

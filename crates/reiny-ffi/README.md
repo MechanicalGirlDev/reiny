@@ -210,8 +210,9 @@ async Python application, or Node.js event loop. Rust async callers should use
 reject calls inside an active Tokio runtime.
 
 Each subscription uses the receive-buffer policy from its prepared contract;
-the default is a 256-message FIFO with backpressure. Drain it to avoid stalling
-delivery. `receive(timeout_ms)` returns no
+the default is a 256-message FIFO. When it is full its oldest message is dropped,
+also on a `command` input, and the publisher is not held back: drain it, and send
+what must not be lost as a service call whose reply you check. `receive(timeout_ms)` returns no
 message on timeout or shutdown, and the two look alike: a loop asks
 `Session.is_shutdown()`, or it is killed without cleanup. See
 [a binding module has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping). Concurrent receivers compete for the same

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use common::{Blob, PORTS, WAIT, blob, bridged, connect, next_command};
 use prost::Message;
+use reiny::engine::conformance::{Standalone, cloudy_in};
 use reiny_core::MessageType;
 use reiny_engine::{Engine, Key};
 use reiny_engine_link::LinkEngine;
@@ -43,7 +44,29 @@ async fn bridge_survives_a_burst() {
     assert!(next_command(&mcu, 1000).await, "the route is dead");
 }
 
-/// A subscriber that is not being read may stall reception, but a command to the MCU must still
+/// A `fifo` input that nobody reads drops its oldest; the other inputs keep receiving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unread_input_stalls_no_other_input() {
+    let mut link = HostLink::host("mcu", PORTS).unwrap();
+    link.publishes::<Blob>("position").unwrap();
+    let (mcu, engine) = Box::pin(connect(link)).await;
+    let module = cloudy_in(engine.clone(), "app", "lab").await;
+    let unread = module.subscriber::<Blob>().build().unwrap();
+    let mut read = module.subscriber::<Blob>().build().unwrap();
+    for seq in 0..600 {
+        while mcu.send("position", &blob(seq, 8)).is_err() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let got = timeout(WAIT, read.recv())
+            .await
+            .expect("the unread input stalled the engine");
+        assert_eq!(got.map(|sample| sample.seq), Some(seq));
+    }
+    let stats = unread.stats();
+    assert_eq!((stats.received, stats.dropped), (600, 600 - 256));
+}
+
+/// A callback that does not return may stall reception, but a command to the MCU must still
 /// leave: `put` takes the lock that the receive task holds while it is blocked in a callback.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_link_subscriber_does_not_block_publishing() {
@@ -51,7 +74,7 @@ async fn a_full_link_subscriber_does_not_block_publishing() {
     link.publishes::<Blob>("position").unwrap();
     link.subscribes::<Blob>("command").unwrap();
     let (mcu, engine) = Box::pin(connect(link)).await;
-    // Stands for a full reiny Fifo (the callback blocks until the app reads).
+    // reiny's own callbacks never wait, but the engine does not require that of a callback.
     let (release, gate) = std_mpsc::channel::<()>();
     let gate = std::sync::Mutex::new(gate);
     let (entered_tx, entered) = std_mpsc::channel();

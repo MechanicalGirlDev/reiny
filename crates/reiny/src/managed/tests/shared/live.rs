@@ -206,19 +206,22 @@ async fn native_latest_ring_keeps_newest_in_order_without_encoding() {
 }
 
 #[tokio::test]
-async fn native_fifo_preserves_every_value_across_capacity_and_mixed_sends() {
+async fn native_fifo_keeps_the_newest_values_across_capacity_and_mixed_sends() {
     let bus = Arc::new(Local::new());
     let sender = producer(bus.clone(), SENDER).await;
     let receiver = consumer(bus.clone()).await;
     let output = sender.output::<Counted>("outgoing").expect("output");
     let mut input = receiver.input::<Counted>("incoming").expect("input");
     let values: Vec<_> = (1..=258).map(|n| Arc::new(Counted::new(n))).collect();
-    // More than the 256-entry FIFO; reading must release the dispatcher's backpressure.
+    // Three more than the 256-entry FIFO, and nobody reads meanwhile.
     for value in &values {
         output.send_shared(Arc::clone(value)).await.expect("shared");
     }
     output.send(Counted::new(259)).await.expect("byte sentinel");
-    for expected in &values {
+    barrier(bus.as_ref()).await;
+    assert_eq!((input.stats().received, input.stats().dropped), (259, 3));
+    // The oldest three went; the rest is in order and still the same allocations.
+    for expected in &values[3..] {
         let actual = timeout(PATIENCE, input.recv_shared())
             .await
             .expect("receive")
@@ -230,7 +233,5 @@ async fn native_fifo_preserves_every_value_across_capacity_and_mixed_sends() {
         .expect("sentinel")
         .expect("value");
     assert_eq!((sentinel.value(), sentinel.decoded_fields), (259, 1));
-    barrier(bus.as_ref()).await;
-    assert_eq!((input.stats().received, input.stats().dropped), (259, 0));
     assert!(values.iter().all(|value| value.encodes() == 0));
 }
