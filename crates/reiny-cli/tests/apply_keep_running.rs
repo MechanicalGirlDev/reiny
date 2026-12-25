@@ -1,6 +1,9 @@
 //! Real CLI processes: a failed repeated apply leaves a running deployment alone.
 #![cfg(unix)]
 
+#[path = "apply_keep_running/closed_output.rs"]
+mod closed_output;
+
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
