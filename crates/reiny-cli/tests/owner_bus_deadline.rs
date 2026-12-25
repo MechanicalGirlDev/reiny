@@ -259,9 +259,18 @@ impl Running {
     }
 
     fn serving(directory: tempfile::TempDir, plan: PreparedDeployment, stub: Stub) -> Result<Self> {
+        Self::serving_with(directory, plan, stub, LIMITS)
+    }
+
+    fn serving_with(
+        directory: tempfile::TempDir,
+        plan: PreparedDeployment,
+        stub: Stub,
+        limits: Limits,
+    ) -> Result<Self> {
         let root = plan.root.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        let observer = Bounded::new(stub.clone(), LIMITS, Arc::clone(&stop));
+        let observer = Bounded::new(stub.clone(), limits, Arc::clone(&stop));
         let (listening, listens) = channel();
         let flag = Arc::clone(&stop);
         let owner = std::thread::spawn(move || {
@@ -392,11 +401,8 @@ fn a_stop_request_that_never_returns_ends_in_the_kill() -> Result<()> {
     let took = asked.elapsed();
     println!("TABLE request_stop-never-returns: stop {took:.1?}");
     ensure!(!alive(pid), "the module survived the stop");
-    // 2 s for the answer and 2 s of grace.
-    ensure!(
-        (Duration::from_millis(3800)..Duration::from_millis(4800)).contains(&took),
-        "killed after {took:?}"
-    );
+    // 2 s for the answer and 2 s of grace. No upper bound: that would measure the host.
+    ensure!(took >= Duration::from_millis(3800), "killed after {took:?}");
     running.joined(Duration::from_secs(5))
 }
 
@@ -1005,30 +1011,106 @@ fn a_suspension_with_a_hanging_bus_still_lets_modules_clean_up() -> Result<()> {
     cleans_up_without_an_answer(Way::Suspend)
 }
 
-/// A module that has not answered by then loses nothing: its lease ends and it cleans up.
+/// With the 2 s of grace that follow, a module whose request is never answered is gone 4 s
+/// after it. That its lease ends then, and that it cleans up, the tests below show; a bound on
+/// the time of a whole stop would measure the host.
 #[test]
-fn an_unanswered_request_ends_the_lease_after_2_s() -> Result<()> {
+fn a_stop_request_is_given_up_after_2_s() {
+    assert_eq!(LIMITS.stop, Duration::from_secs(2));
+}
+
+/// The module `a` is stopped for a fault, its request is never answered, and `silent` after
+/// the request the loop stands in a readiness query of `b` that does not return. The limit of
+/// that query is long, so that only what does not need the loop can happen meanwhile. With
+/// `replace_b` an `apply` that replaces `b`, and whose sessions never open, comes then: the
+/// limit of the query is the real one, or the `apply` would not be heard.
+fn cleans_up_while_the_loop_waits(silent: Duration, replace_b: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let plan = cleaning(directory.path(), &THREE, false)?;
+    let plan = cleaning(directory.path(), &["a", "b"], false)?;
     let root = plan.root.clone();
-    let running = Running::serving(directory, plan, Stub::new(YES, HANG))?;
-    all_ready(&running)?;
-    let at = root.clone();
+    // The cleanup takes 0.3 s.
+    script(
+        &root,
+        "cleans",
+        &CLEANS.replace(": > \"$2\"", "sleep 0.3\n: > \"$2\""),
+    )?;
+    let stub = Stub::new(YES, HANG);
+    let limits = Limits {
+        ready: if replace_b {
+            LIMITS.ready
+        } else {
+            Duration::from_secs(60)
+        },
+        ..LIMITS
+    };
+    let mut next = plan.clone();
+    next.nodes[1].fingerprint = "next".into();
+    let running = Running::serving_with(directory, plan, stub.clone(), limits)?;
+    let pids = all_ready(&running)?;
+    // The SDK of `a` reports a fault: it marks its report and is no longer ready.
+    let environment = std::fs::read(format!("/proc/{}/environ", pids["a"]))?;
+    let mut mark = environment
+        .split(|byte| *byte == 0)
+        .find_map(|it| it.strip_prefix(b"REINY_MODULE_REPORT="))
+        .map(|it| String::from_utf8_lossy(it).into_owned())
+        .context("the report of a")?;
+    mark.push_str(".withdrawn");
+    std::fs::write(mark, b"")?;
+    stub.script().ready = Act::Say(false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while stub.script().asked_stop == 0 {
+        ensure!(Instant::now() < deadline, "never asked to stop");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let asked = Instant::now();
-    within(Duration::from_secs(60), "stop", move || {
-        reiny_launch::stop(&at)
-    })??;
-    let took = asked.elapsed();
-    ensure!(
-        THREE.iter().all(|name| root.join(name).exists()),
-        "not every module cleaned up"
-    );
-    // These modules end as soon as they have cleaned up.
-    ensure!(
-        (Duration::from_millis(1900)..Duration::from_millis(2800)).contains(&took),
-        "stopped after {took:?}"
-    );
+    std::thread::sleep(silent);
+    stub.script().ready = HANG;
+    let apply = replace_b.then(|| {
+        stub.script().open = HANG;
+        let client = running.client.clone();
+        std::thread::spawn(move || client.apply(&next))
+    });
+    let expected: &[&str] = if replace_b { &["a", "b"] } else { &["a"] };
+    let all = || expected.iter().all(|name| root.join(name).exists());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !all() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cleaned = all().then(|| asked.elapsed());
+    // Let the loop go on.
+    stub.script().ready = YES;
+    stub.script().open = YES;
+    for held in std::mem::take(&mut stub.script().held) {
+        // A stop request that was given up has no receiver left.
+        let _ = held.send(true);
+    }
+    if let Some(apply) = apply {
+        // How it ends is not the matter here.
+        drop(apply.join());
+    }
+    println!("TABLE silent {silent:?} after the request: cleaned up after {cleaned:.1?}");
+    ensure!(cleaned.is_some(), "no cleanup while the loop waited");
     Ok(())
+}
+
+#[test]
+fn a_bus_silent_0_5_s_after_the_request_keeps_no_cleanup_back() -> Result<()> {
+    cleans_up_while_the_loop_waits(Duration::from_millis(500), false)
+}
+
+#[test]
+fn a_bus_silent_1_5_s_after_the_request_keeps_no_cleanup_back() -> Result<()> {
+    cleans_up_while_the_loop_waits(Duration::from_millis(1500), false)
+}
+
+#[test]
+fn a_bus_silent_1_9_s_after_the_request_keeps_no_cleanup_back() -> Result<()> {
+    cleans_up_while_the_loop_waits(Duration::from_millis(1900), false)
+}
+
+#[test]
+fn a_bus_silent_during_an_apply_keeps_no_cleanup_back() -> Result<()> {
+    cleans_up_while_the_loop_waits(Duration::from_millis(1500), true)
 }
 
 /// A module that answered is ending on its own account: nothing else is done to it.

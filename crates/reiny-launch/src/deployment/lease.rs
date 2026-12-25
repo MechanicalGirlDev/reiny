@@ -1,7 +1,11 @@
 //! The pipe by which a module learns that its owner is gone, one for each module. The owner
 //! never writes to it and holds its only write end until the process ends, so that the end of
 //! that process closes it. It closes one before that only to ask a module to stop whose stop
-//! request got no answer. See `docs/design/owner-gone.md`.
+//! request got no answer, from the thread that made the request. See
+//! `docs/design/owner-gone.md`.
+
+#[cfg(unix)]
+use std::sync::{Arc, Mutex, PoisonError};
 
 #[cfg(unix)]
 use super::Context as _;
@@ -11,8 +15,10 @@ use super::{Command, Result};
 const OWNER_LEASE_ENV: &str = "REINY_OWNER_LEASE";
 
 /// The write end of one module's pipe. Close-on-exec, so that no child of the owner holds it.
+/// Clones are the same end, which any of them can close; `None` once it is closed.
 #[cfg(unix)]
-pub(super) struct OwnerLease(std::os::fd::OwnedFd);
+#[derive(Clone)]
+pub(super) struct OwnerLease(Arc<Mutex<Option<std::os::fd::OwnedFd>>>);
 
 #[cfg(unix)]
 impl OwnerLease {
@@ -42,15 +48,25 @@ impl OwnerLease {
                 Ok(())
             });
         }
-        Ok((Self(OwnedFd::from(write).try_clone()?), read))
+        let write = OwnedFd::from(write).try_clone()?;
+        Ok((Self(Arc::new(Mutex::new(Some(write)))), read))
+    }
+
+    /// Close the write end, which the module learns as the end of its lease.
+    pub(super) fn end(&self) {
+        drop(self.0.lock().unwrap_or_else(PoisonError::into_inner).take());
     }
 
     /// Whether any process still has the read end.
     pub(super) fn is_read(&self) -> bool {
         use std::os::fd::AsRawFd;
 
+        let end = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(end) = end.as_ref() else {
+            return false;
+        };
         let mut poll = libc::pollfd {
-            fd: self.0.as_raw_fd(),
+            fd: end.as_raw_fd(),
             events: 0,
             revents: 0,
         };
@@ -62,6 +78,7 @@ impl OwnerLease {
 
 /// Elsewhere the job object ends modules together with their owner.
 #[cfg(not(unix))]
+#[derive(Clone)]
 pub(super) struct OwnerLease;
 
 #[cfg(not(unix))]
@@ -71,6 +88,9 @@ impl OwnerLease {
         Ok((Self, ()))
     }
 
+    #[expect(clippy::unused_self, reason = "there is nothing to close here")]
+    pub(super) fn end(&self) {}
+
     pub(super) fn is_read(&self) -> bool {
         false
     }
@@ -79,4 +99,31 @@ impl OwnerLease {
 /// Keep a lease that the owner itself inherited from reaching a process that has none.
 pub(super) fn withhold(command: &mut Command) {
     command.env_remove(OWNER_LEASE_ENV);
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_is_read_until_its_last_reader_closes_or_it_is_ended() -> Result<()> {
+        let (lease, read) = OwnerLease::hand_to(&mut Command::new("true"))?;
+        assert!(lease.is_read(), "with a reader");
+        let second = read.try_clone()?;
+        drop(read);
+        assert!(lease.is_read(), "with the second reader");
+        drop(second);
+        assert!(!lease.is_read(), "without a reader");
+
+        let (lease, mut read) = OwnerLease::hand_to(&mut Command::new("true"))?;
+        lease.clone().end();
+        assert!(!lease.is_read(), "ended");
+        let mut byte = [0];
+        assert_eq!(
+            std::io::Read::read(&mut read, &mut byte)?,
+            0,
+            "no end of file"
+        );
+        Ok(())
+    }
 }

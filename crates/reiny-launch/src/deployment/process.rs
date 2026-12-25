@@ -104,10 +104,10 @@ impl ProcessLauncher {
         Ok((generation, process))
     }
 
-    /// End the lease of the module `name`, whose process then learns that it is to stop without
-    /// being asked over the bus.
-    pub(super) fn end_lease(&mut self, name: &str) {
-        self.leases.remove(name);
+    /// The lease of the latest process of the module `name`. To end it tells that process,
+    /// and no later one, to stop without being asked over the bus.
+    pub(super) fn lease(&self, name: &str) -> Option<OwnerLease> {
+        self.leases.get(name).cloned()
     }
 
     #[cfg(all(test, target_os = "linux"))]

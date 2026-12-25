@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::Scope;
 
+use super::super::lease::OwnerLease;
 use super::readiness::WITHDREW;
 use super::{
     BTreeMap, Context, DeploymentPhase, Duration, FailurePolicy, Instant, ModuleObserver,
@@ -15,9 +16,9 @@ use super::{
 /// How long after it was asked a module is killed when the request never returns.
 const UNANSWERED: Duration = Duration::from_secs(4);
 
-/// Sends one stop request and drops the sender once it is over; before that it sends on it if
-/// there was no answer.
-pub(super) type Ask<'a> = Box<dyn Fn(String, Sender<()>) + 'a>;
+/// Sends one stop request and drops the sender once it is over, however it ended. The lease
+/// is the one of the asked process.
+pub(super) type Ask<'a> = Box<dyn Fn(String, Option<OwnerLease>, Sender<()>) + 'a>;
 
 pub(super) struct Retiring<'a> {
     pub(super) ask: Ask<'a>,
@@ -60,7 +61,10 @@ impl<'a> Retiring<'a> {
     /// Requests are made in place until [`Owner::asking_from`] puts threads behind them.
     pub(super) fn new(observer: &'a dyn ModuleObserver) -> Self {
         Self {
-            ask: Box::new(move |name, answered| request(observer, &name, answered)),
+            ask: Box::new(move |name, lease, answered| {
+                request(observer, &name, lease.as_ref());
+                drop(answered);
+            }),
             modules: BTreeMap::new(),
             suspension: None,
         }
@@ -84,19 +88,26 @@ impl<'a> Retiring<'a> {
     }
 }
 
-fn request(observer: &dyn ModuleObserver, name: &str, answered: Sender<()>) {
-    match catch_unwind(AssertUnwindSafe(|| observer.request_stop(name))) {
-        Ok(Ok(())) => return,
+/// Ask `name` to stop over the bus and, without an answer, by the end of its lease: a module
+/// built on the SDK shuts down when that ends. The thread that asks does both, so that the
+/// lease ends when the request is given up, whatever the loop is waiting for meanwhile.
+pub(super) fn request(observer: &dyn ModuleObserver, name: &str, lease: Option<&OwnerLease>) {
+    let answer = catch_unwind(AssertUnwindSafe(|| observer.request_stop(name)));
+    if matches!(answer, Ok(Ok(()))) {
+        return;
+    }
+    // Before the line below, which may have to wait for the log.
+    if let Some(lease) = lease {
+        lease.end();
+    }
+    match answer {
         Ok(Err(error)) => {
             tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
         }
-        Err(_) => {
+        _ => {
             tracing::error!(%name, "the stop request panicked; enforcing owned-process deadline");
         }
     }
-    // Nobody listens once the module is gone.
-    let _ = answered.send(());
-    drop(answered);
 }
 
 impl<'a> Owner<'a> {
@@ -107,8 +118,11 @@ impl<'a> Owner<'a> {
     {
         let mut owner: Owner<'scope> = self;
         let observer = owner.observer;
-        owner.retiring.ask = Box::new(move |name, answered| {
-            scope.spawn(move || request(observer, &name, answered));
+        owner.retiring.ask = Box::new(move |name, lease, answered| {
+            scope.spawn(move || {
+                request(observer, &name, lease.as_ref());
+                drop(answered);
+            });
         });
         owner
     }
@@ -257,7 +271,8 @@ impl<'a> Owner<'a> {
                 let (answered, answer) = channel();
                 leaving.kill_at = Some(now + UNANSWERED);
                 leaving.answer = Some(answer);
-                (self.retiring.ask)(name.clone(), answered);
+                let lease = self.launcher.lease(name);
+                (self.retiring.ask)(name.clone(), lease, answered);
             }
         }
         noted
@@ -265,17 +280,15 @@ impl<'a> Owner<'a> {
 
     /// A module has the grace from the answer to its own request, whoever else is silent.
     fn hear_answers(&mut self, now: Instant) {
-        for (name, leaving) in &mut self.retiring.modules {
-            match leaving.answer.as_ref().map(Receiver::try_recv) {
-                // Ask by the way that needs no bus: a module built on the SDK shuts down when
-                // its lease ends.
-                Some(Ok(())) => self.launcher.end_lease(name),
-                Some(Err(TryRecvError::Disconnected)) => {}
-                _ => continue,
+        for leaving in self.retiring.modules.values_mut() {
+            let over = leaving
+                .answer
+                .as_ref()
+                .is_some_and(|answer| answer.try_recv() == Err(TryRecvError::Disconnected));
+            if over {
+                leaving.answer = None;
+                leaving.kill_at = leaving.kill_at.map(|at| at.min(now + STOP_GRACE));
             }
-            // A grace from here, never beyond the limit of the request.
-            leaving.kill_at = leaving.kill_at.map(|at| at.min(now + STOP_GRACE));
-            leaving.answer = None;
         }
     }
 

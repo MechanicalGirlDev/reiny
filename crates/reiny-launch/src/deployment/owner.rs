@@ -737,26 +737,14 @@ impl Owner<'_> {
         // Ask all of them at once: a request can wait for its whole timeout, and
         // that must not hold back the request to another module.
         let observer = self.observer;
-        let (unanswered, without_answer) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             for name in names {
                 if self.children.contains_key(name) {
-                    let unanswered = unanswered.clone();
-                    scope.spawn(move || {
-                        if let Err(error) = observer.request_stop(name) {
-                            tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
-                            // The receiver outlives the scope.
-                            let _ = unanswered.send(name);
-                        }
-                    });
+                    let lease = self.launcher.lease(name);
+                    scope.spawn(move || retiring::request(observer, name, lease.as_ref()));
                 }
             }
         });
-        // Ask these by the way that needs no bus: a module built on the SDK shuts down when
-        // its lease ends. The deadline below holds as before.
-        for name in without_answer.try_iter() {
-            self.launcher.end_lease(name);
-        }
         let deadline = Instant::now() + STOP_GRACE;
         let mut pending: BTreeSet<_> = names
             .iter()

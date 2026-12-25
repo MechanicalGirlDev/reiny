@@ -25,7 +25,8 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
   holds `W` until it ends itself, also after that process has gone, as long as
   anything still reads the pipe.
 - The owner also closes `W` of one module when it is stopping that module and the
-  stop request got no answer: the module then shuts down the same way, so that a bus
+  stop request got no answer, from the thread that made the request, so that nothing
+  else the owner does can delay it: the module then shuts down the same way, so that a bus
   that hangs does not cost its cleanup. A pipe per module, so that no other module is
   touched. Owned children inherit their parent module's pipe.
 - The SDK (`run_with` and `ModuleContext::open`, so every language) uses the

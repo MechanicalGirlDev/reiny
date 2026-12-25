@@ -167,7 +167,7 @@ type Requests = Rc<RefCell<Vec<(String, Sender<()>)>>>;
 fn hold_requests(deployment: &mut Deployment) -> Requests {
     let requests = Requests::default();
     let held = Rc::clone(&requests);
-    deployment.owner.retiring.ask = Box::new(move |name, answered| {
+    deployment.owner.retiring.ask = Box::new(move |name, _, answered| {
         let name = name.rsplit('/').next().unwrap_or_default().to_owned();
         held.borrow_mut().push((name, answered));
     });
@@ -804,7 +804,7 @@ fn stop_all_in_a_suspension_waits_for_a_faulty_module_past_the_grace() -> Result
     let asked = Rc::new(RefCell::new(Vec::new()));
     let held = Rc::clone(&asked);
     // Never answered: the faulty module has until the limit of its request.
-    deployment.owner.retiring.ask = Box::new(move |name, answered| {
+    deployment.owner.retiring.ask = Box::new(move |name, _, answered| {
         held.borrow_mut().push((name, Instant::now(), answered));
     });
     stop_failed(&mut deployment, "a-logger")?;
