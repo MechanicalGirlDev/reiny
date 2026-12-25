@@ -15,13 +15,18 @@ const WITH: &str = "with its driver";
 /// A controller that fails, and then comes to rest through its driver. It writes down whether
 /// the driver was still there at the end.
 pub(super) async fn controller(cloudy: ModuleContext, root: PathBuf) -> reiny::Result<()> {
-    let _output = cloudy.output::<Sample>("value")?;
+    let output = cloudy.output::<Sample>("value")?;
     cloudy.ready()?;
     while !(root.join("fail").exists() && root.join("drives.ready").exists()) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let report = std::env::var_os("REINY_MODULE_REPORT").expect("report");
-    std::fs::write(report, "garbage")?;
+    if root.join("reports").exists() {
+        // It reports the fault itself, which asks it to shut down as well.
+        drop(output);
+    } else {
+        let report = std::env::var_os("REINY_MODULE_REPORT").expect("report");
+        std::fs::write(report, "garbage")?;
+    }
     cloudy.shutdown().await;
     std::fs::write(root.join("parking"), "")?;
     let asked = root.join("drives.asked");
@@ -77,8 +82,16 @@ fn stderr(apply: &mut Child) -> Result<String> {
     Ok(said)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The owner finds it and stops the controller at once.
+    BadReport,
+    /// The controller drops its port; the owner stops it only after a grace.
+    Reported,
+}
+
 /// The stop comes while the controller is parking.
-fn stop_while_parking(how: How, on_failure: &str) -> Result<()> {
+fn stop_while_parking(how: How, on_failure: &str, fault: Fault) -> Result<()> {
     let detach = how != How::CtrlC;
     let (deployment, mut apply) =
         Deployment::launch(&["parks", "drives"], on_failure, detach, |_| Ok(None))?;
@@ -90,8 +103,20 @@ fn stop_while_parking(how: How, on_failure: &str) -> Result<()> {
     }
     let owner = deployment.status()?.owner_pid;
 
+    if fault == Fault::Reported {
+        std::fs::write(root.join("reports"), "")?;
+    }
     deployment.fail()?;
     wait_until("the parking", || root.join("parking").exists())?;
+    if fault == Fault::Reported {
+        // The owner has seen it, and has not stopped the controller yet.
+        deployment.wait_for(|status| {
+            status
+                .modules
+                .values()
+                .any(|module| module.phase == DeploymentPhase::Degraded)
+        })?;
+    }
     let mut stop = None;
     match how {
         How::Stop => stop = Some(Command::new(BIN).arg("stop").arg(&root).spawn()?),
@@ -122,22 +147,46 @@ fn stop_while_parking(how: How, on_failure: &str) -> Result<()> {
     }
     wait_until("the end of the owner", || {
         !alive(owner).unwrap_or(true) && root.join("drives.asked").exists()
-    })
+    })?;
+    // It failed, although it came to rest and returned successfully.
+    let last = reiny_launch::last_status(&root)?.context("no record")?;
+    let controller = last
+        .modules
+        .iter()
+        .find(|(name, _)| name.ends_with("/parks"));
+    let controller = controller.context("no controller on record")?.1;
+    assert_eq!(controller.phase, DeploymentPhase::Failed);
+    Ok(())
 }
 
 #[test]
 fn a_stop_leaves_a_parking_controller_its_driver() -> Result<()> {
-    stop_while_parking(How::Stop, "report")
+    stop_while_parking(How::Stop, "report", Fault::BadReport)
 }
 
 #[test]
 fn a_termination_signal_leaves_a_parking_controller_its_driver() -> Result<()> {
-    stop_while_parking(How::Terminate, "suspend_deployment")
+    stop_while_parking(How::Terminate, "suspend_deployment", Fault::BadReport)
 }
 
 #[test]
 fn an_interrupt_leaves_a_parking_controller_its_driver() -> Result<()> {
-    stop_while_parking(How::CtrlC, "report")
+    stop_while_parking(How::CtrlC, "report", Fault::BadReport)
+}
+
+#[test]
+fn a_stop_leaves_a_controller_that_reported_its_fault_its_driver() -> Result<()> {
+    stop_while_parking(How::Stop, "report", Fault::Reported)
+}
+
+#[test]
+fn a_termination_signal_leaves_a_controller_that_reported_its_fault_its_driver() -> Result<()> {
+    stop_while_parking(How::Terminate, "suspend_deployment", Fault::Reported)
+}
+
+#[test]
+fn an_interrupt_leaves_a_controller_that_reported_its_fault_its_driver() -> Result<()> {
+    stop_while_parking(How::CtrlC, "report", Fault::Reported)
 }
 
 /// The `apply` that fails stops the deployment itself.

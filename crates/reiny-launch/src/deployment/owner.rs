@@ -951,22 +951,29 @@ impl Owner<'_> {
 
     fn observe(&mut self) -> Result<()> {
         self.observe_modules()?;
-        self.advance(Instant::now())
+        let stopping = self.retiring.busy();
+        self.advance(Instant::now())?;
+        // The phase was judged while the last stopped module was still there.
+        if stopping && !self.retiring.busy() && self.watching() {
+            self.judge_phase();
+        }
+        Ok(())
+    }
+
+    /// Whether the phase of the deployment still follows from what its modules do.
+    fn watching(&self) -> bool {
+        matches!(
+            self.status.phase,
+            DeploymentPhase::Starting | DeploymentPhase::Ready | DeploymentPhase::Degraded
+        )
     }
 
     fn observe_modules(&mut self) -> Result<()> {
         if self.hosted.is_some() {
             return self.observe_hosted();
         }
-        match self.status.phase {
-            DeploymentPhase::Suspended
-            | DeploymentPhase::Stopping
-            | DeploymentPhase::Stopped
-            | DeploymentPhase::Completed
-            | DeploymentPhase::Failed => {
-                return Ok(());
-            }
-            DeploymentPhase::Starting | DeploymentPhase::Ready | DeploymentPhase::Degraded => {}
+        if !self.watching() {
+            return Ok(());
         }
         let names: Vec<_> = self.children.keys().cloned().collect();
         for name in names {
@@ -1004,6 +1011,11 @@ impl Owner<'_> {
         if self.enforce_connections()? {
             return Ok(());
         }
+        self.judge_phase();
+        Ok(())
+    }
+
+    fn judge_phase(&mut self) {
         if self.all_modules_ready() {
             self.status.phase = if !self.status.modules.is_empty()
                 && self
@@ -1047,7 +1059,6 @@ impl Owner<'_> {
         if self.status.phase != DeploymentPhase::Failed {
             self.status.error = self.losses();
         }
-        Ok(())
     }
 
     fn observe_process(&mut self, name: &str) -> Result<()> {
