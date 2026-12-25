@@ -1084,11 +1084,12 @@ was deleted, a quota, no free inode), the owner cannot tell this from a lost
 connection, so the SDK does it itself: unless the process has ended or called
 `ready()` again within 2 s, it requests shutdown, so that the cleanup runs, and
 ends the process 2 s later (`_exit`, status 1); `run_with` returns an error if
-the program returns in between. To the owner this is a process that exits, not one
-it stopped: `restart` applies as after any failed exit, and
-`on_failure: suspend_deployment` acts. A program with its own loop that returns 0
-once it is asked to still counts as `Completed`. A network that is lost, or a
-module that is merely not ready, never does this.
+the program returns in between. To the owner this is a process that ends by itself,
+not one it stopped: `restart` applies to it, while a module that the owner has to
+stop stays down. `on_failure: suspend_deployment` acts. Known limit: a task with
+its own loop, as in Python or C, that returns 0 once it is asked to counts as
+`Completed`, for example on a read-only disk. A network that is lost, or a module
+that is merely not ready, never does this.
 
 This holds right after the start too, once the module has been ready; before that
 only the 30 s limit applies. **So release the motors first, before any cleanup
