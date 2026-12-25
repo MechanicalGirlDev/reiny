@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### A disk that hangs no longer keeps a module from releasing what it holds
+
+- Releasing a port, dropping the context or losing an owned child wrote the mark of
+  the withdrawal on the program's own thread. On a disk that hangs that did not
+  return: a driver could not release its motors, `status` stayed `ready`, and
+  `reiny stop` killed it without its cleanup. The files and log lines of the SDK on
+  these ways are now written on threads of their own and waited for 500 ms at most,
+  100 ms once shutdown is requested.
+- `ready()` writes the report without holding the port lock, and gives up 500 ms
+  after shutdown is requested.
+- Before the SDK ends a module that could not mark its withdrawal, it tries the
+  mark once more. If that works, the owner stops the module and does not restart
+  it.
+- The `tracing` subscriber that `run_with` installs still writes on the thread that
+  logs.
+- **Changed:** a module that makes its context anew and calls `ready()` again is
+  ended if the disk stands still for about 4 s meanwhile, and no cleanup runs
+  then; until now it became ready once the disk was back.
+
+### A log that cannot be written no longer ends a module
+
+- With stdout and stderr on a full disk, or on a pipe that nobody reads any more, the
+  first line logged panicked (exit 101), so a driver that logs in its cleanup died
+  before releasing what it holds. Such lines are now lost and the program goes on. A
+  program that installs its own `tracing` subscriber
+  (`install_tracing: false`) needs `.log_internal_errors(false)` there.
+
 ### Failed modules are stopped side by side
 
 The deployment owner no longer stops modules that have failed one after another.
@@ -86,6 +113,33 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
 - It exits 1 when an owner runs, or may run, and did not answer. The record is still
   printed on stdout. A deployment whose owner has ended still gives 0.
 - `owner_alive` now means that the process of the owner runs, not that it answered.
+
+### Breaking: `bag record` keeps what arrived, and exits 1 when it could not
+
+- A disk that fell behind for longer than the input buffers covered lost samples
+  without a word, and the exit status was 0. The recorder now takes every sample
+  as it arrives (the `buffer:` of an input does not apply), holds up to 256 MiB of
+  them for all inputs together, writes them after Ctrl+C, `--duration` or a stop,
+  and counts what reached it and is not in the file. The log time of a sample is
+  when it arrived, not when it was written.
+- The last line is `<file> — N messages, 0 dropped` (exit 0), or with exit 1
+  `<file> — complete file, M samples lost (N messages written)`,
+  `<file> — complete file, but the transport closed: what was sent after that is
+  missing (N messages written)`, `<file> — moved or removed while recording: …` or
+  `<file> — incomplete file: <why>`. Update scripts that read
+  `<file> — N messages`.
+- When a deployment stops the recorder, it writes for at most 1 s and then
+  completes the file. 1.8 s after the stop it prints the `incomplete file` line if
+  the file is not complete yet, and goes on until the owner kills it.
+- An `--out` that is already there is renamed to `<name>.<n>.<extension>` instead
+  of being written over, also when started by hand. Nothing deletes these files.
+  Leave a recorder at `restart: manual`: with `on_failure` one that ends by itself,
+  with `--duration` or on a full disk, is started again and again.
+- SIGTERM and SIGHUP end a recording as Ctrl+C does. Before, they left a file that
+  could not be read. A SIGHUP that is ignored (`nohup`) stays ignored.
+- A recorder whose transport closes under it says so and exits 1.
+- `--ready-json` records as before, without the queue, the count and the last
+  line. It too keeps an existing `--out` and ends on SIGTERM and SIGHUP.
 
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 

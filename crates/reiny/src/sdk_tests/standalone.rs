@@ -161,6 +161,7 @@ pub struct RawSubscriberBuilder<'a> {
     bus: Result<StandaloneBus<'a>>,
     ty: String,
     latched: bool,
+    each: Option<crate::pubsub::Each>,
 }
 
 impl<'a> RawSubscriberBuilder<'a> {
@@ -169,12 +170,19 @@ impl<'a> RawSubscriberBuilder<'a> {
             bus,
             ty,
             latched: false,
+            each: None,
         }
     }
 
     /// Keep or request the latest value.
     pub fn latched(mut self) -> Self {
         self.latched = true;
+        self
+    }
+
+    /// Hand every sample on as it arrives.
+    pub(crate) fn each(mut self, each: crate::pubsub::Each) -> Self {
+        self.each = Some(each);
         self
     }
 
@@ -190,6 +198,7 @@ impl<'a> RawSubscriberBuilder<'a> {
             self.latched,
             None,
             None,
+            self.each,
         )
     }
 }
