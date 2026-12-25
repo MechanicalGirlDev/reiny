@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use super::super::{atomic_json, reply, validate_prepared};
 use super::ahead::{Staging, UNSTAGEABLE};
+use super::plan_record::StagedPlan;
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopNotice, hosted};
 use crate::CancelToken;
 
@@ -199,13 +200,29 @@ impl Owner<'_> {
             interrupted: &interrupted,
             failed: apply.failed,
         };
+        self.conclude(apply.stream, prepared, &staged, &since);
+    }
+
+    /// Adopt the plan of an `apply` and answer it.
+    fn conclude(
+        &mut self,
+        stream: TcpStream,
+        prepared: PreparedDeployment,
+        staged: &StagedPlan,
+        since: &Since,
+    ) {
         let result = self
-            .adopt(prepared, &staged, &since)
+            .adopt(prepared, staged, since)
             .map(|()| self.status.clone());
         self.staged.clear();
         self.discard_plan();
+        // The one place that puts the record back: an `apply` that failed may have renamed
+        // its plan without adopting it.
+        if result.is_err() {
+            self.write_running_plan();
+        }
         let result = self.lifelines.check().and(result);
-        reply(apply.stream, result);
+        reply(stream, result);
     }
 
     /// Write the recorded state again. Whether that works is told to the caller alone: a
@@ -598,6 +615,34 @@ mod tests {
     fn an_apply_whose_hosts_cannot_be_observed_leaves_the_record() -> Result<()> {
         let error = adopting_fails(false)?;
         assert!(error.contains("empty hosted admission"), "{error}");
+        Ok(())
+    }
+
+    /// The stop is seen only once the rename has gone through: the plan is not adopted,
+    /// and the record is that of the running one again.
+    #[test]
+    fn a_stop_that_races_the_rename_leaves_the_record() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let plan = hosted_plan(root.path())?;
+        let mut owner = recorded(&plan)?;
+        let before = record(&owner)?;
+        let mut next = owner.desired.clone();
+        next.components[0].component.factory_revision = "2".into();
+        let (mut client, _verification) = verifying(&mut owner, CancelToken::default())?;
+        let apply = owner.applies.pop_front().context("queued apply")?;
+        let staged = owner.stage_plan(&next).recv()??;
+        let asked = std::cell::Cell::new(0);
+        let since = Since {
+            interrupted: &|| asked.replace(asked.get() + 1) > 0,
+            failed: false,
+        };
+
+        owner.conclude(apply.stream, next, &staged, &since);
+        drain(&owner)?;
+
+        let error = answer(&mut client)?;
+        assert!(error.contains(STOPPED), "{error}");
+        assert_eq!(record(&owner)?, before);
         Ok(())
     }
 

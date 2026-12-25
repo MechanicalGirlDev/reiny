@@ -46,8 +46,8 @@ impl Owner<'_> {
     /// within [`SAVE_LIMIT`] has failed. `Ok` without an answer when `interrupted`, as the
     /// stop then ends everything.
     ///
-    /// Nothing else writes the record of an owner that runs: an `apply` that ends before it
-    /// gets here leaves it alone, and one that ends here has the plan that runs written back.
+    /// Besides this only [`Self::write_running_plan`] writes the record of an owner that
+    /// runs, after an `apply` that failed.
     pub(super) fn commit_plan(
         &self,
         staged: &StagedPlan,
@@ -61,29 +61,24 @@ impl Owner<'_> {
                 Ok(())
             });
         let deadline = Instant::now() + SAVE_LIMIT;
-        let failed = loop {
+        loop {
             // The wait is bounded here: it is no hang of the loop.
             self.lifelines.progress();
             match answer.recv_timeout(TICK) {
                 Ok(Ok(())) => return Ok(()),
-                Ok(Err(error)) => break error.context(UNRECORDABLE),
-                Err(RecvTimeoutError::Timeout) if interrupted() => {
-                    self.write_running_plan();
-                    return Ok(());
-                }
-                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    break anyhow::anyhow!("{UNRECORDABLE}: the disk does not answer");
-                }
-                Err(RecvTimeoutError::Disconnected) => break anyhow::anyhow!(UNRECORDABLE),
+                Ok(Err(error)) => return Err(error.context(UNRECORDABLE)),
+                Err(RecvTimeoutError::Timeout) if interrupted() => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => ensure!(
+                    Instant::now() < deadline,
+                    "{UNRECORDABLE}: the disk does not answer"
+                ),
+                Err(RecvTimeoutError::Disconnected) => anyhow::bail!(UNRECORDABLE),
             }
-        };
-        self.write_running_plan();
-        Err(failed)
+        }
     }
 
     /// In place of a rename that still waits, or after one that hangs. Nothing waits for it.
-    fn write_running_plan(&self) {
+    pub(super) fn write_running_plan(&self) {
         let running = self.desired.clone();
         self.writer
             .write(self.cache.join("prepared.json"), move |record| {
