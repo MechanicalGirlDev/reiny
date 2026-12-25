@@ -160,7 +160,8 @@ arrived.
 After Ctrl+C, SIGTERM, SIGHUP (a closed terminal; `nohup` still works) or
 `--duration` it writes what it holds, for at most 10 s, and completes the file; if
 the disk has not done that within 15 s, it exits with an error and the file is
-incomplete. The same 15 s hold for a `--ready-json` recorder. A second signal changes nothing. `docker stop` kills after 10 s: give
+incomplete. A `--ready-json` recorder has no such limit: on a disk that hangs for
+good it ends only by `kill -9`. A second signal changes nothing. `docker stop` kills after 10 s: give
 it more (`-t 20`) where the disk can fall that far behind. **When a
 deployment stops the recorder** there is less time, as the owner kills it at 2 s:
 it writes what it holds for at most 1 s, then completes the file. If the file is

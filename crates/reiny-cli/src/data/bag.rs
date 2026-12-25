@@ -21,8 +21,8 @@ mod queue;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -480,19 +480,13 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     stop_on_signals(&runtime, move || {
         interrupt.send_replace(true);
     })?;
-    let created = Arc::new(OnceLock::new());
-    runtime.spawn(bound_the_end(stopping.clone(), Arc::clone(&created)));
     let (session, _) = args.bus.open()?;
     let engine = reiny_engine_zenoh::Zenoh::from_session(session);
     let out = args
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.mcap", utc_stamp(now_unix_nanos()))));
-    let file = outfile::create(&out)?;
-    if let Ok(same) = file.try_clone() {
-        let _ = created.set((same, out.clone()));
-    }
-    let file = std::io::BufWriter::new(file);
+    let file = std::io::BufWriter::new(outfile::create(&out)?);
     let mut state = RecordChannels {
         writer: mcap::Writer::with_options(
             file,
@@ -503,7 +497,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         schemas: BTreeMap::new(),
         fingerprints: BTreeMap::new(),
     };
-    let mut registered = register_record(engine, bindings, contracts, domain, stop.clone())?;
+    let mut registered = register_record(engine, bindings, contracts, domain, stop)?;
     anyhow::ensure!(!*stopping.borrow(), "bag registration cancelled");
     record_event(&RecordEvent::BagReady {
         v: 1,
@@ -512,8 +506,6 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         sources: registered.contracts.len(),
     })?;
     let result = runtime.block_on(registered.record_pending(args, &mut state, &mut stopping));
-    // The end is bounded however the recording came to it.
-    stop.send_replace(true);
     // Even a rejected sample leaves an inspectable finalized file, but never a success sentinel.
     state.writer.finish().map_err(anyhow::Error::msg)?;
     let count = result?;
@@ -522,35 +514,6 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
         messages: count,
     })?;
     Ok(())
-}
-
-/// A `--ready-json` recorder writes where it receives, and it catches the signals that would end
-/// it: from the stop on it has as long as [`queue::LIMITS`] gives, so that a disk that hangs does
-/// not leave only `kill -9`.
-async fn bound_the_end(
-    mut stopping: tokio::sync::watch::Receiver<bool>,
-    created: Arc<OnceLock<(std::fs::File, PathBuf)>>,
-) {
-    if stopping.wait_for(|stop| *stop).await.is_err() {
-        return;
-    }
-    // Not a task: the runtime may be what waits for the disk.
-    std::thread::spawn(move || {
-        std::thread::sleep(queue::LIMITS.drain + queue::LIMITS.finish);
-        let name = created.get().and_then(|(file, out)| {
-            Some(name_when_late(file.try_clone().ok()?, out.clone(), LOOKUP))
-        });
-        // Stdout carries events only.
-        let line = format!(
-            "{} — incomplete file: the disk did not take the rest in time",
-            name.as_deref().unwrap_or("bag record")
-        );
-        aside(move || {
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "{line}");
-        });
-        std::process::exit(1)
-    });
 }
 
 fn register_record(
