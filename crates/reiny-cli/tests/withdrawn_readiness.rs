@@ -8,12 +8,14 @@
 
 #[path = "withdrawn_readiness/owner_log.rs"]
 mod owner_log;
+#[path = "withdrawn_readiness/stop_order.rs"]
+mod stop_order;
 #[path = "withdrawn_readiness/unmarked.rs"]
 mod unmarked;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -222,6 +224,16 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
         cloudy.ready()?;
         return std::future::pending().await;
     }
+    match mode.as_str() {
+        "parks" => return stop_order::controller(cloudy, root).await,
+        "drives" => return stop_order::driver(cloudy, root).await,
+        // Keeps an `apply` waiting.
+        "late" => {
+            cloudy.shutdown().await;
+            return Ok(());
+        }
+        _ => {}
+    }
     let output = cloudy.output::<Sample>("value")?;
     cloudy.ready()?;
     if mode == "child" || mode == "healthy" {
@@ -299,6 +311,24 @@ impl Deployment {
         on_failure: &str,
         before: impl FnOnce(&Path) -> Result<Option<owner_log::Log>>,
     ) -> Result<Self> {
+        let (deployment, apply) = Self::launch(modes, on_failure, true, before)?;
+        let applied = apply.wait_with_output()?;
+        ensure!(
+            applied.status.success(),
+            "apply: {}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        Ok(deployment)
+    }
+
+    /// Spawn the `apply` of one module per mode; without `detach` it stays in the foreground,
+    /// in a process group of its own.
+    fn launch(
+        modes: &[&str],
+        on_failure: &str,
+        detach: bool,
+        before: impl FnOnce(&Path) -> Result<Option<owner_log::Log>>,
+    ) -> Result<(Self, Child)> {
         let root = tempfile::tempdir()?;
         let name = format!(
             "withdrawn-{}",
@@ -376,23 +406,26 @@ impl Deployment {
             }))?,
         )?;
         let log = before(root.path())?;
-        let applied = Command::new(BIN)
-            .args(["apply", "--detach", "--ready-timeout", "60"])
+        let mut apply = Command::new(BIN);
+        apply.args(["apply", "--ready-timeout", "60"]);
+        if detach {
+            apply.arg("--detach");
+        } else {
+            std::os::unix::process::CommandExt::process_group(&mut apply, 0);
+        }
+        let apply = apply
             .arg(root.path())
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .output()?;
+            .stderr(Stdio::piped())
+            .spawn()?;
         let deployment = Self {
             root,
             name,
             _router: router,
             log,
         };
-        ensure!(
-            applied.status.success(),
-            "apply: {}",
-            String::from_utf8_lossy(&applied.stderr)
-        );
-        Ok(deployment)
+        Ok((deployment, apply))
     }
 
     fn status(&self) -> Result<DeploymentStatus> {
