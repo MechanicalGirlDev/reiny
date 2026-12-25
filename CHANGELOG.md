@@ -10,10 +10,10 @@ others, and answers `reiny status` meanwhile: a module being stopped is
 `Stopping` with its reason, the deployment `Degraded`. Four modules that never
 finish their cleanup are gone after 2 s instead of 8 s.
 
-**A module can count on 2 s to clean up, no more.** Where several fail together,
-one that needs longer is now ended before it has finished. Stopping one after
-another left the later ones more time, so that a cleanup of 5 s could run to its
-end in all but the first.
+**A module has 2 s from its answer to the stop request to clean up, and at most
+4 s from the request.** Where several fail together, one that needs longer is now
+ended before it has finished. Stopping one after another left the later ones more
+time, so that a cleanup of 5 s could run to its end in all but the first.
 
 With `on_failure: suspend_deployment`, the healthy modules are now asked after
 every faulty module that suspends the deployment has ended, and every other

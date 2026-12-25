@@ -1106,11 +1106,12 @@ opened the `ModuleContext` itself drops it before it closes the session.
 The owner stops a failed module, whether it withdrew its readiness, ran into the
 30 s limit or sent a report the owner rejects, while it goes on watching the
 others and answering `reiny status`. Several are stopped side by side, each with
-its own deadline: 2 s after the answer to its stop request, or 4 s after the
-request when no answer comes. Meanwhile the module is `Stopping`, with the
-reason, and the deployment is `Degraded`. **2 s is all a module can count on:**
-when several fail together, one that needs longer to clean up is ended before it
-has finished, also where an owner that stopped them one after another happened to
+its own deadline: **2 s from its answer to the stop request, and at most 4 s from
+the request.** A module that answers after 3 s has 1 s left, and one that does not
+answer is ended 4 s after the request. Meanwhile the module is `Stopping`, with
+the reason, and the deployment is `Degraded`. No module can count on more: when
+several fail together, one that needs longer to clean up is ended before it has
+finished, also where an owner that stopped them one after another happened to
 leave it more time.
 
 When one of them has `on_failure: suspend_deployment`, the healthy modules are
