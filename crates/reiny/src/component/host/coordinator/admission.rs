@@ -129,6 +129,13 @@ impl Coordinator {
                     ));
                 }
                 Some(HostedEvent::StopRequested) => return Ok(false),
+                Some(HostedEvent::TransportClosed) => {
+                    return Err(HostError::new(
+                        HostErrorCode::ReadinessLost,
+                        Some(id),
+                        crate::managed::TRANSPORT_CLOSED,
+                    ));
+                }
                 None => {}
             }
         }

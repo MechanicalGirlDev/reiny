@@ -46,7 +46,7 @@ pub(crate) struct ModuleRuntime {
     pub(crate) config_dir: Option<PathBuf>,
     pub(crate) child_engine_config: Option<ChildEngineConfig>,
     ports: Arc<Mutex<Ports>>,
-    stop: Option<Guard>,
+    stop: Option<StopPort>,
     stop_answers: StopAnswers,
     /// Every owned child's supervisor holds a receiver until the child is reaped.
     supervision: tokio::sync::watch::Sender<()>,
@@ -168,6 +168,134 @@ impl Registration {
     }
 }
 
+/// What the log and the error of a module say when its transport closed under it.
+pub(crate) const TRANSPORT_CLOSED: &str = "the transport closed";
+/// What the mark beside the report holds then. The deployment owner reads it under the same name.
+const TRANSPORT_CLOSED_MARK: &str = "transport-closed\n";
+/// How long the dropped callback waits for the mark, which has to be there once the program can
+/// see the shutdown: one that goes by `is_shutdown()` alone may exit at once.
+const MARK_PATIENCE: Duration = Duration::from_millis(500);
+
+/// The responder of `@stop`. An engine that drops its callback while the module still holds it has
+/// closed the transport: the module can no longer be reached or stopped, and ends itself.
+struct StopPort {
+    responder: Arc<Mutex<Responder>>,
+    _guard: Guard,
+}
+
+impl Drop for StopPort {
+    fn drop(&mut self) {
+        // Before the guard goes: what follows is the end of the module, not a fault.
+        *lock_responder(&self.responder) = Responder::Released;
+    }
+}
+
+/// Where the callback of the `@stop` responder is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Responder {
+    /// `respond` has not returned yet.
+    Declaring,
+    /// Dropped before `respond` returned: a fault only if it returns `Ok`.
+    DroppedEarly,
+    Held,
+    Released,
+}
+
+fn lock_responder(responder: &Mutex<Responder>) -> MutexGuard<'_, Responder> {
+    responder.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Held by the callback of the `@stop` responder, so that it is dropped with it.
+struct Reachable {
+    responder: Arc<Mutex<Responder>>,
+    loss: Loss,
+}
+
+impl Drop for Reachable {
+    fn drop(&mut self) {
+        let mut responder = lock_responder(&self.responder);
+        match *responder {
+            Responder::Declaring => *responder = Responder::DroppedEarly,
+            Responder::Held => {
+                drop(responder);
+                self.loss.act();
+            }
+            Responder::DroppedEarly | Responder::Released => {}
+        }
+    }
+}
+
+/// What it takes to end a module whose `@stop` responder is gone.
+#[derive(Clone)]
+struct Loss {
+    shutdown: Shutdown,
+    ports: Weak<Mutex<Ports>>,
+    /// The mark beside the module report, if there is one.
+    mark: Option<PathBuf>,
+    log: tracing::Dispatch,
+}
+
+impl Loss {
+    fn act(&self) {
+        // A module that is already shutting down may lose its transport: a program may close
+        // its session as it winds down.
+        if self.shutdown.is_triggered() {
+            return;
+        }
+        self.shutdown.note_transport_closed();
+        // On a thread of its own: this one is the engine's, the mark is a file and the log is
+        // the program's.
+        let loss = self.clone();
+        let (marked, marking) = mpsc::sync_channel::<()>(0);
+        let report = std::thread::Builder::new()
+            .name("reiny-transport".into())
+            .spawn(move || loss.report(marked));
+        // Without the thread the shutdown stands; the mark is missing then.
+        drop(report);
+        let _ = marking.recv_timeout(MARK_PATIENCE);
+        self.shutdown.close_transport();
+    }
+
+    /// `marked` is dropped once the reason can be read, which ends the wait in [`act`](Self::act).
+    fn report(&self, marked: mpsc::SyncSender<()>) {
+        // Withdrawn as after any fault, so that a deployment owner sees one. The lock is let go
+        // before anything is written: a disk that hangs must not keep a program from releasing
+        // its ports. A `ready` that held it has published, and a later one is refused, so none
+        // removes the mark.
+        let withdrawn = self.ports.upgrade().map(|ports| {
+            let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
+            (ports.admission.take(), ports.ready.take())
+        });
+        let failed = self
+            .mark
+            .as_deref()
+            .and_then(|mark| std::fs::write(mark, TRANSPORT_CLOSED_MARK).err());
+        drop(withdrawn);
+        let said = format!(
+            "{TRANSPORT_CLOSED}: the engine dropped the responder of `@stop`, so this module can \
+             no longer be reached or stopped; shutting down"
+        );
+        // A program under Python or C has no log subscriber, and may exit as soon as the wait
+        // is over: the line goes out first, as it is.
+        if self.log.is::<tracing::subscriber::NoSubscriber>() {
+            use std::io::Write;
+            let unmarked = failed.map_or_else(String::new, |error| {
+                format!(" (cannot mark why readiness was withdrawn: {error})")
+            });
+            let _ = writeln!(std::io::stderr(), "reiny: {said}{unmarked}");
+            drop(marked);
+            return;
+        }
+        drop(marked);
+        tracing::dispatcher::with_default(&self.log, || {
+            tracing::error!("{said}");
+            if let Some(error) = failed {
+                tracing::warn!(%error, "cannot mark why readiness was withdrawn");
+            }
+        });
+    }
+}
+
 /// How long the end of a module waits, in total, for its answers to `@stop`.
 const STOP_ANSWER_PATIENCE: Duration = Duration::from_millis(100);
 
@@ -234,11 +362,12 @@ impl ModuleContext {
         bindings: Option<ModuleBindings>,
         report_path: Option<PathBuf>,
     ) -> Result<()> {
+        // Before the stop handler, which marks beside the report.
+        self.module.report_path = report_path;
         if bindings.is_some() {
             self.install_stop_handler()?;
         }
         self.module.bindings = bindings;
-        self.module.report_path = report_path;
         self.module.bundle_dir = std::env::var_os(BUNDLE_DIR_ENV).map(PathBuf::from);
         self.module.config_dir = std::env::var_os(CONFIG_DIR_ENV).map(PathBuf::from);
         Ok(())
@@ -254,13 +383,42 @@ impl ModuleContext {
         let reply_key = key.clone();
         let shutdown = self.shutdown.clone();
         let answers = self.module.stop_answers.clone();
-        self.module.stop = Some(self.engine.respond(
+        let state = Arc::new(Mutex::new(Responder::Declaring));
+        let loss = Loss {
+            shutdown: shutdown.clone(),
+            ports: Arc::downgrade(&self.module.ports),
+            mark: self
+                .module
+                .report_path
+                .as_deref()
+                .map(report::withdrawal_mark),
+            log: tracing::dispatcher::get_default(Clone::clone),
+        };
+        let reachable = Reachable {
+            responder: Arc::clone(&state),
+            loss: loss.clone(),
+        };
+        let guard = self.engine.respond(
             &key,
             Box::new(move |query| {
+                let _reachable = &reachable;
                 let thread = std::thread::Builder::new().name("reiny-stop-ack".into());
                 answers.stop(thread, &shutdown, query, reply_key.clone());
             }),
-        )?);
+        )?;
+        let dropped_early = {
+            let mut responder = lock_responder(&state);
+            let dropped_early = *responder == Responder::DroppedEarly;
+            *responder = Responder::Held;
+            dropped_early
+        };
+        self.module.stop = Some(StopPort {
+            responder: state,
+            _guard: guard,
+        });
+        if dropped_early {
+            loss.act();
+        }
         Ok(())
     }
 }

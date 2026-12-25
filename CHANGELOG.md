@@ -23,6 +23,22 @@
   deployment is degraded after admission: no host is restarted, so it cannot
   become ready.
 
+### A foreground `run` or `apply` of components fails when its stop is not recorded
+
+- A component deployment told those who wait that it had stopped before it wrote
+  the last record. When that write failed, `reiny stop` failed as it should, but a
+  foreground `run` or `apply` ended with success.
+
+### Breaking: `reiny status` exits 1 when the owner does not answer
+
+- An owner that lived but did not answer made `reiny status` wait 30 s in silence and
+  print the last record with `owner_alive: false` and exit 0. It now says on stderr
+  after 5 s that it is still waiting, and after 30 s, as before, shows the last
+  record and says what it is worth.
+- It exits 1 when an owner runs, or may run, and did not answer. The record is still
+  printed on stdout. A deployment whose owner has ended still gives 0.
+- `owner_alive` now means that the process of the owner runs, not that it answered.
+
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
 - It reported `deployment has no live owner: removing owner endpoint ...`. It now says
@@ -51,6 +67,34 @@
   own and drops what it cannot write.
 - `reiny stop`, and an `apply` that is being cancelled, no longer panic when a
   message cannot be written, which left the modules running.
+
+### Breaking: a module ends when its transport closes under it
+
+**Update the CLI together with the modules, or a task that lost its transport
+counts as completed.**
+
+A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
+`Local` and a link. Before, delivery stopped while publishing still returned
+`Ok`, peers kept seeing the module and it stayed `ready`.
+
+A module of a deployment whose transport closes, that way or because the program
+closes the session it handed in while the module is not shutting down, can no longer be
+reached by `reiny stop`. It now requests shutdown, logs `the transport closed:
+...`, withdraws its readiness, and `run_with` returns an error, so `restart` acts
+as set. A task that ends this way is `Failed` whatever it exits with, as long as
+the reason can be written beside the report: with a full disk, or a mark only half
+written, a task that exits 0 is `Completed`. A launcher older than this release
+goes by the exit status. A cleanup of more than 2 s ends
+the module `Failed` without a restart. A component host fails with
+`ReadinessLost`. A network that is only lost for a while does not do any of this.
+Close a session of your own after `run_with` has returned, or drop the
+`ModuleContext` first. A link now also closes, and a zenoh session gives a
+publishing thread back, when the log about the panic cannot be written.
+
+**Authors of an engine:** when your engine closes, drop the callbacks of the
+responders first, before any other callback, and hold the callback of `respond`
+for as long as its guard. The SDK takes its drop for the loss of the transport,
+so an engine that returns `Ok` and drops it ends every module at its start.
 
 ### A stray `close` no longer keeps a module running after its owner is gone
 

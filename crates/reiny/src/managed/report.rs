@@ -35,8 +35,12 @@ impl Announced {
 impl Drop for Announced {
     fn drop(&mut self) {
         // The token is a field, so it goes only after this.
+        // Appending, as the mark may already say why.
         if let Some(mark) = &self.mark
-            && let Err(error) = std::fs::File::create(mark)
+            && let Err(error) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(mark)
         {
             tracing::warn!(
                 path = %mark.display(),
@@ -48,7 +52,7 @@ impl Drop for Announced {
 }
 
 /// The mark beside `report`. The deployment owner looks for it under the same name.
-fn withdrawal_mark(report: &Path) -> PathBuf {
+pub(super) fn withdrawal_mark(report: &Path) -> PathBuf {
     let mut mark = report.as_os_str().to_owned();
     mark.push(".withdrawn");
     mark.into()
@@ -81,7 +85,11 @@ impl ModuleContext {
             .ports
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        anyhow::ensure!(!self.shutdown.is_triggered(), "module is shutting down");
+        // The transport first: its mark must not be removed by the report published below.
+        anyhow::ensure!(
+            !self.shutdown.is_triggered() && !self.shutdown.is_transport_closed(),
+            "module is shutting down"
+        );
         if ports.ready.is_some() {
             return Ok(());
         }
