@@ -12,6 +12,22 @@
   with status 1. `restart` applies to such an exit, unlike to a stop by the owner.
   A lost network never does this.
 
+### A foreground `run` or `apply` of components fails when its stop is not recorded
+
+- A component deployment told those who wait that it had stopped before it wrote
+  the last record. When that write failed, `reiny stop` failed as it should, but a
+  foreground `run` or `apply` ended with success.
+
+### Breaking: `reiny status` exits 1 when the owner does not answer
+
+- An owner that lived but did not answer made `reiny status` wait 30 s in silence and
+  print the last record with `owner_alive: false` and exit 0. It now says on stderr
+  after 5 s that it is still waiting, and after 30 s, as before, shows the last
+  record and says what it is worth.
+- It exits 1 when an owner runs, or may run, and did not answer. The record is still
+  printed on stdout. A deployment whose owner has ended still gives 0.
+- `owner_alive` now means that the process of the owner runs, not that it answered.
+
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
 - It reported `deployment has no live owner: removing owner endpoint ...`. It now says

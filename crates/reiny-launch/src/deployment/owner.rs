@@ -456,6 +456,13 @@ impl Owner<'_> {
     }
 
     fn notify_waiters(&mut self) {
+        // That the deployment has stopped is told only once it is recorded. Until then those
+        // who wait go on waiting, for `save` or for the end of the owner.
+        if self.status.phase == DeploymentPhase::Stopped
+            && !(self.published.as_ref() == Some(&self.status) && self.writer.saved())
+        {
+            return;
+        }
         let mut index = 0;
         while index < self.waiters.len() {
             let outcome = self.wait_outcome(&self.waiters[index]);
