@@ -364,7 +364,7 @@ fn give_up(out: &str, written: u64, stay: Duration) -> ! {
     use std::io::Write;
     let line = format!(
         "{out} — incomplete file: the disk did not take the rest in time ({written} messages \
-         written)"
+         handed to the file, of which fewer may be readable)"
     );
     aside(move || say(&line));
     std::thread::sleep(stay);
