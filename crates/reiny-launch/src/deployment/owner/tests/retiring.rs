@@ -951,3 +951,21 @@ fn a_stop_lets_every_module_that_reported_a_fault_end_first() -> Result<()> {
     }
     Ok(())
 }
+
+/// Every module the owner runs is in its plan. Should that ever break, the stop still ends
+/// everything, and does not report success.
+#[test]
+fn a_stop_that_cannot_retire_a_reported_module_ends_everything_and_says_so() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    withdraw_readiness(&mut deployment, observer, &["a-logger"])?;
+    let logger = deployment.sibling("a-logger");
+    let nodes = &mut deployment.owner.desired.nodes;
+    nodes.retain(|node| node.namespace != logger);
+    let Err(error) = deployment.owner.stop_all() else {
+        anyhow::bail!("the stop reported success");
+    };
+    let error = format!("{error:#}");
+    assert!(error.contains("missing failed desired module"), "{error}");
+    assert!(deployment.owner.children.is_empty());
+    Ok(())
+}
