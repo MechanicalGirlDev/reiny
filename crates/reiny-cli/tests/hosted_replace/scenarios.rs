@@ -350,6 +350,8 @@ pub(super) fn a_stop_while_hosts_are_being_replaced_starts_nothing() -> Result<(
     live.change(&layout)?;
     net.events.grows(&ALL, 3)?;
     let before = live.processes()?;
+    let record = || std::fs::read(main.root().join(".reiny/prepared.json"));
+    let running_plan: Value = serde_json::from_slice(&record()?)?;
     layout.part("source").settings.revision += 1;
     main.prepare(&net, &layout)?;
 
@@ -373,6 +375,10 @@ pub(super) fn a_stop_while_hosts_are_being_replaced_starts_nothing() -> Result<(
         "stop left hosts: {stopped}"
     );
     ensure!(applied.is_err(), "apply was accepted over a stop");
+    ensure!(
+        serde_json::from_slice::<Value>(&record()?)? == running_plan,
+        "the refused plan stayed on record"
+    );
     println!("a stop while hosts are being replaced starts nothing: passed");
     Ok(())
 }
@@ -805,32 +811,113 @@ pub(super) fn a_disk_that_hangs_on_a_new_host_stops_nothing() -> Result<()> {
     Ok(())
 }
 
-/// Holds the owner in `waitpid` while the file `STUCK` names exists, as the reaping of a
-/// process that does not end would.
+/// Holds the owner at a place while the file of that place exists: `$STUCK` for `waitpid`,
+/// as the reaping of a process that does not end would; `$STUCK.spawn` for every start of a
+/// process but the first, whose PID goes to `$STUCK.first`; `$STUCK.record` for a write of
+/// the plan outside the thread that writes the state.
 const STUCK: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <spawn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
-pid_t waitpid(pid_t pid, int *status, int options) {
-  static pid_t (*real)(pid_t, int *, int);
-  if (!real) real = dlsym(RTLD_NEXT, "waitpid");
+#define REAL(name) static __typeof__(name) *real; if (!real) real = dlsym(RTLD_NEXT, #name)
+
+/* The path of the file of `place`, or NULL outside the owner. */
+static const char *file_of(const char *place, char *path, size_t size) {
   char line[4096];
   int fd = open("/proc/self/cmdline", O_RDONLY);
   ssize_t n = fd < 0 ? 0 : read(fd, line, sizeof line);
   if (fd >= 0) close(fd);
   const char *held = getenv("STUCK");
+  if (n <= 0 || !held || !memmem(line, n, "__supervise", 11)) return NULL;
+  snprintf(path, size, "%s%s", held, place);
+  return path;
+}
+
+static void hold(const char *place) {
+  char path[4096];
   struct timespec pause = {0, 20 * 1000 * 1000};
-  while (n > 0 && held && memmem(line, n, "__supervise", 11) && access(held, F_OK) == 0)
-    nanosleep(&pause, NULL);
+  while (file_of(place, path, sizeof path) && access(path, F_OK) == 0) nanosleep(&pause, NULL);
+}
+
+/* 1 for the start that goes through while starts are held, which its PID is noted for. */
+static int first_start(void) {
+  char path[4096], first[4096];
+  if (!file_of(".spawn", path, sizeof path) || access(path, F_OK) != 0) return 0;
+  int fd = open(file_of(".first", first, sizeof first), O_CREAT | O_EXCL | O_WRONLY, 0600);
+  if (fd < 0) { hold(".spawn"); return 0; }
+  close(fd);
+  return 1;
+}
+
+static void note(pid_t pid) {
+  char path[4096], text[32];
+  int fd = open(file_of(".first", path, sizeof path), O_WRONLY | O_TRUNC);
+  if (fd < 0) return;
+  int n = snprintf(text, sizeof text, "%d\n", (int)pid);
+  if (write(fd, text, n) != n) _exit(99);
+  close(fd);
+}
+
+int execvp(const char *file, char *const argv[]) {
+  REAL(execvp);
+  if (first_start()) note(getpid());
+  return real(file, argv);
+}
+
+int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
+                 const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
+  REAL(posix_spawnp);
+  int first = first_start();
+  int result = real(pid, file, actions, attributes, argv, envp);
+  if (first && result == 0) note(*pid);
+  return result;
+}
+
+pid_t waitpid(pid_t pid, int *status, int options) {
+  REAL(waitpid);
+  hold("");
   return real(pid, status, options);
 }
+
+ssize_t write(int fd, const void *buffer, size_t n) {
+  REAL(write);
+  char thread[16] = "";
+  prctl(PR_GET_NAME, thread);
+  if (n == 10 && strcmp(thread, "reiny-state") && !memcmp(buffer, "bundle_dir", 10))
+    hold(".record");
+  return real(fd, buffer, n);
+}
 "#;
+
+/// [`STUCK`] built beside the deployment, and the path that its files are named after.
+fn stuck(deployment: &Deployment) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let root = deployment.root();
+    let (source, shim) = (root.join("stuck.c"), root.join("stuck.so"));
+    std::fs::write(&source, STUCK)?;
+    let built = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&shim, &source])
+        .arg("-ldl")
+        .status()?;
+    ensure!(built.success(), "cc");
+    Ok((shim, root.join("stuck")))
+}
+
+/// The file of one place of [`STUCK`].
+fn place(held: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let mut path = held.as_os_str().to_owned();
+    path.push(name);
+    path.into()
+}
 
 /// Whether `pid` runs: a zombie, which the owner that hangs does not reap, does not.
 fn running(pid: u64) -> bool {
@@ -849,15 +936,7 @@ pub(super) fn a_loop_stuck_in_a_replacement_lets_go_of_every_host() -> Result<()
         net: &net,
         deployment: &main,
     };
-    let (source, shim) = (main.root().join("stuck.c"), main.root().join("stuck.so"));
-    std::fs::write(&source, STUCK)?;
-    let built = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC", "-o"])
-        .args([&shim, &source])
-        .arg("-ldl")
-        .status()?;
-    ensure!(built.success(), "cc");
-    let held = main.root().join("stuck");
+    let (shim, held) = stuck(&main)?;
     let mut layout = Layout::new(&HOSTS, false);
     layout.part("source").settings.stop_millis = 1500;
     main.prepare(&net, &layout)?;
@@ -888,5 +967,140 @@ pub(super) fn a_loop_stuck_in_a_replacement_lets_go_of_every_host() -> Result<()
     live.change(&layout)?;
     drop(main.stop());
     println!("a loop stuck in a replacement lets go of every host: passed");
+    Ok(())
+}
+
+/// The other way of a replacement, which restarts every host: the owner hangs while it starts
+/// the new ones, and the one that has started ends. Once the loop answers again, it is no
+/// longer watched.
+pub(super) fn a_loop_stuck_while_every_host_restarts_lets_go_of_the_new_ones() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let (shim, held) = stuck(&main)?;
+    let mut layout = Layout::new(&HOSTS, false);
+    main.prepare(&net, &layout)?;
+    main.apply_under(&[("LD_PRELOAD", &shim), ("STUCK", &held)])?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.parts.push(sink());
+    main.prepare(&net, &layout)?;
+    let (starts, first) = (place(&held, ".spawn"), place(&held, ".first"));
+    std::fs::write(&starts, "")?;
+
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        let mut new = 0;
+        let ended = wait("the first new host to start", || {
+            new = std::fs::read_to_string(&first)
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+                .unwrap_or(0);
+            Ok(new != 0)
+        })
+        .and_then(|()| {
+            let hung = std::time::Instant::now();
+            wait("the hosts of the stuck owner to end", || {
+                Ok(!running(new) && before.values().all(|process| !running(process.0)))
+            })?;
+            // 10 s for the watch and 4 s for the hosts, not the patience of a host that waits
+            // for an owner which never takes its connection.
+            eprintln!("the new host ended after {:?}", hung.elapsed());
+            ensure_that(
+                hung.elapsed().as_secs() < 17,
+                "the new host was not let go of",
+            )
+        });
+        drop(std::fs::remove_file(&starts));
+        let applied = apply.join().map_err(|_| anyhow::anyhow!("apply thread"))?;
+        ended.map(|()| applied)
+    })?;
+
+    refused(applied, "the owner made no progress for 10 s")?;
+    live.change(&layout)?;
+    drop(main.stop());
+    println!("a loop stuck while every host restarts lets go of the new ones: passed");
+    Ok(())
+}
+
+/// Removing a host stops nothing until the plan is recorded: a disk that hangs there leaves
+/// every host running.
+pub(super) fn a_record_that_hangs_on_a_removal_stops_nothing() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let (shim, held) = stuck(&main)?;
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.parts.push(sink());
+    main.prepare(&net, &layout)?;
+    main.apply_under(&[("LD_PRELOAD", &shim), ("STUCK", &held)])?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.parts.pop();
+    main.prepare(&net, &layout)?;
+    let record = place(&held, ".record");
+    std::fs::write(&record, "")?;
+
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        std::thread::sleep(std::time::Duration::from_secs(16));
+        let hung = ensure_that(!apply.is_finished(), "the record did not hang").and_then(|()| {
+            ensure_that(
+                before.values().all(|process| running(process.0)),
+                "a host ended before anything was stopped",
+            )
+        });
+        drop(std::fs::remove_file(&record));
+        let applied = apply.join().map_err(|_| anyhow::anyhow!("apply thread"))?;
+        hung.map(|()| applied)
+    })?;
+
+    applied?;
+    let mut kept = before.clone();
+    kept.remove(SINK);
+    live.replaced(&kept, &[])?;
+    // The replacement is over, and the loop no longer watched.
+    std::fs::write(&held, "")?;
+    std::thread::sleep(std::time::Duration::from_secs(13));
+    std::fs::remove_file(&held)?;
+    live.replaced(&kept, &[])?;
+    drop(main.stop());
+    println!("a record that hangs on a removal stops nothing: passed");
+    Ok(())
+}
+
+fn ensure_that(holds: bool, otherwise: &str) -> Result<()> {
+    ensure!(holds, "{otherwise}");
+    Ok(())
+}
+
+/// The failure of a host that was asked to stop decides nothing: the replacement goes on,
+/// also where every host suspends the deployment.
+pub(super) fn an_old_host_that_fails_its_stop_suspends_nothing() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.suspend = HOSTS.to_vec();
+    layout.part("source").settings.fail_stop = true;
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.part("source").settings.fail_stop = false;
+    layout.part("source").settings.revision += 1;
+    live.change(&layout)?;
+    live.replaced(&before, &["producer"])?;
+    net.events.grows(&ALL, 3)?;
+    drop(main.stop());
+    println!("an old host that fails its stop suspends nothing: passed");
     Ok(())
 }
