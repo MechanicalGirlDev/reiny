@@ -33,6 +33,7 @@ enum Job {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
+#[allow(clippy::struct_excessive_bools)] // independent facts that the model keeps
 struct World {
     state: State,
     queue: Vec<Job>,
@@ -46,6 +47,11 @@ struct World {
     ended: bool,
     /// Whether a port or a context that was ready, or becoming so, has gone.
     withdrew: bool,
+    /// Whether one has gone since anyone last became ready. The model's own record, so that
+    /// sentence (b) does not take the state's word for it.
+    withdrawn: bool,
+    /// Whether the program has been asked to stop since then.
+    asked: bool,
 }
 
 /// How the disk answers the job at the head; no answer at all is a disk that hangs.
@@ -78,6 +84,11 @@ impl World {
         self.contexts.contains(&Context::Ready)
     }
 
+    /// Somebody has withdrawn and nobody is ready.
+    fn unready(&self) -> bool {
+        self.withdrawn && !self.anyone_ready()
+    }
+
     fn tell(&mut self, event: Event) {
         let now = self.now();
         let mut step = self.state.step(event, now);
@@ -91,9 +102,15 @@ impl World {
                 Step::Remove => self.queue.push(Job::Remove),
                 Step::End => {
                     assert!(!self.anyone_ready(), "(a) ended while a context is ready");
+                    // A mark that stands leaves a module that was not asked to the owner.
+                    assert!(
+                        self.asked || self.mark.is_none(),
+                        "(d) ended with its mark written, and never asked"
+                    );
                     self.ended = true;
                 }
-                Step::Ask | Step::Nothing => {}
+                Step::Ask => self.asked = true,
+                Step::Nothing => {}
             }
             step = self.state.step(Event::Tick, now);
         }
@@ -138,6 +155,8 @@ impl World {
             Move::Disk(answer) => world.disk(answer),
             Move::Announce(index) => {
                 world.contexts[index] = Context::Ready;
+                world.withdrawn = false;
+                world.asked = false;
                 world.mark = world.mark.map(|_| true);
                 for job in &mut world.queue {
                     if let Job::Mark(stale) = job {
@@ -153,6 +172,7 @@ impl World {
             Move::Drop(index) => {
                 let was = std::mem::replace(&mut world.contexts[index], Context::Idle);
                 world.withdrew = true;
+                world.withdrawn = true;
                 if was == Context::Ready {
                     world.tell(Event::Withdrawn);
                 } else {
@@ -162,12 +182,15 @@ impl World {
             }
             Move::Second => {
                 world.seconds += 1;
-                world.tell(Event::Tick);
-                let unmarked = world.state.is_withdrawn() && world.mark.is_none() && !world.ended;
+                // As in reality, time is looked at only while the state is not idle.
+                if !world.state.idle() {
+                    world.tell(Event::Tick);
+                }
+                let unmarked = world.unready() && world.mark.is_none() && !world.ended;
                 world.unmarked_for = if unmarked { world.unmarked_for + 1 } else { 0 };
             }
         }
-        if !world.state.is_withdrawn() || world.mark.is_some() {
+        if !world.unready() || world.mark.is_some() {
             world.unmarked_for = 0;
         }
         world
@@ -247,6 +270,8 @@ fn no_order_of_events_ends_a_ready_module_or_leaves_an_unready_one() {
         unmarked_for: 0,
         ended: false,
         withdrew: false,
+        withdrawn: false,
+        asked: false,
     };
     let mut seen = HashMap::new();
 

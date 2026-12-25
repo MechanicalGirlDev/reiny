@@ -822,3 +822,35 @@ async fn a_mark_removed_for_a_ready_that_fails_is_made_again_at_once() {
         "nobody is ready, and no mark tells the owner"
     );
 }
+
+/// A mark that landed beside a newer report is removed, and the SDK knows that it is gone: a
+/// later withdrawal on a disk that hangs still ends the module.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_late_mark_was_removed_a_later_withdrawal_still_ends_the_module() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    let before_report = gate(&module);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready());
+        std::thread::sleep(Duration::from_millis(200));
+        let before_mark = gate(&module);
+        withdraw(&module.cloudy);
+        drop(before_report);
+        writing.join().expect("join").expect("second ready");
+        drop(before_mark);
+    });
+    disk_idle(&module);
+    assert!(!module.directory.0.join(MARK).exists(), "not removed");
+    mark_hangs(&module);
+
+    withdraw(&second);
+    std::thread::sleep(PAST_THE_END);
+
+    let ended = ended(&module);
+    let _reader = mark_answers(&module);
+    assert!(ended, "lives on with nobody ready");
+}
