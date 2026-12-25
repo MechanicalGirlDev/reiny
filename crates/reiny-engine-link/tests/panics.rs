@@ -153,3 +153,45 @@ async fn a_watcher_that_panics_at_left_does_not_silence_the_others() {
     left.recv_timeout(NOTICE)
         .expect("no Left for the publisher");
 }
+
+/// What `@stop` is answered with must go when the link closes: the SDK takes the drop for the
+/// loss of the transport. A responder declared on a closed link is not held either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_link_holds_no_responder() {
+    let (mcu, engine) = Box::pin(connect(link())).await;
+    let (dropped, gone) = std_mpsc::channel::<()>();
+    let key = Key::output("lab", "bridge", "held", Blob::TYPE_NAME);
+    let _held = engine
+        .respond(
+            &key,
+            Box::new(move |_| {
+                let _held = &dropped;
+            }),
+        )
+        .unwrap();
+    let _bad = engine
+        .subscribe(
+            &Key::output("lab", "mcu", "position", Blob::TYPE_NAME),
+            Box::new(|_| panic!("subscriber panic")),
+        )
+        .unwrap();
+    mcu.send("position", &blob(1, 0)).unwrap();
+    assert!(lost_within(&mcu, NOTICE).await, "the MCU still sees a host");
+    assert_eq!(
+        gone.recv_timeout(WAIT),
+        Err(std_mpsc::RecvTimeoutError::Disconnected),
+        "the responder's callback is kept"
+    );
+    let (dropped, gone) = std_mpsc::channel::<()>();
+    let _late = engine.respond(
+        &key,
+        Box::new(move |_| {
+            let _held = &dropped;
+        }),
+    );
+    assert_eq!(
+        gone.recv_timeout(WAIT),
+        Err(std_mpsc::RecvTimeoutError::Disconnected),
+        "a callback declared on a closed link is kept"
+    );
+}

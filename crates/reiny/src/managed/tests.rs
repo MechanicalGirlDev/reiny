@@ -33,6 +33,7 @@ mod rpc;
 mod shared;
 mod startup;
 mod stop;
+mod transport;
 mod withdrawal;
 
 const PATIENCE: Duration = Duration::from_secs(5);

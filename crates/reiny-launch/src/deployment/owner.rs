@@ -981,7 +981,10 @@ impl Owner<'_> {
                 .iter()
                 .find(|node| node.namespace == name)
                 .context("missing desired module")?;
-            if node.run.kind == RunKind::Task && success {
+            // What a task exits with says nothing when its transport closed: a program that goes
+            // by `is_shutdown()` ends as after any stop, with work undone.
+            let closed = readiness::transport_closed(&report_path);
+            if node.run.kind == RunKind::Task && success && !closed {
                 // The task may have written its report after the last poll, and
                 // whatever consumes it is checked against that report.
                 let report = match read_report(&report_path, node) {
@@ -1013,7 +1016,8 @@ impl Owner<'_> {
                 RestartPolicy::Manual => false,
                 RestartPolicy::OnFailure | RestartPolicy::Always => true,
             };
-            return self.failed(name, &format!("process exited: {exit}"), restart);
+            let why = if closed { "the transport closed; " } else { "" };
+            return self.failed(name, &format!("{why}process exited: {exit}"), restart);
         }
         let (path, started) = process.module_readiness()?;
         let ready = self.observer.ready(name)?;
