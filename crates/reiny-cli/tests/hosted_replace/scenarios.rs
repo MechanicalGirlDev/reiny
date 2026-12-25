@@ -377,6 +377,11 @@ pub(super) fn a_stop_while_hosts_are_being_replaced_starts_nothing() -> Result<(
     Ok(())
 }
 
+/// Suspended, or already stopped: `apply` ends an owner that has nothing left running.
+fn ended(status: &Value) -> bool {
+    matches!(status["phase"].as_str(), Some("suspended" | "stopped"))
+}
+
 /// Replace a host that fails to prepare, with a plan that no longer says to suspend.
 fn fails_and_suspends(live: &Live, layout: &mut Layout) -> Result<()> {
     layout.suspend.clear();
@@ -384,7 +389,7 @@ fn fails_and_suspends(live: &Live, layout: &mut Layout) -> Result<()> {
     refused(live.change(layout), "producer")?;
     live.all_stopped()?;
     let status = live.deployment.status()?;
-    ensure!(status["phase"] == "suspended", "not suspended: {status}");
+    ensure!(ended(&status), "not suspended: {status}");
     Ok(())
 }
 
@@ -441,5 +446,77 @@ pub(super) fn a_policy_that_the_failing_plan_adds_stops_everything() -> Result<(
     refused(live.change(&layout), "producer")?;
     live.all_stopped()?;
     println!("a policy that the failing plan adds stops everything: passed");
+    Ok(())
+}
+
+/// A kept host that suspends the deployment while the old host is ending: nothing new is
+/// started.
+pub(super) fn a_suspension_while_the_old_host_ends_starts_nothing() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.suspend = vec![STEADY];
+    layout.part("source").settings.stop_millis = 1200;
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.part("source").settings.revision += 1;
+    main.prepare(&net, &layout)?;
+
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        wait("the old producer to be asked to stop", || {
+            Ok(net.events.stopped("source"))
+        })?;
+        net.events.exit("beat")?;
+        apply.join().map_err(|_| anyhow::anyhow!("apply thread"))
+    })?;
+
+    refused(applied, "while its hosts were being replaced")?;
+    live.all_stopped()?;
+    let status = main.status()?;
+    ensure!(
+        status["component_hosts"][PRODUCER]["generation"].as_u64()
+            == before.get(PRODUCER).map(|process| process.1),
+        "a host was started after the suspension: {status}"
+    );
+    ensure!(ended(&status), "not suspended: {status}");
+    ensure!(
+        status["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with(STEADY)),
+        "not suspended by the kept host: {status}"
+    );
+    println!("a suspension while the old host ends starts nothing: passed");
+    Ok(())
+}
+
+/// The plan is recorded before any host is stopped: if it cannot be, all of them go on.
+pub(super) fn a_plan_that_cannot_be_recorded_stops_no_host() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    let record = main.root().join(".reiny/prepared.json");
+    std::fs::remove_file(&record)?;
+    std::fs::create_dir(&record)?;
+    layout.part("source").settings.revision += 1;
+
+    refused(live.change(&layout), "prepared.json")?;
+
+    live.replaced(&before, &[])?;
+    net.events.grows(&ALL, 3)?;
+    main.stop()?;
+    println!("a plan that cannot be recorded stops no host: passed");
     Ok(())
 }

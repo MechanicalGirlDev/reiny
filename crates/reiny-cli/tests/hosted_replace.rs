@@ -32,5 +32,7 @@ fn main() -> anyhow::Result<()> {
     scenarios::a_stop_while_hosts_are_being_replaced_starts_nothing()?;
     scenarios::a_policy_that_the_failing_plan_takes_away_still_stops_everything()?;
     scenarios::a_removed_suspending_host_still_counts_for_a_failed_replacement()?;
-    scenarios::a_policy_that_the_failing_plan_adds_stops_everything()
+    scenarios::a_policy_that_the_failing_plan_adds_stops_everything()?;
+    scenarios::a_suspension_while_the_old_host_ends_starts_nothing()?;
+    scenarios::a_plan_that_cannot_be_recorded_stops_no_host()
 }

@@ -488,6 +488,10 @@ impl Deployment {
         Ok(output)
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub(crate) fn status(&self) -> Result<Value> {
         let output = self.cli(&["status".as_ref(), self.root.as_os_str(), "--json".as_ref()])?;
         Ok(serde_json::from_slice(&output.stdout)?)
