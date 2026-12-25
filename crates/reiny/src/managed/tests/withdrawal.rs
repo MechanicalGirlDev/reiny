@@ -790,38 +790,35 @@ async fn a_report_that_never_returns_cancels_nothing() {
     });
 }
 
+/// The report of a second `ready` has taken the place of the mark, and the call fails after
+/// that: the mark is made again at once.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_second_ready_whose_token_cannot_be_declared_does_not_keep_the_module_alive() {
+async fn a_mark_removed_for_a_ready_that_fails_is_made_again_at_once() {
     let module = module(&["outgoing"]).await;
     let second = second_context(&module).await;
     let _first_output = open(&module.cloudy);
     let _second_output = open(&second);
     module.cloudy.ready().expect("first ready");
+    withdraw(&module.cloudy);
+    let mark = module.directory.0.join(MARK);
+    assert!(mark.exists(), "not marked");
     let before_report = gate(&module);
     std::thread::scope(|scope| {
         let writing = scope.spawn(|| second.ready().is_ok());
         std::thread::sleep(Duration::from_millis(200));
-        withdraw(&module.cloudy);
-        // The report takes the place of the mark, and the port is gone after that.
-        second.module.ports.lock().expect("ports").outputs.clear();
-        second.module.ports.lock().expect("ports").outputs.insert(
-            "outgoing".to_owned(),
-            super::super::Registration {
-                contract: contract_report(&module),
-                transport_type: String::new(),
-                live: std::sync::Weak::new(),
-            },
-        );
+        {
+            // Gone without a drop, which would be a withdrawal of its own.
+            let mut ports = second.module.ports.lock().expect("ports");
+            let port = ports.outputs.get_mut("outgoing").expect("port");
+            port.live = std::sync::Weak::new();
+        }
         drop(before_report);
         assert!(!writing.join().expect("join"), "announced");
     });
-    std::thread::sleep(PAST_THE_LAST_END);
+    std::thread::sleep(Duration::from_millis(500));
 
-    let marked = module.directory.0.join(MARK).exists();
-    assert!(marked || ended(&module), "neither marked nor ended");
-}
-
-fn contract_report(module: &Module) -> reiny_core::bindings::PortReport {
-    let ports = module.cloudy.module.ports.lock().expect("ports");
-    ports.outputs["outgoing"].contract.clone()
+    assert!(
+        mark.exists(),
+        "nobody is ready, and no mark tells the owner"
+    );
 }

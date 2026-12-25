@@ -127,7 +127,8 @@ impl State {
     }
 
     fn decide(&mut self, now: Duration) -> Step {
-        if self.ready > 0 || self.stage == Stage::Ended {
+        // While anyone is ready there is no `since`.
+        if self.stage == Stage::Ended {
             return Step::Nothing;
         }
         if self.replaced_until.is_some_and(|until| now >= until) {
@@ -189,8 +190,7 @@ impl State {
 
     /// Whether time alone changes nothing any more.
     pub(super) fn idle(&self) -> bool {
-        self.ready > 0
-            || self.stage == Stage::Ended
+        self.stage == Stage::Ended
             || self.since.is_none()
             || (self.standing && self.stage == Stage::Waiting && self.replaced_until.is_none())
     }
