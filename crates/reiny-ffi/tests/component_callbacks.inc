@@ -77,7 +77,9 @@ static int32_t run(void *instance, uint64_t context, uint64_t sink) {
         await_value(s, &s->gate);
     } else if (s->role == 0) {
         const uint8_t payload[] = {10, 3, 0, 255, 0};
-        CHECK(reiny_exec_publisher_send(s->stream, bytes(payload, sizeof(payload))));
+        /* 45 more than the consumer's buffer holds before it reads any. */
+        for (unsigned i = 0; i != 301; ++i)
+            CHECK(reiny_exec_publisher_send(s->stream, bytes(payload, sizeof(payload))));
         for (unsigned i = 0; i != 4; ++i) {
             uint64_t operation;
             CHECK(reiny_exec_rpc_call_start(s->rpc, bytes(payload, sizeof(payload)), NS, &operation));
@@ -89,6 +91,18 @@ static int32_t run(void *instance, uint64_t context, uint64_t sink) {
         uint64_t event, message;
         CHECK(reiny_exec_presence_next(s->presence, NS, &event));
         CHECK(reiny_exec_release(event));
+        /* Nothing is read yet: the buffer keeps 256 and counts what it gave up. */
+        const time_t deadline = time(NULL) + 10;
+        for (;;) {
+            uint64_t stats;
+            char json[128] = {0};
+            size_t length;
+            CHECK(reiny_exec_subscription_stats(s->stream, NS, &stats));
+            CHECK(reiny_exec_buffer_copy(stats, (uint8_t *)json, sizeof(json) - 1, &length));
+            CHECK(reiny_exec_release(stats));
+            if (strstr(json, "\"received\":301") && strstr(json, "\"dropped\":45")) break;
+            assert(time(NULL) <= deadline);
+        }
         CHECK(reiny_exec_subscription_receive(s->stream, NS, &message));
         uint8_t payload[16]; size_t size;
         CHECK(reiny_exec_message_copy(message, REINY_EXEC_PAYLOAD, payload, sizeof(payload), &size));
