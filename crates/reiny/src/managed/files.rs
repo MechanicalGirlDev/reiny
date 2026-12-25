@@ -4,8 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
-use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, PoisonError};
@@ -48,21 +47,10 @@ pub(super) fn start<T: Send + 'static>(
     Ok(result)
 }
 
-/// Create a mark, keeping what is in it, and add a byte: by the length the deployment owner
-/// tells a later withdrawal from an earlier one.
+/// Create a mark, keeping what may be in it.
 pub(super) fn create(mark: &Path) -> io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
-    let mut file = options.create(true).append(true).open(mark)?;
-    add_to(&mut file, |file| file.write_all(b"."));
-    Ok(())
-}
-
-/// The mark stands once it is there, so a full disk fails nothing. It is emptied then, which
-/// takes no space, so that it still differs from what it was.
-fn add_to(file: &mut File, write: impl FnOnce(&mut File) -> io::Result<()>) {
-    if write(file).is_err() {
-        drop(file.set_len(0));
-    }
+    options.create(true).append(true).open(mark).map(drop)
 }
 
 /// Wait for `result` as long as it takes, but only [`PATIENCE`] once shutdown is requested.
@@ -99,38 +87,5 @@ pub(crate) fn log_aside(patience: Duration, log: impl FnOnce() + Send + 'static)
     // Without a thread the line is lost, which is better than a program that stands.
     if std::thread::Builder::new().spawn(line).is_ok() {
         let _ = logged.recv_timeout(patience);
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_withdrawal_adds_a_byte_to_the_mark() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let mark = directory.path().join("mark");
-        for length in 1..=3 {
-            create(&mark)?;
-            assert_eq!(std::fs::metadata(&mark)?.len(), length);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_full_disk_leaves_a_mark_of_another_length() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let mark = directory.path().join("mark");
-        create(&mark)?;
-        let mut file = std::fs::OpenOptions::new().append(true).open(&mark)?;
-        add_to(&mut file, |_| Err(io::ErrorKind::StorageFull.into()));
-        assert_eq!(std::fs::metadata(&mark)?.len(), 0);
-        // Every write to this one fails for lack of space.
-        let full = directory.path().join("full");
-        std::os::unix::fs::symlink("/dev/full", &full)?;
-        if cfg!(target_os = "linux") {
-            create(&full)?;
-        }
-        Ok(())
     }
 }

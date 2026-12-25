@@ -1512,36 +1512,26 @@ answer only so long: 3 s for readiness, 2 s for a stop, 30 s for each session th
 plan needs. An answer that comes later is ignored.
 
 - The first query without an answer holds the owner for those 3 s; `status` and a stop wait
-  as long.
+  as long. While it is late, each other module is waited for 250 ms only, once.
 - While the bus does not answer, a module that was `Ready` is `Degraded` and keeps
-  running; it is `Ready` again with the next answer. A module that is starting runs into
-  its start deadline. `owner.log` says when the bus stopped answering and when it
-  answered again; `status` shows only that readiness was lost.
+  running; it is `Ready` again with the next answer. The owner concludes nothing new without
+  an answer: a fault that a module's SDK marks meanwhile, and the start deadline of a module,
+  are acted on once the bus answers. A withdrawal that the bus had already borne out goes on
+  counting. `owner.log` says when the bus stopped answering and when it answered again;
+  `status` shows only that readiness was lost.
 - When a stop request gets no answer, the owner ends that module's lease (see [When the
   owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
   its own cleanup, within the usual two seconds. The lease ends 2 s after the request whatever
   else the owner is doing. A module that does not end is killed 4 s after the request.
   Other modules, and all modules on Windows, are killed after them, as before.
-- While a module is being stopped, the owner does not ask over the bus whether the others are
-  ready, so that nothing holds it up when the kill is due. It still sees them end. A fault that
-  their SDK marks shows them `Degraded`, and a stop asks them first, but they are not stopped
-  as failed until the bus is asked again, as a mark alone does not tell a fault from one
-  context of several being closed. A loss of readiness without a mark shows after the stop.
-- A mark that has stayed beside a `Ready` module for a second is an old one, as that of a
-  context that was closed while another one of its process is ready, and is not counted. Each
-  withdrawal adds a byte to the mark, so a module that later withdraws again is seen to have:
-  the longer mark counts like a first one. A module built with reiny 0.12.0 adds nothing: once
-  its mark is old, a later withdrawal for good leaves it `Degraded` and running, like a lost
-  connection, also with `suspend_deployment`. The same happens when the disk is too full to
-  take the byte of the first withdrawal. In doubt about a mark the owner does not count it.
+- While a module is being stopped, the owner asks about each other module from a thread of
+  its own, so that nothing holds it up when the kill is due.
 - With a bus that answers nothing, an owned child gets the end of its lease when its parent
   does, so a cleanup of the parent that needs the child can lose it.
 - `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
   8 s while failed modules are still being stopped, as those go first. A stop does not wait
   for a readiness answer that is late: it gives the query up 0.3 s after it was made, so
   that a bus that has only just fallen silent adds no more than that.
-- A fault is seen through the mark that the module's SDK leaves beside its report, so it
-  is still acted on. A module built with an SDK that leaves none is only `Degraded`.
 - During an `apply` that needs new sessions, `status` is not answered until they are
   open, 30 s at most for each. A stop cuts that wait short after 1 s.
 - A stop request that the owner gave up on may still leave it later, when the bus moves

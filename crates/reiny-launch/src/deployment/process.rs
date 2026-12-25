@@ -127,8 +127,6 @@ impl ProcessLauncher {
                     report_path,
                     started: Instant::now(),
                     withdrawn_since: None,
-                    mark: SeenMark::Unknown,
-                    reported: false,
                 },
             )
             .with_context(|| format!("spawning module {}", node.namespace))?;
@@ -166,41 +164,12 @@ pub(super) struct OwnedProcess {
     runtime: Arc<tokio::runtime::Runtime>,
 }
 
-/// How long the bus has to go on saying ready beside a mark before that mark is old: the SDK
-/// leaves a mark just before it withdraws.
-const OLD_MARK: Duration = Duration::from_secs(1);
-
-/// What a look found beside a report.
-#[derive(Clone, Copy)]
-pub(super) enum Sight {
-    NotLooked,
-    NoMark,
-    /// A mark of this length, which grows with each withdrawal.
-    Mark(u64),
-}
-
-/// What has been seen of the mark beside a report while the bus said ready.
-#[derive(Clone, Copy)]
-pub(super) enum SeenMark {
-    Unknown,
-    /// There was none.
-    Absent,
-    /// There with this length since this time; not yet told apart from a withdrawal under way.
-    Beside(Instant, u64),
-    /// Left behind with this length, as by a context that was closed while another one is
-    /// ready. It says nothing about the module until it grows, or changes otherwise.
-    Old(u64),
-}
-
 pub(super) enum ProcessObservation {
     Module {
         report_path: PathBuf,
         started: Instant,
         /// Since when every observation has found that the process withdrew its readiness.
         withdrawn_since: Option<Instant>,
-        mark: SeenMark,
-        /// The bus said not ready beside a mark, and has not said ready since.
-        reported: bool,
     },
     Hosted,
 }
@@ -266,63 +235,6 @@ impl OwnedProcess {
         )
     }
 
-    /// Note what the bus says. `sight` is what a look for the mark, made before that, found;
-    /// `withdrawn` whether there is a mark that counts beside a module that is not ready.
-    pub(super) fn note_answer(&mut self, ready: bool, sight: Sight, withdrawn: bool) {
-        let ProcessObservation::Module { mark, reported, .. } = &mut self.observation else {
-            return;
-        };
-        if ready {
-            *reported = false;
-        } else {
-            *reported |= withdrawn;
-        }
-        *mark = match (sight, *mark) {
-            // Whatever is there next is new, ready or not.
-            (Sight::NoMark, _) => SeenMark::Absent,
-            (Sight::Mark(length), SeenMark::Beside(since, was)) if ready && was == length => {
-                if since.elapsed() >= OLD_MARK {
-                    SeenMark::Old(was)
-                } else {
-                    SeenMark::Beside(since, was)
-                }
-            }
-            (Sight::Mark(length), SeenMark::Old(was)) if was == length => SeenMark::Old(was),
-            (Sight::Mark(length), _) if ready => SeenMark::Beside(Instant::now(), length),
-            (_, seen) => seen,
-        };
-    }
-
-    /// Whether a mark of `length` is the one that was left behind.
-    pub(super) fn is_old_mark(&self, length: u64) -> bool {
-        matches!(self.seen_mark(), Some(SeenMark::Old(was)) if was == length)
-    }
-
-    /// Whether a mark of `length` was not there when the bus last said ready. In doubt, when
-    /// no look came before that, it was.
-    pub(super) fn is_new_mark(&self, length: u64) -> bool {
-        match self.seen_mark() {
-            Some(SeenMark::Absent) => true,
-            Some(SeenMark::Beside(_, was) | SeenMark::Old(was)) => was != length,
-            Some(SeenMark::Unknown) | None => false,
-        }
-    }
-
-    fn seen_mark(&self) -> Option<SeenMark> {
-        match self.observation {
-            ProcessObservation::Module { mark, .. } => Some(mark),
-            ProcessObservation::Hosted => None,
-        }
-    }
-
-    /// Whether the bus has borne out that the process withdrew its readiness.
-    pub(super) fn has_reported(&self) -> bool {
-        matches!(
-            self.observation,
-            ProcessObservation::Module { reported: true, .. }
-        )
-    }
-
     /// Note whether this observation found that the process withdrew its readiness, and
     /// return for how long every one has.
     pub(super) fn withdrawn_for(&mut self, withdrawn: bool) -> Option<Duration> {
@@ -346,15 +258,10 @@ impl OwnedProcess {
         if let ProcessObservation::Module {
             started,
             withdrawn_since,
-            mark,
             ..
         } = &mut self.observation
         {
-            let seen = match mark {
-                SeenMark::Beside(since, _) => Some(since),
-                _ => None,
-            };
-            for instant in std::iter::once(started).chain(withdrawn_since).chain(seen) {
+            for instant in std::iter::once(started).chain(withdrawn_since) {
                 *instant = instant.checked_sub(by).context("clock too young")?;
             }
         }

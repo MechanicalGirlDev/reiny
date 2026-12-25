@@ -465,8 +465,9 @@ fn status_is_answered_while_the_first_query_hangs() -> Result<()> {
     Ok(())
 }
 
+/// Without an answer nothing new is concluded: a mark alone may be of one context of several.
 #[test]
-fn a_fault_the_module_marks_is_acted_on_while_the_bus_is_silent() -> Result<()> {
+fn a_fault_marked_while_the_bus_is_silent_is_acted_on_once_it_answers() -> Result<()> {
     let running = Running::start(YES, YES)?;
     running.module_in(DeploymentPhase::Ready, Duration::from_secs(12))?;
     let pid = running.pid()?;
@@ -474,13 +475,12 @@ fn a_fault_the_module_marks_is_acted_on_while_the_bus_is_silent() -> Result<()> 
     running.module_in(DeploymentPhase::Degraded, Duration::from_secs(12))?;
     let mut mark = running.report_path()?.into_os_string();
     mark.push(".withdrawn");
-    let marked = Instant::now();
     std::fs::write(mark, b"")?;
+    std::thread::sleep(Duration::from_secs(4));
+    ensure!(alive(pid), "stopped without an answer");
+    running.stub.script().ready = Act::Say(false);
+    running.stub.release(false);
     running.module_in(DeploymentPhase::Failed, Duration::from_secs(12))?;
-    println!(
-        "TABLE fault-marked-while-silent: Failed after {:.1?}",
-        marked.elapsed()
-    );
     ensure!(!alive(pid), "the faulty module still runs");
     Ok(())
 }
@@ -503,16 +503,16 @@ fn answers_that_take_1_1_s_leave_the_deployment_ready() -> Result<()> {
     Ok(())
 }
 
+/// It may be ready and unheard: the deadline is judged when the bus answers again.
 #[test]
-fn a_start_the_bus_never_answers_fails_at_the_start_deadline() -> Result<()> {
-    let started = Instant::now();
+fn a_start_the_bus_does_not_answer_is_judged_once_it_does() -> Result<()> {
     let running = Running::start(HANG, YES)?;
     let pid = running.pid()?;
-    running.module_in(DeploymentPhase::Failed, Duration::from_secs(45))?;
-    println!(
-        "TABLE start-never-answered: Failed after {:.1?}",
-        started.elapsed()
-    );
+    std::thread::sleep(Duration::from_secs(33));
+    ensure!(alive(pid), "stopped without an answer");
+    running.stub.script().ready = Act::Say(false);
+    running.stub.release(false);
+    running.module_in(DeploymentPhase::Failed, Duration::from_secs(12))?;
     ensure!(!alive(pid), "the module survived its failed start");
     Ok(())
 }
@@ -525,6 +525,14 @@ const SHORT: Limits = Limits {
 
 fn bounded(stub: &Stub, limits: Limits) -> Arc<Bounded<Stub>> {
     Arc::new(Bounded::new(stub.clone(), limits, Arc::default()))
+}
+
+fn unanswered(observer: &Arc<Bounded<Stub>>) -> bool {
+    ready(observer).is_err_and(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|it| it.kind() == std::io::ErrorKind::TimedOut)
+    })
 }
 
 fn ready(observer: &Arc<Bounded<Stub>>) -> Result<bool> {
@@ -545,10 +553,10 @@ fn request_stop(observer: &Arc<Bounded<Stub>>) -> Result<Result<()>> {
 fn a_late_readiness_answer_is_never_used() -> Result<()> {
     let stub = Stub::new(HANG, YES);
     let observer = bounded(&stub, SHORT);
-    ensure!(!ready(&observer)?, "no answer is not ready");
+    ensure!(unanswered(&observer), "no answer");
     let asked = Instant::now();
     for _ in 0..100 {
-        ensure!(!ready(&observer)?);
+        ensure!(unanswered(&observer));
     }
     ensure!(
         asked.elapsed() < Duration::from_secs(1),
@@ -803,7 +811,7 @@ fn without_a_thread_there_is_no_answer() -> Result<()> {
     let observer = Bounded::new(Stub::new(YES, YES), LIMITS, Arc::default());
     ensure!(observer.ready("node")?, "with a thread");
     observer.no_threads.store(true, Ordering::Relaxed);
-    ensure!(!observer.ready("node")?, "ready without a thread");
+    ensure!(observer.ready("node").is_err(), "ready without a thread");
     ensure!(
         observer.request_stop("node").is_err(),
         "a stop is not answered"
@@ -838,15 +846,15 @@ fn a_silent_bus_is_logged_once_per_change() -> Result<()> {
         let stub = Stub::new(HANG, YES);
         let observer = Bounded::new(stub.clone(), SHORT, Arc::default());
         for _ in 0..3 {
-            observer.ready("node")?;
+            observer.ready("node").ok();
         }
         // The next query gets no answer either.
         stub.release(false);
-        observer.ready("node")?;
+        observer.ready("node").ok();
         stub.script().ready = YES;
         stub.release(false);
         for _ in 0..3 {
-            observer.ready("node")?;
+            observer.ready("node").ok();
         }
         anyhow::Ok(())
     })?;
@@ -1290,8 +1298,8 @@ fn a_query_a_stop_cuts_short_leaves_nothing_behind() -> Result<()> {
     let stub = Stub::new(HANG, YES);
     let stop = Arc::new(AtomicBool::new(true));
     let observer = Arc::new(Bounded::new(stub.clone(), SILENT, stop));
-    assert!(!ready(&observer)?, "cut short");
-    assert!(!ready(&observer)?, "while that one is late");
+    assert!(unanswered(&observer), "cut short");
+    assert!(unanswered(&observer), "while that one is late");
     assert_eq!(stub.script().asked_ready, 1, "no second thread");
     // What it says late counts for nothing: the next query is a new one.
     stub.release(true);
@@ -1313,5 +1321,18 @@ fn a_stop_noted_before_a_query_does_not_cut_it_short() -> Result<()> {
     assert!(reiny_launch::stop(&plan.root).is_err(), "an owner");
     assert!(plan.root.join(".reiny/stop-request").is_file(), "no note");
     assert!(ready(&observer)?, "a slow answer counts");
+    Ok(())
+}
+
+/// Each module has its own slot: the others are still asked, if briefly, while one is late.
+#[test]
+fn a_query_that_hangs_for_one_module_leaves_the_others_answered() -> Result<()> {
+    let stub = Stub::new(HANG, YES);
+    let observer = bounded(&stub, SHORT);
+    ensure!(unanswered(&observer), "no answer");
+    stub.script().ready = YES;
+    ensure!(observer.ready("another")?, "held up by the first");
+    ensure!(unanswered(&observer), "while its own is late");
+    stub.release(false);
     Ok(())
 }

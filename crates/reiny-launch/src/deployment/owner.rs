@@ -85,7 +85,9 @@ struct Owner<'a> {
     /// Hosts whose start needs nothing more from the disk, and whose plan is recorded.
     staged: BTreeMap<String, hosted::Staged>,
     retiring: retiring::Retiring<'a>,
-    marks: marks::Marks,
+    /// Asks for readiness while something is being stopped, and what is being asked.
+    ask: asking::Ask<'a>,
+    askers: BTreeMap<PathBuf, asking::Answers>,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
 }
@@ -174,7 +176,8 @@ impl<'a> Owner<'a> {
             staged: BTreeMap::new(),
             lifelines: Lifelines::default(),
             retiring: retiring::Retiring::new(observer),
-            marks: marks::Marks::new(readiness::mark_length),
+            ask: asking::in_place(observer),
+            askers: BTreeMap::new(),
             applies: VecDeque::new(),
         };
         owner.install_desired_status();
@@ -978,9 +981,6 @@ impl Owner<'_> {
         if !self.watching() {
             return Ok(());
         }
-        let processes = self.children.values();
-        let reports = processes.filter_map(|it| Some(it.module_readiness().ok()?.0.to_owned()));
-        self.marks.look(reports);
         let names: Vec<_> = self.children.keys().cloned().collect();
         for name in names {
             // What is being stopped is no longer observed.
@@ -1121,6 +1121,17 @@ impl Owner<'_> {
             let why = if closed { "the transport closed; " } else { "" };
             return self.failed(name, &format!("{why}process exited: {exit}"), restart);
         }
+        match self.judge_readiness(name)? {
+            Some(reason) => self.stop_failed(name, &reason),
+            None => Ok(()),
+        }
+    }
+
+    /// Record what the running process of `name` reports and whether it is ready, and say
+    /// why it has to be stopped, if it has to.
+    fn judge_readiness(&mut self, name: &str) -> Result<Option<String>> {
+        let process = self.children.get(name);
+        let process = process.context("missing owned process")?;
         let (path, started) = process.module_readiness()?;
         let path = &path.to_owned();
         let (judged, ready, withdrawn) = self.readiness(name, path)?;
@@ -1153,21 +1164,16 @@ impl Owner<'_> {
                     attempts.report_accepted();
                 }
             }
-            Some(Err(error)) => return self.stop_failed(name, &format!("{error:#}")),
+            Some(Err(error)) => return Ok(Some(format!("{error:#}"))),
             // The accepted report stands when its file has gone since.
             None if was_ready => self.record_readiness(name, ready),
             None if overdue => {
-                return self.stop_failed(name, "application readiness report timed out");
+                return Ok(Some("application readiness report timed out".into()));
             }
             None => {}
         }
-        // Without the bus a module may have become ready meanwhile, or a mark be of one
-        // context of several: nothing is stopped for either until the bus is asked again.
         let failure = self.readiness_failure(name, overdue, withdrawn)?;
-        let Some(error) = failure.filter(|_| judged) else {
-            return Ok(());
-        };
-        self.stop_failed(name, error)
+        Ok(failure.filter(|_| judged).map(str::to_owned))
     }
 
     /// Record that the process of `name`, which is gone, failed.
@@ -1258,9 +1264,9 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
 
 mod ahead;
 mod applying;
+mod asking;
 mod attempts;
 mod connections;
-mod marks;
 mod readiness;
 mod replace;
 mod retiring;

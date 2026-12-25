@@ -78,6 +78,12 @@ impl<'a> Retiring<'a> {
         self.suspension.is_some()
     }
 
+    /// As while something is being stopped, without anything that is.
+    #[cfg(test)]
+    pub(super) fn hold_busy(&mut self, busy: bool) {
+        self.suspension = busy.then_some(Suspension::Everyone);
+    }
+
     pub(super) fn busy(&self) -> bool {
         !self.modules.is_empty() || self.suspending()
     }
@@ -118,6 +124,7 @@ impl<'a> Owner<'a> {
     {
         let mut owner: Owner<'scope> = self;
         let observer = owner.observer;
+        owner.ask = super::asking::beside(scope, observer);
         owner.retiring.ask = Box::new(move |name, lease, answered| {
             scope.spawn(move || {
                 request(observer, &name, lease.as_ref());

@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::super::process::Sight;
 use super::{Context, DeploymentPhase, Owner, Result, STOP_GRACE};
 
 /// Why a module that withdrew its readiness itself, and did not end, has failed.
@@ -12,8 +11,8 @@ pub(super) const WITHDREW: &str = "application withdrew its readiness";
 /// Whether the SDK left its mark beside `report`: it withdrew the readiness itself, after a
 /// fault or at the end of the module. A lost connection or a stalled process leaves none, and
 /// neither does an SDK older than the mark.
-pub(super) fn mark_length(report: &Path) -> Option<u64> {
-    std::fs::metadata(mark(report)).ok().map(|it| it.len())
+pub(super) fn withdrawn(report: &Path) -> bool {
+    mark(report).exists()
 }
 
 /// Whether the SDK said, by the name of a second file, that the transport closed under the
@@ -31,30 +30,6 @@ fn mark(report: &Path) -> PathBuf {
 }
 
 impl Owner<'_> {
-    /// Whether the running process of `name` may be stopped for lack of readiness, whether it
-    /// is ready, and whether it is not because it withdrew the readiness itself.
-    ///
-    /// While something is being stopped the loop must not be waiting when a kill is due: the
-    /// bus is not asked and the disk is not read, only what was looked up beside the loop.
-    pub(super) fn readiness(&mut self, name: &str, report: &Path) -> Result<(bool, bool, bool)> {
-        let marked = self.marks.found(report);
-        let process = self.children.get_mut(name);
-        let process = process.context("missing owned process")?;
-        if !self.retiring.busy() {
-            let ready = self.observer.ready(name)?;
-            let length = (!ready).then(|| mark_length(report)).flatten();
-            let withdrawn = length.is_some_and(|length| !process.is_old_mark(length));
-            process.note_answer(ready, marked, withdrawn);
-            return Ok((true, ready, withdrawn));
-        }
-        let new = matches!(marked, Sight::Mark(length) if process.is_new_mark(length));
-        let reported = process.has_withdrawn() || new;
-        let phase = self.status.modules.get(name).map(|module| module.phase);
-        let ready = phase == Some(DeploymentPhase::Ready) && !reported;
-        // A mark first found without the bus may be of one context of several.
-        Ok((process.has_reported(), ready, reported))
-    }
-
     /// Record whether the running process of `name`, whose report was accepted, is
     /// `ready`. Once it has been, losing readiness leaves it running as `Degraded`,
     /// unless the process withdrew it itself and does not end.

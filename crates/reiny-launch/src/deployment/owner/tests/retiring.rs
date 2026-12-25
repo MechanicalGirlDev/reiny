@@ -6,8 +6,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use std::io::Write as _;
-
 use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP};
 use super::*;
 use crate::FailurePolicy;
@@ -19,11 +17,15 @@ const WITHDREW: &str = "application withdrew its readiness";
 struct Recorded {
     unready: Mutex<BTreeSet<String>>,
     asked: Mutex<Vec<(String, Instant)>>,
+    /// The module whose readiness cannot be read.
+    unreadable: Mutex<Option<String>>,
     /// A request does not return before this many have been made, for 5 s at most.
     together: AtomicUsize,
     made: Condvar,
     /// The state is made unwritable at the next query of a module that is not ready.
     breaks: Mutex<Option<std::path::PathBuf>>,
+    /// No query is answered.
+    mute: std::sync::atomic::AtomicBool,
 }
 
 impl Recorded {
@@ -35,6 +37,14 @@ impl Recorded {
 
 impl ModuleObserver for Recorded {
     fn ready(&self, namespace: &str) -> Result<bool> {
+        if self.mute.load(Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
+        let unreadable = self
+            .unreadable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ensure!(unreadable.as_deref() != Some(namespace), "no answer");
         let unready = self.unready.lock().unwrap_or_else(PoisonError::into_inner);
         let mut breaks = self.breaks.lock().unwrap_or_else(PoisonError::into_inner);
         if unready.contains(namespace)
@@ -392,17 +402,12 @@ fn a_module_being_stopped_is_not_shown_ready_again() -> Result<()> {
 #[test]
 fn a_pass_that_fails_after_the_decision_leaves_nothing_running() -> Result<()> {
     let (mut deployment, observer) = running(&["camera"], &[])?;
-    withdraw(&mut deployment, observer, &["camera"])?;
-    // The report of the module that is looked at next cannot be read.
     let unreadable = deployment.sibling("module");
-    let generation = deployment.owner.status.modules[&unreadable].generation;
-    let report = deployment
-        .owner
-        .launcher
-        .directory(generation)
-        .join("report.json");
-    std::fs::remove_file(&report)?;
-    std::fs::create_dir(&report)?;
+    withdraw(&mut deployment, observer, &["camera"])?;
+    *observer
+        .unreadable
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(unreadable);
     assert!(deployment.owner.observe().is_err());
     // Asked when it was found, not after the rest of the pass.
     assert!(observer.asked("camera").is_some());
@@ -875,37 +880,6 @@ fn an_owner_that_fails_during_the_stop_of_a_fault_leaves_the_driver_to_the_end()
     Ok(())
 }
 
-/// It may have become ready since it was last asked.
-#[test]
-fn the_start_deadline_is_not_judged_while_the_bus_is_not_asked() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let starting = deployment.sibling("module");
-    withdraw(&mut deployment, observer, &["camera"])?;
-    // `camera` is stopped in the next pass, before this module is looked at.
-    let status = deployment.owner.status.modules.get_mut(&starting);
-    status.context("module")?.phase = DeploymentPhase::Starting;
-    deployment.age_of(&starting, Duration::from_secs(31))?;
-    deployment.owner.observe()?;
-    assert_eq!(status_of(&deployment, &starting), DeploymentPhase::Starting);
-    deployment.owner.stop_all()
-}
-
-fn status_of(deployment: &Deployment, namespace: &str) -> DeploymentPhase {
-    deployment.owner.status.modules[namespace].phase
-}
-
-#[test]
-fn a_fault_a_module_marks_is_seen_while_the_bus_is_not_asked() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let marking = deployment.sibling("module");
-    look(&mut deployment)?;
-    withdraw(&mut deployment, observer, &["camera"])?;
-    report_fault(&mut deployment, observer, "module")?;
-    look(&mut deployment)?;
-    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Degraded);
-    deployment.owner.stop_all()
-}
-
 /// The owner stops a module that has reported a fault itself only after a grace. A stop
 /// within it must not take the others from that module.
 #[test]
@@ -1035,157 +1009,10 @@ fn a_waiting_client_is_not_given_a_module_as_the_reason_of_a_stop() -> Result<()
     Ok(())
 }
 
-/// One pass that starts a look for the marks and one that acts on what it found.
-fn look(deployment: &mut Deployment) -> Result<()> {
-    deployment.owner.observe()?;
-    deployment.owner.marks.settle();
-    deployment.owner.observe()
-}
-
-/// A mark beside the ready module `name` for long enough to be an old one.
-fn leave_mark(deployment: &mut Deployment, name: &str) -> Result<()> {
-    write_mark(deployment, name)?;
-    look(deployment)?;
-    deployment.age_of(&deployment.sibling(name), Duration::from_secs(1))?;
-    deployment.owner.observe()
-}
-
-fn write_mark(deployment: &mut Deployment, name: &str) -> Result<()> {
-    let namespace = deployment.sibling(name);
-    let generation = deployment.owner.status.modules[&namespace].generation;
+fn mark_of(deployment: &mut Deployment, namespace: &str) -> std::path::PathBuf {
+    let generation = deployment.owner.status.modules[namespace].generation;
     let directory = deployment.owner.launcher.directory(generation);
-    // As the SDK does at each withdrawal.
-    let mut options = std::fs::OpenOptions::new();
-    let options = options.create(true).append(true);
-    options
-        .open(directory.join("report.json.withdrawn"))?
-        .write_all(b".")?;
-    Ok(())
-}
-
-/// As of a context that was closed while another one of the process is ready.
-#[test]
-fn a_left_mark_says_nothing_while_another_module_is_stopped() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let marked = deployment.sibling("module");
-    leave_mark(&mut deployment, "module")?;
-    withdraw(&mut deployment, observer, &["camera"])?;
-    look(&mut deployment)?;
-    deployment.age_of(&marked, STOP_GRACE)?;
-    deployment.owner.observe()?;
-    let module = status(&deployment, "module");
-    assert_eq!(
-        (module.phase, &module.error),
-        (DeploymentPhase::Ready, &None)
-    );
-    deployment.owner.stop_all()
-}
-
-/// It may be of one context of several that was closed just now: only the bus can tell.
-#[test]
-fn a_mark_found_without_the_bus_stops_nothing_until_the_bus_is_asked() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let marking = deployment.sibling("module");
-    look(&mut deployment)?;
-    let requests = hold_requests(&mut deployment);
-    withdraw(&mut deployment, observer, &["camera"])?;
-    write_mark(&mut deployment, "module")?;
-    look(&mut deployment)?;
-    deployment.age_of(&marking, STOP_GRACE)?;
-    deployment.owner.observe()?;
-    assert_eq!(
-        status_of(&deployment, &marking),
-        DeploymentPhase::Degraded,
-        "stopped without the bus"
-    );
-    answer(&requests, "camera");
-    deployment.owner.finish_retiring()?;
-    deployment.owner.observe()?;
-    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Ready);
-    deployment.owner.stop_all()
-}
-
-/// A read that does not return for a long time.
-fn hanging(report: &std::path::Path) -> Option<u64> {
-    std::thread::sleep(Duration::from_secs(60));
-    report.to_str().map(|_| 1)
-}
-
-#[test]
-fn a_disk_that_hangs_holds_neither_the_loop_nor_a_stop() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let healthy = deployment.sibling("module");
-    deployment.owner.marks = crate::deployment::owner::marks::Marks::new(hanging);
-    let begun = Instant::now();
-    withdraw(&mut deployment, observer, &["camera"])?;
-    for _ in 0..5 {
-        deployment.owner.observe()?;
-    }
-    assert_eq!(status_of(&deployment, &healthy), DeploymentPhase::Ready);
-    deployment.owner.stop_all()?;
-    assert!(
-        begun.elapsed() < Duration::from_secs(20),
-        "{:?}",
-        begun.elapsed()
-    );
-    Ok(())
-}
-
-/// The driver is stopped for a report that cannot be read, and takes no notice until it is
-/// killed. The controller, ready beside the mark of a context it closed, is left alone.
-#[test]
-fn a_ready_module_with_a_left_mark_runs_on_while_a_frozen_one_is_stopped() -> Result<()> {
-    let (mut deployment, _observer) = running(&["driver"], &[])?;
-    let (controller, driver) = (deployment.sibling("module"), deployment.sibling("driver"));
-    leave_mark(&mut deployment, "module")?;
-    let _requests = hold_requests(&mut deployment);
-    let generation = deployment.owner.status.modules[&driver].generation;
-    let directory = deployment.owner.launcher.directory(generation);
-    let pid = deployment.owner.status.modules[&driver]
-        .pid
-        .context("no driver")?;
-    let pid = libc::pid_t::try_from(pid)?;
-    // SAFETY: stops our own child, which the owner kills.
-    let stopped = unsafe { libc::kill(pid, libc::SIGSTOP) };
-    assert_eq!(stopped, 0);
-    std::fs::write(directory.join("report.json"), "damaged")?;
-    let begun = Instant::now();
-    loop {
-        deployment.owner.observe()?;
-        assert_eq!(
-            status_of(&deployment, &controller),
-            DeploymentPhase::Ready,
-            "after {:?}",
-            begun.elapsed()
-        );
-        if status_of(&deployment, &driver) == DeploymentPhase::Failed {
-            break;
-        }
-        ensure!(
-            begun.elapsed() < Duration::from_secs(20),
-            "the driver stays"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(begun.elapsed() >= STOP_GRACE, "{:?}", begun.elapsed());
-    deployment.owner.stop_all()
-}
-
-#[test]
-fn a_ready_module_stays_ready_while_another_one_is_stopped() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let healthy = deployment.sibling("module");
-    let _requests = hold_requests(&mut deployment);
-    withdraw(&mut deployment, observer, &["camera"])?;
-    for _ in 0..3 {
-        deployment.owner.observe()?;
-        assert_eq!(status_of(&deployment, &healthy), DeploymentPhase::Ready);
-    }
-    assert_eq!(
-        status_of(&deployment, &deployment.sibling("camera")),
-        DeploymentPhase::Stopping
-    );
-    deployment.owner.stop_all()
+    directory.join("report.json.withdrawn")
 }
 
 fn set_unready(observer: &Recorded, namespace: &str, unready: bool) {
@@ -1200,155 +1027,221 @@ fn set_unready(observer: &Recorded, namespace: &str, unready: bool) {
     }
 }
 
-/// It had lost its connection when the stop of another one began.
-#[test]
-fn a_degraded_module_with_an_old_mark_is_not_failed_after_it_recovers() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let lost = deployment.sibling("module");
-    leave_mark(&mut deployment, "module")?;
-    set_unready(observer, &lost, true);
-    deployment.owner.observe()?;
-    assert_eq!(status_of(&deployment, &lost), DeploymentPhase::Degraded);
-    let requests = hold_requests(&mut deployment);
-    withdraw(&mut deployment, observer, &["camera"])?;
-    set_unready(observer, &lost, false);
-    deployment.owner.observe()?;
-    deployment.age_of(&lost, STOP_GRACE)?;
-    deployment.owner.observe()?;
-    assert_eq!(status_of(&deployment, &lost), DeploymentPhase::Degraded);
-    answer(&requests, "camera");
-    deployment.owner.finish_retiring()?;
-    deployment.owner.observe()?;
-    assert_eq!(status_of(&deployment, &lost), DeploymentPhase::Ready);
-    deployment.owner.stop_all()
+fn phase_of(deployment: &Deployment, namespace: &str) -> DeploymentPhase {
+    deployment.owner.status.modules[namespace].phase
 }
 
-/// A stop asks a module that reported a fault first, and records it `Failed`.
+/// The bus says ready beside the mark for longer than any link is slow, as when the module's
+/// messages are late; then it says not ready. Also a mark left empty by a full disk.
 #[test]
-fn a_stop_does_not_take_an_old_mark_for_a_report() -> Result<()> {
-    let (mut deployment, observer) = running(&["driver"], &[])?;
-    let controller = deployment.sibling("module");
-    leave_mark(&mut deployment, "module")?;
-    set_unready(observer, &controller, true);
-    deployment.owner.observe()?;
-    deployment.owner.stop_all()?;
-    assert_ne!(status_of(&deployment, &controller), DeploymentPhase::Failed);
-    assert_asked_together(observer, &["module", "driver"])
-}
-
-/// The SDK leaves its mark just before it withdraws, so the bus may still say ready beside it.
-#[test]
-fn a_mark_the_bus_has_only_just_said_ready_beside_still_counts() -> Result<()> {
-    let (mut deployment, observer) = running(&[], &[])?;
-    let faulty = deployment.sibling("module");
-    write_mark(&mut deployment, "module")?;
-    look(&mut deployment)?;
-    set_unready(observer, &faulty, true);
-    deployment.owner.observe()?;
-    deployment.age_of(&faulty, STOP_GRACE)?;
-    deployment.owner.observe()?;
-    assert_eq!(status_of(&deployment, &faulty), DeploymentPhase::Stopping);
-    deployment.owner.stop_all()
-}
-
-/// The mark is old, and then the module withdraws everything: whatever the SDK did to the
-/// mark, `change` has it, and the robot has to stop as it does without the old mark.
-fn withdraws_for_good_after_an_old_mark(change: fn(&mut Deployment) -> Result<()>) -> Result<()> {
+fn a_withdrawal_heard_late_stops_the_module() -> Result<()> {
     let (mut deployment, observer) = running(&["driver"], &["module"])?;
     let controller = deployment.sibling("module");
-    leave_mark(&mut deployment, "module")?;
-    change(&mut deployment)?;
+    std::fs::write(mark_of(&mut deployment, &controller), "")?;
+    for _ in 0..3 {
+        deployment.owner.observe()?;
+        assert_eq!(phase_of(&deployment, &controller), DeploymentPhase::Ready);
+        std::thread::sleep(Duration::from_millis(600));
+    }
     set_unready(observer, &controller, true);
     deployment.owner.observe()?;
     deployment.age_of(&controller, STOP_GRACE)?;
     until_suspended(&mut deployment)?;
-    assert_eq!(status_of(&deployment, &controller), DeploymentPhase::Failed);
+    assert_eq!(phase_of(&deployment, &controller), DeploymentPhase::Failed);
     Ok(())
 }
 
+/// A module that withdrew while another one is being stopped, and became ready again.
 #[test]
-fn a_withdrawal_after_an_old_mark_stops_the_deployment() -> Result<()> {
-    withdraws_for_good_after_an_old_mark(|deployment| write_mark(deployment, "module"))
+fn a_module_that_recovers_during_a_stop_is_ready_again() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let module = deployment.sibling("module");
+    let mark = mark_of(&mut deployment, &module);
+    std::fs::write(&mark, "")?;
+    set_unready(observer, &module, true);
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Degraded);
+    let _requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    deployment.owner.observe()?;
+    std::fs::remove_file(mark)?;
+    set_unready(observer, &module, false);
+    deployment.owner.observe()?;
+    deployment.age_of(&module, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Ready);
+    deployment.owner.stop_all()
 }
 
-/// The SDK empties the mark when the disk takes no more.
+/// It is heard, and judged, while the other one is still being stopped.
 #[test]
-fn a_withdrawal_that_a_full_disk_lets_only_empty_the_mark_counts() -> Result<()> {
-    withdraws_for_good_after_an_old_mark(|deployment| {
-        let namespace = deployment.sibling("module");
-        let generation = deployment.owner.status.modules[&namespace].generation;
-        let directory = deployment.owner.launcher.directory(generation);
-        std::fs::write(directory.join("report.json.withdrawn"), "")?;
+fn a_withdrawal_during_a_stop_is_acted_on_within_its_grace() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let module = deployment.sibling("module");
+    let _requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    deployment.owner.observe()?;
+    report_fault(&mut deployment, observer, "module")?;
+    deployment.age_of(&module, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Stopping);
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn a_withdrawal_the_bus_has_borne_out_counts_without_further_answers() -> Result<()> {
+    let (mut deployment, observer) = running(&[], &[])?;
+    let module = deployment.sibling("module");
+    report_fault(&mut deployment, observer, "module")?;
+    observer.mute.store(true, Ordering::SeqCst);
+    deployment.age_of(&module, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Stopping);
+    deployment.owner.stop_all()
+}
+
+/// As a bus or a disk that hangs: the thread that asks does not come back.
+#[test]
+fn a_question_that_hangs_holds_neither_the_loop_nor_a_stop() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let healthy = deployment.sibling("module");
+    let mut unanswered = Vec::new();
+    deployment.owner.ask = Box::new(move |_, _| {
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        unanswered.push(answer);
+        answers
+    });
+    let _requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    let begun = Instant::now();
+    for _ in 0..5 {
+        deployment.owner.observe()?;
+    }
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert_eq!(phase_of(&deployment, &healthy), DeploymentPhase::Ready);
+    deployment.owner.stop_all()
+}
+
+/// The threads answer again and again, and end when their answers are dropped.
+#[test]
+fn a_thread_beside_the_loop_asks_until_its_answers_are_dropped() -> Result<()> {
+    let observer = Recorded::default();
+    std::thread::scope(|scope| {
+        let mut ask = super::super::asking::beside(scope, &observer);
+        let answers = ask("module".into(), "report.json".into());
+        for _ in 0..3 {
+            let answer = answers.recv_timeout(Duration::from_secs(10))?;
+            ensure!(matches!(answer?, super::super::asking::Heard::Ready));
+        }
         Ok(())
     })
 }
 
-/// The module became ready anew, which removes the mark, and then withdrew.
-#[test]
-fn a_mark_written_again_after_it_was_seen_gone_counts() -> Result<()> {
-    withdraws_for_good_after_an_old_mark(|deployment| {
-        let namespace = deployment.sibling("module");
-        let generation = deployment.owner.status.modules[&namespace].generation;
-        let directory = deployment.owner.launcher.directory(generation);
-        std::fs::remove_file(directory.join("report.json.withdrawn"))?;
-        look(deployment)?;
-        write_mark(deployment, "module")
-    })
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    AnswersReady,
+    AnswersNotReady,
+    GivesNoAnswer,
+    /// A question is under way; only beside the loop, else it is like none.
+    StaysUnderWay,
+    MarkComesOrGoes,
+    StopBeginsOrEnds,
+    GracePasses,
 }
 
+const EVENTS: [Event; 7] = [
+    Event::AnswersReady,
+    Event::AnswersNotReady,
+    Event::GivesNoAnswer,
+    Event::StaysUnderWay,
+    Event::MarkComesOrGoes,
+    Event::StopBeginsOrEnds,
+    Event::GracePasses,
+];
+
+/// Every order of five events. A module is to be stopped exactly while the last thing the bus
+/// said of it is "not ready" beside a mark and a grace has passed since it first said so:
+/// whatever else happens, one that the bus has not borne out is never stopped.
 #[test]
-fn a_withdrawal_after_an_old_mark_counts_while_another_module_is_stopped() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let marking = deployment.sibling("module");
-    leave_mark(&mut deployment, "module")?;
-    let requests = hold_requests(&mut deployment);
-    withdraw(&mut deployment, observer, &["camera"])?;
-    write_mark(&mut deployment, "module")?;
-    set_unready(observer, &marking, true);
-    look(&mut deployment)?;
-    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Degraded);
-    deployment.age_of(&marking, STOP_GRACE)?;
-    answer(&requests, "camera");
-    deployment.owner.finish_retiring()?;
-    deployment.owner.observe()?;
-    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Stopping);
+fn every_order_of_answers_marks_and_stops_judges_as_stated() -> Result<()> {
+    let (mut deployment, observer) = running(&[], &[])?;
+    let module = deployment.sibling("module");
+    let mark = mark_of(&mut deployment, &module);
+    for order in 0..EVENTS.len().pow(5) {
+        let status = deployment.owner.status.modules.get_mut(&module);
+        status.context("module")?.phase = DeploymentPhase::Ready;
+        let process = deployment.owner.children.get_mut(&module);
+        process.context("process")?.withdrawn_for(false);
+        deployment.owner.retiring.hold_busy(false);
+        std::fs::remove_file(&mark).ok();
+
+        let mut answers = Event::AnswersReady;
+        let (mut marked, mut busy) = (false, false);
+        // What is expected: borne out, the graces since, and the phase.
+        let (mut withdrawn, mut graces) = (false, 0);
+        let mut phase = DeploymentPhase::Ready;
+        let mut seen = Vec::new();
+        for step in 0..5 {
+            let event = EVENTS[order / EVENTS.len().pow(step) % EVENTS.len()];
+            seen.push(event);
+            match event {
+                Event::MarkComesOrGoes => {
+                    marked = !marked;
+                    if marked {
+                        std::fs::write(&mark, "")?;
+                    } else {
+                        std::fs::remove_file(&mark)?;
+                    }
+                }
+                Event::StopBeginsOrEnds => busy = !busy,
+                Event::GracePasses => {
+                    deployment.age_of(&module, STOP_GRACE)?;
+                    graces += u32::from(withdrawn);
+                }
+                answer => answers = answer,
+            }
+            set_unready(observer, &module, matches!(answers, Event::AnswersNotReady));
+            let under_way = busy && matches!(answers, Event::StaysUnderWay);
+            observer.mute.store(
+                matches!(answers, Event::GivesNoAnswer | Event::StaysUnderWay),
+                Ordering::SeqCst,
+            );
+            deployment.owner.retiring.hold_busy(busy);
+            deployment.owner.askers.clear();
+            deployment.owner.ask = if under_way {
+                let mut unanswered = Vec::new();
+                Box::new(move |_, _| {
+                    let (answer, answers) = std::sync::mpsc::sync_channel(1);
+                    unanswered.push(answer);
+                    answers
+                })
+            } else {
+                super::super::asking::in_place(observer)
+            };
+            let failure = deployment.owner.judge_readiness(&module)?;
+
+            match answers {
+                Event::AnswersReady => {
+                    (withdrawn, phase) = (false, DeploymentPhase::Ready);
+                }
+                Event::AnswersNotReady => {
+                    (withdrawn, phase) = (marked, DeploymentPhase::Degraded);
+                }
+                _ if under_way => {}
+                _ => phase = DeploymentPhase::Degraded,
+            }
+            if !withdrawn {
+                graces = 0;
+            }
+            assert_eq!(failure.is_some(), withdrawn && graces > 0, "{seen:?}");
+            assert_eq!(phase_of(&deployment, &module), phase, "{seen:?}");
+        }
+    }
+    observer.mute.store(false, Ordering::SeqCst);
+    deployment.owner.retiring.hold_busy(false);
     deployment.owner.stop_all()
-}
-
-/// Two of three contexts closed: the mark grows, and one context keeps the module ready.
-#[test]
-fn a_second_context_closed_while_one_stays_ready_stops_nothing() -> Result<()> {
-    let (mut deployment, observer) = running(&["camera"], &[])?;
-    let controller = deployment.sibling("module");
-    leave_mark(&mut deployment, "module")?;
-    leave_mark(&mut deployment, "module")?;
-    withdraw(&mut deployment, observer, &["camera"])?;
-    look(&mut deployment)?;
-    deployment.age_of(&controller, STOP_GRACE)?;
-    deployment.owner.observe()?;
-    let module = status(&deployment, "module");
-    assert_eq!(
-        (module.phase, &module.error),
-        (DeploymentPhase::Ready, &None)
-    );
-    deployment.owner.stop_all()
-}
-
-/// The same while the bus does not see the module: there is no ready to go by.
-#[test]
-fn a_mark_seen_gone_without_a_ready_and_written_again_counts() -> Result<()> {
-    let (mut deployment, observer) = running(&["driver"], &["module"])?;
-    let controller = deployment.sibling("module");
-    leave_mark(&mut deployment, "module")?;
-    set_unready(observer, &controller, true);
-    let generation = deployment.owner.status.modules[&controller].generation;
-    let directory = deployment.owner.launcher.directory(generation);
-    std::fs::remove_file(directory.join("report.json.withdrawn"))?;
-    look(&mut deployment)?;
-    write_mark(&mut deployment, "module")?;
-    deployment.owner.observe()?;
-    deployment.age_of(&controller, STOP_GRACE)?;
-    until_suspended(&mut deployment)?;
-    assert_eq!(status_of(&deployment, &controller), DeploymentPhase::Failed);
-    Ok(())
 }

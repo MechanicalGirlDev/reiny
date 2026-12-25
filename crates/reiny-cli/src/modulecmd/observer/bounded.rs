@@ -9,6 +9,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,8 +76,9 @@ pub(crate) struct Bounded<B: Bus> {
     limits: Limits,
     /// Set when the owner was signalled to stop.
     stop: Arc<AtomicBool>,
-    /// The thread of a readiness query that is late. Until it ends no other is started.
-    late_ready: Mutex<Option<JoinHandle<()>>>,
+    /// Per module, the thread of a readiness query that is late. Until it ends no other is
+    /// started for that module.
+    late_ready: Mutex<BTreeMap<String, JoinHandle<()>>>,
     late_stops: Mutex<BTreeMap<String, Vec<JoinHandle<()>>>>,
     late_open: Mutex<Option<JoinHandle<()>>>,
     silent: AtomicBool,
@@ -112,14 +114,17 @@ impl<B: Bus> Bounded<B> {
     fn readiness(
         &self,
         answers: &Receiver<Result<bool>>,
+        limit: Duration,
     ) -> std::result::Result<Result<bool>, RecvTimeoutError> {
         // Watched anew for each query: a note that never stopped the owner cuts no later one.
         let noted = self.root.get().map(|root| StopNotice::watch(root));
         let asked = Instant::now();
         loop {
             let waited = asked.elapsed();
-            if waited >= self.limits.ready {
-                self.heard(false);
+            if waited >= limit {
+                if limit == self.limits.ready {
+                    self.heard(false);
+                }
                 return Err(RecvTimeoutError::Timeout);
             }
             if waited >= PROMPT
@@ -128,7 +133,7 @@ impl<B: Bus> Bounded<B> {
             {
                 return Err(RecvTimeoutError::Timeout);
             }
-            match answers.recv_timeout(SLICE.min(self.limits.ready.saturating_sub(waited))) {
+            match answers.recv_timeout(SLICE.min(limit.saturating_sub(waited))) {
                 Err(RecvTimeoutError::Timeout) => {}
                 answer => return answer,
             }
@@ -226,35 +231,44 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
         bail!("{given_up} while its sessions were being opened")
     }
 
-    /// `false` while the bus does not answer: a module that was `Ready` is `Degraded`, one
-    /// that is starting runs into its start deadline.
+    /// An `Err` of [`ErrorKind::TimedOut`] while the bus does not answer: nothing is known.
+    /// While one module's query is late the others are waited for only [`PROMPT`], so that a
+    /// silent bus costs a pass over many modules the limit once.
     fn ready(&self, namespace: &str) -> Result<bool> {
-        let late = lock(&self.late_ready).take();
-        if let Some(thread) = late
-            && !thread.is_finished()
-        {
-            *lock(&self.late_ready) = Some(thread);
-            return Ok(false);
-        }
+        let unanswered = || Err(std::io::Error::from(ErrorKind::TimedOut).into());
+        let limit = {
+            let mut late = lock(&self.late_ready);
+            late.retain(|_, thread| !thread.is_finished());
+            if late.contains_key(namespace) {
+                return unanswered();
+            }
+            if late.is_empty() {
+                self.limits.ready
+            } else {
+                PROMPT.min(self.limits.ready)
+            }
+        };
         let (bus, name) = (Arc::clone(&self.bus), namespace.to_owned());
         let (thread, answers) = match self.call(move || bus.ready(&name)) {
             Ok(started) => started,
-            // No answer either: an `Err` here would end the whole deployment.
+            // No answer either: any other `Err` would end the whole deployment.
             Err(error) => {
                 if !self.silent.swap(true, Ordering::Relaxed) {
                     tracing::warn!(%error, "the bus cannot be asked: modules count as not ready");
                 }
-                return Ok(false);
+                return unanswered();
             }
         };
-        match self.readiness(&answers) {
+        match self.readiness(&answers, limit) {
             Ok(answer) => {
-                self.heard(true);
+                if lock(&self.late_ready).is_empty() {
+                    self.heard(true);
+                }
                 answer
             }
             Err(RecvTimeoutError::Timeout) => {
-                *lock(&self.late_ready) = Some(thread);
-                Ok(false)
+                lock(&self.late_ready).insert(namespace.to_owned(), thread);
+                unanswered()
             }
             Err(RecvTimeoutError::Disconnected) => bail!("the readiness query panicked"),
         }

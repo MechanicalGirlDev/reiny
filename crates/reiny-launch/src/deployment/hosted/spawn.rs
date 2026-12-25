@@ -401,3 +401,30 @@ fn launch(
         stdout_reader,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host has no start of its own to tell a stop request by: an inherited one must not
+    /// reach it, nor what it starts.
+    #[test]
+    fn a_host_is_not_given_when_it_was_started() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let host = crate::prepared::PreparedComponentHost {
+            module_dir: directory.path().to_owned(),
+            executable: "true".into(),
+            bundle_dir: directory.path().to_owned(),
+            spec: serde_json::from_value(serde_json::json!({"provider": "p", "bin": "host"}))?,
+            provider: serde_json::from_value(serde_json::json!({"type": "process"}))?,
+            instances: Vec::new(),
+            fingerprint: String::new(),
+        };
+        let command = local_command(&host, directory.path())?;
+        let removed = command
+            .get_envs()
+            .any(|(name, value)| name == "REINY_SPAWNED" && value.is_none());
+        assert!(removed, "REINY_SPAWNED is inherited");
+        Ok(())
+    }
+}

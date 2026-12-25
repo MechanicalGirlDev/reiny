@@ -61,7 +61,9 @@ pub trait ModuleObserver: Sync {
         Ok(())
     }
 
-    /// Whether this namespace currently declares application readiness.
+    /// Whether this namespace currently declares application readiness. An `Err` that is a
+    /// [`std::io::Error`] of [`std::io::ErrorKind::TimedOut`] says that no answer came: the
+    /// owner concludes nothing new from it. Any other `Err` ends the owner.
     fn ready(&self, namespace: &str) -> Result<bool>;
     /// Request cooperative application shutdown.
     fn request_stop(&self, namespace: &str) -> Result<()>;
