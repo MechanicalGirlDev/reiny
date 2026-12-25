@@ -503,16 +503,16 @@ fn answers_that_take_1_1_s_leave_the_deployment_ready() -> Result<()> {
     Ok(())
 }
 
-/// It may be ready and unheard: the deadline is judged when the bus answers again.
 #[test]
-fn a_start_the_bus_does_not_answer_is_judged_once_it_does() -> Result<()> {
+fn a_start_the_bus_never_answers_fails_at_the_start_deadline() -> Result<()> {
+    let started = Instant::now();
     let running = Running::start(HANG, YES)?;
     let pid = running.pid()?;
-    std::thread::sleep(Duration::from_secs(33));
-    ensure!(alive(pid), "stopped without an answer");
-    running.stub.script().ready = Act::Say(false);
-    running.stub.release(false);
-    running.module_in(DeploymentPhase::Failed, Duration::from_secs(12))?;
+    running.module_in(DeploymentPhase::Failed, Duration::from_secs(45))?;
+    println!(
+        "TABLE start-never-answered: Failed after {:.1?}",
+        started.elapsed()
+    );
     ensure!(!alive(pid), "the module survived its failed start");
     Ok(())
 }
@@ -1335,4 +1335,56 @@ fn a_query_that_hangs_for_one_module_leaves_the_others_answered() -> Result<()> 
     ensure!(unanswered(&observer), "while its own is late");
     stub.release(false);
     Ok(())
+}
+
+/// Eighteen modules whose bus then falls silent, and the owner half a second into its first
+/// wait.
+fn eighteen_on_a_bus_that_falls_silent() -> Result<(Running, BTreeMap<String, u32>)> {
+    let directory = tempfile::tempdir()?;
+    let names: Vec<String> = (1..=18).map(|it| format!("m{it:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let plan = cleaning(directory.path(), &names, false)?;
+    let running = Running::serving(directory, plan, Stub::new(YES, YES))?;
+    let pids = all_ready(&running)?;
+    running.stub.script().ready = HANG;
+    std::thread::sleep(Duration::from_millis(500));
+    Ok((running, pids))
+}
+
+#[test]
+fn a_silent_bus_holds_eighteen_modules_for_one_wait() -> Result<()> {
+    let (running, _pids) = eighteen_on_a_bus_that_falls_silent()?;
+    let asked = Instant::now();
+    running.status(Duration::from_secs(20))?;
+    // One wait of 3 s, half a second of it gone. Waiting for each took 7 s.
+    ensure!(
+        asked.elapsed() < Duration::from_millis(4500),
+        "{:?}",
+        asked.elapsed()
+    );
+    running.stub.release(false);
+    Ok(())
+}
+
+#[test]
+fn a_stop_on_a_silent_bus_does_not_wait_for_each_of_eighteen_modules() -> Result<()> {
+    let (running, pids) = eighteen_on_a_bus_that_falls_silent()?;
+    let asked = Instant::now();
+    running.stop.store(true, Ordering::Release);
+    while running.stub.script().asked_stop == 0 {
+        ensure!(
+            asked.elapsed() < Duration::from_secs(20),
+            "never asked to stop"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Waiting for each took 4 s.
+    ensure!(
+        asked.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        asked.elapsed()
+    );
+    println!("first stop request after {:?}", asked.elapsed());
+    running.stub.release(false);
+    gone(&pids.values().copied().collect::<Vec<_>>())
 }

@@ -26,6 +26,10 @@ struct Recorded {
     breaks: Mutex<Option<std::path::PathBuf>>,
     /// No query is answered.
     mute: std::sync::atomic::AtomicBool,
+    /// How long a readiness question takes.
+    takes: Mutex<Duration>,
+    /// Readiness questions so far.
+    questions: std::sync::atomic::AtomicUsize,
 }
 
 impl Recorded {
@@ -37,6 +41,9 @@ impl Recorded {
 
 impl ModuleObserver for Recorded {
     fn ready(&self, namespace: &str) -> Result<bool> {
+        let takes = *self.takes.lock().unwrap_or_else(PoisonError::into_inner);
+        std::thread::sleep(takes);
+        self.questions.fetch_add(1, Ordering::SeqCst);
         if self.mute.load(Ordering::SeqCst) {
             return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
         }
@@ -1211,7 +1218,10 @@ fn every_order_of_answers_marks_and_stops_judges_as_stated() -> Result<()> {
                 Ordering::SeqCst,
             );
             deployment.owner.retiring.hold_busy(busy);
+            // Every step starts afresh: answers that arrive later are not modelled here, but in
+            // the tests of the round and of the threads beside the loop.
             deployment.owner.askers.clear();
+            deployment.owner.start_round();
             deployment.owner.ask = if under_way {
                 let mut unanswered = Vec::new();
                 Box::new(move |_, _| {
@@ -1243,5 +1253,84 @@ fn every_order_of_answers_marks_and_stops_judges_as_stated() -> Result<()> {
     }
     observer.mute.store(false, Ordering::SeqCst);
     deployment.owner.retiring.hold_busy(false);
+    deployment.owner.stop_all()
+}
+
+/// Asks beside the loop that are never answered; the senders say which are still wanted.
+type Unanswered =
+    std::sync::Arc<Mutex<Vec<std::sync::mpsc::SyncSender<Result<super::super::asking::Heard>>>>>;
+
+fn never_answered(deployment: &mut Deployment) -> Unanswered {
+    let asked = Unanswered::default();
+    let senders = std::sync::Arc::clone(&asked);
+    deployment.owner.ask = Box::new(move |_, _| {
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        senders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(answer);
+        answers
+    });
+    asked
+}
+
+const EIGHTEEN: [&str; 17] = [
+    "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10", "m11", "m12", "m13",
+    "m14", "m15", "m16", "m17",
+];
+
+/// A round waits once, however many modules there are: for a question that takes long, and for
+/// one that is given up at once because an earlier one of its module is still under way.
+#[test]
+fn a_round_waits_for_one_question_that_does_not_come_back() -> Result<()> {
+    let (mut deployment, observer) = running(&EIGHTEEN, &[])?;
+    let beside = never_answered(&mut deployment);
+    let in_place = || observer.questions.load(Ordering::SeqCst);
+    for takes in [Duration::from_millis(300), Duration::ZERO] {
+        *observer
+            .takes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = takes;
+        observer.mute.store(true, Ordering::SeqCst);
+        deployment.owner.askers.clear();
+        beside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let before = in_place();
+        let begun = Instant::now();
+        deployment.owner.observe()?;
+        assert!(
+            begun.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert_eq!(in_place() - before, 1, "{takes:?}");
+        let others = beside.lock().unwrap_or_else(PoisonError::into_inner).len();
+        assert_eq!(others, EIGHTEEN.len(), "{takes:?}");
+    }
+    observer.mute.store(false, Ordering::SeqCst);
+    deployment.owner.stop_all()
+}
+
+/// An answer that waited while the loop asked itself would be old when next taken.
+#[test]
+fn threads_that_a_round_does_not_ask_are_let_go() -> Result<()> {
+    let (mut deployment, _observer) = running(&["camera"], &[])?;
+    let beside = never_answered(&mut deployment);
+    deployment.owner.retiring.hold_busy(true);
+    deployment.owner.observe()?;
+    let wanted = || {
+        let senders = beside.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = senders.iter().filter(|it| {
+            let sent = it.try_send(Ok(super::super::asking::Heard::Nothing));
+            !matches!(sent, Err(std::sync::mpsc::TrySendError::Disconnected(_)))
+        });
+        held.count()
+    };
+    assert_eq!(wanted(), 2);
+    deployment.owner.retiring.hold_busy(false);
+    deployment.owner.observe()?;
+    assert_eq!(wanted(), 0);
     deployment.owner.stop_all()
 }

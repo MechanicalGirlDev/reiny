@@ -133,7 +133,13 @@ impl<B: Bus> Bounded<B> {
             {
                 return Err(RecvTimeoutError::Timeout);
             }
-            match answers.recv_timeout(SLICE.min(limit.saturating_sub(waited))) {
+            // Not past the moment from which a stop cuts the wait.
+            let next = if waited < PROMPT {
+                PROMPT.min(limit)
+            } else {
+                limit
+            };
+            match answers.recv_timeout(SLICE.min(next.saturating_sub(waited))) {
                 Err(RecvTimeoutError::Timeout) => {}
                 answer => return answer,
             }
@@ -232,22 +238,15 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
     }
 
     /// An `Err` of [`ErrorKind::TimedOut`] while the bus does not answer: nothing is known.
-    /// While one module's query is late the others are waited for only [`PROMPT`], so that a
-    /// silent bus costs a pass over many modules the limit once.
     fn ready(&self, namespace: &str) -> Result<bool> {
         let unanswered = || Err(std::io::Error::from(ErrorKind::TimedOut).into());
-        let limit = {
+        {
             let mut late = lock(&self.late_ready);
             late.retain(|_, thread| !thread.is_finished());
             if late.contains_key(namespace) {
                 return unanswered();
             }
-            if late.is_empty() {
-                self.limits.ready
-            } else {
-                PROMPT.min(self.limits.ready)
-            }
-        };
+        }
         let (bus, name) = (Arc::clone(&self.bus), namespace.to_owned());
         let (thread, answers) = match self.call(move || bus.ready(&name)) {
             Ok(started) => started,
@@ -259,7 +258,7 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
                 return unanswered();
             }
         };
-        match self.readiness(&answers, limit) {
+        match self.readiness(&answers, self.limits.ready) {
             Ok(answer) => {
                 if lock(&self.late_ready).is_empty() {
                     self.heard(true);

@@ -1551,12 +1551,14 @@ answer only so long: 3 s for readiness, 2 s for a stop, 30 s for each session th
 plan needs. An answer that comes later is ignored.
 
 - The first query without an answer holds the owner for those 3 s; `status` and a stop wait
-  as long. While it is late, each other module is waited for 250 ms only, once.
+  as long. It is the only wait of that round, whatever the number of modules.
 - While the bus does not answer, a module that was `Ready` is `Degraded` and keeps
   running; it is `Ready` again with the next answer. The owner concludes nothing new without
-  an answer: a fault that a module's SDK marks meanwhile, and the start deadline of a module,
-  are acted on once the bus answers. A withdrawal that the bus had already borne out goes on
-  counting. `owner.log` says when the bus stopped answering and when it answered again;
+  an answer about a module that was `Ready`: a mark alone may be of one closed context of a
+  healthy module, so a fault that its SDK marks meanwhile is acted on once the bus answers;
+  `reiny stop` works meanwhile. A withdrawal that the bus had already borne out goes on
+  counting. A module that has not been found ready by its start deadline has not started, with
+  or without an answer. `owner.log` says when the bus stopped answering and when it answered again;
   `status` shows only that readiness was lost.
 - When a stop request gets no answer, the owner ends that module's lease (see [When the
   owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with

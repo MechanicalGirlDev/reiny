@@ -85,4 +85,76 @@ mod tests {
             "no text"
         );
     }
+
+    /// A request that says when it was answered.
+    struct Answered(Key, std::sync::mpsc::Sender<()>);
+
+    impl RawQuery for Answered {
+        fn key(&self) -> &Key {
+            &self.0
+        }
+
+        fn payload(&self) -> Option<&[u8]> {
+            None
+        }
+
+        fn attachment(&self) -> Option<&[u8]> {
+            None
+        }
+
+        fn reply(self: Box<Self>, _: &Key, _: Vec<u8>, _: Option<Vec<u8>>) -> crate::Result<()> {
+            let _ = self.1.send(());
+            Ok(())
+        }
+
+        fn reply_err(self: Box<Self>, _: Vec<u8>) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A `stderr` that takes nothing: a full pipe.
+    struct Stuck;
+
+    impl std::io::Write for Stuck {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            loop {
+                std::thread::park();
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "the set-up of the test")]
+    fn an_old_request_is_answered_while_the_log_hangs() {
+        const NAME: &str =
+            "managed::stop_request::tests::an_old_request_is_answered_while_the_log_hangs";
+        const CHILD: &str = "REINY_TEST_STUCK_LOG";
+        // The log is the process's own, so this runs in one of its own.
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().expect("this test"))
+                .args([NAME, "--exact"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run");
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && said.contains("1 passed"),
+                "{child:?}"
+            );
+            return;
+        }
+        let log = tracing_subscriber::fmt().with_writer(|| Stuck).finish();
+        tracing::subscriber::set_global_default(log).expect("no log yet");
+        let (answered, answer) = std::sync::mpsc::channel();
+        let key = Key::module("domain", Some("module"), "@stop");
+        let query = Box::new(Answered(key.clone(), answered));
+        ignore(std::thread::Builder::new(), query, key);
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("no answer while the log hangs");
+    }
 }

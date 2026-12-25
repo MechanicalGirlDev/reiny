@@ -88,6 +88,10 @@ struct Owner<'a> {
     /// Asks for readiness while something is being stopped, and what is being asked.
     ask: asking::Ask<'a>,
     askers: BTreeMap<PathBuf, asking::Answers>,
+    /// Those of them that this round of the loop asked.
+    asked_beside: std::collections::BTreeSet<PathBuf>,
+    /// Until when this round of the loop waits for an answer.
+    wait_until: Instant,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
 }
@@ -178,6 +182,8 @@ impl<'a> Owner<'a> {
             retiring: retiring::Retiring::new(observer),
             ask: asking::in_place(observer),
             askers: BTreeMap::new(),
+            asked_beside: std::collections::BTreeSet::new(),
+            wait_until: Instant::now(),
             applies: VecDeque::new(),
         };
         owner.install_desired_status();
@@ -982,12 +988,14 @@ impl Owner<'_> {
             return Ok(());
         }
         let names: Vec<_> = self.children.keys().cloned().collect();
+        self.start_round();
         for name in names {
             // What is being stopped is no longer observed.
             if !self.retiring.contains(&name) {
                 self.observe_process(&name)?;
             }
         }
+        self.end_round();
         // A start writes files: while the disk does not even take the state, it could hold
         // the loop for good.
         let disk_answers = !self.writer.behind();
@@ -1134,7 +1142,7 @@ impl Owner<'_> {
         let process = process.context("missing owned process")?;
         let (path, started) = process.module_readiness()?;
         let path = &path.to_owned();
-        let (judged, ready, withdrawn) = self.readiness(name, path)?;
+        let (ready, withdrawn) = self.readiness(name, path)?;
         let node = self
             .desired
             .nodes
@@ -1172,8 +1180,9 @@ impl Owner<'_> {
             }
             None => {}
         }
+        // A start is judged without an answer too: a check may make starting harder.
         let failure = self.readiness_failure(name, overdue, withdrawn)?;
-        Ok(failure.filter(|_| judged).map(str::to_owned))
+        Ok(failure.map(str::to_owned))
     }
 
     /// Record that the process of `name`, which is gone, failed.

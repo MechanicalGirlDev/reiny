@@ -13,7 +13,7 @@
   does not cost it. Each module now has a lease pipe of its own.
 - With such a bus `reiny stop` takes up to about 4 s, and up to about 8 s while failed
   modules are still being stopped. A stop does not wait for a readiness answer that is
-  under way.
+  under way: it costs a round of the owner 250 ms at most, whatever the number of modules.
 - The owner no longer closes its bus sessions when it ends, so a peer that does not
   answer cannot delay its exit.
 - A module's answer to a stop request now reaches the owner at once, also while
@@ -23,9 +23,12 @@
   started since ignores it, so that a request that was slow on its way does not stop
   the module that has replaced the one it was meant for.
 - While a module is being stopped, the owner asks about the others beside its loop.
-- While the bus does not answer, the owner concludes nothing new: a fault that a module
-  marks, and a start deadline, are acted on once it answers. A withdrawal that the bus had
-  borne out goes on counting.
+- While the bus does not answer, the owner concludes nothing new about a module that was
+  `Ready`: a fault that it marks is acted on once the bus answers, and `reiny stop` works
+  meanwhile. A withdrawal that the bus had borne out goes on counting, and a module that has
+  not been found ready by its start deadline has not started.
+- **Changed:** an `Err` of `ModuleObserver::ready` that is a `std::io::Error` of kind
+  `TimedOut` now says that no answer came; until now it ended the owner.
 - **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
   look at the time of a request: with a bus that is slow towards it, the module that
   replaces another one can be stopped by the request for the old one, also where 0.12.0
