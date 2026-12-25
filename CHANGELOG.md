@@ -29,6 +29,14 @@ A `wait_ready` that fails for a module being stopped returns as the stop begins,
 as before, but `status` now answers meanwhile: read right after, it can still show
 `Stopping`.
 
+### `reiny-link`: sending no longer validates the peer's Hello each time
+
+- `Link` validated the whole port table of the peer's Hello again for every message
+  it sent, comparing every entry with every other one. On a 400 MHz STM32H743 one
+  send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
+  validated only when it arrives. The checks, the API and the wire format are
+  unchanged.
+
 ### A foreground `run` or `apply` of components fails when its stop is not recorded
 
 - A component deployment told those who wait that it had stopped before it wrote
