@@ -1,5 +1,8 @@
 //! Real CLI processes: protocol framing, cancellation, frozen apply and leases.
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -383,9 +386,10 @@ exit 0
 async fn connection(
     listener: &tokio::net::TcpListener,
 ) -> Result<BufReader<tokio::net::TcpStream>> {
-    let (socket, _) = tokio::time::timeout(DEADLINE, listener.accept())
-        .await
-        .context("waiting for fixture connection")??;
+    let (socket, _) =
+        tokio::time::timeout(DEADLINE, accepting::accept_tokio(listener, accepting::text))
+            .await
+            .context("waiting for fixture connection")??;
     let mut socket = BufReader::new(socket);
     let line = tokio::time::timeout(DEADLINE, next_line("the fixture's socket", &mut socket))
         .await
@@ -1288,4 +1292,21 @@ async fn tasks_that_end_a_foreground_apply_cancel_no_other_apply() -> Result<()>
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn tasks_that_end_a_repeated_foreground_apply_cancel_no_other_apply() -> Result<()> {
     completed_tasks_cancel_nothing(false).await
+}
+
+/// A port used before can still be dialled by whoever had it.
+#[tokio::test]
+async fn a_fixture_takes_its_peer_after_a_stranger() -> Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let mut stranger = tokio::net::TcpStream::connect(address).await?;
+    stranger
+        .write_all(&[0x80, 0x00, 0xff, 0xfe, 0x01, b'\n'])
+        .await?;
+    let mut peer = tokio::net::TcpStream::connect(address).await?;
+    peer.write_all(b"app 1\nagain\n").await?;
+    let mut socket = connection(&listener).await?;
+    let next = next_line("the peer", &mut socket).await?;
+    assert_eq!(next.as_deref(), Some("again"));
+    Ok(())
 }
