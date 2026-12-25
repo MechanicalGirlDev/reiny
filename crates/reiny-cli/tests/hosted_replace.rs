@@ -35,5 +35,7 @@ fn main() -> anyhow::Result<()> {
     scenarios::a_policy_that_the_failing_plan_adds_stops_everything()?;
     scenarios::a_suspension_while_the_old_host_ends_starts_nothing()?;
     scenarios::a_plan_that_cannot_be_recorded_stops_no_host()?;
-    scenarios::a_changed_shared_binary_restarts_every_host_and_says_so()
+    scenarios::a_changed_shared_binary_restarts_every_host_and_says_so()?;
+    scenarios::a_replacement_on_a_disk_that_stays_broken_stops_everything()?;
+    scenarios::a_write_that_fails_for_a_moment_leaves_nothing_half_replaced()
 }

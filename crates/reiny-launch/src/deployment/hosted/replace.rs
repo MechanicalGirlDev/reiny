@@ -218,12 +218,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use anyhow::Result;
+    use anyhow::{Context, Result};
+    use reiny_core::bindings::MODULE_BINDINGS_VERSION;
     use reiny_core::host_protocol::HostPhase;
     use serde_json::json;
 
     use super::*;
-    use crate::deployment::ComponentHostStatus;
+    use crate::deployment::{ComponentHostStatus, ComponentStatus};
     use crate::prepared::PreparedComponentHost;
 
     /// Running hosts with these fingerprints.
@@ -319,6 +320,83 @@ mod tests {
 
         let kept = plan(&[("a", "1", "x")])?;
         assert_eq!(restarts_every_component_host(&now, &kept), None);
+        Ok(())
+    }
+
+    /// Give `host` a component with these fingerprints, in what runs and in the plan.
+    fn component(
+        now: &mut DeploymentStatus,
+        next: &mut PreparedDeployment,
+        host: &str,
+        fingerprints: (&str, &str),
+    ) -> Result<()> {
+        let namespace = format!("deployment/{host}");
+        now.components.insert(
+            namespace.clone(),
+            ComponentStatus {
+                host: host.to_owned(),
+                desired_fingerprint: fingerprints.0.to_owned(),
+                phase: HostPhase::Running,
+                report: None,
+                error: None,
+            },
+        );
+        next.components.push(serde_json::from_value(json!({
+            "namespace": namespace,
+            "module_dir": "",
+            "component": {"factory": "f", "factory_revision": "1"},
+            "host": host,
+            "config_dir": null,
+            "config_bundle_dir": null,
+            "bindings": {
+                "version": MODULE_BINDINGS_VERSION,
+                "namespace": namespace,
+                "endpoint_namespace": namespace,
+                "inputs": {},
+                "outputs": {},
+            },
+            "fingerprint": fingerprints.1,
+        }))?);
+        Ok(())
+    }
+
+    #[test]
+    fn two_hosts_that_share_a_bin_dir_are_enough_to_announce_a_full_restart() -> Result<()> {
+        let now = running(&[("a", "1"), ("b", "1"), ("c", "1")]);
+
+        let next = plan(&[("a", "2", "x"), ("b", "2", "x"), ("c", "2", "y")])?;
+
+        let said = restarts_every_component_host(&now, &next);
+        assert!(said.is_some_and(|said| said.contains("`bin_dir`")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_changed_by_the_config_of_its_component_counts_as_changed() -> Result<()> {
+        for (config, announced) in [("2", true), ("1", false)] {
+            let mut now = running(&[("a", "1"), ("b", "1"), ("c", "1")]);
+            let mut next = plan(&[("a", "2", "x"), ("b", "2", "x"), ("c", "1", "y")])?;
+            component(&mut now, &mut next, "c", ("1", config))?;
+
+            let said = restarts_every_component_host(&now, &next);
+
+            assert_eq!(said.is_some(), announced, "config {config}: {said:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_host_that_does_not_run_is_none_that_stays() -> Result<()> {
+        let mut now = running(&[("a", "1"), ("b", "1"), ("c", "1")]);
+        now.component_hosts.get_mut("c").context("c")?.pid = None;
+
+        let next = plan(&[("a", "2", "x"), ("b", "2", "x"), ("c", "1", "x")])?;
+        assert!(restarts_every_component_host(&now, &next).is_some());
+
+        // Nor is one that does not run a host that is removed.
+        let single = plan(&[("a", "2", "x")])?;
+        now.component_hosts.get_mut("b").context("b")?.pid = None;
+        assert_eq!(restarts_every_component_host(&now, &single), None);
         Ok(())
     }
 }

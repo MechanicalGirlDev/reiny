@@ -546,3 +546,84 @@ pub(super) fn a_changed_shared_binary_restarts_every_host_and_says_so() -> Resul
     println!("a changed shared binary restarts every host and says so: passed");
     Ok(())
 }
+
+/// Replace the producer while `state.json` cannot be written as its old process ends.
+/// `mended` puts the disk right once that process is gone. Gives the processes from before
+/// and what `apply` said.
+fn replaced_without_a_record(
+    live: &Live,
+    layout: &mut Layout,
+    mended: bool,
+) -> Result<(BTreeMap<String, Process>, Result<String>)> {
+    layout.suspend = HOSTS.to_vec();
+    layout.part("source").settings.stop_millis = 1500;
+    live.change(layout)?;
+    live.net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    let old = before.get(PRODUCER).context("no producer")?.0;
+    layout.part("source").settings.revision += 1;
+    live.deployment.prepare(live.net, layout)?;
+    let state = live.deployment.root().join(".reiny/state.json");
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| live.deployment.apply());
+        wait("the old producer to be asked to stop", || {
+            Ok(live.net.events.stopped("source"))
+        })?;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_file(&state)?;
+        std::fs::create_dir(&state)?;
+        if mended {
+            wait("the old producer to end", || Ok(!exists(old)))?;
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            std::fs::remove_dir(&state)?;
+        }
+        apply.join().map_err(|_| anyhow::anyhow!("apply thread"))
+    })?;
+    Ok((before, applied))
+}
+
+fn exists(pid: u64) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// The disk stays broken: the deployment ends as a whole, not half replaced.
+pub(super) fn a_replacement_on_a_disk_that_stays_broken_stops_everything() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    let (before, applied) = replaced_without_a_record(&live, &mut layout, false)?;
+    refused(applied, "")?;
+    wait("the hosts that were kept to stop", || {
+        Ok(before.values().all(|process| !exists(process.0)))
+    })?;
+    println!("a replacement on a disk that stays broken stops everything: passed");
+    Ok(())
+}
+
+/// A write that fails for a moment does not break the replacement off in the middle: it
+/// goes through, or everything stops.
+pub(super) fn a_write_that_fails_for_a_moment_leaves_nothing_half_replaced() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    let (before, applied) = replaced_without_a_record(&live, &mut layout, true)?;
+    println!("apply said: {applied:?}");
+    wait(
+        "the replacement to go through, or every host to stop",
+        || {
+            Ok(live.replaced(&before, &[PRODUCER]).is_ok()
+                || before.values().all(|process| !exists(process.0)))
+        },
+    )?;
+    drop(main.stop());
+    println!("a write that fails for a moment leaves nothing half replaced: passed");
+    Ok(())
+}
