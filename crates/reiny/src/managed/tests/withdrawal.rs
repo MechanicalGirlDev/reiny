@@ -339,3 +339,486 @@ async fn a_module_that_cannot_mark_its_withdrawal_is_asked_to_stop_after_the_gra
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(module.cloudy.shutdown.is_triggered(), "never asked");
 }
+
+/// Opening a FIFO to write it blocks until somebody reads: a disk that does not answer.
+#[cfg(unix)]
+fn mark_hangs(module: &Module) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(module.directory.0.join(MARK))
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+}
+
+/// The disk answers again, for as long as this is held.
+#[cfg(unix)]
+fn mark_answers(module: &Module) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mark = module.directory.0.join(MARK);
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&mark)
+        .expect("reader");
+    // Nothing of the SDK still writes there when the fixture is removed.
+    super::super::files::start(&mark, || ())
+        .expect("queued")
+        .recv_timeout(PATIENCE)
+        .expect("the disk answers");
+    reader
+}
+
+/// Drop `value` on a thread of its own, as it may not return.
+#[cfg(unix)]
+fn drop_aside<T: Send + 'static>(value: T) -> std::sync::mpsc::Receiver<()> {
+    let (done, dropped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(value);
+        done.send(()).ok();
+    });
+    dropped
+}
+
+/// The program's cleanup starts behind this, so the SDK must not stand in it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mark_that_hangs_does_not_hold_up_the_release_of_a_port() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+
+    let released = drop_aside(output).recv_timeout(Duration::from_secs(2));
+    let asked = module.cloudy.shutdown.is_triggered();
+    let _reader = mark_answers(&module);
+
+    assert!(released.is_ok(), "the release waits for the disk");
+    assert!(asked, "not asked to shut down");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_module_whose_mark_hangs_is_ended_all_the_same() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+    let withdrawn = std::time::Instant::now();
+
+    let _released = drop_aside(output);
+    while !ended(&module) && withdrawn.elapsed() < PAST_THE_END + PATIENCE {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = withdrawn.elapsed();
+    let ended = ended(&module);
+    let _reader = mark_answers(&module);
+
+    assert!(ended, "never ended");
+    assert!(took >= Duration::from_secs(4), "ended early");
+    assert!(took < PAST_THE_END, "ended late: {took:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mark_that_is_only_slow_leaves_the_module_to_the_owner() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+
+    let _released = drop_aside(output);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _reader = mark_answers(&module);
+    tokio::time::sleep(PAST_THE_END).await;
+
+    assert!(!ended(&module));
+}
+
+/// The owner stops a module that it finds marked, and does not restart it.
+#[tokio::test]
+async fn a_mark_that_can_be_written_at_the_end_leaves_the_module_to_the_owner() {
+    let module = module(&["outgoing"]).await;
+    let _output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    let mark = module.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    let withdrawn = std::time::Instant::now();
+    withdraw(&module.cloudy);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    std::fs::remove_dir(&mark).expect("the disk is back");
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(mark.is_file(), "not marked");
+    assert!(!ended(&module), "ended before the owner could stop it");
+
+    // For an owner that does not stop it after all.
+    while !ended(&module) {
+        assert!(withdrawn.elapsed() < Duration::from_secs(12), "never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The thread that writes the files of `module` is busy until the returned sender goes, or for
+/// 5 s.
+fn disk_hangs(module: &Module) -> std::sync::mpsc::Sender<()> {
+    let (answer, hung) = std::sync::mpsc::channel::<()>();
+    super::super::files::start(&module.directory.0.join(MARK), move || {
+        hung.recv_timeout(Duration::from_secs(5)).ok();
+    })
+    .expect("queued");
+    answer
+}
+
+#[tokio::test]
+async fn a_disk_that_hangs_in_ready_holds_neither_a_release_nor_a_stop() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    let answer = disk_hangs(&module);
+    std::thread::scope(|scope| {
+        let ready = scope.spawn(|| module.cloudy.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        let released = std::time::Instant::now();
+        module.cloudy.shutdown.trigger();
+        drop(output);
+        assert!(
+            released.elapsed() < Duration::from_secs(1),
+            "the release waits"
+        );
+
+        assert!(!ready.join().expect("ready"), "announced");
+        assert!(released.elapsed() < Duration::from_secs(2), "ready() waits");
+    });
+    drop(answer);
+    disk_idle(&module);
+}
+
+#[tokio::test]
+async fn a_port_released_while_the_report_is_written_is_not_announced() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    let answer = disk_hangs(&module);
+    std::thread::scope(|scope| {
+        let ready = scope.spawn(|| module.cloudy.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        drop(output);
+        // The disk answers.
+        drop(answer);
+
+        assert!(!ready.join().expect("ready"), "announced without its port");
+    });
+    assert!(
+        module
+            .cloudy
+            .module
+            .ports
+            .lock()
+            .expect("ports")
+            .ready
+            .is_none()
+    );
+}
+
+/// The owner kills the process 2 s after it asked it to stop; the cleanup needs that time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_release_waits_less_once_shutdown_is_requested() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+    module.cloudy.shutdown.trigger();
+    let released = std::time::Instant::now();
+
+    let dropped = drop_aside(output).recv_timeout(Duration::from_secs(2));
+    let took = released.elapsed();
+    let _reader = mark_answers(&module);
+
+    assert!(dropped.is_ok(), "the release waits for the disk");
+    assert!(took < Duration::from_millis(400), "{took:?}");
+}
+
+/// Wait until everything handed to the file thread of `module` is done.
+fn disk_idle(module: &Module) {
+    super::super::files::start(&module.directory.0.join(MARK), || ())
+        .expect("queued")
+        .recv_timeout(PATIENCE)
+        .expect("the disk answers");
+}
+
+/// Long past the last moment at which a module that was not ready again is ended.
+const PAST_THE_LAST_END: Duration = Duration::from_secs(10);
+
+/// A has withdrawn, the mark hangs, and B becomes ready once the disk is back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_ready_once_a_hung_disk_is_back_is_not_ended() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    mark_hangs(&module);
+    let _released = drop_aside(output);
+    // Past the check at 2 s, before the end at 4 s.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let _reader = mark_answers(&module);
+    second.ready().expect("second ready");
+
+    tokio::time::sleep(PAST_THE_LAST_END).await;
+
+    assert!(
+        !module.directory.0.join(MARK).exists(),
+        "a mark beside a ready report"
+    );
+    assert!(!ended(&module), "ended although B is ready");
+}
+
+/// The same with a disk that fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_ready_once_a_failing_disk_is_back_is_not_ended() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    let mark = module.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    withdraw(&module.cloudy);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    std::fs::remove_dir(&mark).expect("disk back");
+    second.ready().expect("second ready");
+
+    tokio::time::sleep(PAST_THE_LAST_END).await;
+
+    assert!(!mark.exists(), "a mark beside a ready report");
+    assert!(!ended(&module), "ended although B is ready");
+}
+
+/// A second `ready` that fails has not made anyone ready.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_ready_that_fails_does_not_keep_the_module_alive() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    std::fs::create_dir(module.directory.0.join(MARK)).expect("obstacle");
+    withdraw(&module.cloudy);
+    let temporary = format!("report.{}.tmp", std::process::id());
+    std::fs::create_dir(module.directory.0.join(temporary)).expect("obstacle");
+    assert!(second.ready().is_err(), "ready");
+
+    tokio::time::sleep(PAST_THE_LAST_END).await;
+
+    assert!(ended(&module), "lives on with nobody ready");
+}
+
+/// A thread that dies drops its port while another is still in `ready`: the module has to be
+/// asked to stop all the same, as nothing else would.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_port_dropped_while_ready_hangs_withdraws_as_after_it() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    let answer = disk_hangs(&module);
+    std::thread::scope(|scope| {
+        let ready = scope.spawn(|| module.cloudy.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        let dropped = std::time::Instant::now();
+        drop(output);
+        assert!(
+            dropped.elapsed() < Duration::from_secs(1),
+            "the release waits"
+        );
+        assert!(module.cloudy.shutdown.is_triggered(), "not asked to stop");
+        assert!(!ready.join().expect("ready"), "announced");
+        while !ended(&module) && dropped.elapsed() < PAST_THE_END + PATIENCE {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ended(&module), "never ended");
+        assert!(dropped.elapsed() >= Duration::from_secs(4), "ended early");
+    });
+    drop(answer);
+    disk_idle(&module);
+}
+
+/// Seen at the check after 2 s, a mark that was late leaves the module alone: nothing asks it
+/// to stop.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_mark_seen_at_the_check_asks_nothing_of_the_module() {
+    let module = module(&["outgoing"]).await;
+    let _output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+    withdraw(&module.cloudy);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _reader = mark_answers(&module);
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    assert!(!module.cloudy.shutdown.is_triggered(), "asked to stop");
+    assert!(!ended(&module));
+}
+
+#[tokio::test]
+async fn a_report_that_changed_while_it_was_written_is_written_again() {
+    let module = module(&["outgoing"]).await;
+    let _output = open(&module.cloudy);
+    let answer = disk_hangs(&module);
+    let live = Arc::new(());
+    std::thread::scope(|scope| {
+        let ready = scope.spawn(|| module.cloudy.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        {
+            let mut ports = module.cloudy.module.ports.lock().expect("ports");
+            let first = &ports.outputs["outgoing"];
+            let more = super::super::Registration {
+                contract: first.contract.clone(),
+                transport_type: first.transport_type.clone(),
+                live: Arc::downgrade(&live),
+            };
+            ports.outputs.insert("later".to_owned(), more);
+        }
+        drop(answer);
+        assert!(ready.join().expect("ready"), "not ready");
+    });
+    let report = std::fs::read_to_string(module.directory.0.join("report.json")).expect("report");
+    assert!(report.contains("later"), "{report}");
+}
+
+/// A log that never returns: a disk that hangs under it.
+struct Stuck(Arc<Mutex<std::sync::mpsc::Receiver<()>>>);
+
+impl std::io::Write for Stuck {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let hung = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        hung.recv().ok();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_log_that_hangs_does_not_hold_up_the_release_of_a_port() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    // The SDK has something to say when the mark cannot be made.
+    std::fs::create_dir(module.directory.0.join(MARK)).expect("obstacle");
+    let (answer, hung) = std::sync::mpsc::channel::<()>();
+    let hung = Arc::new(Mutex::new(hung));
+    let log = tracing_subscriber::fmt()
+        .with_writer(move || Stuck(Arc::clone(&hung)))
+        .finish();
+    let log = tracing::Dispatch::new(log);
+    let (done, dropped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tracing::dispatcher::with_default(&log, move || drop(output));
+        done.send(()).ok();
+    });
+
+    let released = dropped.recv_timeout(Duration::from_secs(2));
+    drop(answer);
+
+    assert!(released.is_ok(), "the release waits for the log");
+}
+
+/// Keep the file thread of `module` busy until the returned sender goes.
+fn gate(module: &Module) -> std::sync::mpsc::Sender<()> {
+    let (open, shut) = std::sync::mpsc::channel::<()>();
+    drop(super::super::files::start(
+        &module.directory.0.join(MARK),
+        move || {
+            let _ = shut.recv_timeout(Duration::from_secs(20));
+        },
+    ));
+    open
+}
+
+/// B hands its report over, A withdraws while B is writing, B becomes ready, and A's mark
+/// hangs afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_that_was_writing_when_another_withdrew_is_not_ended() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    let before_report = gate(&module);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready());
+        std::thread::sleep(Duration::from_millis(200));
+        let before_mark = gate(&module);
+        withdraw(&module.cloudy);
+        drop(before_report);
+        writing.join().expect("join").expect("second ready");
+        std::thread::sleep(PAST_THE_LAST_END);
+        assert!(!ended(&module), "ended although B is ready");
+        drop(before_mark);
+    });
+    disk_idle(&module);
+    assert!(
+        !module.directory.0.join(MARK).exists(),
+        "a mark beside a ready report"
+    );
+}
+
+/// A withdrew on a disk that hangs, and B's report never gets written.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_never_returns_cancels_nothing() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    mark_hangs(&module);
+    withdraw(&module.cloudy);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready().is_ok());
+        std::thread::sleep(PAST_THE_END);
+        let asked = module.cloudy.shutdown.is_triggered();
+        let ended = ended(&module);
+        let _reader = mark_answers(&module);
+        writing.join().expect("join");
+        assert!(asked, "not asked to stop");
+        assert!(ended, "lives on with nobody ready");
+    });
+}
+
+/// The report of a second `ready` has taken the place of the mark, and the call fails after
+/// that: the mark is made again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mark_removed_for_a_ready_that_fails_is_made_again_at_once() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    withdraw(&module.cloudy);
+    let mark = module.directory.0.join(MARK);
+    assert!(mark.exists(), "not marked");
+    let before_report = gate(&module);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        {
+            // Gone without a drop, which would be a withdrawal of its own.
+            let mut ports = second.module.ports.lock().expect("ports");
+            let port = ports.outputs.get_mut("outgoing").expect("port");
+            port.live = std::sync::Weak::new();
+        }
+        drop(before_report);
+        assert!(!writing.join().expect("join"), "announced");
+    });
+    std::thread::sleep(Duration::from_millis(500));
+
+    assert!(
+        mark.exists(),
+        "nobody is ready, and no mark tells the owner"
+    );
+}

@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
+use std::time::Instant;
 
 use anyhow::Context;
 use reiny_core::bindings::{MODULE_REPORT_VERSION, ModuleReport};
 
-use super::{AdmissionError, Ports, unmarked};
+use super::decision::Event;
+use super::{AdmissionError, Ports, files, unmarked};
 use crate::contract_io as config;
 use crate::engine::{Guard, Key, READY_CHUNK};
 use crate::shutdown::Shutdown;
@@ -28,7 +30,7 @@ impl Announced {
     /// the signal beside it; `None` without a report to put it beside.
     pub(super) fn new(token: Guard, mark: Option<(PathBuf, Shutdown)>) -> Self {
         if let Some((mark, _)) = &mark {
-            unmarked::published(mark);
+            unmarked::tell(mark, Event::Announced);
         }
         Self {
             _token: token,
@@ -40,30 +42,42 @@ impl Announced {
 impl Drop for Announced {
     fn drop(&mut self) {
         // The token is a field, so it goes only after this.
-        // Appending, as the mark may already say why.
-        let Some((mark, shutdown)) = &self.mark else {
-            return;
-        };
-        // Counted also where the mark can be written.
-        let last = unmarked::withdrawn(mark);
-        if let Err(error) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(mark)
-        {
-            // First: a log that does not drain must not keep it from being started.
-            if let Some(last) = last {
-                unmarked::end_unless_ready_again(mark, shutdown, last);
-            }
-            tracing::warn!(
-                path = %mark.display(),
-                %error,
-                "cannot mark the withdrawal of readiness, which the owner would take for a \
-                 lost connection; if no context of this module is ready and none becomes so, \
-                 it stops itself in 2 s and is ended 2 s later"
-            );
+        if let Some((mark, shutdown)) = &self.mark {
+            withdraw(mark, shutdown, Event::Withdrawn);
         }
     }
+}
+
+/// Mark the withdrawal of readiness, and wait for the mark only so long. Where it cannot be
+/// made and nobody is ready any more, the module ends itself.
+pub(super) fn withdraw(mark: &Path, shutdown: &Shutdown, event: Event) {
+    let withdrawn = Instant::now();
+    // The program releases what it holds behind this, so a disk that hangs is left to it.
+    let patience = if shutdown.is_triggered() {
+        files::WHILE_STOPPING
+    } else {
+        files::PATIENCE
+    };
+    let why = match unmarked::tell_as(mark, event, Some(shutdown)) {
+        Some(written) => match written.recv_timeout(patience) {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "the disk has not answered yet".to_owned(),
+        },
+        None => "there is no thread to write it".to_owned(),
+    };
+    let mark = mark.to_owned();
+    let patience = patience.saturating_sub(withdrawn.elapsed());
+    files::log_aside(patience, move || {
+        tracing::warn!(
+            path = %mark.display(),
+            error = why,
+            "cannot mark the withdrawal of readiness, which the owner would take for a \
+             lost connection; if no context of this module is ready and none becomes so, \
+             it stops itself in 2 s and is ended 2 s later, or left to the owner if it \
+             can be marked then"
+        );
+    });
 }
 
 /// The mark beside `report`. The deployment owner looks for it under the same name.
@@ -81,8 +95,8 @@ pub(super) fn transport_closed_mark(mark: &Path) -> PathBuf {
     closed.into()
 }
 
-/// Publish `report` at `path` and return where a withdrawal is to be marked.
-fn publish_report(path: &Path, report: &ModuleReport) -> Result<PathBuf> {
+/// Publish `report` at `path`.
+fn publish_report(path: &Path, report: &ModuleReport, removed: impl FnOnce()) -> Result<()> {
     let mark = withdrawal_mark(path);
     // A report path can outlive the readiness that left a mark beside it.
     for left in [&mark, &transport_closed_mark(&mark)] {
@@ -92,8 +106,8 @@ fn publish_report(path: &Path, report: &ModuleReport) -> Result<PathBuf> {
             return Err(error).with_context(|| format!("removing {}", left.display()));
         }
     }
-    config::write_report(path, report)?;
-    Ok(mark)
+    removed();
+    config::write_report(path, report)
 }
 
 impl ModuleContext {
@@ -105,34 +119,87 @@ impl ModuleContext {
     /// When the SDK withdraws the readiness itself (this context or a port handle is dropped, or
     /// an owned child is lost or ends), a deployment owner stops the process if it does not exit.
     /// Where the SDK cannot leave the mark that tells the owner so, it requests shutdown itself
-    /// and ends the process, without exit handlers, 2 s later.
+    /// and ends the process, without exit handlers, 2 s later. If the mark can be written at
+    /// that last moment, the owner is given 5 s to stop it first, so the process may live
+    /// about 9 s from the withdrawal.
+    ///
+    /// Waits for the disk as long as it takes to write the report, but only 500 ms once shutdown
+    /// is requested.
     pub fn ready(&self) -> Result<()> {
-        let mut ports = self
-            .module
-            .ports
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // The transport first: its mark must not be removed by the report published below.
-        anyhow::ensure!(
-            !self.shutdown.is_triggered() && !self.shutdown.is_transport_closed(),
-            "module is shutting down"
-        );
-        if ports.ready.is_some() {
+        let path = self.module.report_path.as_deref();
+        // What has been written to the report file by this call.
+        let mut published = None;
+        // Whether this call is listed as writing, which a port dropped meanwhile looks at.
+        let mut writing = false;
+        // Says on every way out that a report was handed over in vain.
+        let mut attempt = None;
+        loop {
+            let mut ports = self
+                .module
+                .ports
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            // Unlisted only under the lock that is then held until the module is announced.
+            if std::mem::take(&mut writing) {
+                ports.writing.pop();
+            }
+            // The transport first: its mark must not be removed by the report published below.
+            anyhow::ensure!(
+                !self.shutdown.is_triggered() && !self.shutdown.is_transport_closed(),
+                "module is shutting down"
+            );
+            if ports.ready.is_some() {
+                return Ok(());
+            }
+            anyhow::ensure!(ports.admission.is_none(), "module admission is prepared");
+            anyhow::ensure!(self.engine.caps().liveliness, "ready() requires liveliness");
+            let report = self.build_report(&ports)?;
+            // Files are written without the lock: a disk that hangs must not keep a port from
+            // being released. The ports are looked at again afterwards.
+            if let Some(path) = path
+                && published.as_ref() != Some(&report)
+            {
+                // Handed over under the lock, so what marks a lost transport comes after it.
+                let mark = withdrawal_mark(path);
+                attempt.get_or_insert_with(|| unmarked::Attempt::new(&mark));
+                let publishing = files::start(&mark, {
+                    let (path, report) = (path.to_owned(), report.clone());
+                    let mark = mark.clone();
+                    move || {
+                        publish_report(&path, &report, || {
+                            unmarked::tell(&mark, Event::ReportRemovedMarks);
+                        })
+                    }
+                })
+                .context("publishing the module report")?;
+                ports.writing.push(mark.clone());
+                writing = true;
+                drop(ports);
+                let written = files::wait_unless_stopping(&publishing, &self.shutdown);
+                if let Err(error) = written.and_then(|written| written) {
+                    self.module
+                        .ports
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .writing
+                        .pop();
+                    return Err(error);
+                }
+                published = Some(report);
+                continue;
+            }
+            let token = self.engine.declare_alive(&Key::module(
+                &self.domain,
+                Some(&self.id),
+                READY_CHUNK,
+            ))?;
+            let mark = path.map(|path| (withdrawal_mark(path), self.shutdown.clone()));
+            ports.ready = Some(Announced::new(token, mark));
+            if let Some(attempt) = attempt.take() {
+                attempt.announced();
+            }
             return Ok(());
         }
-        anyhow::ensure!(ports.admission.is_none(), "module admission is prepared");
-        anyhow::ensure!(self.engine.caps().liveliness, "ready() requires liveliness");
-        let report = self.build_report(&ports)?;
-        let mark = match &self.module.report_path {
-            Some(path) => Some(publish_report(path, &report)?),
-            None => None,
-        };
-        let token =
-            self.engine
-                .declare_alive(&Key::module(&self.domain, Some(&self.id), READY_CHUNK))?;
-        let mark = mark.map(|mark| (mark, self.shutdown.clone()));
-        ports.ready = Some(Announced::new(token, mark));
-        Ok(())
     }
 
     pub(super) fn build_report(&self, ports: &Ports) -> Result<ModuleReport> {

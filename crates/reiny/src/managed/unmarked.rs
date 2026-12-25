@@ -1,70 +1,177 @@
-//! A withdrawal of readiness that could not be marked. The deployment owner cannot tell it from
-//! a lost connection and would leave a module that goes on running, so the module does itself
-//! what the owner does on seeing the mark: it asks itself to stop, and ends.
+//! A withdrawal of readiness, and the mark that tells the deployment owner of it. Without the
+//! mark the owner cannot tell it from a lost connection and would leave a module that goes on
+//! running, so the module does itself what the owner does on seeing the mark: it asks itself
+//! to stop, and ends. What is to be done, and when, is decided in [`super::decision`]; here it
+//! is done.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
+use super::decision::{Event, State, Step};
+use super::files;
 use crate::shutdown::Shutdown;
 
-/// How long the owner gives a module that withdrew its readiness to end or be ready again.
-const WITHDRAWN_GRACE: Duration = Duration::from_secs(2);
+/// How often time is looked at while a withdrawal is open.
+const TICK: Duration = Duration::from_millis(20);
 
-/// The contexts of this process that are, or were, ready under one mark.
+/// The result of marking, once the disk has answered.
+pub(super) type Marking = Receiver<io::Result<()>>;
+
 #[derive(Default)]
-struct Readiness {
-    /// How many are ready: the owner sees the module ready while one of them is.
-    living: usize,
-    /// How often one has become ready: a module that was ready again in the grace is not
-    /// ended, also when it has withdrawn that readiness since.
-    published: u64,
+struct Entry {
+    state: State,
+    /// Of the contexts that have withdrawn since one was last ready.
+    withdrawn: Vec<Shutdown>,
+    watched: bool,
 }
 
-static READINESS: Mutex<BTreeMap<PathBuf, Readiness>> = Mutex::new(BTreeMap::new());
+static ENTRIES: Mutex<BTreeMap<PathBuf, Entry>> = Mutex::new(BTreeMap::new());
+static STARTED: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-fn readiness<T>(mark: &Path, of: impl FnOnce(&mut Readiness) -> T) -> T {
-    let mut all = READINESS.lock().unwrap_or_else(PoisonError::into_inner);
-    of(all.entry(mark.to_owned()).or_default())
+fn entry<T>(mark: &Path, of: impl FnOnce(&mut Entry) -> T) -> T {
+    let mut entries = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
+    of(entries.entry(mark.to_owned()).or_default())
 }
 
-pub(super) fn published(mark: &Path) {
-    readiness(mark, |readiness| {
-        readiness.living += 1;
-        readiness.published += 1;
+/// Do what `step` says. `true` if the process is to end, which the caller does without a lock.
+fn perform(mark: &Path, entry: &mut Entry, step: Step, marking: &mut Option<Marking>) -> bool {
+    match step {
+        Step::Write => {
+            let (answer, answered) = mpsc::sync_channel(1);
+            let path = mark.to_owned();
+            let queued = files::start(mark, move || {
+                let written = files::create(&path);
+                let event = if written.is_ok() {
+                    Event::Written
+                } else {
+                    Event::NotWritten
+                };
+                tell(&path, event);
+                drop(answer.send(written));
+            });
+            match queued {
+                Ok(_) => *marking = Some(answered),
+                // Without the file thread no answer comes.
+                Err(_) => {
+                    entry.state.step(Event::NotWritten, STARTED.elapsed());
+                }
+            }
+        }
+        Step::Remove => {
+            let path = mark.to_owned();
+            // Not waited for: it runs after whatever was asked of the disk before it. An owner
+            // reads a mark only while the module's token is gone.
+            drop(files::start(mark, move || {
+                if std::fs::remove_file(&path).is_ok() {
+                    tell(&path, Event::Removed);
+                }
+            }));
+        }
+        Step::Ask => ask(&entry.withdrawn),
+        Step::End => return true,
+        Step::Nothing => {}
+    }
+    false
+}
+
+/// Take in `event` and do what follows from it, then watch the time if that alone can change
+/// something.
+pub(super) fn tell_as(mark: &Path, event: Event, asked_by: Option<&Shutdown>) -> Option<Marking> {
+    let mut marking = None;
+    let end = entry(mark, |entry| {
+        let now = STARTED.elapsed();
+        let mut step = entry.state.step(event, now);
+        if event == Event::Announced {
+            entry.withdrawn.clear();
+        }
+        if let Some(shutdown) = asked_by
+            && entry.state.is_withdrawn()
+        {
+            entry.withdrawn.push(shutdown.clone());
+        }
+        let mut end = false;
+        while step != Step::Nothing {
+            end |= perform(mark, entry, step, &mut marking);
+            step = entry.state.step(Event::Tick, now);
+        }
+        if !entry.watched && !entry.state.idle() {
+            entry.watched = watch(mark);
+        }
+        end
     });
+    if end {
+        self::end(mark);
+    }
+    marking
 }
 
-/// One context lets its readiness go. `Some` if none is left, to be handed to
-/// [`end_unless_ready_again`].
-pub(super) fn withdrawn(mark: &Path) -> Option<u64> {
-    readiness(mark, |readiness| {
-        readiness.living = readiness.living.saturating_sub(1);
-        (readiness.living == 0).then_some(readiness.published)
-    })
+pub(super) fn tell(mark: &Path, event: Event) {
+    drop(tell_as(mark, event, None));
 }
 
-/// End this process unless it has ended, or published readiness again since `last`, in the time
-/// the owner would have given it. Cleanup runs, as `shutdown` is requested first.
-pub(super) fn end_unless_ready_again(mark: &Path, shutdown: &Shutdown, last: u64) {
-    let (mark, shutdown) = (mark.to_owned(), shutdown.clone());
+fn watch(mark: &Path) -> bool {
+    let mark = mark.to_owned();
     let watching = std::thread::Builder::new()
         .name("reiny-unmarked".into())
         .spawn(move || {
-            std::thread::sleep(WITHDRAWN_GRACE);
-            if readiness(&mark, |readiness| readiness.published) != last {
-                return;
+            loop {
+                std::thread::sleep(TICK);
+                tell(&mark, Event::Tick);
+                let done = entry(&mark, |entry| {
+                    entry.watched = !entry.state.idle();
+                    !entry.watched
+                });
+                if done {
+                    return;
+                }
             }
-            super::owned::stop_then_end(
-                "reiny-unmarked-stop",
-                move || shutdown.give_up(),
-                || (),
-                move || end(&mark),
-            );
         });
-    if let Err(error) = watching {
-        tracing::error!(%error, "this module cannot end itself; stop it by hand");
+    if let Err(error) = &watching {
+        let error = error.to_string();
+        files::log_aside(Duration::ZERO, move || {
+            tracing::error!(error, "this module cannot end itself; stop it by hand");
+        });
+    }
+    watching.is_ok()
+}
+
+/// The stop that the owner would ask for. On threads of their own: the wakers of the
+/// shutdown's waiters run in the call and may never return.
+fn ask(withdrawn: &[Shutdown]) {
+    for shutdown in withdrawn {
+        let stop = shutdown.clone();
+        let asking = std::thread::Builder::new()
+            .name("reiny-unmarked-stop".into())
+            .spawn(move || stop.give_up());
+        if asking.is_err() {
+            shutdown.give_up();
+        }
+    }
+}
+
+/// A call of `ready` that has handed its report over. Dropped without having announced, it
+/// says so.
+pub(super) struct Attempt(Option<PathBuf>);
+
+impl Attempt {
+    pub(super) fn new(mark: &Path) -> Self {
+        Self(Some(mark.to_owned()))
+    }
+
+    pub(super) fn announced(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        if let Some(mark) = &self.0 {
+            tell(mark, Event::GivenUp);
+        }
     }
 }
 

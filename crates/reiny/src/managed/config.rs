@@ -53,7 +53,11 @@ pub(crate) fn write_report(path: &Path, report: &ModuleReport) -> Result<()> {
     if result.is_err()
         && let Err(error) = std::fs::remove_file(&temporary)
     {
-        tracing::warn!(path = %temporary.display(), %error, "module report cleanup failed");
+        // Not waited for: the marks queue behind this.
+        let path = temporary.display().to_string();
+        crate::managed::log_aside(std::time::Duration::ZERO, move || {
+            tracing::warn!(path, %error, "module report cleanup failed");
+        });
     }
     result.with_context(|| format!("publishing module report {}", path.display()))
 }

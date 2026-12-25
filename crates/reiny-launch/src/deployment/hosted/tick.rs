@@ -2,12 +2,13 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use super::super::PreparedDeployment;
+use super::super::lifelines::Lifelines;
 
 use reiny_core::bindings::{ReportEntry, validate_graph};
 
 use super::{
     Admission, Context, DeploymentPhase, DeploymentStatus, Hosted, Instant, OwnerMessage, Phase,
-    Result, Session, channel, ensure,
+    Result, Session, channel, ensure, replace, shutdown,
 };
 
 impl Hosted {
@@ -25,7 +26,7 @@ impl Hosted {
                 .sessions
                 .get_mut(&name)
                 .context("missing host session")?;
-            let result = session.poll(&desired.root, deployment);
+            let result = session.poll(&desired.root, deployment, &self.lifelines);
             if let Some(error) = self
                 .sessions
                 .get_mut(&name)
@@ -47,12 +48,7 @@ impl Hosted {
         match self.admission {
             Admission::Preparing | Admission::Committing | Admission::Activating => {
                 if Instant::now() >= self.deadline {
-                    let name = self
-                        .sessions
-                        .keys()
-                        .next()
-                        .cloned()
-                        .context("empty hosted admission")?;
+                    let name = self.lagging(desired)?;
                     self.fail(
                         desired,
                         deployment,
@@ -60,12 +56,7 @@ impl Hosted {
                         "whole hosted admission timed out",
                     )?;
                 } else if let Err(error) = self.advance(desired, deployment) {
-                    let name = self
-                        .sessions
-                        .keys()
-                        .next()
-                        .cloned()
-                        .context("empty hosted admission")?;
+                    let name = self.lagging(desired)?;
                     self.fail(desired, deployment, &name, &format!("{error:#}"))?;
                 }
             }
@@ -94,12 +85,7 @@ impl Hosted {
     ) -> Result<()> {
         ensure!(!self.sessions.is_empty(), "empty hosted deployment");
         match self.admission {
-            Admission::Preparing
-                if self
-                    .sessions
-                    .values()
-                    .all(|host| host.phase == Phase::Prepared) =>
-            {
+            Admission::Preparing if self.admitting().all(|host| host.phase == Phase::Prepared) => {
                 ensure!(
                     self.sessions.len() == desired.component_hosts.len(),
                     "incomplete host set"
@@ -121,32 +107,20 @@ impl Hosted {
                 validate_graph(&entries)?;
                 self.send_all(&OwnerMessage::Commit {})?;
                 self.admission = Admission::Committing;
-                for session in self.sessions.values_mut() {
-                    session.phase = Phase::Committing;
-                }
+                self.advance_admitted(Phase::Committing);
             }
             Admission::Committing
-                if self
-                    .sessions
-                    .values()
-                    .all(|host| host.phase == Phase::Committed) =>
+                if self.admitting().all(|host| host.phase == Phase::Committed) =>
             {
                 // Queue only after every acknowledgement. Delivery is not atomic:
                 // a failure can race Run and cannot undo an earlier publication.
                 self.send_all(&OwnerMessage::Run {})?;
                 self.admission = Admission::Activating;
-                for session in self.sessions.values_mut() {
-                    session.phase = Phase::Activating;
-                }
+                self.advance_admitted(Phase::Activating);
             }
-            Admission::Activating
-                if self
-                    .sessions
-                    .values()
-                    .all(|host| host.phase == Phase::Running) =>
-            {
+            Admission::Activating if self.admitting().all(|host| host.phase == Phase::Running) => {
                 self.admission = Admission::Active;
-                deployment.phase = DeploymentPhase::Ready;
+                replace::settle(deployment);
             }
             Admission::Preparing
             | Admission::Committing
@@ -158,8 +132,49 @@ impl Hosted {
         Ok(())
     }
 
+    /// The sessions of the graph being admitted: all but the kept ones.
+    fn admitting(&self) -> impl Iterator<Item = &Session> {
+        self.sessions
+            .iter()
+            .filter(|(name, _)| !self.kept.contains(*name))
+            .map(|(_, session)| session)
+    }
+
+    fn advance_admitted(&mut self, phase: Phase) {
+        for (name, session) in &mut self.sessions {
+            if !self.kept.contains(name) {
+                session.phase = phase;
+            }
+        }
+    }
+
+    /// The host to name for a failed admission: one that has not reached the step awaited,
+    /// and among those one that stops the deployment.
+    fn lagging(&self, desired: &PreparedDeployment) -> Result<String> {
+        let awaited = match self.admission {
+            Admission::Committing => Phase::Committed,
+            Admission::Activating => Phase::Running,
+            _ => Phase::Prepared,
+        };
+        let admitting = || {
+            self.sessions
+                .iter()
+                .filter(|(name, _)| !self.kept.contains(*name))
+        };
+        let behind = || admitting().filter(|(_, session)| session.phase != awaited);
+        behind()
+            .find(|(name, _)| shutdown::suspends(desired, name))
+            .or_else(|| behind().next())
+            .or_else(|| admitting().next())
+            .map(|(name, _)| name.clone())
+            .context("empty hosted admission")
+    }
+
     fn send_all(&mut self, message: &OwnerMessage) -> Result<()> {
-        for session in self.sessions.values_mut() {
+        for (name, session) in &mut self.sessions {
+            if self.kept.contains(name) {
+                continue;
+            }
             session
                 .channel
                 .as_mut()
@@ -171,7 +186,12 @@ impl Hosted {
 }
 
 impl Session {
-    fn poll(&mut self, root: &Path, deployment: &mut DeploymentStatus) -> Result<()> {
+    fn poll(
+        &mut self,
+        root: &Path,
+        deployment: &mut DeploymentStatus,
+        lifelines: &Lifelines,
+    ) -> Result<()> {
         if self.phase == Phase::Authenticating
             && let Some(gate) = &mut self.gate
         {
@@ -181,7 +201,9 @@ impl Session {
             match listener.accept() {
                 Ok((stream, address)) => {
                     ensure!(address.ip().is_loopback(), "non-loopback host connection");
-                    self.channel = Some(channel::Channel::new(stream, self.identity.clone())?);
+                    let channel = channel::Channel::new(stream, self.identity.clone())?;
+                    lifelines.hold_stream(channel.socket());
+                    self.channel = Some(channel);
                     self.listener = None;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),

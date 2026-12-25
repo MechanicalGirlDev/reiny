@@ -188,17 +188,7 @@ impl<'a> Owner<'a> {
         };
         let since = since.unwrap_or(now);
         self.retiring.suspension = Some(Suspension::Faulty(Some(since)));
-        // A module that reported a fault and has not ended is faulty too. It is asked with
-        // the faulty ones, so that it has the healthy ones while it ends.
-        let reported: Vec<_> = self
-            .children
-            .iter()
-            .filter(|(name, it)| !self.retiring.contains(name) && it.has_withdrawn())
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in reported {
-            self.stop_failed(&name, WITHDREW)?;
-        }
+        self.stop_the_reported()?;
         let grace_over = now >= since + STOP_GRACE;
         let waiting = self
             .retiring
@@ -315,14 +305,36 @@ impl<'a> Owner<'a> {
     /// being stopped for a fault end first, as they may need the healthy ones to come to
     /// rest. Nothing is started meanwhile, and the record says `Stopping`.
     pub(super) fn retire_before_stop(&mut self) -> Result<()> {
-        if !self.retiring.busy() {
+        let reported = |it: &OwnedProcess| it.has_withdrawn();
+        if !self.retiring.busy() && !self.children.values().any(reported) {
             return Ok(());
         }
+        self.status.phase = DeploymentPhase::Stopping;
+        // Whoever waits is told why the deployment stops, before any module fails for it.
+        self.forget_losses(&[]);
+        let noted = self.note();
+        // While everyone is being suspended, a module's fault gives the deployment no reason.
+        self.retiring.suspension = Some(Suspension::Everyone);
+        let reported = self.stop_the_reported();
         // A suspension would ask the healthy modules after one grace.
         self.retiring.suspension = None;
-        self.status.phase = DeploymentPhase::Stopping;
-        let noted = self.note();
-        noted.and(self.finish_retiring())
+        noted.and(reported).and(self.finish_retiring())
+    }
+
+    /// A module that reported a fault and has not ended is faulty too. It is asked with the
+    /// faulty ones, so that it has the healthy ones while it ends.
+    fn stop_the_reported(&mut self) -> Result<()> {
+        let reported: Vec<_> = self
+            .children
+            .iter()
+            .filter(|(name, it)| !self.retiring.contains(name) && it.has_withdrawn())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut result = Ok(());
+        for name in reported {
+            result = result.and(self.stop_failed(&name, WITHDREW));
+        }
+        result
     }
 
     /// Bring what is being stopped to its end, for the paths that still block.

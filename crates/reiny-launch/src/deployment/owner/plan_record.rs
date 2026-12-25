@@ -5,22 +5,29 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Instant;
 
+use super::super::replace_json;
 use super::super::state_writer::SAVE_LIMIT;
 use super::{Context, Owner, PathBuf, PreparedDeployment, Result, TICK, ensure};
 
-const STAGED: &str = "prepared.json.next";
-const UNRECORDABLE: &str = "the new plan cannot be recorded";
+pub(super) const STAGED: &str = "prepared.json.next";
+pub(super) const UNRECORDABLE: &str = "the new plan cannot be recorded";
 
 /// A plan that is complete on the disk and not yet the record.
-pub(super) struct StagedPlan(PathBuf);
+pub(super) struct StagedPlan(pub(super) PathBuf);
 
 impl Owner<'_> {
+    /// Staging without the rest that `stage_hosts` does.
+    ///
     /// Write `plan` beside the record. Whatever an earlier `apply` or owner left there is
     /// written over; nothing reads it.
-    pub(super) fn stage_plan(&self, plan: &PreparedDeployment) -> Receiver<Result<StagedPlan>> {
+    #[cfg(test)]
+    pub(super) fn stage_plan(
+        &self,
+        plan: &PreparedDeployment,
+    ) -> std::sync::mpsc::Receiver<Result<StagedPlan>> {
         let (sender, answer) = sync_channel(1);
         let plan = plan.clone();
         self.writer.write(self.cache.join(STAGED), move |staged| {
@@ -38,6 +45,9 @@ impl Owner<'_> {
     /// renames it, so that a disk which hangs holds no `stop` back; one that does not answer
     /// within [`SAVE_LIMIT`] has failed. `Ok` without an answer when `interrupted`, as the
     /// stop then ends everything.
+    ///
+    /// Nothing else writes the record of an owner that runs: an `apply` that ends before it
+    /// gets here leaves it alone, and one that ends here has the plan that runs written back.
     pub(super) fn commit_plan(
         &self,
         staged: &StagedPlan,
@@ -51,17 +61,38 @@ impl Owner<'_> {
                 Ok(())
             });
         let deadline = Instant::now() + SAVE_LIMIT;
-        loop {
+        let failed = loop {
+            // The wait is bounded here: it is no hang of the loop.
+            self.lifelines.progress();
             match answer.recv_timeout(TICK) {
-                Ok(renamed) => return renamed.context(UNRECORDABLE),
-                Err(RecvTimeoutError::Timeout) if interrupted() => return Ok(()),
-                Err(RecvTimeoutError::Timeout) => ensure!(
-                    Instant::now() < deadline,
-                    "{UNRECORDABLE}: the disk does not answer"
-                ),
-                Err(RecvTimeoutError::Disconnected) => anyhow::bail!(UNRECORDABLE),
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => break error.context(UNRECORDABLE),
+                Err(RecvTimeoutError::Timeout) if interrupted() => {
+                    self.write_running_plan();
+                    return Ok(());
+                }
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    break anyhow::anyhow!("{UNRECORDABLE}: the disk does not answer");
+                }
+                Err(RecvTimeoutError::Disconnected) => break anyhow::anyhow!(UNRECORDABLE),
             }
-        }
+        };
+        self.write_running_plan();
+        Err(failed)
+    }
+
+    /// In place of a rename that still waits, or after one that hangs. Nothing waits for it.
+    fn write_running_plan(&self) {
+        let running = self.desired.clone();
+        self.writer
+            .write(self.cache.join("prepared.json"), move |record| {
+                if let Err(error) = replace_json(record, &running) {
+                    let error = format!("{error:#}");
+                    tracing::warn!(%error, "the plan on record is not the one that runs");
+                }
+                Ok(())
+            });
     }
 
     /// Remove what was staged, if it was not committed.
@@ -73,7 +104,7 @@ impl Owner<'_> {
     }
 }
 
-fn write_staged(staged: &Path, plan: &PreparedDeployment) -> Result<()> {
+pub(super) fn write_staged(staged: &Path, plan: &PreparedDeployment) -> Result<()> {
     // Tests choose what the disk answers.
     #[cfg(test)]
     super::super::io::held::wait(staged)?;

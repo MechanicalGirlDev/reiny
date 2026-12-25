@@ -2,6 +2,7 @@
 //! must hold back neither a stop nor the owner's loop.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::{BTreeMap, Context, Duration, FileLock, Instant, Path, PathBuf, Result};
@@ -113,6 +114,21 @@ impl StateWriter {
         queue.handed += 1;
         queue.stalled_since.get_or_insert_with(Instant::now);
         self.0.changed.notify_all();
+    }
+
+    /// Run `job` on the writer's thread, which a disk that hangs may hold for good, and hand
+    /// back what it gives. What nobody waits for any more is dropped there.
+    pub(super) fn ask<T: Send + 'static>(
+        &self,
+        path: PathBuf,
+        job: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Receiver<T> {
+        let (sender, answer) = sync_channel(1);
+        self.write(path, move |path| {
+            drop(sender.send(job(path)));
+            Ok(())
+        });
+        answer
     }
 
     /// Whether something handed over is still unwritten.

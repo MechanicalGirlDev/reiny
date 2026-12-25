@@ -338,6 +338,9 @@ where
     if opts.install_tracing {
         let _ = tracing_subscriber::fmt()
             .with_max_level(opts.max_level())
+            // A line that cannot be written is lost. Telling of that on stderr panics where
+            // stderr takes nothing either, and a log in a cleanup would end the program there.
+            .log_internal_errors(false)
             .try_init();
     }
 
@@ -362,7 +365,9 @@ where
             .await
             .is_err()
         {
-            tracing::warn!("owned children were not reaped in time");
+            crate::managed::log_aside(crate::managed::PATIENCE, || {
+                tracing::warn!("owned children were not reaped in time");
+            });
         }
     });
     // In this order: until the runtime is gone, blocking work may still be cleaning up, and the

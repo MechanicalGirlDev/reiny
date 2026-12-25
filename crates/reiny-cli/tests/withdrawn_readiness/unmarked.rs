@@ -2,12 +2,12 @@
 
 use super::*;
 
-/// The directory of the module report takes no new file, as after a remount or with a
-/// quota. Writable again when this is dropped, for the deployment to be removed.
-struct ReadOnly(PathBuf);
+/// A mark that cannot be created, whoever runs the test: a link into a directory that is not
+/// there. To the owner there is no mark. Out of the way again when this is dropped.
+struct Unmarkable(PathBuf);
 
-impl ReadOnly {
-    fn reports_of(deployment: &Deployment, mode: &str) -> Result<Self> {
+impl Unmarkable {
+    fn of(deployment: &Deployment, mode: &str) -> Result<Self> {
         let status = deployment.status()?;
         let module = deployment.module(&status, mode)?;
         let directory = deployment
@@ -16,19 +16,21 @@ impl ReadOnly {
             .join(".reiny/generations")
             .join(&status.owner_generation)
             .join(module.generation.to_string());
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500))?;
+        let mark = directory.join("report.json.withdrawn");
+        std::os::unix::fs::symlink(directory.join("absent/mark"), &mark)?;
         ensure!(
-            std::fs::File::create(directory.join("probe")).is_err(),
-            "the permissions do not keep this user from creating files"
+            std::fs::File::create(&mark).is_err(),
+            "the mark can be created after all"
         );
-        Ok(Self(directory))
+        Ok(Self(mark))
     }
 }
 
-impl Drop for ReadOnly {
+impl Drop for Unmarkable {
     fn drop(&mut self) {
-        let writable = std::fs::Permissions::from_mode(0o700);
-        if let Err(error) = std::fs::set_permissions(&self.0, writable) {
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|found| found.is_symlink())
+            && let Err(error) = std::fs::remove_file(&self.0)
+        {
             eprintln!("{}: {error}", self.0.display());
         }
     }
@@ -36,7 +38,7 @@ impl Drop for ReadOnly {
 
 fn fails_once_withdrawn(mode: &str) -> Result<(Deployment, ModuleStatus)> {
     let deployment = Deployment::start(&[mode], "report")?;
-    let _reports = ReadOnly::reports_of(&deployment, mode)?;
+    let _unmarkable = Unmarkable::of(&deployment, mode)?;
     std::fs::write(deployment.root.path().join("fail"), "")?;
     let deadline = Instant::now() + PATIENCE;
     loop {
@@ -74,6 +76,33 @@ fn a_module_that_cannot_mark_its_withdrawal_is_asked_to_stop_first() -> Result<(
             .path()
             .join("port-dropped-heeds.cleaned")
             .exists()
+    );
+    Ok(())
+}
+
+/// The disk is back before the SDK ends the module: the owner stops it, and does not restart it.
+#[test]
+fn a_module_that_can_be_marked_at_its_end_is_stopped_by_the_owner() -> Result<()> {
+    let deployment = Deployment::start(&["port-dropped"], "report")?;
+    let unmarkable = Unmarkable::of(&deployment, "port-dropped")?;
+    std::fs::write(deployment.root.path().join("fail"), "")?;
+    std::thread::sleep(Duration::from_secs(3));
+    drop(unmarkable);
+
+    let deadline = Instant::now() + PATIENCE;
+    let error = loop {
+        let status = deployment.status()?;
+        let module = deployment.module(&status, "port-dropped")?;
+        if module.phase == DeploymentPhase::Failed {
+            break module.error.clone().context("no reason")?;
+        }
+        ensure!(Instant::now() < deadline, "still {:?}", module.phase);
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert!(
+        error.contains("application withdrew its readiness"),
+        "{error}"
     );
     Ok(())
 }
