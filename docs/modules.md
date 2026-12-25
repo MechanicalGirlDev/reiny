@@ -1165,9 +1165,12 @@ them.
 Every other end of the deployment keeps the order for the modules that are
 already being stopped. After `reiny stop`, a signal, Ctrl+C, an `apply` that
 gives up, or a failure of the owner itself, the other modules are asked only when
-those have ended, so a faulty controller keeps its driver. Such a stop takes up
-to 4 s longer than the stop of a healthy deployment. None of this waits for the
-disk.
+those have ended, so a faulty controller that the owner is already stopping keeps
+its driver. Such a stop takes up to 4 s longer than the stop of a healthy
+deployment. None of this waits for the disk.
+
+A module that has reported a fault itself is stopped by the owner only 2 s later;
+a stop within that time asks everyone at once.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, and for a process that publishes its report without
