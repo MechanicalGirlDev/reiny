@@ -213,7 +213,8 @@ fn apply(
     // `owner` is set only when this process started it, under the owner's exclusive lock.
     let spared = match &client {
         Some(client) if owner.is_none() && result.is_err() && !watch.stopped() => {
-            spare::spare(|| client.status(), control, &prepared.root, &plan)
+            let read = || spare::settled(|| client.status(), control, STOP_DEADLINE);
+            spare::spare(read, control, &prepared.root, &plan)
         }
         _ => None,
     };

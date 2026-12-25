@@ -172,6 +172,17 @@ impl OwnedProcess {
         }
     }
 
+    /// Whether the last observation found that the process withdrew its readiness.
+    pub(super) fn has_withdrawn(&self) -> bool {
+        matches!(
+            self.observation,
+            ProcessObservation::Module {
+                withdrawn_since: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Note whether this observation found that the process withdrew its readiness, and
     /// return for how long every one has.
     pub(super) fn withdrawn_for(&mut self, withdrawn: bool) -> Option<Duration> {

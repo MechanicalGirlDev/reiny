@@ -69,8 +69,11 @@ impl Owner<'_> {
     /// How the deployment as a whole has failed, or is about to: `Suspended` or `Failed`.
     pub(super) fn failure(&self) -> Option<DeploymentPhase> {
         let stopping_to = self.hosted.as_ref().and_then(hosted::Hosted::stopping_to);
+        // As with hosts, a suspension under way does not show in the phase yet.
+        let suspending = self.retiring.suspending();
         stopping_to
             .into_iter()
+            .chain(suspending.then_some(DeploymentPhase::Suspended))
             .chain([self.status.phase])
             .find(|phase| matches!(phase, DeploymentPhase::Suspended | DeploymentPhase::Failed))
     }
@@ -347,6 +350,39 @@ mod tests {
 
         let error = answer(&mut client)?;
         assert!(error.contains("failed during this apply"), "{error}");
+        Ok(())
+    }
+
+    /// A suspension is under way while its faulty modules are still being stopped.
+    #[test]
+    fn an_apply_verified_while_a_suspension_is_under_way_is_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let (mut client, verification) = verifying(&mut owner, CancelToken::default())?;
+        owner.suspend("module", "broken");
+        verification.send(Ok(prepared))?;
+
+        owner.advance_apply(&AtomicBool::new(false));
+
+        let error = answer(&mut client)?;
+        assert!(error.contains("was suspended"), "{error}");
+        Ok(())
+    }
+
+    /// An `apply` sent during a suspension asks for a new start, as one sent after it.
+    #[test]
+    fn an_apply_sent_while_a_suspension_is_under_way_is_not_refused_for_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let _client = TcpStream::connect(listener.local_addr()?)?;
+        owner.suspend("module", "broken");
+
+        owner.queue_apply(listener.accept()?.0, Box::new(prepared));
+
+        assert!(owner.applies.iter().all(|apply| apply.failed));
         Ok(())
     }
 

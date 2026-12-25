@@ -49,7 +49,9 @@ const STATUS_VERSION: u32 = 2;
 /// the request was delivered; the owner still waits for the exact child.
 ///
 /// The owner asks the modules it is stopping all at once, each from its own
-/// thread, so [`Self::request_stop`] must allow concurrent calls.
+/// thread, so [`Self::request_stop`] must allow concurrent calls. For a module that
+/// failed it does so while it goes on calling [`Self::ready`], and a request that
+/// outlives its module may still run during [`Self::configure`].
 pub trait ModuleObserver: Sync {
     /// Reconfigure the observer before adopting a prepared desired state.
     ///
