@@ -85,17 +85,22 @@ samples made the engine's receive thread wait. That held back the publisher of a
 `reiny stop` among it, so a module could be killed without its cleanup.
 
 Now nothing waits: the oldest sample is thrown away, for every `qos`, `command`
-included. A fast reader loses samples too when more than 256 arrive before it gets
-to them. `SubscriberStats::dropped` counts them and `blocked` is always 0.
+included. A **fast** reader loses samples too when more than 256 arrive before it
+gets to them: in one measurement, of 20 000 samples sent at full speed it lost
+between 21 and 2320, where it lost none before; at 1 kHz it lost none.
+`SubscriberStats::dropped` counts them and `blocked` is always 0.
 
 The same buffer stands behind `reiny bridge`, the side of `reiny-ros2` that sends
 to ROS, and the inputs of components: where they used to make the sender wait,
 they now lose samples. `reiny topic echo` reads through it too, so with `--count`
 it may not reach its number when samples arrive faster than it prints them.
+`reiny topic hz` and `bw` may show too little for the same reason.
 
 When you update, look for inputs whose every sample matters. A command that is
 sent once belongs in an RPC whose reply is checked; a stream that must be complete
-needs a reader that keeps up.
+needs a reader that keeps up. For a command of which only the newest value counts,
+set `buffer: { latest: 1 }` in the manifest of the module that receives it
+(see [docs/modules.md](docs/modules.md)).
 
 ### Warnings about received messages no longer run on the engine's threads
 

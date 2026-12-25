@@ -510,6 +510,20 @@ one the engine receives on. That thread can still be held up by what else runs
 there: the log lines of the engine itself (such as Zenoh's), a callback given to
 `raw_input_each` that logs, and a reply sent from it (`busy`, the retained value
 of `replay: last`, a schema).
+For a command of which only the newest value counts (a velocity, a joint target),
+give the input `buffer: { latest: 1 }` in the manifest of the **module that
+receives it**; the deployment that wires it cannot set this.
+
+```yaml
+in:
+  command: { type: Command, buffer: { latest: 1 } }
+```
+
+A full `fifo` is 256 / (sending rate) seconds old, and a reader that falls behind
+works through it in order. In one measurement, a driver that had paused for 3 s
+then handled 236 old commands one by one, up to 2.55 s old: the robot follows a
+motion of the past. With `latest: 1` it handles none of them.
+
 `command` keeps a publisher from dropping under congestion on the way; it does
 not promise that the application sees the sample. A command that is sent once
 can be lost in a full queue: send it as an RPC and check the reply.
@@ -739,7 +753,23 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
   the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
   keep the context until the cleanup is done: release the motors first, then drop
   the context. With a standard output that hangs, dropping it also waits up to
-  500 ms for the last warnings, so keep that order: motor, then log, then context. The ack means "stop requested", not "process exited", and it can
+  500 ms for the last warnings, so keep that order: motor, then log, then context.
+  A log pipe that hangs holds that drop up; a motor released before it is not
+  affected. In a `select!` loop, write `biased;` and put shutdown first, or an
+  input that is always ready can win against it again and again:
+
+  ```rust,ignore
+  loop {
+      tokio::select! {
+          biased;
+          () = cloudy.shutdown() => break,
+          Some(command) = commands.recv() => motor.drive(command),
+      }
+  }
+  motor.release(); // Before `cloudy` is dropped.
+  ```
+
+  The ack means "stop requested", not "process exited", and it can
   still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
@@ -902,7 +932,8 @@ session = Session.open(
     arguments.get("--zenoh-config"),
     arguments["--module-bindings"],
 )
-# The input `command` of type `Command`, as main.yaml declares it.
+# The input `command` of type `Command`, as main.yaml declares it. A driver wants
+# only the newest command: `buffer: { latest: 1 }` in that declaration.
 commands = session.subscriber("command", "Command", SCHEMA)
 motor = Motor()
 try:
@@ -928,6 +959,8 @@ finally:
 - `reiny stop` exits with success also when it had to kill the module. Whether the
   release ran shows in the module's own output (`stderr.log` below the module's
   directory in `.reiny/generations/`), not in the exit code.
+- Release the motor before you let go of the session: a log pipe that hangs can
+  hold up the end of the module.
 - A module that only sends asks in the same way.
 - The query is `is_shutdown()` in Python, Ruby and C++, `isShutdown()` in Node,
   Kotlin and Swift, `IsShutdown()` in C# and `reiny_session_is_shutdown` in C.
