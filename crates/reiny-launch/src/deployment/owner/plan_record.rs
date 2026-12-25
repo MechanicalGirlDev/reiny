@@ -40,13 +40,14 @@ impl Owner<'_> {
     /// stop then ends everything.
     pub(super) fn commit_plan(
         &self,
-        staged: StagedPlan,
+        staged: &StagedPlan,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<()> {
         let (sender, answer) = sync_channel(1);
+        let staged = staged.0.clone();
         self.writer
             .write(self.cache.join("prepared.json"), move |record| {
-                drop(sender.send(rename(&staged.0, record)));
+                drop(sender.send(rename(&staged, record)));
                 Ok(())
             });
         let deadline = Instant::now() + SAVE_LIMIT;

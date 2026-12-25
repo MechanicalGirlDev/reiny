@@ -609,7 +609,7 @@ fn an_interrupted_apply_whose_record_fails_tells_no_waiter_that_it_stopped() -> 
     std::fs::create_dir(&state)?;
 
     let staged = owner.stage_plan(&owner.desired).recv()??;
-    let adopted = owner.adopt(owner.desired.clone(), staged, &|| true);
+    let adopted = owner.adopt(owner.desired.clone(), &staged, &|| true);
     // As the loop does right after it.
     owner.notify_waiters();
 

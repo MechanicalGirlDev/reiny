@@ -559,14 +559,14 @@ impl Owner<'_> {
         prepared.root = std::fs::canonicalize(&prepared.root)?;
         validate_prepared(&prepared, &CancelToken::default())?;
         let staged = self.stage_plan(&prepared).recv()??;
-        self.adopt(prepared, staged, &|| false)
+        self.adopt(prepared, &staged, &|| false)
     }
 
     /// Adopt a verified plan. `interrupted` says whether a stop has arrived meanwhile.
     fn adopt(
         &mut self,
         prepared: PreparedDeployment,
-        staged: plan_record::StagedPlan,
+        staged: &plan_record::StagedPlan,
         interrupted: &dyn Fn() -> bool,
     ) -> Result<()> {
         ensure!(

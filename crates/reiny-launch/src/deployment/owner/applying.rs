@@ -146,7 +146,7 @@ impl Owner<'_> {
         };
         let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
         let result = self
-            .adopt(prepared, staged, &interrupted)
+            .adopt(prepared, &staged, &interrupted)
             .map(|()| self.status.clone());
         self.discard_plan();
         reply(apply.stream, result);
