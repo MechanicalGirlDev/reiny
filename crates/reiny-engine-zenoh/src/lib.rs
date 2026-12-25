@@ -1,6 +1,7 @@
 //! reiny on zenoh: the [`Zenoh`] engine, the host-local [`Routed`] engine and the options a launch
 //! opens them from.
 
+mod end;
 mod engine;
 mod hosted;
 mod options;

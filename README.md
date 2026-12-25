@@ -159,8 +159,11 @@ inputs `buffer: { latest: 1 }`.
 After Ctrl+C or `--duration` it writes what it holds, for at most 10 s, and
 completes the file; if the disk has not done that within 15 s, it exits with an
 error and the file is incomplete. A second Ctrl+C changes nothing. **When a
-deployment stops the recorder** there is less time: it writes for at most 1 s and
-gives up on the file 1.8 s after the stop, as the owner kills it at 2 s.
+deployment stops the recorder** there is less time, as the owner kills it at 2 s:
+it writes what it holds for at most 1 s, then completes the file. If the file is
+not complete 1.8 s after the stop, it prints the `incomplete file` line and goes
+on until it is killed: a disk that answers in between still gets a complete file,
+and a further line says so. The last line counts.
 
 The last line says which of three ends it was:
 

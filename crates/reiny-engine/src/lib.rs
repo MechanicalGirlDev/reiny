@@ -14,6 +14,14 @@
 //!   dedicated one). reiny's callbacks only push onto a buffer and never wait for its reader: a
 //!   full one drops its oldest sample. A callback that blocks holds up the engine's thread, with
 //!   every subscription and `@stop` on it.
+//! - **A callback that panics ends the engine.** Nothing may go on looking healthy while its
+//!   delivery is dead: from then on publishing fails, the engine's presence tokens are gone for
+//!   every observer and new ones are never seen, so that whoever watches can act. The other
+//!   callbacks need not be called again. `panic_conformance` (feature `conformance`) checks it.
+//! - **An engine that ends drops its responders' callbacks, and before any other callback.** The
+//!   SDK takes the drop of its `@stop` responder, while it still holds the [`Guard`], for the loss
+//!   of the transport, and has to know of it before its streams end. A connection that is only
+//!   lost for a while ends nothing and drops nothing.
 //! - **Dropping a [`Guard`] undeclares.** A subscriber / token / responder disappears with its handle.
 //! - **Everything but [`Engine::alive`] is synchronous.** `await` on a zenoh 1.x builder is equivalent
 //!   to `ready(wait())`, so making it async buys nothing. The only thing that really waits is
@@ -31,6 +39,10 @@ mod local;
 #[cfg(any(test, feature = "conformance"))]
 #[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 pub mod namespace_conformance;
+/// What every engine must do when a callback panics.
+#[cfg(any(test, feature = "conformance"))]
+#[allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
+pub mod panic_conformance;
 mod source;
 
 pub use contract::{
