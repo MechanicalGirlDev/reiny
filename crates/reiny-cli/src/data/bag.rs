@@ -133,9 +133,9 @@ fn record(args: &RecordArgs) -> Result<()> {
         .with_context(|| format!("creating {}", out.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
     // As soon as there is a file, so that no signal leaves it unfinished.
-    stop_on_signals(&runtime, {
+    crate::signals::on_stop({
         let stop = Arc::clone(&stop);
-        move || stop.store(true, Ordering::SeqCst)
+        move |_| stop.store(true, Ordering::SeqCst)
     })?;
     let file = std::io::BufWriter::new(file);
     let writer = mcap::Writer::with_options(
@@ -259,53 +259,6 @@ fn ensure_whole(ending: &Ending, out: &str) -> Result<()> {
         return Ok(());
     }
     bail!("{ending}: {out}")
-}
-
-/// Ctrl+C, SIGTERM and SIGHUP end a recording the same way, so that `kill`, `systemctl stop` and
-/// a closed terminal leave a complete file. A SIGTERM or SIGHUP that whoever started the recorder
-/// ignores stays ignored (`nohup`). A further signal changes nothing: [`queue::LIMITS`] ends the
-/// recorder.
-fn stop_on_signals(
-    runtime: &tokio::runtime::Runtime,
-    stop: impl Fn() + Clone + Send + 'static,
-) -> Result<()> {
-    ctrlc::set_handler({
-        let stop = stop.clone();
-        move || stop()
-    })
-    .context("installing Ctrl+C handler")?;
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let _inside = runtime.enter();
-        for kind in [SignalKind::terminate(), SignalKind::hangup()] {
-            if ignored(kind.as_raw_value()) {
-                continue;
-            }
-            let mut arrivals =
-                signal(kind).context("installing the SIGTERM and SIGHUP handlers")?;
-            let stop = stop.clone();
-            runtime.spawn(async move {
-                while arrivals.recv().await.is_some() {
-                    stop();
-                }
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = runtime;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn ignored(signal: libc::c_int) -> bool {
-    // SAFETY: with no new action `sigaction` only writes the one in place into `old`, a plain C
-    // struct for which all zeroes is a value.
-    unsafe {
-        let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(signal, std::ptr::null(), &raw mut old) == 0
-            && old.sa_sigaction == libc::SIG_IGN
-    }
 }
 
 /// Print a line; one that cannot be written must not end the recorder another way.
@@ -477,7 +430,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
     let runtime = tokio::runtime::Runtime::new()?;
     let interrupt = stop.clone();
-    stop_on_signals(&runtime, move || {
+    crate::signals::on_stop(move |_| {
         interrupt.send_replace(true);
     })?;
     let (session, _) = args.bus.open()?;

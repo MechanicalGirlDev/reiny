@@ -57,7 +57,13 @@ pub(crate) fn apply_path(
 }
 
 pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
-    let control = Control::install(args.control_stdin)?;
+    let control = Control::install_for_apply(args.control_stdin)?;
+    let result = start(args, &control);
+    crate::signals::note_end(control.ended_by());
+    result
+}
+
+fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
     let protocol = Protocol::new(args.events);
     let timeout = Duration::try_from_secs_f64(args.ready_timeout)
         .context("invalid readiness deadline")
@@ -83,15 +89,15 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         Some(Err(_)) => None,
         None => stopped::root(args.path.as_deref(), None),
     };
-    let watch = StopWatch::start(root.as_deref(), &control)?;
+    let watch = StopWatch::start(root.as_deref(), control)?;
     let running = Running::at(root.as_deref());
     let prepared = (|| {
         if let Some(bytes) = file {
             PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
         } else {
             let path = args.path.as_deref().unwrap_or(Path::new("."));
-            let plan = preparecmd::load(path, &args.build, &control)?;
-            preparecmd::materialize(&plan, &args.build, &control, &Protocol::new(None))
+            let plan = preparecmd::load(path, &args.build, control)?;
+            preparecmd::materialize(&plan, &args.build, control, &Protocol::new(None))
         }
     })();
     let prepared = match prepared {
@@ -100,7 +106,7 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
             let error = control.failure(error);
             // A stopped deployment is not one that this apply leaves running.
             let spared = (!watch.stopped())
-                .then(|| spare::unsent(described.as_deref(), &control))
+                .then(|| spare::unsent(described.as_deref(), control))
                 .flatten();
             let error = match spared {
                 Some(spared) => spared.annotate(error),

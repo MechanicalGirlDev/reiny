@@ -12,6 +12,7 @@ mod modulecmd;
 mod ownerlog;
 mod preparecmd;
 mod project;
+mod signals;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -165,6 +166,7 @@ enum Command {
 }
 
 fn main() -> std::process::ExitCode {
+    let mut cancelled = false;
     let code = match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -173,6 +175,7 @@ fn main() -> std::process::ExitCode {
                 error.downcast_ref::<reiny_launch::PrepareError>(),
                 Some(reiny_launch::PrepareError::Cancelled)
             ) {
+                cancelled = true;
                 std::process::ExitCode::from(130)
             } else {
                 std::process::ExitCode::FAILURE
@@ -180,7 +183,11 @@ fn main() -> std::process::ExitCode {
         }
     };
     ownerlog::finish();
-    code
+    // Only now: the deployment is cleaned up and everything is said.
+    match signals::noted_end() {
+        Some(signal) if cancelled => signals::end_by(signal),
+        _ => code,
+    }
 }
 
 fn run() -> Result<()> {

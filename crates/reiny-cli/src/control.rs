@@ -10,6 +10,8 @@ use reiny_launch::{
 };
 use serde::Deserialize;
 
+use crate::signals::{self, Signal};
+
 #[derive(Clone, Default)]
 pub(crate) struct Control {
     cancel: CancelToken,
@@ -22,6 +24,8 @@ struct State {
     error: Option<String>,
     finished: bool,
     cancelled_at: Option<std::time::Instant>,
+    /// The SIGTERM or SIGHUP that cancelled, if one of them was what did.
+    ended_by: Signal,
 }
 
 #[derive(Deserialize)]
@@ -43,6 +47,20 @@ impl Control {
         let signal = control.clone();
         ctrlc::set_handler(move || signal.request(None))
             .context("installing cancellation handler")?;
+        control.listen(stdin)
+    }
+
+    /// As [`Control::install`], with SIGTERM and SIGHUP cancelling as Ctrl+C does: for
+    /// `run` and `apply`, which have a deployment to clean up.
+    pub(crate) fn install_for_apply(stdin: bool) -> Result<Self> {
+        let control = Self::default();
+        let signalled = control.clone();
+        signals::on_stop(move |signal| signalled.cancel_by(signal, None))?;
+        control.listen(stdin)
+    }
+
+    fn listen(self, stdin: bool) -> Result<Self> {
+        let control = self;
         if stdin {
             let input = control.clone();
             std::thread::Builder::new()
@@ -90,6 +108,19 @@ impl Control {
     }
 
     pub(crate) fn request(&self, error: Option<String>) {
+        self.cancel_by(None, error);
+    }
+
+    /// The signal by which the process has to end: the SIGTERM or SIGHUP that came before
+    /// anything else had cancelled. Later ones change nothing.
+    pub(crate) fn ended_by(&self) -> Signal {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended_by
+    }
+
+    fn cancel_by(&self, signal: Signal, error: Option<String>) {
         let mut state = self
             .state
             .lock()
@@ -99,6 +130,9 @@ impl Control {
         }
         if state.error.is_none() {
             state.error = error;
+        }
+        if state.cancelled_at.is_none() {
+            state.ended_by = signal;
         }
         state
             .cancelled_at

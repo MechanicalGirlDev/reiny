@@ -1378,11 +1378,11 @@ applied, whether anything is running, and how to see and stop the deployment.
 - A second Ctrl+C never changes the outcome.
 - A foreground `apply` or `run` that joined a running deployment leaves it
   running too. Use `reiny stop`.
-- SIGTERM and SIGHUP (a closed terminal) are not handled: `apply` dies without a
-  message. A running deployment stays, because its owner is not in the terminal's
-  process group. A first foreground `apply` still takes its deployment down,
-  since the owner notices that its parent is gone; a first `apply --detach`
-  killed this way leaves the owner running.
+- On Unix, SIGTERM and SIGHUP (a closed terminal) do what Ctrl+C does, in all of
+  the above. After its cleanup the command ends by the signal it got, or with exit
+  status 143 or 129 where the kernel does not allow that (PID 1 of a container).
+  Of several signals the first one counts. A SIGHUP that was ignored when the
+  command started, as under `nohup`, stays ignored.
 - Windows: untested. A console sends Ctrl+C to every process attached to it,
   which can include an owner detached from an earlier command there.
 
@@ -1395,6 +1395,34 @@ directory.
 On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
 deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
 started, as under `nohup`, stays ignored by it and by its modules.
+
+### In a container and under systemd
+
+In a container, run the deployment in the foreground as PID 1 (exec form), with or
+without `--init`. `docker stop` then stops the modules with their cleanup:
+
+```dockerfile
+CMD ["reiny", "run", "/app/main.yaml"]
+```
+
+Under systemd, let `reiny stop` stop the modules; `systemctl stop` then sends its
+signal only to what is left:
+
+```ini
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/reiny apply --detach /app/main.yaml
+ExecStop=/usr/bin/reiny stop /app/main.yaml
+```
+
+Such a unit stays `active` when the deployment stops later by itself. A unit with
+`ExecStart=/usr/bin/reiny run /app/main.yaml` follows the deployment; give it
+`KillMode=mixed`, as by default systemd signals every module at once, so none can
+use another while it cleans up.
+
+reiny 0.12.0 and earlier do not handle SIGTERM in `run` and `apply`, and in a
+container the modules are killed without cleanup. There, set
+`STOPSIGNAL SIGINT`; under systemd use the `oneshot` unit above.
 
 ### When the owner is gone
 

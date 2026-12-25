@@ -360,7 +360,7 @@ fn stop_on_termination(stop: Arc<AtomicBool>) -> Result<()> {
     // Registered before returning, so that no module starts without the handlers.
     let (mut terminate, mut hangup) = {
         let _entered = runtime.enter();
-        let hangup = if ignored(libc::SIGHUP)? {
+        let hangup = if crate::signals::ignored(libc::SIGHUP)? {
             None
         } else {
             Some(signal(SignalKind::hangup())?)
@@ -384,19 +384,6 @@ fn stop_on_termination(stop: Arc<AtomicBool>) -> Result<()> {
             stop.store(true, Ordering::SeqCst);
         })?;
     Ok(())
-}
-
-/// Whether `signal` is ignored in this process.
-#[cfg(unix)]
-fn ignored(signal: libc::c_int) -> std::io::Result<bool> {
-    // SAFETY: all-zero bytes are a valid `sigaction`.
-    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
-    // SAFETY: the null new action changes nothing, and `current` is a live place
-    // for the old one.
-    if unsafe { libc::sigaction(signal, std::ptr::null(), &raw mut current) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(current.sa_sigaction == libc::SIG_IGN)
 }
 
 #[derive(Serialize, Deserialize)]

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### SIGTERM and SIGHUP end `run` and `apply` as Ctrl+C does
+
+- `docker stop` on a container whose PID 1 was `reiny run` or `reiny apply` killed
+  every module without its cleanup, with and without `--init`.
+- A closed terminal or `kill` now stops what the command had started and says what
+  it left running, as Ctrl+C does. The command ends by the same signal
+  (exit 143 or 129), so a systemd unit counts as stopped, not failed.
+- **Changed:** a first `apply --detach` (or `run --detach`) that gets SIGTERM or
+  SIGHUP while it starts now stops what it has started. Until now the deployment
+  went on starting. Do not wrap such a command in `timeout` where it should go on:
+  `--ready-timeout` limits the wait. Over a connection that can drop, use `nohup`.
+
 ### A disk that hangs no longer keeps a module from releasing what it holds
 
 - Releasing a port, dropping the context or losing an owned child wrote the mark of
