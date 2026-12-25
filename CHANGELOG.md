@@ -20,6 +20,23 @@
   as before when they cannot be written: when the reader of `--events` goes away,
   a first `apply` stops the whole deployment at its next event, with its cleanup.
 
+### The end of a module that cannot mark its withdrawal
+
+- The process is ended no sooner than 2 s after the program was asked to stop. Where a
+  mark stood and was removed late, the request came at 4 s or later and the end 0.1 s
+  after it; that end now comes up to about 2 s later. Releasing a port of a ready module
+  requests shutdown at once, so most programs can begin their cleanup then: the 2 s help
+  only a program that begins it at the later request.
+- A context that becomes ready after the end has been decided, and before the SDK
+  begins to exit, keeps the process. One that becomes ready while the exit waits for an
+  owned child that is being started is still ended with it.
+
+### The Kotlin binding compiles
+
+- The generated Kotlin did not compile: the field of its error was called
+  `message`, which `Throwable` already has. In Kotlin it is now
+  `FfiException.Failure.reason`; the other languages keep their names.
+
 ### A disk that hangs no longer keeps a module from releasing what it holds
 
 - Releasing a port, dropping the context or losing an owned child wrote the mark of
