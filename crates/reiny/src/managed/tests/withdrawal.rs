@@ -339,3 +339,114 @@ async fn a_module_that_cannot_mark_its_withdrawal_is_asked_to_stop_after_the_gra
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(module.cloudy.shutdown.is_triggered(), "never asked");
 }
+
+/// Opening a FIFO to write it blocks until somebody reads: a disk that does not answer.
+#[cfg(unix)]
+fn mark_hangs(module: &Module) {
+    let made = std::process::Command::new("mkfifo")
+        .arg(module.directory.0.join(MARK))
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+}
+
+/// The disk answers again, for as long as this is held.
+#[cfg(unix)]
+fn mark_answers(module: &Module) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(module.directory.0.join(MARK))
+        .expect("reader")
+}
+
+/// Drop `value` on a thread of its own, as it may not return.
+#[cfg(unix)]
+fn drop_aside<T: Send + 'static>(value: T) -> std::sync::mpsc::Receiver<()> {
+    let (done, dropped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(value);
+        done.send(()).ok();
+    });
+    dropped
+}
+
+/// The program's cleanup starts behind this, so the SDK must not stand in it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mark_that_hangs_does_not_hold_up_the_release_of_a_port() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+
+    let released = drop_aside(output).recv_timeout(Duration::from_secs(2));
+    let asked = module.cloudy.shutdown.is_triggered();
+    let _reader = mark_answers(&module);
+
+    assert!(released.is_ok(), "the release waits for the disk");
+    assert!(asked, "not asked to shut down");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_module_whose_mark_hangs_is_ended_all_the_same() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+    let withdrawn = std::time::Instant::now();
+
+    let _released = drop_aside(output);
+    while !ended(&module) && withdrawn.elapsed() < PAST_THE_END + PATIENCE {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = withdrawn.elapsed();
+    let ended = ended(&module);
+    let _reader = mark_answers(&module);
+
+    assert!(ended, "never ended");
+    assert!(took >= Duration::from_secs(4), "ended early");
+    assert!(took < PAST_THE_END, "ended late: {took:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mark_that_is_only_slow_leaves_the_module_to_the_owner() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+
+    let _released = drop_aside(output);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _reader = mark_answers(&module);
+    tokio::time::sleep(PAST_THE_END).await;
+
+    assert!(!ended(&module));
+}
+
+/// The owner stops a module that it finds marked, and does not restart it.
+#[tokio::test]
+async fn a_mark_that_can_be_written_at_the_end_leaves_the_module_to_the_owner() {
+    let module = module(&["outgoing"]).await;
+    let _output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    let mark = module.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    let withdrawn = std::time::Instant::now();
+    withdraw(&module.cloudy);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    std::fs::remove_dir(&mark).expect("the disk is back");
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(mark.is_file(), "not marked");
+    assert!(!ended(&module), "ended before the owner could stop it");
+
+    // For an owner that does not stop it after all.
+    while !ended(&module) {
+        assert!(withdrawn.elapsed() < Duration::from_secs(12), "never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
