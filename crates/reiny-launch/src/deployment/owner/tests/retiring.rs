@@ -896,3 +896,35 @@ fn a_stop_lets_a_module_that_just_reported_its_fault_end_first() -> Result<()> {
     );
     Ok(())
 }
+
+/// The pass that sees the last stopped module end says what is true after it. An `apply`
+/// reads this state, and leaves an owner without a single running module behind if it
+/// still says `Starting` or `Degraded`.
+#[test]
+fn the_pass_that_ends_the_last_module_does_not_say_that_it_still_starts() -> Result<()> {
+    for failed_before in [&[][..], &["other"][..]] {
+        let (mut deployment, _observer) = running_with(EXIT_WHEN_TOLD, failed_before, &[])?;
+        for name in failed_before {
+            stop_failed(&mut deployment, name)?;
+        }
+        deployment.settle()?;
+        stop_failed(&mut deployment, "module")?;
+        deployment.tell_to_exit(0)?;
+        let module = deployment.sibling("module");
+        let process = deployment.owner.children.get_mut(&module);
+        let process = process.context("module not running")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process.poll_leader()?.is_none() {
+            ensure!(Instant::now() < deadline, "the module did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        deployment.owner.observe()?;
+        assert!(deployment.owner.children.is_empty());
+        assert_eq!(
+            deployment.owner.status.phase,
+            DeploymentPhase::Failed,
+            "with {failed_before:?} failed before"
+        );
+    }
+    Ok(())
+}
