@@ -88,6 +88,11 @@ Now nothing waits: the oldest sample is thrown away, for every `qos`, `command`
 included. A fast reader loses samples too when more than 256 arrive before it gets
 to them. `SubscriberStats::dropped` counts them and `blocked` is always 0.
 
+The same buffer stands behind `reiny bridge`, the side of `reiny-ros2` that sends
+to ROS, and the inputs of components: where they used to make the sender wait,
+they now lose samples. `reiny topic echo` reads through it too, so with `--count`
+it may not reach its number when samples arrive faster than it prints them.
+
 When you update, look for inputs whose every sample matters. A command that is
 sent once belongs in an RPC whose reply is checked; a stream that must be complete
 needs a reader that keeps up.

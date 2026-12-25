@@ -505,6 +505,11 @@ least 5 s later, or when the input is dropped, so one burst is not counted in th
 log until then, and not at all if the process is killed; `stats().dropped` has
 the count at any time. Nothing waits for the reader, because that would also hold back
 whatever else the module receives, the request of `reiny stop` among it.
+The warnings of the `reiny` crate are written on a thread of their own, not on the
+one the engine receives on. That thread can still be held up by what else runs
+there: the log lines of the engine itself (such as Zenoh's), a callback given to
+`raw_input_each` that logs, and a reply sent from it (`busy`, the retained value
+of `replay: last`, a schema).
 `command` keeps a publisher from dropping under congestion on the way; it does
 not promise that the application sees the sample. A command that is sent once
 can be lost in a full queue: send it as an RPC and check the reply.
@@ -733,7 +738,8 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
 - A `@stop` request makes the module begin to stop at once, and is acknowledged on
   the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
   keep the context until the cleanup is done: release the motors first, then drop
-  the context. The ack means "stop requested", not "process exited", and it can
+  the context. With a standard output that hangs, dropping it also waits up to
+  500 ms for the last warnings, so keep that order: motor, then log, then context. The ack means "stop requested", not "process exited", and it can
   still be lost when the process exits first.
 - Module communication needs an engine with query, liveliness and attachment support.
   `LinkEngine` preserves fingerprints for bound SDK contexts. Static Link
