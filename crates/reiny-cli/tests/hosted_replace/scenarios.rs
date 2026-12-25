@@ -804,3 +804,89 @@ pub(super) fn a_disk_that_hangs_on_a_new_host_stops_nothing() -> Result<()> {
     println!("a disk that hangs on a new host stops nothing: passed");
     Ok(())
 }
+
+/// Holds the owner in `waitpid` while the file `STUCK` names exists, as the reaping of a
+/// process that does not end would.
+const STUCK: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+pid_t waitpid(pid_t pid, int *status, int options) {
+  static pid_t (*real)(pid_t, int *, int);
+  if (!real) real = dlsym(RTLD_NEXT, "waitpid");
+  char line[4096];
+  int fd = open("/proc/self/cmdline", O_RDONLY);
+  ssize_t n = fd < 0 ? 0 : read(fd, line, sizeof line);
+  if (fd >= 0) close(fd);
+  const char *held = getenv("STUCK");
+  struct timespec pause = {0, 20 * 1000 * 1000};
+  while (n > 0 && held && memmem(line, n, "__supervise", 11) && access(held, F_OK) == 0)
+    nanosleep(&pause, NULL);
+  return real(pid, status, options);
+}
+"#;
+
+/// Whether `pid` runs: a zombie, which the owner that hangs does not reap, does not.
+fn running(pid: u64) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+    })
+}
+
+/// The owner hangs while it replaces a host: every host ends as if the owner were gone, the
+/// ones without `suspend_deployment` too, and nothing new is started.
+pub(super) fn a_loop_stuck_in_a_replacement_lets_go_of_every_host() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let (source, shim) = (main.root().join("stuck.c"), main.root().join("stuck.so"));
+    std::fs::write(&source, STUCK)?;
+    let built = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&shim, &source])
+        .arg("-ldl")
+        .status()?;
+    ensure!(built.success(), "cc");
+    let held = main.root().join("stuck");
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.part("source").settings.stop_millis = 1500;
+    main.prepare(&net, &layout)?;
+    main.apply_under(&[("LD_PRELOAD", &shim), ("STUCK", &held)])?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.part("source").settings.revision += 1;
+    main.prepare(&net, &layout)?;
+
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        let ended = wait("the old producer to be asked to stop", || {
+            Ok(net.events.stopped("source"))
+        })
+        .and_then(|()| Ok(std::fs::write(&held, "")?))
+        .and_then(|()| {
+            wait("every host of the stuck owner to end", || {
+                Ok(before.values().all(|process| !running(process.0)))
+            })
+        });
+        // The owner goes on, and `apply` returns.
+        drop(std::fs::remove_file(&held));
+        let applied = apply.join().map_err(|_| anyhow::anyhow!("apply thread"))?;
+        ended.map(|()| applied)
+    })?;
+
+    refused(applied, "the owner made no progress for 10 s")?;
+    live.change(&layout)?;
+    drop(main.stop());
+    println!("a loop stuck in a replacement lets go of every host: passed");
+    Ok(())
+}

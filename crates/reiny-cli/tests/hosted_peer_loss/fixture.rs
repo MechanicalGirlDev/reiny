@@ -483,6 +483,22 @@ impl Deployment {
         Ok(String::from_utf8_lossy(&output.stderr).into_owned())
     }
 
+    /// [`Self::apply`] with `variables`, which an owner that it starts inherits.
+    #[allow(dead_code, reason = "not every test that uses this fixture needs it")]
+    pub(crate) fn apply_under(&self, variables: &[(&str, &Path)]) -> Result<()> {
+        let status = Command::new(env!("CARGO_BIN_EXE_reiny"))
+            .args(["apply", "--detach", "--ready-timeout", "40", "--prepared"])
+            .arg(self.root.join("prepared.json"))
+            .env("TMPDIR", self.root.join("tmp"))
+            .envs(variables.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        ensure!(status.success(), "reiny apply: {status}");
+        Ok(())
+    }
+
     fn cli(&self, arguments: &[&std::ffi::OsStr]) -> Result<Output> {
         let output = Command::new(env!("CARGO_BIN_EXE_reiny"))
             .args(arguments)
