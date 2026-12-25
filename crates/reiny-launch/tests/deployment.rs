@@ -215,7 +215,7 @@ impl ModuleObserver for Observer {
     }
 
     fn request_stop(&self, namespace: &str) -> Result<()> {
-        {
+        let root = {
             let mut state = self
                 .state
                 .lock()
@@ -225,23 +225,28 @@ impl ModuleObserver for Observer {
                 "stop namespace was not configured"
             );
             state.stop_requests.insert(namespace.to_owned());
-            let root = state.root.as_ref().context("observer root missing")?;
-            // The owner may ask before a slow disk has its record of `Stopping`.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let status = loop {
-                let status = last_status(root)?.context("stopping snapshot missing")?;
-                // One module being stopped leaves the deployment `Degraded`.
-                let module = status.modules.get(namespace);
-                if status.phase == DeploymentPhase::Stopping
-                    || module.is_some_and(|it| it.phase == DeploymentPhase::Stopping)
-                    || Instant::now() >= deadline
-                {
-                    break status;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            state.stop_snapshots.insert(namespace.to_owned(), status);
-        }
+            state.root.clone().context("observer root missing")?
+        };
+        // The owner may ask before a slow disk has its record of `Stopping`. Wait without the
+        // lock: `ready` takes it on the owner's loop, which has to go on answering `status`.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            let status = last_status(&root)?.context("stopping snapshot missing")?;
+            // One module being stopped leaves the deployment `Degraded`.
+            let module = status.modules.get(namespace);
+            if status.phase == DeploymentPhase::Stopping
+                || module.is_some_and(|it| it.phase == DeploymentPhase::Stopping)
+                || Instant::now() >= deadline
+            {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        self.state
+            .lock()
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .stop_snapshots
+            .insert(namespace.to_owned(), status);
         self.send(namespace, b's')
     }
 }
