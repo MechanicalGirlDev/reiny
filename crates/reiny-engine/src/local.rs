@@ -5,7 +5,7 @@
 //! is processed in order on that same thread** — there are no locks, and the order of declarations
 //! and deliveries is preserved as written. It also satisfies [`Engine`]'s contract that callbacks come
 //!
-//! `// ponytail: one thread; a full Fifo stops the whole bus from a callback. Fine for tests.`
+//! `// ponytail: one thread; a callback that blocks stops the whole bus. Fine for tests.`
 
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};

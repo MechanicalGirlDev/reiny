@@ -26,6 +26,15 @@ impl reiny::Service for Seq {
 }
 
 async fn solo() -> reiny::ModuleContext {
+    solo_on(session().await).await
+}
+
+async fn solo_on(session: zenoh::Session) -> reiny::ModuleContext {
+    cloudy(Arc::new(Zenoh::from_session(session)), "solo").await
+}
+
+/// A session that talks to nobody but itself.
+async fn session() -> zenoh::Session {
     let mut config = zenoh::Config::default();
     config
         .insert_json5("scouting/multicast/enabled", "false")
@@ -33,42 +42,43 @@ async fn solo() -> reiny::ModuleContext {
     config
         .insert_json5("listen/endpoints", "[]")
         .expect("no listener");
-    let session = zenoh::open(config).await.expect("zenoh session");
-    cloudy(Arc::new(Zenoh::from_session(session)), "solo").await
+    zenoh::open(config).await.expect("zenoh session")
 }
 
-/// A latched publisher holds its send order while a send is blocked on a full subscriber of the
-/// same session. Answering a late subscriber must not wait for that send.
+/// A latched publisher holds its send order while a send is blocked, here by a subscriber of the
+/// same session whose callback does not return. Answering a late subscriber must not wait for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blocked_latched_send_does_not_block_the_retained_reply() {
-    let ctx = solo().await;
+    let session = session().await;
+    let ctx = solo_on(session.clone()).await;
     let publisher = ctx.publisher::<Seq>().latched().build().expect("publisher");
-    let unread = ctx.subscribe::<Seq>().expect("unread");
+    let (release, gate) = flume::bounded::<()>(0);
+    let (stuck, is_stuck) = flume::bounded(1);
+    let _stuck = session
+        .declare_subscriber("reiny/v3/*/*/@out/**")
+        .callback(move |_| {
+            let _ = stuck.try_send(());
+            let _ = gate.recv(); // returns once `release` is dropped
+        })
+        .await
+        .expect("a subscriber that does not return");
     let sender = tokio::spawn(async move {
-        for value in 0..300 {
-            publisher.send(Seq { value }).await.expect("send");
-        }
+        publisher.send(Seq { value: 7 }).await.expect("send");
     });
-    timeout(Duration::from_secs(5), async {
-        while unread.stats().blocked == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the send blocks");
+    timeout(Duration::from_secs(5), is_stuck.recv_async())
+        .await
+        .expect("the send blocks")
+        .expect("open");
     let mut late = ctx.subscriber::<Seq>().latched().build().expect("late");
     let retained = timeout(Duration::from_secs(3), late.recv()).await;
-    drop(late);
-    drop(unread); // releases the sender before asserting
+    let still_blocked = !sender.is_finished();
+    drop(release); // releases the sender before asserting
     timeout(Duration::from_secs(5), sender)
         .await
         .expect("sender finishes")
         .expect("sender");
-    // 256 sends fit the unread buffer; the 257th is the one in flight.
-    assert_eq!(
-        retained.expect("retained in time").expect("open").value,
-        256
-    );
+    assert!(still_blocked, "the send was to stay blocked meanwhile");
+    assert_eq!(retained.expect("retained in time").expect("open").value, 7);
 }
 
 #[tokio::test(flavor = "multi_thread")]
