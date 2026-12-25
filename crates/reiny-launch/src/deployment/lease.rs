@@ -115,7 +115,12 @@ mod tests {
         drop(read);
         assert!(lease.is_read(), "with the second reader");
         drop(second);
-        assert!(!lease.is_read(), "without a reader");
+        // A child that another test is starting holds a copy until its `exec`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lease.is_read() {
+            assert!(std::time::Instant::now() < deadline, "without a reader");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         let (lease, mut read) = OwnerLease::hand_to(&mut Command::new("true"))?;
         lease.clone().end();
