@@ -112,6 +112,11 @@ pub(super) async fn finish_interruption(
             Some(id),
             "a prepared or ready endpoint was dropped",
         )),
+        Interrupted::Hosted(HostedEvent::TransportClosed) => Event::Failure(HostError::new(
+            HostErrorCode::ReadinessLost,
+            Some(id),
+            crate::managed::TRANSPORT_CLOSED,
+        )),
         Interrupted::Failure(error) => Event::Failure(error),
     };
     if events.send(event).await.is_err() {

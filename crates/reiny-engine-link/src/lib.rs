@@ -332,11 +332,21 @@ fn run(
 /// A callback panicked and took the delivery thread with it. The link goes down too: a peer that
 /// still saw a healthy host would never act on the loss of communication.
 fn close(events: &Weak<Host>, dead: &AtomicBool, domain: &str, state: &Mutex<State>) {
-    tracing::error!("link: a callback panicked; closing the link");
     dead.store(true, Ordering::Release);
+    // First: whoever answers `@stop` here learns of the end before anything else happens.
+    let responders = std::mem::take(&mut lock(state).responders);
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(responders)));
     if let Some(host) = events.upgrade() {
         host.abort();
     }
+    retract(domain, state);
+    // Last, and caught: a log that cannot be written is one of the things that panics in a
+    // callback, and one that blocks must find nothing left to do on this thread.
+    let _ = catch_unwind(|| tracing::error!("link: a callback panicked; closing the link"));
+}
+
+/// Tell the watchers that the peer is gone.
+fn retract(domain: &str, state: &Mutex<State>) {
     let mut st = lock(state);
     let Some(peer) = st.peer.take() else {
         return;
@@ -520,9 +530,13 @@ impl Engine for LinkEngine {
     fn respond(&self, key: &Key, on_query: QueryCallback) -> Result<Guard> {
         key.validate()?;
         let id = next_id();
-        lock(&self.state)
-            .responders
-            .push((id, key.clone(), Arc::from(on_query)));
+        // A closed link holds no responder: its callback goes at once.
+        let callback = Arc::from(on_query);
+        let mut st = lock(&self.state);
+        if !self.dead.load(Ordering::Acquire) {
+            st.responders.push((id, key.clone(), callback));
+        }
+        drop(st);
         Ok(self.guard(Slot::Responder, id))
     }
 
