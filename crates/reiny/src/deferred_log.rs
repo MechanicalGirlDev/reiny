@@ -93,18 +93,24 @@ mod tests {
 
     #[test]
     fn a_blocked_log_holds_nobody_and_keeps_no_more_than_its_queue() {
-        let log = LogThread::new(2);
+        let log = std::sync::Arc::new(LogThread::new(2));
         let release = block(&log);
         let (written, lines) = mpsc::channel();
-        let began = Instant::now();
-        for line in 0..5 {
-            let written = written.clone();
-            log.write(move || {
-                let _ = written.send(line);
-            });
-        }
-        assert!(began.elapsed() < WAIT);
-        drop(written);
+        // On a thread of its own: a `write` that waits must fail the test, not hang it.
+        let (returned, all_returned) = mpsc::channel();
+        let writer = std::sync::Arc::clone(&log);
+        std::thread::spawn(move || {
+            for line in 0..5 {
+                let written = written.clone();
+                writer.write(move || {
+                    let _ = written.send(line);
+                });
+            }
+            let _ = returned.send(());
+        });
+        all_returned
+            .recv_timeout(WAIT)
+            .expect("a full queue held up who writes");
         drop(release);
         assert_eq!(lines.iter().collect::<Vec<_>>(), [0, 1]);
     }

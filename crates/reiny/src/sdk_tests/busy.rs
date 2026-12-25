@@ -161,3 +161,58 @@ async fn stop_arrives_while_the_server_is_stuck() {
     assert!(reply.is_some(), "@stop was not acknowledged");
     timeout(WAIT, server.shutdown()).await.expect("no shutdown");
 }
+
+/// Standard output of the child below: the threads that write the warning about a full queue.
+#[derive(Clone, Default)]
+struct Writers(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl std::io::Write for Writers {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains("request queue full") {
+            let thread = std::thread::current().name().unwrap_or("?").to_owned();
+            self.0.lock().expect("writers").push(thread);
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The refusal happens on the engine's delivery thread; its warning must be written elsewhere.
+/// The engine's threads know only the process's own log, so the test runs in a process of its own.
+#[test]
+fn the_busy_warning_is_not_written_on_the_delivery_thread() {
+    const CHILD: &str = "REINY_BUSY_WARNING_CHILD";
+    const NAME: &str = "sdk_busy::the_busy_warning_is_not_written_on_the_delivery_thread";
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args([NAME, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("the child");
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{child:?}"
+        );
+        return;
+    }
+    let writers = Writers::default();
+    let sink = writers.clone();
+    let log = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .finish();
+    tracing::subscriber::set_global_default(log).expect("no log yet");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let (_bus, server, client) = launches().await;
+        let _srv = server.serve::<Ask>().expect("serve");
+        fill(&client).await;
+        let result = call(&client, 1000, WAIT).await;
+        assert!(is_busy(&result), "{result:?}");
+    });
+    crate::deferred_log::flush(WAIT);
+    assert_eq!(*writers.0.lock().expect("writers"), ["reiny-log"]);
+}
