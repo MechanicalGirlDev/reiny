@@ -424,3 +424,22 @@ pub(super) fn a_removed_suspending_host_still_counts_for_a_failed_replacement() 
     println!("a failed replacement still counts the policy of a removed host: passed");
     Ok(())
 }
+
+/// The policy need not have stood in the running plan.
+pub(super) fn a_policy_that_the_failing_plan_adds_stops_everything() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    layout.suspend = vec![STEADY];
+    layout.part("source").settings.fail_prepare = true;
+    refused(live.change(&layout), "producer")?;
+    live.all_stopped()?;
+    println!("a policy that the failing plan adds stops everything: passed");
+    Ok(())
+}
