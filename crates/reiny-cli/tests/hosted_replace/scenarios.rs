@@ -764,6 +764,7 @@ pub(super) fn a_new_host_that_the_disk_keeps_from_starting_stops_everything() ->
     })?;
     // The new hosts' logs are open before anything is stopped, so they do start, and `apply`
     // may be answered before the owner finds that the disk does not take the state.
+    // Known from before this: `feat/run-without-record` takes it away after 0.12.1.
     drop(applied);
     let root = main.root().display().to_string();
     wait("every process of the deployment to end", || {
