@@ -12,6 +12,31 @@
   Nothing is printed by itself.
 - Rebuild the native library and regenerate the UniFFI bindings together.
 
+### The Kotlin binding compiles
+
+- The generated Kotlin did not compile: the field of its error was called
+  `message`, which `Throwable` already has. In Kotlin it is now
+  `FfiException.Failure.reason`; the other languages keep their names.
+
+### A disk that hangs no longer keeps a module from releasing what it holds
+
+- Releasing a port, dropping the context or losing an owned child wrote the mark of
+  the withdrawal on the program's own thread. On a disk that hangs that did not
+  return: a driver could not release its motors, `status` stayed `ready`, and
+  `reiny stop` killed it without its cleanup. The files and log lines of the SDK on
+  these ways are now written on threads of their own and waited for 500 ms at most,
+  100 ms once shutdown is requested.
+- `ready()` writes the report without holding the port lock, and gives up 500 ms
+  after shutdown is requested.
+- Before the SDK ends a module that could not mark its withdrawal, it tries the
+  mark once more. If that works, the owner stops the module and does not restart
+  it.
+- The `tracing` subscriber that `run_with` installs still writes on the thread that
+  logs.
+- **Changed:** a module that makes its context anew and calls `ready()` again is
+  ended if the disk stands still for about 4 s meanwhile, and no cleanup runs
+  then; until now it became ready once the disk was back.
+
 ### A log that cannot be written no longer ends a module
 
 - With stdout and stderr on a full disk, or on a pipe that nobody reads any more, the
@@ -67,6 +92,27 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
   validated only when it arrives. The checks, the API and the wire format are
   unchanged.
+### A repeated `apply` of a component deployment keeps the hosts it does not change
+
+- A repeated `apply` replaces only the affected component hosts: those whose
+  fingerprint or whose components' fingerprints differ, and those not running
+  without error. It used to stop and start every host, so a failed one left
+  nothing running; now the other hosts keep their processes. Changed `resources`
+  alone restart nothing, and a removed host is stopped.
+- Every host is still restarted, and `apply` says why before anything stops, when
+  a namespace is added or moves, and when no running host stays as it was while
+  two of them share a `bin_dir` or a host is removed. Give each host its own
+  `bin_dir`.
+- A host that hangs counts as running and is kept. It used to be restarted with
+  the others: use `reiny stop`, then `apply`.
+- If the replacement fails and a host had or has `on_failure: suspend_deployment`
+  in the old or the new plan, everything is stopped. A `stop` or a suspension
+  while the old hosts are ending means that no new host is started.
+- `reiny_launch::restarts_every_component_host` tells whether a plan restarts
+  every host.
+- Waiting for readiness fails at once, with the reason, when a component
+  deployment is degraded after admission: no host is restarted, so it cannot
+  become ready.
 
 ### Breaking: a full `fifo` input drops its oldest sample
 
@@ -76,12 +122,22 @@ samples made the engine's receive thread wait. That held back the publisher of a
 `reiny stop` among it, so a module could be killed without its cleanup.
 
 Now nothing waits: the oldest sample is thrown away, for every `qos`, `command`
-included. A fast reader loses samples too when more than 256 arrive before it gets
-to them. `SubscriberStats::dropped` counts them and `blocked` is always 0.
+included. A **fast** reader loses samples too when more than 256 arrive before it
+gets to them: in one measurement, of 20 000 samples sent at full speed it lost
+between 21 and 2320, where it lost none before; at 1 kHz it lost none.
+`SubscriberStats::dropped` counts them and `blocked` is always 0.
+
+The same buffer stands behind `reiny bridge`, the side of `reiny-ros2` that sends
+to ROS, and the inputs of components: where they used to make the sender wait,
+they now lose samples. `reiny topic echo` reads through it too, so with `--count`
+it may not reach its number when samples arrive faster than it prints them.
+`reiny topic hz` and `bw` may show too little for the same reason.
 
 When you update, look for inputs whose every sample matters. A command that is
 sent once belongs in an RPC whose reply is checked; a stream that must be complete
-needs a reader that keeps up.
+needs a reader that keeps up. For a command of which only the newest value counts,
+set `buffer: { latest: 1 }` in the manifest of the module that receives it
+(see [docs/modules.md](docs/modules.md)).
 
 ### Warnings about received messages no longer run on the engine's threads
 
@@ -206,6 +262,17 @@ same high number, which a Node wrapper hands on to the programs it starts: an SD
 program among them now stops when the owner is gone, unless the wrapper runs
 `delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
 "When the owner is gone".
+
+### Fixed
+
+- What new component hosts need from the disk (directories, log files,
+  `zenoh_config`, the plan record) is made before anything is stopped, and not on
+  the owner's loop. A disk that fails or hangs there refuses the `apply`; before,
+  it could hang the owner after the old host had ended.
+- An owner that hangs in a replacement of component hosts after its first stop,
+  wherever that is, lets go of all of them after 10 s without progress: each
+  stops as if the owner were gone, and nothing more is started.
+- The notice of a full restart counts a stopped host that shares a `bin_dir`.
 
 ## 0.12.0 - 2026-12-25
 

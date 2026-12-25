@@ -81,14 +81,23 @@ pub(super) fn spare(
     let cancelled = control.check().is_err();
     let state = match &status {
         Ok(status)
+            if status.phase == DeploymentPhase::Stopping
+                && status
+                    .component_hosts
+                    .values()
+                    .any(|host| host.pid.is_some()) =>
+        {
+            Some("so apply did not stop it; its owner is stopping every component host")
+        }
+        Ok(status)
             if status
                 .component_hosts
                 .values()
                 .any(|host| host.pid.is_some()) =>
         {
             Some(
-                "so apply did not stop it; changing a component deployment restarts every \
-                 component host, so the processes running now may be new",
+                "so apply did not stop it; component hosts that the new plan does not affect \
+                 keep running, and the others may be new or stopped",
             )
         }
         Ok(status) if status.modules.values().any(|module| module.pid.is_some()) => {
@@ -216,9 +225,17 @@ mod tests {
     }
 
     #[test]
+    fn hosts_that_are_being_stopped_are_not_said_to_keep_running() -> Result<()> {
+        let note = note("stopping", None, Some(7))?.unwrap_or_default();
+        assert!(note.contains("stopping every component host"), "{note}");
+        assert!(!note.contains("keep running"), "{note}");
+        Ok(())
+    }
+
+    #[test]
     fn running_component_hosts_may_have_been_restarted() -> Result<()> {
         let note = note("degraded", None, Some(7))?.unwrap_or_default();
-        assert!(note.contains("restarts every component host"), "{note}");
+        assert!(note.contains("may be new or stopped"), "{note}");
         Ok(())
     }
 

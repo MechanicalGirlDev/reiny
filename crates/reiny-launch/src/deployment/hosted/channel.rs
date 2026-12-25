@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +21,7 @@ struct Pending {
 }
 
 pub(super) struct Channel {
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     identity: SessionIdentity,
     previous: Option<Sequence>,
     next: Sequence,
@@ -37,7 +38,7 @@ impl Channel {
         socket.set_nonblocking(true)?;
         socket.set_nodelay(true)?;
         Ok(Self {
-            socket,
+            socket: Arc::new(socket),
             identity,
             previous: None,
             next: Sequence(0),
@@ -48,6 +49,10 @@ impl Channel {
             read_deadline: None,
             outgoing: VecDeque::new(),
         })
+    }
+
+    pub(super) fn socket(&self) -> &Arc<TcpStream> {
+        &self.socket
     }
 
     pub(super) fn queue(&mut self, body: OwnerMessage) -> Result<()> {
@@ -80,7 +85,7 @@ impl Channel {
             };
             ensure!(Instant::now() < pending.deadline, "host write timed out");
             let end = pending.bytes.len().min(pending.written + budget);
-            match self.socket.write(&pending.bytes[pending.written..end]) {
+            match (&*self.socket).write(&pending.bytes[pending.written..end]) {
                 Ok(0) => bail!("host control disconnected"),
                 Ok(count) => {
                     pending.written += count;
@@ -111,7 +116,7 @@ impl Channel {
                 let end = self.payload.len().min(self.payload_used + budget);
                 &mut self.payload[self.payload_used..end]
             };
-            let count = match self.socket.read(buffer) {
+            let count = match (&*self.socket).read(buffer) {
                 Ok(0) => bail!("host control disconnected"),
                 Ok(count) => count,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),

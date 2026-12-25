@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use attempts::{Attempts, FAILED_START_LIMIT};
 
 use super::contracts::validate_report;
+use super::lifelines::Lifelines;
 use super::state_writer::StateWriter;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
@@ -79,6 +80,10 @@ struct Owner<'a> {
     remote: BTreeMap<String, remote::SshTarget>,
     waiters: Vec<Waiter>,
     launcher: ProcessLauncher,
+    /// Watches the loop while component hosts are replaced.
+    lifelines: Lifelines,
+    /// Hosts whose start needs nothing more from the disk, and whose plan is recorded.
+    staged: BTreeMap<String, hosted::Staged>,
     retiring: retiring::Retiring<'a>,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
@@ -165,6 +170,8 @@ impl<'a> Owner<'a> {
             remote,
             waiters: Vec::new(),
             launcher,
+            staged: BTreeMap::new(),
+            lifelines: Lifelines::default(),
             retiring: retiring::Retiring::new(observer),
             applies: VecDeque::new(),
         };
@@ -309,6 +316,10 @@ impl Owner<'_> {
             self.publish()?;
             self.run(stop)
         })();
+        // What the loop was stuck on is not the reason: that it let go of the hosts is.
+        if let Err(let_go) = self.lifelines.check() {
+            result = Err(let_go);
+        }
         let refusal = result.as_ref().err().map_or_else(
             || applying::STOPPED.to_owned(),
             |error| format!("the deployment owner failed; nothing was started: {error:#}"),
@@ -334,6 +345,7 @@ impl Owner<'_> {
                 }
             });
         }
+        self.lifelines.answering();
         self.status.owner_alive = false;
         if let Err(error) = &result {
             self.status.phase = DeploymentPhase::Failed;
@@ -373,6 +385,7 @@ impl Owner<'_> {
         let mut connections: Vec<Connection> = Vec::new();
         while !stop.load(Ordering::Acquire) {
             self.observe()?;
+            self.lifelines.check()?;
             self.publish()?;
             for _ in 0..MAX_CONNECTIONS {
                 match self.listener.accept() {
@@ -458,8 +471,10 @@ impl Owner<'_> {
                     }
                 }
             }
+            self.lifelines.answering();
             // After the requests, so that a stop among them wins.
             self.advance_apply(stop);
+            self.lifelines.check()?;
             self.notify_waiters();
             std::thread::park_timeout(TICK);
         }
@@ -503,6 +518,16 @@ impl Owner<'_> {
                 | DeploymentPhase::Suspended
                 | DeploymentPhase::Stopped
                 | DeploymentPhase::Stopping => {
+                    return Some(Err(anyhow::anyhow!(
+                        "deployment {:?}: {}",
+                        self.status.phase,
+                        self.status.error.as_deref().unwrap_or("not ready")
+                    )));
+                }
+                // No component host is restarted, so an admitted graph stays as it is.
+                DeploymentPhase::Degraded
+                    if self.hosted.as_ref().is_some_and(hosted::Hosted::settled) =>
+                {
                     return Some(Err(anyhow::anyhow!(
                         "deployment {:?}: {}",
                         self.status.phase,
@@ -581,15 +606,15 @@ impl Owner<'_> {
     fn apply(&mut self, mut prepared: PreparedDeployment) -> Result<()> {
         prepared.root = std::fs::canonicalize(&prepared.root)?;
         validate_prepared(&prepared, &CancelToken::default())?;
-        self.adopt(prepared, &|| false)
+        let since = applying::Since {
+            interrupted: &|| false,
+            failed: self.failure().is_some(),
+        };
+        self.adopt(prepared, &since)
     }
 
-    /// Adopt a verified plan. `interrupted` says whether a stop has arrived meanwhile.
-    fn adopt(
-        &mut self,
-        prepared: PreparedDeployment,
-        interrupted: &dyn Fn() -> bool,
-    ) -> Result<()> {
+    /// Adopt a verified plan. `since` says what has happened meanwhile.
+    fn adopt(&mut self, prepared: PreparedDeployment, since: &applying::Since) -> Result<()> {
         ensure!(
             prepared.root == self.desired.root
                 && prepared.deployment == self.desired.deployment
@@ -605,6 +630,15 @@ impl Owner<'_> {
                 self.remote.is_empty(),
                 "remote apply requires stopping and exact-generation reconciliation"
             );
+            if self.hosted.is_some()
+                && !prepared.components.is_empty()
+                && self.replace_hosts(&prepared, since)?
+            {
+                return Ok(());
+            }
+            if self.hosted.is_some() {
+                self.lifelines.watch()?;
+            }
             self.stop_all()?;
             super::remote::refuse_unresolved(&self.desired.root)?;
             self.hosted = None;
@@ -626,11 +660,14 @@ impl Owner<'_> {
             .cloned()
             .collect();
         if let Err(error) = self.retire(&removed, &prepared) {
+            if !self.staged.is_empty() {
+                self.restore_record();
+            }
             self.resume_observing();
             return Err(error);
         }
         // Stopping what the plan replaces takes a while, in which a stop may arrive.
-        if interrupted() {
+        if (since.interrupted)() {
             self.stop_all()?;
             self.status.phase = DeploymentPhase::Stopped;
             self.publish()?;
@@ -654,6 +691,10 @@ impl Owner<'_> {
         // Stop with the old observer registry: removed namespaces and replaced
         // providers may no longer be reachable through the new configuration.
         self.observer.configure(prepared)?;
+        // A plan with staged hosts was recorded with what they need.
+        if !self.staged.is_empty() {
+            return Ok(());
+        }
         replace_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
             if let Err(error) = self.observer.configure(&self.desired) {
                 tracing::error!(%error, "could not restore the observer of the running plan");
@@ -830,20 +871,23 @@ impl Owner<'_> {
             .graph_generation
             .checked_add(1)
             .context("graph generation exhausted")?;
-        let hosted = hosted::Hosted::new(
+        let mut hosted = hosted::Hosted::new(
             &self.desired,
             self.graph_generation,
             Arc::clone(&self.writer),
         )?;
+        hosted.lifelines = self.lifelines.clone();
         self.hosted.insert(hosted).spawn(
             &self.desired,
             &mut self.status,
             &self.remote,
             &mut self.launcher,
+            &mut self.staged,
         )
     }
 
     fn observe_hosted(&mut self) -> Result<()> {
+        self.lifelines.progress();
         self.hosted
             .as_mut()
             .context("missing hosted owner state")?
@@ -1203,10 +1247,12 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
     Ok(Some(report))
 }
 
+mod ahead;
 mod applying;
 mod attempts;
 mod connections;
 mod readiness;
+mod replace;
 mod retiring;
 #[cfg(test)]
 mod tests;

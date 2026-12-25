@@ -180,11 +180,14 @@ impl Drop for OwnedChild {
 impl OwnedChild {
     fn request_kill(&self, how: Termination) {
         if self.kill.send(how).is_err() && matches!(*self.process.borrow(), ProcessState::Running) {
-            tracing::warn!(
-                child = self.name,
-                pid = self.pid,
-                "owned child supervisor ended before reporting process exit"
-            );
+            let (child, pid) = (self.name.clone(), self.pid);
+            super::files::log_aside(super::files::PATIENCE, move || {
+                tracing::warn!(
+                    child,
+                    pid,
+                    "owned child supervisor ended before reporting process exit"
+                );
+            });
         }
         // A closed channel after Exited/Failed is normal: the supervisor has already reaped.
     }
@@ -597,7 +600,10 @@ async fn stop_and_reap(
     ) {
         Ok(replies) => Some(replies),
         Err(error) => {
-            tracing::warn!(%key, %error, "owned child cooperative stop unavailable");
+            let (key, error) = (key.to_string(), error.to_string());
+            super::files::log_aside(Duration::ZERO, move || {
+                tracing::warn!(key, error, "owned child cooperative stop unavailable");
+            });
             None
         }
     };
