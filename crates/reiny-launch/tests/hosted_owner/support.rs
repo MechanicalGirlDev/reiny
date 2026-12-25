@@ -199,6 +199,20 @@ impl Harness {
 
     /// A directory in the place of the state file makes every write of it fail.
     pub(super) fn state_cannot_be_written(&self) -> Result<()> {
+        // The owner answers before a slow disk has its record, and a write that is still on
+        // its way would take the place of the directory.
+        let deadline = std::time::Instant::now() + DEADLINE;
+        while reiny_launch::last_status(&self.prepared.root)?
+            .context("no record")?
+            .revision
+            != self.client.status()?.revision
+        {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the record never caught up"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let state = self.prepared.root.join(".reiny/state.json");
         std::fs::remove_file(&state)?;
         Ok(std::fs::create_dir(state)?)

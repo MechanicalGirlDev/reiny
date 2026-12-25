@@ -188,10 +188,11 @@ enum Op {
 /// The state only the delivery thread touches.
 #[derive(Default)]
 struct Bus {
+    /// First, so that they are dropped first when the bus ends.
+    responders: Vec<(u64, Key, QueryCallback)>,
     subscribers: Vec<(u64, Key, Callback<Delivery>)>,
     tokens: Vec<(u64, Key)>,
     watchers: Vec<(u64, Key, Callback<Presence>)>,
-    responders: Vec<(u64, Key, QueryCallback)>,
 }
 
 impl Bus {
@@ -392,6 +393,7 @@ impl RawReplies for LocalReplies {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)] // tests may fail by panicking
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::mpsc as std_mpsc;
     use std::time::Duration;
 
@@ -662,5 +664,14 @@ mod tests {
             .expect("a reply")
             .expect_err("an error");
         assert_eq!(err, b"refused".to_vec());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicking_callback_ends_the_bus() {
+        use crate::panic_conformance::{Panicking, exercise};
+        for kind in [Panicking::Sample, Panicking::Presence, Panicking::Query] {
+            let bus: Arc<dyn Engine> = Arc::new(Local::new());
+            exercise(kind, (bus.clone(), "a"), (bus, "b")).await;
+        }
     }
 }

@@ -226,7 +226,15 @@ impl ModuleObserver for Observer {
             );
             state.stop_requests.insert(namespace.to_owned());
             let root = state.root.as_ref().context("observer root missing")?;
-            let status = last_status(root)?.context("stopping snapshot missing")?;
+            // The owner may ask before a slow disk has its record of `Stopping`.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                let status = last_status(root)?.context("stopping snapshot missing")?;
+                if status.phase == DeploymentPhase::Stopping || Instant::now() >= deadline {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
             state.stop_snapshots.insert(namespace.to_owned(), status);
         }
         self.send(namespace, b's')

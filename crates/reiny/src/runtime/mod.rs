@@ -15,7 +15,7 @@ use tracing::level_filters::LevelFilter;
 
 use crate::bindings::ModuleBindings;
 use crate::engine::{ChildEngineConfig, EngineChoice};
-use crate::managed::MODULE_REPORT_ENV;
+use crate::managed::{MODULE_REPORT_ENV, TRANSPORT_CLOSED};
 use crate::{DEFAULT_DOMAIN, ModuleContext, Result};
 
 mod signals;
@@ -317,6 +317,11 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// However `user` ends (returning, failing or panicking), shutdown is then requested and owned
 /// children are asked to stop.
 ///
+/// A module of a deployment whose transport closes under it (a callback of the engine panicked,
+/// or the program closed the session it handed in) can no longer be reached or stopped. Shutdown
+/// is requested, the reason is logged, and this returns an error even if `user` returns `Ok`. A
+/// network that is only lost for a while does not do this.
+///
 /// Only two things are waited for before the runtime is dropped: owned children, for at most 1.5
 /// seconds, and `spawn_blocking` work, without a bound. A task started with `tokio::spawn` is not:
 /// it is cut off when `user` ends, even if it has only just seen the shutdown. If such a task
@@ -365,7 +370,14 @@ where
     // first signal must not end the process under it.
     drop(rt);
     drop(registration);
-    outcome.unwrap_or_else(|panic| resume_unwind(panic))
+    match outcome {
+        // Not a success: a task would count as completed, and a supervisor would not start the
+        // program again.
+        Ok(Ok(())) if shutdown.is_transport_closed() => Err(anyhow::anyhow!(
+            "{TRANSPORT_CLOSED}: this module could no longer be reached or stopped"
+        )),
+        outcome => outcome.unwrap_or_else(|panic| resume_unwind(panic)),
+    }
 }
 
 #[cfg(test)]

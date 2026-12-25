@@ -69,8 +69,22 @@ pub(super) async fn owner_process_eof(hosts: &Hosts, endpoint: &str) -> Result<(
     events.wait("sender", "run").await?;
     events.wait("receiver", "run").await?;
     let client = DeploymentClient::find(fixture.path())?.context("owned supervisor endpoint")?;
-    let ready = tokio::task::spawn_blocking(move || client.wait_ready(DEADLINE)).await??;
+    let waiting = client.clone();
+    let ready = tokio::task::spawn_blocking(move || waiting.wait_ready(DEADLINE)).await??;
     assert_eq!(ready.phase, DeploymentPhase::Ready);
+    // The owner answers before a slow disk has its record, and it is to be killed.
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let told = client.status()?.revision;
+            let recorded = reiny_launch::last_status(fixture.path())?;
+            if recorded.is_some_and(|record| record.revision == told) {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("the record never caught up")??;
     owner.start_kill()?;
     tokio::time::timeout(DEADLINE, owner.wait())
         .await

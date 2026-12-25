@@ -1,5 +1,6 @@
 use super::*;
 use std::any::Any;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::engine::{
@@ -134,4 +135,56 @@ async fn a_managed_stop_request_stops_the_entire_host() {
     }
     stopped.sort();
     assert_eq!(stopped, ["app/first", "app/second"]);
+}
+
+// On one thread: no worker runs between the last commit and the admission's check, so that the
+// check alone has to see the loss.
+#[tokio::test]
+#[expect(clippy::panic, reason = "the fault under test")]
+async fn a_transport_that_closes_during_admission_fails_the_host() {
+    let (registry, mut records, _gate) = fixture(Behavior::Idle);
+    let held: Arc<OnceLock<Arc<SecondReady>>> = Arc::default();
+    let closer = Arc::clone(&held);
+    let engine = Arc::new(SecondReady {
+        local: Local::new(),
+        attempts: AtomicUsize::new(0),
+        on_second: Box::new(move || {
+            let engine = closer.get().ok_or_else(|| anyhow::anyhow!("no engine"))?;
+            // A callback that panics ends a `Local`.
+            let key = Key::output("components", "app/first", "fault", "Probe");
+            let subscriber = engine
+                .local
+                .subscribe(&key, Box::new(|_| panic!("the transport closes")))?;
+            engine
+                .local
+                .publisher(&key, &crate::Qos::DEFAULT)?
+                .put(vec![0], None)?;
+            std::mem::forget(subscriber);
+            // Longer than the 500 ms a module waits for its mark, which the lock held here
+            // can delay.
+            std::thread::sleep(Duration::from_secs(1));
+            Ok(())
+        }),
+    });
+    assert!(held.set(Arc::clone(&engine)).is_ok());
+    let handle = ComponentHost::launch(
+        registry,
+        options(engine),
+        vec![
+            instance("app/first", "test"),
+            instance("app/second", "test"),
+        ],
+    )
+    .expect("launch");
+
+    // Stopped as for a failed start, not as if someone had asked for it.
+    stage(&mut records, Stage::Stop(StopReason::StartupFailure)).await;
+    let (primary, _) = failure(terminal(&handle).await);
+
+    assert_eq!(primary.code, HostErrorCode::ReadinessLost, "{primary:?}");
+    assert!(
+        primary.message.contains("the transport closed"),
+        "{}",
+        primary.message
+    );
 }
