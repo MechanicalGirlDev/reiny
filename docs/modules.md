@@ -1086,6 +1086,27 @@ needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
 again has those 2 s to call `ready()` again.
 
+The SDK also ends a module whose **transport has closed under it**: a callback of
+the engine panicked, or the program closed the session it had handed to reiny
+while the module was not shutting down. Such a module can no longer be reached,
+`reiny stop` included. It requests shutdown, logs `the transport closed: ...`,
+withdraws the readiness and writes why beside the report, and `run_with` returns
+an error, so `restart` acts as set. **A task that ends this way is `Failed`,
+whatever it exits with**: a program that runs its own loop, and a Python or C
+task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny`
+goes by the exit status, and so does this one when the reason cannot be written
+(a full disk, a mark only half written). The rule above applies: a cleanup that takes more than
+2 s ends the module `Failed` without a restart, and about 4 s after the fault it
+is killed. Release the motors first. A network that is only lost for a while does
+not do this: the module stays `Degraded`.
+
+The mark beside the report, `<report>.withdrawn`, may hold a word that says why;
+today only `transport-closed`. A reader ignores a word it does not know and takes
+the file as a plain withdrawal.
+
+Close a session you handed to reiny after `run_with` has returned. A program that
+opened the `ModuleContext` itself drops it before it closes the session.
+
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the
 SDK, and when the SDK cannot write the mark, which the module logs: the report
@@ -1177,6 +1198,42 @@ for whatever reason: a signal to the owner, a `stop` of an older reiny, a
 This does not concern a first `apply`, a deployment that had stopped or failed
 before the `apply` began, or one whose tasks ended normally.
 
+### When the state cannot be saved
+
+The owner writes `.reiny/state.json` on a thread of its own, so a disk that is slow
+or does not answer holds back neither a stop nor failure handling.
+
+- A disk that keeps up has each change before modules are asked to stop and before
+  anyone is told of it. One that takes more than 100 ms is not waited for again
+  until it has caught up, so `Ready` and `Completed` can then be reported before
+  they are recorded.
+- A write that fails, on a full or read-only disk, ends the deployment while it is
+  running: the first change of state that cannot be written, such as one module
+  exiting, stops all modules, whatever their `on_failure`.
+- The owner's log, `.reiny/owner.log`, is written on a thread of its own as well.
+  Lines that do not fit in its queue while the disk does not answer, or that cannot
+  be written, are dropped, and the log says how many once it takes lines again. At
+  its end the owner waits up to 1 s for the log.
+- That the deployment has stopped is reported only once it is recorded. The owner
+  waits up to 10 s. After that, or after a write that fails, `reiny stop` exits
+  with 1 and says `stopped, but the state could not be saved`: the modules have
+  ended, and `.reiny/state.json` still shows an earlier state.
+- While something is unwritten, no module is restarted and an `apply` waits. After
+  10 s without progress it is refused.
+- An `apply` writes the state once more before it changes anything. If that fails,
+  the `apply` is refused with `the state cannot be saved, so nothing was changed`
+  and the deployment goes on as before.
+- Where the owner runs inside a longer-lived process and ends while the disk still
+  holds a write, the deployment's lock is kept until that write has returned: it
+  would otherwise land on the state of a new owner.
+- A start does not sync what it writes (a module's bindings, the plan that was
+  taken over). The one exception is the reservation of a remote host, which must be
+  on disk before SSH is run: the owner waits up to 10 s for it and otherwise does
+  not start the host. A `reiny stop` that arrives meanwhile waits that long too.
+- Not covered: the bindings and the plan are still written, without the sync, on
+  the owner's loop. A file system on which such a `write`, or creating a directory
+  or a module's log file, blocks still holds a start or an `apply`.
+
 ### Cancelling `apply`
 
 Ctrl+C during an `apply` (or `run`) that started the deployment stops everything
@@ -1249,6 +1306,20 @@ process has ended. A stopped or slow owner and a network fault end nothing.
   ends when the owner is gone while its host goes on.
 - If a module `exec`s another program after it opened its context, the watching
   ends with it and the new program keeps running.
+- The SDK watches the pipe on a high descriptor number (1000; with a lower limit
+  of open files the first of 500, 250, 125 and so on that it allows), so that a
+  second `close` of a number the program had for a file of its own does not hit
+  it. A program that closes or replaces that descriptor all the same (`closefrom`,
+  `close_range`, `dup2`) **keeps running** when the owner is gone.
+- That differs from 0.12.0 for a program that closes **only the high numbers**
+  after opening its context, such as `close_range(16, ..)`: 0.12.0 watched a low
+  number, so it stopped such a module and could still start an owned child. Now
+  the module keeps running, with a warning, and `spawn_owned_child` fails and
+  says that the descriptor was closed.
+- An owned child gets the pipe on that high number. A Node wrapper hands it on to
+  what it starts, so an SDK program further down stops with the owner too. To
+  leave such a program out, run `delete process.env.REINY_OWNER_LEASE` in the
+  wrapper before it starts it.
 - Programs that a module starts after it has opened its context do not get it,
   and so keep running.
 

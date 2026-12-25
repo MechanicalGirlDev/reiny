@@ -6,15 +6,20 @@
 #![cfg(unix)]
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[path = "withdrawn_readiness/owner_log.rs"]
+mod owner_log;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use reiny::{ModuleContext, RuntimeOptions};
-use reiny_engine_zenoh::ZenohOptions;
+use reiny::engine::{Engine, Key};
+use reiny::{ModuleContext, Qos, RuntimeOptions};
 use reiny_engine_zenoh::zenoh::{self, Wait};
+use reiny_engine_zenoh::{Zenoh, ZenohOptions};
 use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus, ModuleStatus};
 use serde_json::{Value, json};
 
@@ -46,8 +51,109 @@ fn module() {
     let (Some(mode), Some(root)) = (argument("mode="), argument("root=")) else {
         return;
     };
+    if mode.starts_with("own-") {
+        own_session(&mode, &PathBuf::from(root));
+        return;
+    }
     let options = RuntimeOptions::from_args("module", ZenohOptions::default());
     reiny::run_with(options, |cloudy| serve(cloudy, mode, PathBuf::from(root))).expect("module");
+}
+
+/// The session the owner's arguments describe, opened by the program itself.
+fn session_of_the_arguments() -> zenoh::Session {
+    let arguments: Vec<String> = std::env::args().collect();
+    let values = |flag: &str| {
+        arguments
+            .windows(2)
+            .filter(|pair| pair[0] == flag)
+            .map(|pair| pair[1].clone())
+            .collect::<Vec<_>>()
+    };
+    let file = values("--zenoh-config").pop().expect("zenoh config");
+    let mut config = zenoh::Config::from_file(file).expect("config");
+    config
+        .insert_json5("connect/endpoints", &json!(values("--connect")).to_string())
+        .expect("endpoints");
+    zenoh::open(config).wait().expect("session")
+}
+
+/// A callback of the program's own on `engine` panics, which closes the session.
+fn panic_a_callback(engine: &Zenoh) {
+    let source = std::process::id().to_string();
+    let key = Key::output("fault", &source, "fault", "t.Sample");
+    let subscriber = engine
+        .subscribe(&key, Box::new(|_| panic!("the program's callback failed")))
+        .expect("subscriber");
+    let publisher = engine.publisher(&key, &Qos::DEFAULT).expect("publisher");
+    // Delivered on this thread, which gets an error once the session is closed for it.
+    let _ = publisher.put(vec![0], None);
+    std::mem::forget(subscriber);
+}
+
+/// A module on a zenoh session of its own, which it can close.
+fn own_session(mode: &str, root: &Path) {
+    let engine = Arc::new(Zenoh::from_session(session_of_the_arguments()));
+    let options = RuntimeOptions::from_args("module", Arc::clone(&engine));
+    let ready = |cloudy: &ModuleContext| -> reiny::Result<()> {
+        std::fs::write(
+            root.join(format!("{mode}.pid")),
+            std::process::id().to_string(),
+        )?;
+        cloudy.ready()
+    };
+    let failed = async || {
+        while !root.join("fail").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    if mode == "own-stops-then-closes" || mode == "own-drops-context-then-closes" {
+        let result = reiny::run_with(options, |cloudy| async move {
+            let _output = cloudy.output::<Sample>("value")?;
+            ready(&cloudy)?;
+            if mode == "own-stops-then-closes" {
+                cloudy.shutdown().await;
+            } else {
+                failed().await;
+                drop(cloudy);
+            }
+            engine.session().close().await.map_err(anyhow::Error::msg)?;
+            Ok(())
+        });
+        let said = result.map_or_else(|error| format!("{error:#}"), |()| "ok".to_owned());
+        std::fs::write(root.join(format!("{mode}.result")), said).expect("result");
+        return;
+    }
+    // A program that runs its own loop: what it exits with says nothing about the reason.
+    let options = options.without_tracing();
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    runtime.block_on(async {
+        let cloudy = ModuleContext::open(options).await.expect("module");
+        let output = cloudy.output::<Sample>("value").expect("output");
+        ready(&cloudy).expect("ready");
+        failed().await;
+        match mode {
+            "own-panics" => panic_a_callback(&engine),
+            "own-panics-unmarked" => {
+                // A directory where the mark goes: it cannot be written, as on a full disk.
+                let mut mark = std::env::var_os("REINY_MODULE_REPORT").expect("report");
+                mark.push(".withdrawn");
+                std::fs::create_dir(mark).expect("directory");
+                panic_a_callback(&engine);
+            }
+            "own-closes" => engine.session().close().await.expect("close"),
+            "own-drops-port" => drop(output),
+            // Its own release has shut the module down before the session goes.
+            "own-drops-port-then-closes" => {
+                drop(output);
+                cloudy.shutdown().await;
+                engine.session().close().await.expect("close");
+            }
+            "own-ends" => return,
+            other => panic!("unknown mode {other}"),
+        }
+        cloudy.shutdown().await;
+    });
+    std::process::exit(0);
 }
 
 async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Result<()> {
@@ -69,6 +175,7 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
     cloudy.ready()?;
     if mode == "child" || mode == "healthy" {
         cloudy.shutdown().await;
+        std::fs::write(root.join(format!("{mode}.cleaned")), "")?;
         return Ok(());
     }
     while !root.join("fail").exists() {
@@ -102,10 +209,15 @@ struct Deployment {
     name: String,
     /// The router every module and the owner connect to.
     _router: zenoh::Session,
+    /// Set where the test holds the owner's log.
+    log: Option<owner_log::Log>,
 }
 
 impl Drop for Deployment {
     fn drop(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.drain();
+        }
         if let Ok(Some(client)) = DeploymentClient::find(self.root.path())
             && let Err(error) = client.stop()
         {
@@ -117,6 +229,15 @@ impl Drop for Deployment {
 impl Deployment {
     /// Apply one module per mode and return once all of them are ready.
     fn start(modes: &[&str], on_failure: &str) -> Result<Self> {
+        Self::start_after(modes, on_failure, |_| Ok(None))
+    }
+
+    /// `start`, with `before` run on the directory before it is applied.
+    fn start_after(
+        modes: &[&str],
+        on_failure: &str,
+        before: impl FnOnce(&Path) -> Result<Option<owner_log::Log>>,
+    ) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let name = format!(
             "withdrawn-{}",
@@ -166,6 +287,9 @@ impl Deployment {
                 "out": { "value": contract },
             });
             let mut call = json!({ "source": mode, "out": { "value": contract } });
+            if mode.starts_with("own-") && *mode != "own-stops-then-closes" {
+                manifest["run"]["kind"] = json!("task");
+            }
             if *mode == "host" {
                 manifest["run"]["companions"] = json!(["child"]);
                 manifest["owned_children"] = json!({ "driver": { "outputs": ["value"] } });
@@ -190,6 +314,7 @@ impl Deployment {
                 "modules": Value::Object(modules),
             }))?,
         )?;
+        let log = before(root.path())?;
         let applied = Command::new(BIN)
             .args(["apply", "--detach", "--ready-timeout", "60"])
             .arg(root.path())
@@ -199,6 +324,7 @@ impl Deployment {
             root,
             name,
             _router: router,
+            log,
         };
         ensure!(
             applied.status.success(),
@@ -342,4 +468,107 @@ fn a_task_that_panics_suspends_the_deployment() -> Result<()> {
 #[test]
 fn an_owned_child_that_ends_suspends_the_deployment() -> Result<()> {
     suspends("host", |deployment| kill(deployment.pid("child")?))
+}
+
+/// A task that could not go on because its transport closed did not do its work, whatever it
+/// exits with. One that releases its port, or ends, did.
+#[test]
+fn a_task_whose_transport_closed_has_failed() -> Result<()> {
+    let lost = ["own-panics", "own-closes"];
+    let done = [
+        "own-drops-port",
+        "own-drops-port-then-closes",
+        "own-ends",
+        "own-drops-context-then-closes",
+        // The reason is lost with the mark, so the exit status is what is left.
+        "own-panics-unmarked",
+    ];
+    let modes: Vec<_> = lost
+        .iter()
+        .chain(&done)
+        .copied()
+        .chain(["healthy"])
+        .collect();
+    let deployment = Deployment::start(&modes, "report")?;
+
+    deployment.fail()?;
+
+    let ended = |status: &DeploymentStatus, mode: &str| {
+        deployment.module(status, mode).is_ok_and(|module| {
+            matches!(
+                module.phase,
+                DeploymentPhase::Failed | DeploymentPhase::Completed
+            )
+        })
+    };
+    let status =
+        deployment.wait_for(|status| lost.iter().chain(&done).all(|mode| ended(status, mode)))?;
+    for mode in lost {
+        let module = deployment.module(&status, mode)?;
+        assert_eq!(module.phase, DeploymentPhase::Failed, "{mode}");
+        let error = module.error.as_deref().unwrap_or_default();
+        assert!(error.starts_with("the transport closed"), "{mode}: {error}");
+    }
+    for mode in done {
+        let module = deployment.module(&status, mode)?;
+        assert_eq!(module.phase, DeploymentPhase::Completed, "{mode}");
+    }
+    // Without a log subscriber the reason still has to be in the module's output, once.
+    let said = output_of_modules(&deployment.root.path().join(".reiny"))?;
+    assert_eq!(
+        said.matches("the transport closed: ").count(),
+        lost.len() + 1,
+        "{said}"
+    );
+    assert!(
+        said.lines()
+            .any(|line| line.contains("the transport closed: ")
+                && line.contains("cannot mark why readiness was withdrawn: ")),
+        "{said}"
+    );
+    Ok(())
+}
+
+/// Everything the modules of a deployment wrote to their standard error.
+fn output_of_modules(directory: &Path) -> Result<String> {
+    let mut said = String::new();
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            said.push_str(&output_of_modules(&path)?);
+        } else if path.file_name().is_some_and(|name| name == "stderr.log") {
+            said.push_str(&String::from_utf8_lossy(&std::fs::read(&path)?));
+        }
+    }
+    Ok(said)
+}
+
+#[test]
+fn a_task_whose_transport_closed_suspends_the_deployment() -> Result<()> {
+    let deployment = Deployment::start(&["own-panics", "healthy"], "suspend_deployment")?;
+    deployment.fail()?;
+    deployment.wait_for(|status| status.phase == DeploymentPhase::Suspended)?;
+    assert!(!alive(deployment.pid("healthy")?)?);
+    Ok(())
+}
+
+/// A program that closes its session once it was asked to stop has ended well.
+#[test]
+fn a_session_closed_after_a_stop_is_no_fault() -> Result<()> {
+    let mode = "own-stops-then-closes";
+    let deployment = Deployment::start(&[mode, "healthy"], "report")?;
+    DeploymentClient::find(deployment.root.path())?
+        .context("no live owner")?
+        .stop()?;
+    let file = deployment.root.path().join(format!("{mode}.result"));
+    let deadline = Instant::now() + PATIENCE;
+    let said = loop {
+        match std::fs::read_to_string(&file) {
+            Ok(said) if !said.is_empty() => break said,
+            _ => ensure!(Instant::now() < deadline, "no result"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(said, "ok");
+    Ok(())
 }

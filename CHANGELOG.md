@@ -2,6 +2,78 @@
 
 ## Unreleased
 
+### `reiny stop` with a read-only `.reiny` says that everything stopped
+
+- It reported `deployment has no live owner: removing owner endpoint ...`. It now says
+  `stopped, but the state could not be saved: ...`, as for any record that fails after
+  the modules have ended.
+
+### A disk that does not answer no longer keeps modules running
+
+- The owner saved its state with an `fsync` on the thread that serves `stop` and
+  ends processes. While that `fsync` did not return, `reiny stop`, SIGTERM,
+  failure handling and `suspend_deployment` did nothing, and the modules went on
+  running. The state is now written on a thread of its own.
+- `reiny stop` fails with `stopped, but the state could not be saved: …` when
+  everything has ended but the record of it could not be written. It waits up to
+  10 s for the disk. A write that fails with an error is reported the same way.
+- While the state is unwritten, no module is restarted and an `apply` waits; after
+  10 s without progress it is refused.
+- An `apply` on a disk that takes no writes is refused and leaves the running
+  deployment as it is.
+- Starting a module and taking over a plan no longer `fsync` the bindings and the
+  cached plan. The records of SSH placements are saved off the owner's loop.
+- The owner wrote `.reiny/owner.log` on that thread, too. A line that did not
+  return, such as the warning for a module that withdrew its readiness, held the
+  same things; one that failed, on a full or read-only disk, ended the owner, and
+  the modules were killed without their cleanup. The log now has a thread of its
+  own and drops what it cannot write.
+- `reiny stop`, and an `apply` that is being cancelled, no longer panic when a
+  message cannot be written, which left the modules running.
+
+### Breaking: a module ends when its transport closes under it
+
+**Update the CLI together with the modules, or a task that lost its transport
+counts as completed.**
+
+A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
+`Local` and a link. Before, delivery stopped while publishing still returned
+`Ok`, peers kept seeing the module and it stayed `ready`.
+
+A module of a deployment whose transport closes, that way or because the program
+closes the session it handed in while the module is not shutting down, can no longer be
+reached by `reiny stop`. It now requests shutdown, logs `the transport closed:
+...`, withdraws its readiness, and `run_with` returns an error, so `restart` acts
+as set. A task that ends this way is `Failed` whatever it exits with, as long as
+the reason can be written beside the report: with a full disk, or a mark only half
+written, a task that exits 0 is `Completed`. A launcher older than this release
+goes by the exit status. A cleanup of more than 2 s ends
+the module `Failed` without a restart. A component host fails with
+`ReadinessLost`. A network that is only lost for a while does not do any of this.
+Close a session of your own after `run_with` has returned, or drop the
+`ModuleContext` first. A link now also closes, and a zenoh session gives a
+publishing thread back, when the log about the panic cannot be written.
+
+**Authors of an engine:** when your engine closes, drop the callbacks of the
+responders first, before any other callback, and hold the callback of `respond`
+for as long as its guard. The SDK takes its drop for the loss of the transport,
+so an engine that returns `Ok` and drops it ends every module at its start.
+
+### A stray `close` no longer keeps a module running after its owner is gone
+
+On Unix a module watches the deployment owner on a descriptor of its own. That
+descriptor now has a high number (1000, or with a lower limit of open files
+the first of 500, 250, 125 and so on that it allows), so that a second `close` of a number the program had for a file of its
+own does not hit it. A program that closes or replaces the watched descriptor,
+with `closefrom` for example, keeps running. That is new for one that closes only
+the high numbers, such as `close_range(16, ..)`: 0.12.0 stopped it, and could
+still start an owned child; now `spawn_owned_child` fails and says that
+the descriptor was closed. An owned child gets the pipe on the
+same high number, which a Node wrapper hands on to the programs it starts: an SDK
+program among them now stops when the owner is gone, unless the wrapper runs
+`delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
+"When the owner is gone".
+
 ## 0.12.0 - 2026-12-25
 
 Transports are separate crates, modules stop when their owner is gone, and a number of
