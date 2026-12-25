@@ -49,8 +49,9 @@ faulty one has ended or 2 s have passed: a faulty controller keeps its driver
 while it brings the robot to rest. A faulty module that hangs can delay the
 healthy ones by 2 s where they were asked at once before. The healthy modules
 are asked at the same moment. `reiny stop`, a signal and every other end of the
-deployment also wait for the faulty modules that are being stopped before they
-ask the others, so such a stop can take up to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
+deployment also wait for the faulty modules before they ask the others, those
+that have just reported a fault themselves included, so such a stop can take up
+to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
 while the deployment is being suspended can be refused; apply again.
 
 A `wait_ready` that fails for a module being stopped returns as the stop begins,
