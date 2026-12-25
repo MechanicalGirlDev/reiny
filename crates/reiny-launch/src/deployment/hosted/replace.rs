@@ -94,12 +94,14 @@ fn every_host_changes(running: &DeploymentStatus, prepared: &PreparedDeployment)
             "component host {removed} is removed and every other one has changed ({SHARED})"
         ));
     }
-    let bundles: BTreeSet<_> = remaining
+    // A host that does not run shares its `bin_dir` all the same.
+    let known: Vec<_> = prepared
+        .component_hosts
         .iter()
-        .map(|(_, new, _)| &new.bundle_dir)
+        .filter(|(name, _)| running.component_hosts.contains_key(*name))
         .collect();
-    (bundles.len() < remaining.len())
-        .then(|| format!("every component host has changed ({SHARED})"))
+    let bundles: BTreeSet<_> = known.iter().map(|(_, new)| &new.bundle_dir).collect();
+    (bundles.len() < known.len()).then(|| format!("every component host has changed ({SHARED})"))
 }
 
 impl Hosted {
@@ -395,6 +397,18 @@ mod tests {
 
             assert_eq!(said.is_some(), announced, "config {config}: {said:?}");
         }
+        Ok(())
+    }
+
+    /// B is stopped and its binary mended: A shares the `bin_dir` and restarts with it.
+    #[test]
+    fn a_stopped_host_that_shares_a_bin_dir_is_counted() -> Result<()> {
+        let mut now = running(&[("a", "1"), ("b", "1")]);
+        now.component_hosts.get_mut("b").context("b")?.pid = None;
+
+        let said = restarts_every_component_host(&now, &plan(&[("a", "2", "x"), ("b", "2", "x")])?);
+
+        assert!(said.is_some_and(|said| said.contains("`bin_dir`")));
         Ok(())
     }
 
