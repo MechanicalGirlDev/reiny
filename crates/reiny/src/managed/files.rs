@@ -35,6 +35,8 @@ pub(super) fn start<T: Send + 'static>(
         Entry::Occupied(running) => running.into_mut(),
         Entry::Vacant(vacant) => {
             let (queue, jobs) = mpsc::channel::<Job>();
+            #[cfg(test)]
+            no_thread(mark)?;
             std::thread::Builder::new()
                 .name("reiny-files".into())
                 .spawn(move || jobs.into_iter().for_each(|job| job()))?;
@@ -45,6 +47,27 @@ pub(super) fn start<T: Send + 'static>(
         .send(Box::new(move || drop(done.send(job()))))
         .map_err(|_| io::Error::other("the file thread has ended"))?;
     Ok(result)
+}
+
+/// The marks for whose file no thread can be started any more: the start fails, or hangs
+/// until the sender goes.
+#[cfg(test)]
+pub(super) static NO_THREADS: Mutex<BTreeMap<PathBuf, Option<Receiver<()>>>> =
+    Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn no_thread(mark: &Path) -> io::Result<()> {
+    let none = NO_THREADS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(mark);
+    let Some(hung) = none else {
+        return Ok(());
+    };
+    if let Some(hung) = hung {
+        let _ = hung.recv_timeout(Duration::from_secs(20));
+    }
+    Err(io::Error::other("no more threads"))
 }
 
 /// Create a mark, keeping what may be in it.
