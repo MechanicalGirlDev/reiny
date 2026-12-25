@@ -6,6 +6,7 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -207,7 +208,19 @@ pub(crate) struct Settings {
     pub(crate) serve: Vec<String>,
     /// Ports compiled against the other schema of the same type name.
     pub(crate) other: Vec<String>,
+    /// Changes nothing but the component's fingerprint.
+    pub(crate) revision: u32,
+    pub(crate) fail_prepare: bool,
+    pub(crate) prepare_millis: u64,
+    /// How long the component takes to stop, after it has reported that it was asked to.
+    pub(crate) stop_millis: u64,
+    /// The stop hook fails, after `stop_millis`.
+    pub(crate) fail_stop: bool,
 }
+
+/// Set by a component told to fail: its host then lingers after reporting the failure, so
+/// that an `apply` which answers before the process is gone is seen to.
+static LINGER: AtomicBool = AtomicBool::new(false);
 
 struct Factory;
 
@@ -293,6 +306,11 @@ impl Node {
 impl Component for Node {
     fn prepare<'a>(&'a mut self, context: &'a ComponentContext) -> ComponentFuture<'a> {
         Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(self.settings.prepare_millis)).await;
+            if self.settings.fail_prepare {
+                LINGER.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("told to fail preparation").into());
+            }
             // The reason reaches the owner only as a code; the host log keeps the text.
             self.open(context)
                 .inspect_err(|error| eprintln!("{}: {error:#}", context.id()))?;
@@ -334,7 +352,12 @@ impl Component for Node {
     fn stop<'a>(&'a mut self, context: &'a ComponentContext, _: StopReason) -> ComponentFuture<'a> {
         Box::pin(async move {
             self.work.clear();
-            self.report(context.id(), "stop")
+            self.report(context.id(), "stop")?;
+            tokio::time::sleep(Duration::from_millis(self.settings.stop_millis)).await;
+            if self.settings.fail_stop {
+                return Err(std::io::Error::other("told to fail its stop").into());
+            }
+            Ok(())
         })
     }
 }
@@ -355,12 +378,16 @@ pub(crate) fn run() -> reiny::Result<()> {
         },
         Arc::new(Factory),
     )?;
-    match ProcessHost::run(
+    let outcome = ProcessHost::run(
         bootstrap,
         registry,
         ProcessLimits::default(),
         Some(Box::new(reiny_engine_zenoh::ZenohOptions::default())),
-    )? {
+    )?;
+    if LINGER.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    match outcome {
         HostOutcome::Stopped {} => Ok(()),
         HostOutcome::Failed { .. } | HostOutcome::Unresponsive { .. } => std::process::exit(1),
     }

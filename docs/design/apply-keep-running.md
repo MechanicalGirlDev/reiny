@@ -1,6 +1,6 @@
 # A failed or repeated `apply`: what is left running
 
-Status: design proposal. No code yet. It follows [`modules.md`](../modules.md), which describes today's behaviour, and nop's decisions of 2026-12-23.
+Status: part B (option B2) is implemented. It follows [`modules.md`](../modules.md), which describes today's behaviour, and nop's decisions of 2026-12-23.
 
 ## A. Which end of a mismatched connection is stopped
 
@@ -56,7 +56,7 @@ A stopped consumer's owned children stop with it: its SDK asks them to stop, and
 
 ## B. Component deployments
 
-### Today
+### Before B2
 
 ```
 apply ─▶ same plan and no recorded error? ─▶ yes: nothing
@@ -89,6 +89,10 @@ So without SSH hosts, repeating the same plan after a failure restarts every hos
    component of the same host stood still for about 5 s (one measurement; default 300 ms).
 
 SSH hosts are out of scope: a changed plan stays refused.
+
+A replacement that fails stops everything if at least one host of the running or of the new plan
+has `on_failure: suspend_deployment`, whatever fails (decided 2026-12-24). Without such a host only
+the new hosts are stopped.
 
 | Option | Keeps running after a failed `apply` | Cost | Risk |
 |---|---|---|---|

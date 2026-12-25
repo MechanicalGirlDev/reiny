@@ -76,6 +76,27 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
   validated only when it arrives. The checks, the API and the wire format are
   unchanged.
+### A repeated `apply` of a component deployment keeps the hosts it does not change
+
+- A repeated `apply` replaces only the affected component hosts: those whose
+  fingerprint or whose components' fingerprints differ, and those not running
+  without error. It used to stop and start every host, so a failed one left
+  nothing running; now the other hosts keep their processes. Changed `resources`
+  alone restart nothing, and a removed host is stopped.
+- Every host is still restarted, and `apply` says why before anything stops, when
+  a namespace is added or moves, and when no running host stays as it was while
+  two of them share a `bin_dir` or a host is removed. Give each host its own
+  `bin_dir`.
+- A host that hangs counts as running and is kept. It used to be restarted with
+  the others: use `reiny stop`, then `apply`.
+- If the replacement fails and a host had or has `on_failure: suspend_deployment`
+  in the old or the new plan, everything is stopped. A `stop` or a suspension
+  while the old hosts are ending means that no new host is started.
+- `reiny_launch::restarts_every_component_host` tells whether a plan restarts
+  every host.
+- Waiting for readiness fails at once, with the reason, when a component
+  deployment is degraded after admission: no host is restarted, so it cannot
+  become ready.
 
 ### A foreground `run` or `apply` of components fails when its stop is not recorded
 
@@ -192,6 +213,17 @@ same high number, which a Node wrapper hands on to the programs it starts: an SD
 program among them now stops when the owner is gone, unless the wrapper runs
 `delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
 "When the owner is gone".
+
+### Fixed
+
+- What new component hosts need from the disk (directories, log files,
+  `zenoh_config`, the plan record) is made before anything is stopped, and not on
+  the owner's loop. A disk that fails or hangs there refuses the `apply`; before,
+  it could hang the owner after the old host had ended.
+- An owner that hangs in a replacement of component hosts after its first stop,
+  wherever that is, lets go of all of them after 10 s without progress: each
+  stops as if the owner were gone, and nothing more is started.
+- The notice of a full restart counts a stopped host that shares a `bin_dir`.
 
 ## 0.12.0 - 2026-12-25
 

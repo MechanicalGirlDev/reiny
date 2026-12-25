@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use super::super::{atomic_json, reply, validate_prepared};
+use super::ahead::{Staging, UNSTAGEABLE};
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopNotice, hosted};
 use crate::CancelToken;
 
@@ -17,6 +18,14 @@ const FAILED: &str = "the deployment failed during this apply; nothing was start
 const UNSAVABLE: &str = "the state cannot be saved, so nothing was changed";
 const UNWRITABLE: &str = "the deployment state cannot be saved: the disk does not answer; nothing was \
      changed";
+
+/// What may have happened to the running deployment since an `apply` of it began.
+pub(super) struct Since<'a> {
+    /// Whether a `stop` or a signal has arrived.
+    pub(super) interrupted: &'a dyn Fn() -> bool,
+    /// Whether the deployment had already failed when the request arrived.
+    pub(super) failed: bool,
+}
 
 pub(super) struct Apply {
     stream: TcpStream,
@@ -32,6 +41,8 @@ enum Plan {
     Verifying(Receiver<Result<PreparedDeployment>>),
     /// Verified. The disk is asked whether it takes writes before anything relies on it.
     Probing(Box<PreparedDeployment>, Receiver<Result<()>>),
+    /// What its new hosts need from the disk is being made, before anything is stopped.
+    Staging(Box<PreparedDeployment>, Staging),
 }
 
 impl Apply {
@@ -53,13 +64,21 @@ impl Owner<'_> {
     }
 
     pub(super) fn refuse_applies(&mut self, reason: &str) {
-        for apply in self.applies.drain(..) {
-            apply.refuse(reason);
+        while let Some(apply) = self.applies.pop_front() {
+            self.refuse(apply, reason);
         }
     }
 
+    fn refuse(&mut self, apply: Apply, reason: &str) {
+        if let Plan::Staging(_, staging) = &apply.plan {
+            staging.given_up.store(true, Ordering::Release);
+            self.restore_record();
+        }
+        apply.refuse(reason);
+    }
+
     /// How the deployment as a whole has failed, or is about to: `Suspended` or `Failed`.
-    fn failure(&self) -> Option<DeploymentPhase> {
+    pub(super) fn failure(&self) -> Option<DeploymentPhase> {
         let stopping_to = self.hosted.as_ref().and_then(hosted::Hosted::stopping_to);
         // As with hosts, a suspension under way does not show in the phase yet.
         let suspending = self.retiring.suspending();
@@ -70,25 +89,36 @@ impl Owner<'_> {
             .find(|phase| matches!(phase, DeploymentPhase::Suspended | DeploymentPhase::Failed))
     }
 
+    /// Why an `apply` must not start anything (any more).
+    pub(super) fn overtaken(&self, since: &Since) -> Option<&'static str> {
+        if (since.interrupted)() {
+            return Some(STOPPED);
+        }
+        match self.failure() {
+            Some(DeploymentPhase::Suspended) if !since.failed => Some(SUSPENDED),
+            Some(_) if !since.failed => Some(FAILED),
+            _ => None,
+        }
+    }
+
     /// Take the oldest `apply` one step further.
     pub(super) fn advance_apply(&mut self, stop: &AtomicBool) {
-        let failure = self.failure();
         let Some(mut apply) = self.applies.pop_front() else {
             return;
         };
-        if stop.load(Ordering::Acquire) || apply.stops.arrived() {
-            return apply.refuse(STOPPED);
-        }
-        match failure {
-            Some(DeploymentPhase::Suspended) if !apply.failed => return apply.refuse(SUSPENDED),
-            Some(_) if !apply.failed => return apply.refuse(FAILED),
-            _ => {}
+        let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
+        let since = Since {
+            interrupted: &interrupted,
+            failed: apply.failed,
+        };
+        if let Some(reason) = self.overtaken(&since) {
+            return self.refuse(apply, reason);
         }
         // Adopting a plan writes files, which would hold the loop on a disk that does not
         // answer.
         if self.writer.behind() {
             if self.writer.stalled() {
-                return apply.refuse(UNWRITABLE);
+                return self.refuse(apply, UNWRITABLE);
             }
             self.applies.push_front(apply);
             return;
@@ -117,7 +147,21 @@ impl Owner<'_> {
                 }
             },
             Plan::Probing(prepared, answer) => match answer.try_recv() {
-                Ok(Ok(())) => *prepared,
+                Ok(Ok(())) => {
+                    let staged = self.hosts_to_stage(&prepared).and_then(|names| {
+                        (!names.is_empty())
+                            .then(|| self.stage_hosts(&prepared, names))
+                            .transpose()
+                    });
+                    match staged {
+                        Ok(Some(staging)) => {
+                            apply.plan = Plan::Staging(prepared, staging);
+                            return self.applies.push_front(apply);
+                        }
+                        Ok(None) => *prepared,
+                        Err(error) => return reply(apply.stream, Err(error)),
+                    }
+                }
                 Ok(Err(error)) => return reply(apply.stream, Err(error.context(UNSAVABLE))),
                 Err(missing) => {
                     // A newer state may have taken the place of the probe: ask again.
@@ -129,11 +173,33 @@ impl Owner<'_> {
                     return self.applies.push_front(apply);
                 }
             },
+            // The writer has caught up, so the answer is there.
+            Plan::Staging(prepared, staging) => match staging.answer.try_recv() {
+                Ok(Ok(staged)) => {
+                    self.staged = staged
+                        .into_iter()
+                        .map(|host| (host.name().to_owned(), host))
+                        .collect();
+                    *prepared
+                }
+                failed => {
+                    self.restore_record();
+                    let error = match failed {
+                        Ok(Err(error)) => error.context(UNSTAGEABLE),
+                        _ => anyhow::anyhow!(UNSTAGEABLE),
+                    };
+                    return reply(apply.stream, Err(error));
+                }
+            },
         };
         let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
-        let result = self
-            .adopt(prepared, &interrupted)
-            .map(|()| self.status.clone());
+        let since = Since {
+            interrupted: &interrupted,
+            failed: apply.failed,
+        };
+        let result = self.adopt(prepared, &since).map(|()| self.status.clone());
+        self.staged.clear();
+        let result = self.lifelines.check().and(result);
         reply(apply.stream, result);
     }
 
@@ -387,6 +453,130 @@ mod tests {
 
         let error = answer(&mut client)?;
         assert!(error.contains("was suspended"), "{error}");
+        Ok(())
+    }
+
+    /// The hosts are looked at again before any is replaced. What is seen then counts: a
+    /// deployment suspended in the meantime is not started again.
+    #[test]
+    fn hosts_found_suspended_while_being_replaced_are_not_started_again() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let mut hosted = hosted::Hosted::new(&prepared, 1, Arc::clone(&owner.writer))?;
+        hosted.stop_all(
+            &prepared,
+            &mut owner.status,
+            StopReason::DeploymentFailure,
+            DeploymentPhase::Suspended,
+        )?;
+        owner.hosted = Some(hosted);
+        let since = Since {
+            interrupted: &|| false,
+            failed: false,
+        };
+
+        let replaced = owner.replace_hosts(&prepared, &since);
+
+        let error = format!("{:#}", replaced.err().context("left to a full restart")?);
+        assert!(error.contains("was suspended"), "{error}");
+        Ok(())
+    }
+
+    /// The running plan, a plan that differs from it, and an owner of the first.
+    fn owner_and_another_plan(
+        root: &std::path::Path,
+    ) -> Result<(Owner<'static>, PreparedDeployment)> {
+        let owner = Owner::new(empty(root)?, &NoProcesses, BTreeMap::new())?;
+        let mut other = owner.desired.clone();
+        other.domain.push_str("-other");
+        Ok((owner, other))
+    }
+
+    fn record(owner: &Owner<'_>) -> Option<serde_json::Value> {
+        let bytes = std::fs::read(owner.cache.join("prepared.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Staging whose `apply` was refused while it waited must not record the refused plan,
+    /// also when nothing puts the record back afterwards.
+    #[test]
+    fn a_given_up_staging_does_not_record_its_plan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut owner, other) = owner_and_another_plan(root.path())?;
+        let before = record(&owner);
+        let (release, held) = sync_channel::<()>(0);
+        owner.writer.write(owner.cache.join("held"), move |_| {
+            let _ = held.recv();
+            Ok(())
+        });
+        let staging = owner.stage_hosts(&other, Vec::new())?;
+
+        staging.given_up.store(true, Ordering::Release);
+        release.send(())?;
+
+        assert!(staging.answer.recv_timeout(IO_TIMEOUT)?.is_err());
+        assert_eq!(record(&owner), before);
+        Ok(())
+    }
+
+    /// Refused after its plan was recorded: the record is that of the running plan again.
+    #[test]
+    fn a_refusal_after_staging_puts_the_record_back() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut owner, other) = owner_and_another_plan(root.path())?;
+        let (mut client, _verification) = verifying(&mut owner, CancelToken::default())?;
+        let mut apply = owner.applies.pop_front().context("queued apply")?;
+        let staging = owner.stage_hosts(&other, Vec::new())?;
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while owner.writer.behind() {
+            anyhow::ensure!(Instant::now() < deadline, "staging does not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(record(&owner), Some(serde_json::to_value(&other)?));
+        apply.plan = Plan::Staging(Box::new(other), staging);
+
+        owner.refuse(apply, "refused");
+
+        while owner.writer.behind() {
+            anyhow::ensure!(Instant::now() < deadline, "the record is not written");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(record(&owner), Some(serde_json::to_value(&owner.desired)?));
+        assert!(answer(&mut client)?.contains("refused"));
+        Ok(())
+    }
+
+    /// Once the hosts have been let go of, no further one is started.
+    #[test]
+    fn no_host_is_started_after_the_hosts_were_let_go_of() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for directory in ["bin", "app"] {
+            std::fs::create_dir(root.path().join(directory))?;
+        }
+        let host = format!("host{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(root.path().join("bin").join(host), "host bytes")?;
+        std::fs::write(
+            root.path().join("app/main.yaml"),
+            "version: 4\ncomponent: {factory: unit, factory_revision: '1'}\n",
+        )?;
+        let name = empty(root.path())?.deployment;
+        std::fs::write(
+            root.path().join("main.yaml"),
+            format!(
+                "version: 4\ndeployment: {name}\ndomain: {name}\nproviders:\n  local: \
+                 {{type: process, bin_dir: bin}}\ncomponent_hosts:\n  host: {{provider: local, \
+                 bin: host}}\nplacement:\n  {name}/app: host\nmodules:\n  app: {{source: app}}\n"
+            ),
+        )?;
+        let prepared = crate::DeploymentPlan::load(root.path(), false)?.prepare()?;
+        let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
+        owner.lifelines.let_go();
+
+        let started = owner.start_hosted();
+
+        let error = format!("{:#}", started.err().context("a host was started")?);
+        assert!(error.contains("let go of all of them"), "{error}");
         Ok(())
     }
 }

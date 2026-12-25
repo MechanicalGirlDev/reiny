@@ -25,6 +25,16 @@ use crate::prepared::{PreparedDeployment, PreparedModule};
 const TICK: Duration = Duration::from_millis(20);
 const STOP_GRACE: Duration = Duration::from_secs(2);
 const START_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether anything in `desired` has `on_failure: suspend_deployment`. A change to a running
+/// deployment that fails then stops everything, whatever it is that fails.
+fn suspends_anywhere(desired: &PreparedDeployment) -> bool {
+    let modules = desired.nodes.iter().map(|node| &node.run.on_failure);
+    let hosts = desired.component_hosts.values();
+    modules
+        .chain(hosts.map(|host| &host.spec.on_failure))
+        .any(|policy| *policy == FailurePolicy::SuspendDeployment)
+}
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How the answer to a stop begins when everything has ended but the record of it could not
 /// be written.
@@ -110,6 +120,7 @@ mod contracts;
 mod hosted;
 mod io;
 mod lease;
+mod lifelines;
 mod owner;
 mod process;
 mod remote;
@@ -119,6 +130,7 @@ mod stop_notice;
 pub use client::{
     DeploymentClient, StopSubscription, TerminalSubscription, last_status, root_is_owned, stop,
 };
+pub use hosted::restarts_every_component_host;
 use io::{
     atomic_json, authenticated, disconnected, lock_file, nonce, private_directory, read_frame,
     receive, replace_json, reply, write_frame,
