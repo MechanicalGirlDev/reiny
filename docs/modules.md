@@ -867,6 +867,7 @@ from reiny_ffi import Session
 
 SCHEMA = 42  # The schema fingerprint that both ends of the port use.
 
+
 class Motor:  # Stands for your driver.
     def enable(self):
         print("motor enabled", file=sys.stderr, flush=True)
@@ -877,11 +878,14 @@ class Motor:  # Stands for your driver.
     def release(self):
         print("motor released", file=sys.stderr, flush=True)
 
+
 terminated = False
+
 
 def on_sigterm(signum, frame):
     global terminated
     terminated = True
+
 
 signal.signal(signal.SIGTERM, on_sigterm)
 # reiny starts a module with `--name value` pairs.
@@ -1062,6 +1066,10 @@ anything, as when the OOM killer takes it: the module stays `Degraded` for as lo
 as the wrapper runs, and `suspend_deployment` does not act. Let the wrapper `exec`
 the module, or end when the module does.
 
+A wrapper must not start the module in a process group of its own, as `setsid`
+does: the owner ends a module by its process group. Such a module lives on when
+its wrapper is ended, and a restart then runs it twice.
+
 The SDK also withdraws readiness itself, after a fault or at the end of a module:
 when the context or a port handle is dropped (the main function returns, fails or
 panics, or a task that holds a port panics), and when an owned child is lost or
@@ -1135,9 +1143,15 @@ once the healthy modules are asked, and `Suspended` when nothing runs.
 soon as a module is stopped for a fault. `apply` itself then waits until the
 modules being stopped have ended before it decides what to leave behind.
 
-A `reiny stop`, a signal or Ctrl+C that comes meanwhile goes first: every module
-that is not being stopped yet is asked at once, without the order above, and each
-keeps its own deadline. None of this waits for the disk.
+The healthy modules are all asked at the same moment: there is no order among
+them.
+
+Every other end of the deployment keeps the order for the modules that are
+already being stopped. After `reiny stop`, a signal, Ctrl+C, an `apply` that
+gives up, or a failure of the owner itself, the other modules are asked only when
+those have ended, so a faulty controller keeps its driver. Such a stop takes up
+to 4 s longer than the stop of a healthy deployment. None of this waits for the
+disk.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the
