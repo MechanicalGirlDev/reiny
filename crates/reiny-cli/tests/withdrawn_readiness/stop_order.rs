@@ -147,7 +147,16 @@ fn stop_while_parking(how: How, on_failure: &str, fault: Fault) -> Result<()> {
     }
     wait_until("the end of the owner", || {
         !alive(owner).unwrap_or(true) && root.join("drives.asked").exists()
-    })
+    })?;
+    // It failed, although it came to rest and returned successfully.
+    let last = reiny_launch::last_status(&root)?.context("no record")?;
+    let controller = last
+        .modules
+        .iter()
+        .find(|(name, _)| name.ends_with("/parks"));
+    let controller = controller.context("no controller on record")?.1;
+    assert_eq!(controller.phase, DeploymentPhase::Failed);
+    Ok(())
 }
 
 #[test]
