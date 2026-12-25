@@ -16,6 +16,7 @@ use reiny_launch::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
+mod notice;
 mod running;
 mod spare;
 mod stopped;
@@ -109,6 +110,7 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
             return failed(&protocol, error);
         }
     };
+    notice::full_restart(&prepared);
     apply(
         &prepared,
         args.detach,

@@ -32,6 +32,18 @@ impl MessageType for Probe {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+struct Flood {
+    #[prost(uint32, tag = "1")]
+    seq: u32,
+}
+
+impl MessageType for Flood {
+    const TYPE_NAME: &'static str = "ConfFlood";
+    const SCHEMA_FINGERPRINT: u64 = 0x1234;
+    const DESCRIPTOR: Option<crate::Descriptor> = None;
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 struct StampedV1 {
     #[prost(uint32, tag = "1")]
     seq: u32,
@@ -470,6 +482,50 @@ pub async fn exercise(a: ModuleContext, b: ModuleContext) {
         Err(CallError::NoReply)
     ));
 
+    // --- an input that nobody reads holds up nothing: a full fifo drops its oldest ---
+    let qos = if a.engine.caps().congestion_control {
+        Qos::SENSOR // so that a regression fails here instead of blocking the send
+    } else {
+        Qos::DEFAULT
+    };
+    let flood = a.publisher::<Flood>().qos(qos).build().expect("publisher");
+    let mut unread = b.subscribe::<Flood>().expect("subscriber");
+    tokio::time::sleep(SETTLE).await;
+    timeout(PATIENCE, async {
+        let mut seq = 0;
+        while unread.stats().received < 300 {
+            seq += 1;
+            // A full link buffer refuses a send; the next one gets through.
+            let _ = flood.send(Flood { seq }).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("an unread input stalled the engine");
+    let probe = a.publish::<Probe>().expect("publisher");
+    let mut other = b.subscribe::<Probe>().expect("subscriber");
+    tokio::time::sleep(SETTLE).await;
+    probe.send(Probe { seq: 99 }).await.expect("send");
+    assert_eq!(
+        timeout(PATIENCE, other.recv())
+            .await
+            .expect("another input stalled")
+            .map(|p| p.seq),
+        Some(99)
+    );
+    let mut kept = Vec::new();
+    while let Ok(Some(sample)) = timeout(Duration::from_millis(300), unread.recv()).await {
+        kept.push(sample.seq);
+    }
+    assert!(kept[0] > 1, "the oldest were dropped, got {}", kept[0]);
+    assert!(kept.windows(2).all(|w| w[0] < w[1]), "the order stays");
+    let counted = unread.stats();
+    assert_eq!(
+        counted.received - counted.dropped,
+        kept.len() as u64,
+        "every sample was either kept or counted as dropped"
+    );
+
     // --- shutdown: recv returns None and the loop falls out ---
     b.shutdown_now();
     assert_eq!(timeout(PATIENCE, plain.recv()).await.expect("recv"), None);
@@ -510,7 +566,7 @@ async fn handed_on(a: &ModuleContext, b: &ModuleContext) {
     assert_eq!(retained, Some(42));
     drop(latched);
 
-    // A type of its own: an unread subscriber of an earlier check would hold the receive thread.
+    // A type of its own, so that no subscriber of an earlier check takes part.
     let (plain, mut handed) = handing(Counted::TYPE_NAME, false);
     let counted = a.publish::<Counted>().expect("publisher");
     tokio::time::sleep(SETTLE).await;

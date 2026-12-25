@@ -575,7 +575,11 @@ fn an_interrupted_apply_whose_record_fails_tells_no_waiter_that_it_stopped() -> 
     std::fs::remove_file(&state)?;
     std::fs::create_dir(&state)?;
 
-    let adopted = owner.adopt(owner.desired.clone(), &|| true);
+    let since = applying::Since {
+        interrupted: &|| true,
+        failed: false,
+    };
+    let adopted = owner.adopt(owner.desired.clone(), &since);
     // As the loop does right after it.
     owner.notify_waiters();
 
