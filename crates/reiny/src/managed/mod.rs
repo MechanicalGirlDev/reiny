@@ -27,6 +27,7 @@ mod owned;
 pub(crate) use owned::exit_now;
 mod ports;
 mod report;
+mod unmarked;
 pub use owned::OwnedChild;
 #[cfg(test)]
 mod tests;
@@ -170,8 +171,6 @@ impl Registration {
 
 /// What the log and the error of a module say when its transport closed under it.
 pub(crate) const TRANSPORT_CLOSED: &str = "the transport closed";
-/// What the mark beside the report holds then. The deployment owner reads it under the same name.
-const TRANSPORT_CLOSED_MARK: &str = "transport-closed\n";
 /// How long the dropped callback waits for the mark, which has to be there once the program can
 /// see the shutdown: one that goes by `is_shutdown()` alone may exit at once.
 const MARK_PATIENCE: Duration = Duration::from_millis(500);
@@ -266,10 +265,17 @@ impl Loss {
             let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
             (ports.admission.take(), ports.ready.take())
         });
-        let failed = self
-            .mark
-            .as_deref()
-            .and_then(|mark| std::fs::write(mark, TRANSPORT_CLOSED_MARK).err());
+        // The reason is the name of an empty file of its own: a disk that takes no data often
+        // still takes a name, and a name is never half written. The mark itself is for every
+        // owner, and is there also when this module was never ready.
+        let failed = self.mark.as_deref().and_then(|mark| {
+            let why = std::fs::File::create(report::transport_closed_mark(mark));
+            let marked = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(mark);
+            why.and(marked).err()
+        });
         drop(withdrawn);
         let said = format!(
             "{TRANSPORT_CLOSED}: the engine dropped the responder of `@stop`, so this module can \
