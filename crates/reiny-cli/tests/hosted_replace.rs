@@ -39,5 +39,6 @@ fn main() -> anyhow::Result<()> {
     scenarios::a_replacement_on_a_disk_that_stays_broken_stops_everything()?;
     scenarios::a_write_that_fails_for_a_moment_leaves_nothing_half_replaced()?;
     scenarios::an_abandoned_replacement_keeps_its_reason_on_a_broken_disk()?;
-    scenarios::a_new_host_that_the_disk_keeps_from_starting_stops_everything()
+    scenarios::a_new_host_that_the_disk_keeps_from_starting_stops_everything()?;
+    scenarios::a_disk_that_hangs_on_a_new_host_stops_nothing()
 }

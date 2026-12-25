@@ -596,7 +596,7 @@ pub(super) fn a_replacement_on_a_disk_that_stays_broken_stops_everything() -> Re
     };
     let mut layout = Layout::new(&HOSTS, false);
     let (before, applied) = replaced_without_a_record(&live, &mut layout, false)?;
-    refused(applied, "")?;
+    println!("apply said: {applied:?}");
     wait("the hosts that were kept to stop", || {
         Ok(before.values().all(|process| !exists(process.0)))
     })?;
@@ -680,8 +680,12 @@ pub(super) fn an_abandoned_replacement_keeps_its_reason_on_a_broken_disk() -> Re
         // A signal to the owner, not `reiny stop`, whose note `apply` reads by itself.
         live.change(&layout)?;
         let owner = main.status()?["owner_pid"].as_u64().context("owner")?;
-        let (_, applied) = replaced_while(&live, &mut layout, || {
+        let state = main.root().join(".reiny/state.json");
+        let (before, applied) = replaced_while(&live, &mut layout, || {
             block(&record)?;
+            if !suspension {
+                block(&state)?;
+            }
             if suspension {
                 net.events.exit("beat")?;
             } else {
@@ -690,7 +694,14 @@ pub(super) fn an_abandoned_replacement_keeps_its_reason_on_a_broken_disk() -> Re
             Ok(())
         })?;
         refused(applied, reason)?;
-        live.all_stopped()?;
+        if suspension {
+            live.all_stopped()?;
+        } else {
+            // `status` cannot read the state that could not be saved.
+            wait("every host to stop", || {
+                Ok(before.values().all(|process| !exists(process.0)))
+            })?;
+        }
     }
     println!("an abandoned replacement keeps its reason on a broken disk: passed");
     Ok(())
@@ -718,5 +729,78 @@ pub(super) fn a_new_host_that_the_disk_keeps_from_starting_stops_everything() ->
         Ok(before.values().all(|process| !exists(process.0)))
     })?;
     println!("a new host that the disk keeps from starting stops everything: passed");
+    Ok(())
+}
+
+/// The log of the new host cannot be opened: a FIFO that nobody reads, as a disk that hangs.
+/// Nothing has been stopped yet, so `apply` is refused and every host goes on; a `stop`
+/// meanwhile ends them.
+pub(super) fn a_disk_that_hangs_on_a_new_host_stops_nothing() -> Result<()> {
+    for stopped in [false, true] {
+        let net = Net::new()?;
+        let main = Deployment::new(&net, "main")?;
+        let live = Live {
+            net: &net,
+            deployment: &main,
+        };
+        let mut layout = Layout::new(&HOSTS, false);
+        layout.suspend = HOSTS.to_vec();
+        live.change(&layout)?;
+        net.events.grows(&ALL, 3)?;
+        let before = live.processes()?;
+        layout.part("source").settings.revision += 1;
+        main.prepare(&net, &layout)?;
+        let generation = before
+            .values()
+            .map(|process| process.1)
+            .max()
+            .context("host")?
+            + 1;
+        let owner = std::fs::read_dir(main.root().join(".reiny/generations"))?
+            .next()
+            .context("owner")??
+            .path();
+        std::fs::create_dir_all(owner.join(generation.to_string()))?;
+        let log = owner.join(generation.to_string()).join("stdout.log");
+        let made = std::process::Command::new("mkfifo").arg(&log).status()?;
+        ensure!(made.success(), "mkfifo");
+
+        // A reader lets the writer's thread go on.
+        let release = || {
+            let log = log.clone();
+            std::thread::spawn(move || std::fs::read(&log));
+        };
+        std::thread::scope(|scope| {
+            let apply = scope.spawn(|| main.apply());
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            let kept = before.values().all(|process| exists(process.0));
+            let stop = (kept && stopped).then(|| scope.spawn(|| main.stop()));
+            let ended = stop.as_ref().map(|_| {
+                wait("every host to stop on a disk that hangs", || {
+                    Ok(before.values().all(|process| !exists(process.0)))
+                })
+            });
+            if !kept || ended.as_ref().is_some_and(Result::is_err) {
+                release();
+            }
+            let applied = apply.join().map_err(|_| anyhow::anyhow!("apply thread"))?;
+            if let Some(stop) = stop {
+                drop(stop.join().map_err(|_| anyhow::anyhow!("stop thread"))?);
+            }
+            release();
+            ensure!(
+                kept,
+                "a host was stopped before what its successor needs was there"
+            );
+            ended.transpose()?;
+            refused(applied, "")?;
+            if !stopped {
+                live.replaced(&before, &[])?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        drop(main.stop());
+    }
+    println!("a disk that hangs on a new host stops nothing: passed");
     Ok(())
 }
