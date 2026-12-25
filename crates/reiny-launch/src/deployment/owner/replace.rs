@@ -39,7 +39,9 @@ impl Owner<'_> {
         running.retire(&mut self.status, keep.clone(), &self.desired)?;
         while self.hosted.as_ref().is_some_and(hosted::Hosted::retiring) {
             self.observe_hosted()?;
-            self.publish()?;
+            // `publish` would take a failed write out of the writer and leave here, with
+            // the old hosts ending and no new one started. The loop finds it afterwards.
+            self.note()?;
             std::thread::park_timeout(TICK);
         }
         // Retiring takes a while, in which a stop may arrive or a kept host may end the
@@ -49,7 +51,7 @@ impl Owner<'_> {
             if stopped {
                 self.stop_all()?;
                 self.status.phase = DeploymentPhase::Stopped;
-                self.publish()?;
+                self.note()?;
             }
             self.observer.configure(&self.desired)?;
             replace_json(&self.cache.join("prepared.json"), &self.desired)?;

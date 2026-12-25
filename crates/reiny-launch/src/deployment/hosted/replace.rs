@@ -54,7 +54,7 @@ pub fn restarts_every_component_host(
 }
 
 /// Why no running host stays, where the manifests may not say so: hosts that share a
-/// `bin_dir` share its bundle, so one binary in it changes all of them.
+/// `bin_dir` share its bundle, so one binary in it changes all of those.
 fn every_host_changes(running: &DeploymentStatus, prepared: &PreparedDeployment) -> Option<String> {
     const SHARED: &str = "hosts that share a `bin_dir` change together; a `bin_dir` for each \
                           host restarts only what changed";
@@ -63,13 +63,25 @@ fn every_host_changes(running: &DeploymentStatus, prepared: &PreparedDeployment)
         .iter()
         .filter_map(|(name, new)| {
             let now = running.component_hosts.get(name)?;
-            now.pid.map(|_| (new, now))
+            now.pid.map(|_| (name, new, now))
         })
         .collect();
-    let (first, _) = remaining.first()?;
-    if remaining
-        .iter()
-        .any(|(new, now)| new.fingerprint == now.desired_fingerprint)
+    let same_components = |host: &str| {
+        prepared
+            .components
+            .iter()
+            .filter(|component| component.host == host)
+            .all(|component| {
+                running
+                    .components
+                    .get(&component.namespace)
+                    .is_some_and(|now| now.desired_fingerprint == component.fingerprint)
+            })
+    };
+    if remaining.is_empty()
+        || remaining.iter().any(|(name, new, now)| {
+            new.fingerprint == now.desired_fingerprint && same_components(name)
+        })
     {
         return None;
     }
@@ -82,10 +94,11 @@ fn every_host_changes(running: &DeploymentStatus, prepared: &PreparedDeployment)
             "component host {removed} is removed and every other one has changed ({SHARED})"
         ));
     }
-    let one_bundle = remaining
+    let bundles: BTreeSet<_> = remaining
         .iter()
-        .all(|(new, _)| new.bundle_dir == first.bundle_dir);
-    (remaining.len() > 1 && one_bundle)
+        .map(|(_, new, _)| &new.bundle_dir)
+        .collect();
+    (bundles.len() < remaining.len())
         .then(|| format!("every component host has changed ({SHARED})"))
 }
 
