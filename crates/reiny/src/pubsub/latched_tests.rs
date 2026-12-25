@@ -411,10 +411,7 @@ async fn a_sample_stays_in_the_ring_until_its_record_can_be_taken() {
     source.put(Seq { value: 1 }.encode_to_vec(), stamp());
     barrier(&bus).await;
     let queued = sub.core.queued.clone().expect("latched");
-    let Chan::Ring(ring) = &sub.core.chan else {
-        unreachable!("latest is a ring")
-    };
-    let ring = Arc::clone(ring);
+    let ring = Arc::clone(&sub.core.ring);
     let runtime = tokio::runtime::Handle::current();
     // Holding the records stands for the engine's callback being in the middle of a push.
     let records = lock(&queued);

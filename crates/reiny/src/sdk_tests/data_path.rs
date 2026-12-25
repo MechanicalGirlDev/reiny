@@ -479,8 +479,8 @@ async fn settle() {
 
 /// "a" sends its state once, while a sample of "b" is ahead of it in the buffer; the retained
 /// replies of both arrive; then "b" pushes "a"'s sample out of the ring.
-async fn evicted_by_another_source(latest: usize) -> (Latched, Source, Source) {
-    let mut sub = Latched::new(Some(latest)).await;
+async fn evicted_by_another_source(latest: Option<usize>) -> (Latched, Source, Source) {
+    let mut sub = Latched::new(latest).await;
     let (a, b) = (sub.source("a"), sub.source("b"));
     sub.idle().await;
     a.put(10);
@@ -494,21 +494,31 @@ async fn evicted_by_another_source(latest: usize) -> (Latched, Source, Source) {
 
 #[tokio::test]
 async fn a_value_whose_live_sample_is_evicted_still_arrives() {
-    for latest in [1, 2] {
+    for latest in MODES {
         let (mut sub, _a, b) = evicted_by_another_source(latest).await;
-        for value in 0..u32::try_from(latest).expect("small") {
+        // As many as the buffer holds: the last one pushes "a"'s out, also of the fifo.
+        for value in 0..u32::try_from(latest.unwrap_or(256)).expect("small") {
             b.put(21 + value);
         }
-        settle().await;
+        timeout(PATIENCE, async {
+            while sub.input.stats().dropped == 0 {
+                settle().await;
+            }
+        })
+        .await
+        .expect("the buffer overflows");
         let got = sub.rest().await;
-        assert!(got.contains(&10), "latest({latest}): {got:?}");
-        assert_eq!(got.iter().filter(|v| **v == 10).count(), 1, "{got:?}");
+        assert_eq!(
+            got.iter().filter(|v| **v == 10).count(),
+            1,
+            "latest={latest:?}: {got:?}"
+        );
     }
 }
 
 #[tokio::test]
 async fn cancelled_receives_do_not_lose_a_held_value() {
-    let (mut sub, _a, b) = evicted_by_another_source(1).await;
+    let (mut sub, _a, b) = evicted_by_another_source(Some(1)).await;
     b.put(21);
     settle().await;
     let mut got = Vec::new();
