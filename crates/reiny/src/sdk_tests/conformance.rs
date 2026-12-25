@@ -74,6 +74,18 @@ struct Described {
     seq: u32,
 }
 
+#[derive(Clone, PartialEq, prost::Message)]
+struct Counted {
+    #[prost(uint32, tag = "1")]
+    seq: u32,
+}
+
+impl MessageType for Counted {
+    const TYPE_NAME: &'static str = "ConfCounted";
+    const SCHEMA_FINGERPRINT: u64 = 0x3333;
+    const DESCRIPTOR: Option<Descriptor> = None;
+}
+
 const DESCRIBED_SET: &[u8] = b"conf-descriptor-set";
 
 impl MessageType for Described {
@@ -286,6 +298,8 @@ pub async fn exercise(a: ModuleContext, b: ModuleContext) {
         .expect("latched value within patience")
         .expect("stream open");
     assert_eq!((envelope.value.seq, envelope.source.as_str()), (42, "a"));
+
+    handed_on(&a, &b).await;
 
     // --- fingerprints: same topic, different shape, nothing arrives ---
     let stamped = a.publish::<StampedV1>().expect("stamped publisher");
@@ -520,6 +534,52 @@ pub async fn exercise(a: ModuleContext, b: ModuleContext) {
         .await
         .expect("server task ends on shutdown")
         .expect("server task");
+}
+
+/// A subscriber that hands its samples on gives them all, in order, without anybody reading; a
+/// latched one gets the retained value the same way while it is polled.
+async fn handed_on(a: &ModuleContext, b: &ModuleContext) {
+    const SENT: u32 = 300; // more than a receive buffer holds
+    let handing = |ty, latched| {
+        let (hand, handed) = tokio::sync::mpsc::unbounded_channel();
+        let builder = b.raw_subscriber(ty);
+        let builder = if latched { builder.latched() } else { builder };
+        let subscriber = builder
+            .each(Box::new(move |envelope: Option<crate::RawEnvelope>| {
+                let payload = envelope.expect("a sample").payload;
+                let _ = hand.send(Probe::decode(payload.as_slice()).expect("payload").seq);
+            }))
+            .build()
+            .expect("handing subscriber");
+        (subscriber, handed)
+    };
+
+    let (mut latched, mut handed) = handing(Probe::TYPE_NAME, true);
+    let retained = timeout(PATIENCE, async {
+        tokio::select! {
+            sample = latched.recv() => panic!("handed out: {sample:?}"),
+            seq = handed.recv() => seq,
+        }
+    })
+    .await
+    .expect("retained value within patience");
+    assert_eq!(retained, Some(42));
+    drop(latched);
+
+    // A type of its own, so that no subscriber of an earlier check takes part.
+    let (plain, mut handed) = handing(Counted::TYPE_NAME, false);
+    let counted = a.publish::<Counted>().expect("publisher");
+    tokio::time::sleep(SETTLE).await;
+    for seq in 0..SENT {
+        counted.send(Counted { seq }).await.expect("send");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for seq in 0..SENT {
+        let got = timeout(PATIENCE, handed.recv()).await.expect("sample");
+        assert_eq!(got, Some(seq));
+    }
+    assert_eq!(plain.stats().dropped, 0);
+    assert!(!b.transport_closed());
 }
 
 #[cfg(test)]

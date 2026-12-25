@@ -154,8 +154,10 @@ async fn the_mark_is_there_when_the_shutdown_can_first_be_seen() {
         assert!(std::time::Instant::now() < deadline, "no shutdown");
         std::thread::sleep(Duration::from_millis(1));
     }
-    let mark = std::fs::read_to_string(super::super::report::withdrawal_mark(&report));
-    assert_eq!(mark.ok().as_deref(), Some("transport-closed\n"));
+    let mark = super::super::report::withdrawal_mark(&report);
+    assert!(mark.exists(), "no mark for an older launcher");
+    let why = super::super::report::transport_closed_mark(&mark);
+    assert_eq!(std::fs::read(why).ok(), Some(Vec::new()), "not named");
     holder.join().expect("holder");
     std::mem::forget(subscriber);
 }
@@ -231,6 +233,7 @@ async fn a_responder_dropped_by_an_engine_that_says_ok_ends_the_module() {
         .expect("module");
     let shutdown = cloudy.shutdown_handle();
     assert!(shutdown.is_transport_closed() && shutdown.is_triggered());
+    assert!(cloudy.transport_closed());
 }
 
 /// Until the reason is written no shutdown shows, but the loss counts already: `ready` must not

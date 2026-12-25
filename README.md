@@ -150,15 +150,18 @@ reiny bag play walk.mcap --module-bindings "$BINDINGS" \
   --map 'reiny/v3/lab/robot/@out/state/RobotState=state' --rate 0.5 --loop
 ```
 
-`bag record` holds up to 256 MiB of samples for a disk that falls behind; each
-input's own buffer of 256 samples comes on top. The memory grows only as these
-fill. With large samples a disk stall is covered for a shorter time (at 100 MB/s
-for under 3 s), and 4 inputs of 1 MB samples can take about 1.3 GB: give image
-inputs `buffer: { latest: 1 }`.
+`bag record` takes every sample as it arrives, so the `buffer:` of an input does
+not apply to it, and holds up to 256 MiB of them, all inputs together, for a disk
+that falls behind. The memory grows only as this queue fills. A sample that finds
+it full is counted as lost. With large samples a disk stall is covered for a
+shorter time (at 100 MB/s for under 3 s). The log time of a sample is when it
+arrived.
 
-After Ctrl+C or `--duration` it writes what it holds, for at most 10 s, and
-completes the file; if the disk has not done that within 15 s, it exits with an
-error and the file is incomplete. A second Ctrl+C changes nothing. **When a
+After Ctrl+C, SIGTERM, SIGHUP (a closed terminal; `nohup` still works) or
+`--duration` it writes what it holds, for at most 10 s, and completes the file; if
+the disk has not done that within 15 s, it exits with an error and the file is
+incomplete. A second signal changes nothing. `docker stop` kills after 10 s: give
+it more (`-t 20`) where the disk can fall that far behind. **When a
 deployment stops the recorder** there is less time, as the owner kills it at 2 s:
 it writes what it holds for at most 1 s, then completes the file. If the file is
 not complete 1.8 s after the stop, it prints the `incomplete file` line and goes
@@ -171,6 +174,8 @@ The last line says which of three ends it was:
 |---|---|---|
 | `<file> — N messages, 0 dropped` | complete | 0 |
 | `<file> — complete file, M samples lost (N messages written)` | complete, with holes | 1 |
+| `<file> — complete file, but the transport closed: what was sent after that is missing (N messages written)` | complete, ends early | 1 |
+| `<file> — moved or removed while recording: …` | not under this name | 1 |
 | `<file> — incomplete file: <why>` | may not be readable | 1 |
 
 `M` counts the samples that reached the recorder and are not in the file. A
@@ -178,12 +183,19 @@ sample lost before that, at the sender or on the way (the default `qos` drops
 under congestion), is not seen, so `0 dropped` does not mean that everything
 published is in the file.
 
-**In a deployment `--out` is never written over.** A file that is already there
-and not empty is first renamed to `<name>.1.<extension>`, or `.2` and so on, the
-first number that is free: after `run.mcap` was recorded on two days, `run.1.mcap`
-holds the first day and `run.mcap` the second. So `restart: on_failure` after an
-exit 1 keeps what was recorded. Nothing deletes these files; watch the disk.
-Run by hand, `bag record` replaces an existing `--out` as before.
+**`--out` is never written over**, started by hand or by a deployment. A file
+that is already there is first renamed to `<name>.1.<extension>`, or `.2` and so
+on, the first number that is free: after `run.mcap` was recorded on two days,
+`run.1.mcap` holds the first day and `run.mcap` the second. The newest is always
+`run.mcap`; a second recorder started with the same name while the first runs gets
+it, and the first names its file in its last line. Nothing deletes these files;
+watch the disk.
+
+**Leave a recorder at `restart: manual`, the default.** With `on_failure` or
+`always` a recorder that ends by itself is started again and again: one with
+`--duration`, also after a complete recording, and one on a full disk. Each start
+renames what the one before left. In a deployment, lost samples and renamed files
+are told in the log of the module only: `reiny stop` does not report them.
 
 Repeat `--map recorded-key=output` for every selected recorded channel and
 declared replay output. The exact recorded namespace and port are retained in

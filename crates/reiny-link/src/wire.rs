@@ -20,6 +20,15 @@
 
 use core::fmt;
 
+#[cfg(test)]
+extern crate std;
+
+// How often this thread has run `hello_parse`, so that tests can tell that sending does not.
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static FULL_HELLO_CHECKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
 /// Header length (magic 2 + epoch 1 + kind 1 + hash 4 + seq 1).
 pub const HEADER: usize = 9;
 /// Every frame carries this incompatible protocol epoch.
@@ -423,8 +432,8 @@ fn valid_type(name: &str) -> bool {
         })
 }
 
-/// Parse and validate a complete epoch-2 Hello atomically.
-pub fn hello_parse(payload: &[u8]) -> Result<Hello<'_>, WireError> {
+/// The fields ahead of the table, and a reader at its first entry. No entry is looked at.
+fn hello_head(payload: &[u8]) -> Result<(Hello<'_>, Reader<'_>), WireError> {
     let mut r = Reader {
         buf: payload,
         pos: 0,
@@ -456,7 +465,24 @@ pub fn hello_parse(payload: &[u8]) -> Result<Hello<'_>, WireError> {
     if hello.bridge && count != 0 {
         return Err(WireError::Malformed);
     }
-    for index in 0..count {
+    Ok((hello, r))
+}
+
+/// Read back a payload that [`hello_parse`] has already accepted, without checking the table again.
+///
+/// Only for such bytes: the checks compare every entry with every other one, which is too slow to
+/// repeat for each message sent.
+pub(crate) fn hello_accepted(payload: &[u8]) -> Option<Hello<'_>> {
+    hello_head(payload).ok().map(|(hello, _)| hello)
+}
+
+/// Parse and validate a complete epoch-2 Hello atomically.
+pub fn hello_parse(payload: &[u8]) -> Result<Hello<'_>, WireError> {
+    #[cfg(test)]
+    FULL_HELLO_CHECKS.set(FULL_HELLO_CHECKS.get() + 1);
+    let (hello, mut r) = hello_head(payload)?;
+    let id = hello.id;
+    for index in 0..hello.count {
         let entry = r.entry().ok_or(WireError::Malformed)?;
         let direction = entry.flags & !flags::LATCHED;
         if !matches!(
@@ -492,7 +518,7 @@ pub fn hello_parse(payload: &[u8]) -> Result<Hello<'_>, WireError> {
                 return Err(WireError::Malformed);
             }
         }
-        for previous in hello.entries().take(usize::from(index)) {
+        for previous in hello.entries().take(index) {
             let shared_source = previous
                 .sources
                 .iter()

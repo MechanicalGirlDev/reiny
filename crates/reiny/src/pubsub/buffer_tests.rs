@@ -146,6 +146,7 @@ fn core(engine: &Arc<dyn Engine>, keys: Vec<Key>) -> Core {
         false,
         None,
         None,
+        None,
     )
     .expect("core")
 }
@@ -317,6 +318,7 @@ async fn an_unread_raw_input_reports_its_port_and_its_losses() {
             false,
             None,
             input,
+            None,
         )
         .expect("input")
     });

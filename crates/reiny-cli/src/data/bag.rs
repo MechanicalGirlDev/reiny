@@ -16,6 +16,7 @@
     clippy::many_single_char_names
 )]
 
+mod outfile;
 mod queue;
 
 use std::collections::BTreeMap;
@@ -117,18 +118,26 @@ fn record(args: &RecordArgs) -> Result<()> {
         schemas.insert(key.clone(), (fqn, set));
     }
     let (runtime, cloudy) = args.bus.context(session, bindings.clone())?;
-    let inputs = record_inputs(&cloudy, &bindings, &domain, &fingerprints)?;
+    // Before the inputs: what arrives from their declaration on goes into it.
+    let queue = queue::Queue::new(queue::QUEUE_BYTES);
+    let inputs = record_inputs(&cloudy, &bindings, &domain, &fingerprints, &queue.intake)?;
     let out = args
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.mcap", utc_stamp(now_unix_nanos()))));
 
-    if managed {
-        keep_earlier(&out)?;
-    }
-    let file = std::io::BufWriter::new(
-        std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?,
-    );
+    let file = outfile::create(&out)?;
+    // To find the file again at the end: another recorder may move it.
+    let created = file
+        .try_clone()
+        .with_context(|| format!("creating {}", out.display()))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    // As soon as there is a file, so that no signal leaves it unfinished.
+    stop_on_signals(&runtime, {
+        let stop = Arc::clone(&stop);
+        move || stop.store(true, Ordering::SeqCst)
+    })?;
+    let file = std::io::BufWriter::new(file);
     let writer = mcap::Writer::with_options(
         file,
         mcap::WriteOptions::new().compression(Some(mcap::Compression::Zstd)),
@@ -145,8 +154,7 @@ fn record(args: &RecordArgs) -> Result<()> {
         filter: Filter::new(&args.types, &args.from, &args.exclude_types),
     };
 
-    // Leave on Ctrl+C, --duration or a stop of the module.
-    let stop = Arc::new(AtomicBool::new(false));
+    // Leave on a signal, --duration or a stop of the module.
     let module_stopping = Arc::new(AtomicBool::new(false));
     {
         let cloudy = Arc::clone(&cloudy);
@@ -158,51 +166,144 @@ fn record(args: &RecordArgs) -> Result<()> {
             stop.store(true, Ordering::SeqCst);
         });
     }
-    {
-        let stop = Arc::clone(&stop);
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
-            .context("installing Ctrl+C handler")?;
-    }
+    // Only an owner kills soon after its stop: by hand there is the full time.
+    let owner_stops = move || managed && module_stopping.load(Ordering::SeqCst);
     let deadline = args
         .duration
         .map(|s| Instant::now() + Duration::from_secs_f64(s));
 
     tracing::info!(out = %out.display(), domain = %domain, "recording; Ctrl+C to stop");
     let shown = out.display().to_string();
-    let stopped_by_owner = Arc::clone(&module_stopping);
     let outcome = queue::run(
         runtime.handle(),
+        queue,
         inputs,
         &mut sink,
         move || stop.load(Ordering::SeqCst) || deadline.is_some_and(|at| Instant::now() >= at),
-        move || managed && module_stopping.load(Ordering::SeqCst),
+        owner_stops.clone(),
         queue::LIMITS,
-        late(shown, move || {
-            managed && stopped_by_owner.load(Ordering::SeqCst)
-        }),
+        late(shown, owner_stops),
     );
 
+    let found = outfile::now_at(&created, &out);
+    let out = found.as_deref().unwrap_or(&out).display().to_string();
     let queue::Outcome { written, dropped } = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
-            say(&format!("{} — incomplete file: {error:#}", out.display()));
-            return Err(error.context(format!("incomplete file: {}", out.display())));
+            say(&format!("{out} — incomplete file: {error:#}"));
+            return Err(error.context(format!("incomplete file: {out}")));
         }
     };
-    tracing::info!(messages = written, dropped, out = %out.display(), "recording finished");
-    if dropped == 0 {
-        say(&format!(
-            "{} — {written} messages, 0 dropped",
-            out.display()
-        ));
+    let ending = Ending {
+        written,
+        dropped,
+        transport_closed: cloudy.transport_closed(),
+        moved_away: found.is_none(),
+    };
+    tracing::info!(messages = written, dropped, out = %out, "recording finished");
+    say(&format!("{out} — {ending}"));
+    // Not all that was sent is in the file: a script must be able to tell.
+    ensure_whole(&ending, &out)
+}
+
+/// How a recording with a completed file ended.
+#[derive(Clone, Copy)]
+struct Ending {
+    written: u64,
+    /// Arrived and not written.
+    dropped: u64,
+    /// Nothing sent after that arrived, and how much that was cannot be known.
+    transport_closed: bool,
+    /// The file is no longer in its directory.
+    moved_away: bool,
+}
+
+/// What the last line says after the name of the file.
+impl std::fmt::Display for Ending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            written,
+            dropped,
+            transport_closed,
+            moved_away,
+        } = *self;
+        if moved_away {
+            return write!(
+                f,
+                "moved or removed while recording: the file is not under this name \
+                 ({written} messages written to it)"
+            );
+        }
+        if dropped == 0 && !transport_closed {
+            return write!(f, "{written} messages, 0 dropped");
+        }
+        write!(f, "complete file")?;
+        if dropped > 0 {
+            write!(f, ", {dropped} samples lost")?;
+        }
+        if transport_closed {
+            write!(
+                f,
+                ", but the transport closed: what was sent after that is missing"
+            )?;
+        }
+        write!(f, " ({written} messages written)")
+    }
+}
+
+/// Exit 1 unless all that was sent to the recorder is in the file it names.
+fn ensure_whole(ending: &Ending, out: &str) -> Result<()> {
+    if ending.dropped == 0 && !ending.transport_closed && !ending.moved_away {
         return Ok(());
     }
-    say(&format!(
-        "{} — complete file, {dropped} samples lost ({written} messages written)",
-        out.display()
-    ));
-    // Not all that arrived is in the file: a script must be able to tell.
-    bail!("complete file, {dropped} samples lost: {}", out.display())
+    bail!("{ending}: {out}")
+}
+
+/// Ctrl+C, SIGTERM and SIGHUP end a recording the same way, so that `kill`, `systemctl stop` and
+/// a closed terminal leave a complete file. A SIGTERM or SIGHUP that whoever started the recorder
+/// ignores stays ignored (`nohup`). A further signal changes nothing: [`queue::LIMITS`] ends the
+/// recorder.
+fn stop_on_signals(
+    runtime: &tokio::runtime::Runtime,
+    stop: impl Fn() + Clone + Send + 'static,
+) -> Result<()> {
+    ctrlc::set_handler({
+        let stop = stop.clone();
+        move || stop()
+    })
+    .context("installing Ctrl+C handler")?;
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let _inside = runtime.enter();
+        for kind in [SignalKind::terminate(), SignalKind::hangup()] {
+            if ignored(kind.as_raw_value()) {
+                continue;
+            }
+            let mut arrivals =
+                signal(kind).context("installing the SIGTERM and SIGHUP handlers")?;
+            let stop = stop.clone();
+            runtime.spawn(async move {
+                while arrivals.recv().await.is_some() {
+                    stop();
+                }
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = runtime;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ignored(signal: libc::c_int) -> bool {
+    // SAFETY: with no new action `sigaction` only writes the one in place into `old`, a plain C
+    // struct for which all zeroes is a value.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &raw mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// Print a line; one that cannot be written must not end the recorder another way.
@@ -259,40 +360,6 @@ fn aside(print: impl FnOnce() + Send + 'static) {
     let _ = printing.recv_timeout(Duration::from_millis(100));
 }
 
-/// A deployment starts a module that failed again, with the same `--out`: what an earlier start
-/// left there is moved to the first free `<name>.<n>.<extension>` instead of being written over.
-fn keep_earlier(out: &std::path::Path) -> Result<()> {
-    // Behind a link, the file it points to is kept and the link stays.
-    let out = match out.canonicalize() {
-        Ok(out) => out,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error).with_context(|| format!("looking at {}", out.display())),
-    };
-    if !out
-        .metadata()
-        .is_ok_and(|found| found.is_file() && found.len() > 0)
-    {
-        return Ok(());
-    }
-    let stem = out.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = out
-        .extension()
-        .map(|extension| format!(".{}", extension.to_string_lossy()))
-        .unwrap_or_default();
-    let mut number = 1_u32;
-    let kept = loop {
-        let kept = out.with_file_name(format!("{stem}.{number}{extension}"));
-        if kept.symlink_metadata().is_err() {
-            break kept;
-        }
-        number += 1;
-    };
-    std::fs::rename(&out, &kept)
-        .with_context(|| format!("keeping {} as {}", out.display(), kept.display()))?;
-    tracing::info!(out = %out.display(), kept = %kept.display(), "an earlier recording is kept");
-    Ok(())
-}
-
 /// The recording's file.
 struct McapSink {
     state: RecordChannels<std::io::BufWriter<std::fs::File>>,
@@ -301,8 +368,7 @@ struct McapSink {
 }
 
 impl queue::Sink for McapSink {
-    fn write(&mut self, key: &str, sample: reiny::RawEnvelope) -> Result<bool> {
-        let log = now_unix_nanos();
+    fn write(&mut self, key: &str, sample: reiny::RawEnvelope, log: u64) -> Result<bool> {
         let pubt = sample.timestamp.unwrap_or(log);
         let latched = self.contracts[key].replay == Replay::Last;
         write_sample(
@@ -323,40 +389,13 @@ impl queue::Sink for McapSink {
     }
 }
 
-/// A declared input of the recording.
-struct RecorderInput {
-    subscriber: reiny::RawSubscriber,
-    domain: String,
-    contract: reiny::bindings::EndpointContract,
-}
-
-impl RecorderInput {
-    fn item(&self, sample: reiny::RawEnvelope) -> queue::Item {
-        let key = format!(
-            "{KEY_ROOT}/{}/{}/@out/{}/{}",
-            self.domain,
-            sample.source,
-            sample.source_port,
-            crate::bus::topic_type(&self.contract)
-        );
-        (key, sample)
-    }
-}
+/// A declared input of the recording. Its samples go into the queue as they arrive.
+struct RecorderInput(reiny::RawSubscriber);
 
 impl queue::Input for RecorderInput {
-    async fn next(&mut self) -> Option<queue::Item> {
-        let sample = self.subscriber.recv().await?;
-        Some(self.item(sample))
-    }
-
-    fn waiting(&mut self) -> Option<queue::Item> {
-        let sample = self.subscriber.try_recv()?;
-        Some(self.item(sample))
-    }
-
-    fn seen(&self) -> (u64, u64) {
-        let stats = self.subscriber.stats();
-        (stats.received, stats.dropped)
+    async fn follow(&mut self) {
+        // Nothing is handed out here. Being polled brings the retained values of a latched input.
+        while self.0.recv().await.is_some() {}
     }
 }
 
@@ -410,21 +449,18 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let runtime = tokio::runtime::Runtime::new()?;
     let interrupt = stop.clone();
-    ctrlc::set_handler(move || {
+    stop_on_signals(&runtime, move || {
         interrupt.send_replace(true);
-    })
-    .context("installing Ctrl+C handler")?;
+    })?;
     let (session, _) = args.bus.open()?;
     let engine = reiny_engine_zenoh::Zenoh::from_session(session);
-    let runtime = tokio::runtime::Runtime::new()?;
     let out = args
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.mcap", utc_stamp(now_unix_nanos()))));
-    let file = std::io::BufWriter::new(
-        std::fs::File::create(&out).with_context(|| format!("creating {}", out.display()))?,
-    );
+    let file = std::io::BufWriter::new(outfile::create(&out)?);
     let mut state = RecordChannels {
         writer: mcap::Writer::with_options(
             file,
@@ -741,6 +777,7 @@ fn record_inputs(
     bindings: &reiny::bindings::ModuleBindings,
     domain: &str,
     fingerprints: &BTreeMap<String, u64>,
+    intake: &queue::Intake,
 ) -> Result<Vec<RecorderInput>> {
     let mut inputs = Vec::new();
     for (name, port) in &bindings.inputs {
@@ -750,11 +787,22 @@ fn record_inputs(
             keys.iter().all(|key| fingerprints[key] == expected),
             "declared input sources disagree on schema fingerprint"
         );
-        inputs.push(RecorderInput {
-            subscriber: cloudy.raw_input(name, &port.contract.type_name, expected)?,
-            domain: domain.to_owned(),
-            contract: port.contract.clone(),
-        });
+        let intake = intake.clone();
+        let prefix = format!("{KEY_ROOT}/{domain}");
+        let ty = crate::bus::topic_type(&port.contract).to_owned();
+        // On the engine's receive thread: `offer` never waits.
+        let each = move |sample: Option<reiny::RawEnvelope>| {
+            intake.offer(sample.map(|sample| {
+                let (source, port) = (&sample.source, &sample.source_port);
+                (format!("{prefix}/{source}/@out/{port}/{ty}"), sample)
+            }));
+        };
+        inputs.push(RecorderInput(cloudy.raw_input_each(
+            name,
+            &port.contract.type_name,
+            expected,
+            each,
+        )?));
     }
     cloudy.ready()?;
     Ok(inputs)
@@ -1368,6 +1416,60 @@ fn civil(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     let y = if mo <= 2 { y + 1 } else { y };
     (y, mo, d, h, mi, s)
+}
+
+#[cfg(test)]
+mod ending_tests {
+    use super::Ending;
+
+    #[test]
+    fn the_last_line_says_what_is_missing() {
+        let whole = Ending {
+            written: 7,
+            dropped: 0,
+            transport_closed: false,
+            moved_away: false,
+        };
+        assert_eq!(whole.to_string(), "7 messages, 0 dropped");
+        assert!(super::ensure_whole(&whole, "a").is_ok());
+        for (ending, said) in [
+            (
+                Ending {
+                    dropped: 2,
+                    ..whole
+                },
+                "complete file, 2 samples lost (7 messages written)",
+            ),
+            (
+                Ending {
+                    transport_closed: true,
+                    ..whole
+                },
+                "complete file, but the transport closed: what was sent after that is missing \
+                 (7 messages written)",
+            ),
+            (
+                Ending {
+                    dropped: 2,
+                    transport_closed: true,
+                    ..whole
+                },
+                "complete file, 2 samples lost, but the transport closed: what was sent after \
+                 that is missing (7 messages written)",
+            ),
+            (
+                Ending {
+                    moved_away: true,
+                    ..whole
+                },
+                "moved or removed while recording: the file is not under this name (7 messages \
+                 written to it)",
+            ),
+        ] {
+            assert_eq!(ending.to_string(), said);
+            assert!(super::ensure_whole(&ending, "a").is_err(), "{said}");
+        }
+    }
 }
 
 #[cfg(test)]

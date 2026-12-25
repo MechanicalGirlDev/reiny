@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### A module that cannot mark its withdrawal ends itself
+
+- The owner stops a module that withdrew its readiness and goes on running. It
+  learns of that from a file the module leaves beside its report; where that file
+  could not be created (a read-only or deleted directory, a quota, no free inode),
+  the module stayed `Degraded` for good. The SDK now does what the owner would
+  have done: once no context of the process is ready, after 2 s it requests
+  shutdown, and 2 s later it ends the process, and its owned children, with
+  status 1. A closed transport with a mark that cannot be written had no limit for
+  the cleanup; it now has about 4 s. `restart` applies to such an exit, unlike to a stop by the owner.
+  A lost network never does this.
+
+### `reiny-link`: sending no longer validates the peer's Hello each time
+
+- `Link` validated the whole port table of the peer's Hello again for every message
+  it sent, comparing every entry with every other one. On a 400 MHz STM32H743 one
+  send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
+  validated only when it arrives. The checks, the API and the wire format are
+  unchanged.
+
 ### Breaking: a full `fifo` input drops its oldest sample
 
 Up to 0.12.0 a subscriber with the default `fifo` buffer that held 256 unread
@@ -44,19 +64,29 @@ reports a failed write on standard error.
 ### Breaking: `bag record` keeps what arrived, and exits 1 when it could not
 
 - A disk that fell behind for longer than the input buffers covered lost samples
-  without a word, and the exit status was 0. The recorder now holds up to 256 MiB
-  of samples, writes them after Ctrl+C, `--duration` or a stop, and counts what
-  reached it and is not in the file. The memory grows only as the buffer fills.
-- The last line is `<file> — N messages, 0 dropped` (exit 0),
-  `<file> — complete file, M samples lost (N messages written)` (exit 1) or
-  `<file> — incomplete file: <why>` (exit 1). Update scripts that read
+  without a word, and the exit status was 0. The recorder now takes every sample
+  as it arrives (the `buffer:` of an input does not apply), holds up to 256 MiB of
+  them for all inputs together, writes them after Ctrl+C, `--duration` or a stop,
+  and counts what reached it and is not in the file. The log time of a sample is
+  when it arrived, not when it was written.
+- The last line is `<file> — N messages, 0 dropped` (exit 0), or with exit 1
+  `<file> — complete file, M samples lost (N messages written)`,
+  `<file> — complete file, but the transport closed: what was sent after that is
+  missing (N messages written)`, `<file> — moved or removed while recording: …` or
+  `<file> — incomplete file: <why>`. Update scripts that read
   `<file> — N messages`.
 - When a deployment stops the recorder, it writes for at most 1 s and then
   completes the file. 1.8 s after the stop it prints the `incomplete file` line if
   the file is not complete yet, and goes on until the owner kills it.
-- In a deployment, an `--out` that is already there and not empty is renamed to
-  `<name>.<n>.<extension>` instead of being written over, so `restart: on_failure`
-  keeps what was recorded. Nothing deletes these files.
+- An `--out` that is already there is renamed to `<name>.<n>.<extension>` instead
+  of being written over, also when started by hand. Nothing deletes these files.
+  Leave a recorder at `restart: manual`: with `on_failure` one that ends by itself,
+  with `--duration` or on a full disk, is started again and again.
+- SIGTERM and SIGHUP end a recording as Ctrl+C does. Before, they left a file that
+  could not be read. A SIGHUP that is ignored (`nohup`) stays ignored.
+- A recorder whose transport closes under it says so and exits 1.
+- `--ready-json` records as before, without the queue, the count and the last
+  line. It too keeps an existing `--out` and ends on SIGTERM and SIGHUP.
 
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
@@ -100,9 +130,10 @@ A module of a deployment whose transport closes, that way or because the program
 closes the session it handed in while the module is not shutting down, can no longer be
 reached by `reiny stop`. It now requests shutdown, logs `the transport closed:
 ...`, withdraws its readiness, and `run_with` returns an error, so `restart` acts
-as set. A task that ends this way is `Failed` whatever it exits with, as long as
-the reason can be written beside the report: with a full disk, or a mark only half
-written, a task that exits 0 is `Completed`. A launcher older than this release
+as set. A task that ends this way is `Failed` whatever it exits with: the reason is
+the name of an empty file beside the report, which a full disk often still takes.
+Only where no file can be created there (a read-only or deleted directory, no free
+inode) is a task that exits 0 `Completed`. A launcher older than this release
 goes by the exit status. A cleanup of more than 2 s ends
 the module `Failed` without a restart. A component host fails with
 `ReadinessLost`. A network that is only lost for a while does not do any of this.
