@@ -77,6 +77,21 @@ impl Owner<'_> {
         }
     }
 
+    /// The same where component hosts are replaced, without waiting: nothing reads the
+    /// record, so it is no reason to stop a host or to keep one down. A rename that fails is
+    /// logged. One that hangs holds the writer, and with it the state and the next `apply`.
+    pub(super) fn record_later(&self, staged: &StagedPlan) {
+        let staged = staged.0.clone();
+        self.writer
+            .write(self.cache.join("prepared.json"), move |record| {
+                if let Err(error) = rename(&staged, record) {
+                    let error = format!("{error:#}");
+                    tracing::warn!(%error, "the plan on record is not the one that runs");
+                }
+                Ok(())
+            });
+    }
+
     /// In place of a rename that still waits, or after one that hangs. Nothing waits for it.
     pub(super) fn write_running_plan(&self) {
         let running = self.desired.clone();

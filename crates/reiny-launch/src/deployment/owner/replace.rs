@@ -46,16 +46,9 @@ impl Owner<'_> {
             std::thread::park_timeout(TICK);
         }
         // Retiring takes a while, in which a stop may arrive or a kept host may end the
-        // deployment. Otherwise the new plan becomes the record, which takes a while too.
-        let abandoned = |owner: &Self| owner.hosted.as_ref().is_some_and(hosted::Hosted::abandoned);
-        if !(since.interrupted)()
-            && !abandoned(self)
-            && let Err(error) = self.commit_plan(staged, since.interrupted)
-        {
-            return self.give_up(error).map(|()| true);
-        }
+        // deployment.
         let stopped = (since.interrupted)();
-        if stopped || abandoned(self) {
+        if stopped || self.hosted.as_ref().is_some_and(hosted::Hosted::abandoned) {
             if stopped {
                 self.stop_all()?;
                 self.status.phase = DeploymentPhase::Stopped;
@@ -74,6 +67,7 @@ impl Owner<'_> {
                 self.status.error.as_deref().unwrap_or("unknown failure")
             );
         }
+        self.record_later(staged);
         let hosts = self.status.component_hosts.clone();
         let components = self.status.components.clone();
         self.desired = prepared.clone();

@@ -1486,9 +1486,13 @@ or does not answer holds back neither a stop nor failure handling.
 - It then writes the new plan in full to `.reiny/prepared.json.next`, also before
   it stops anything. If that fails, it is refused with `nothing was changed: the
   new plan cannot be recorded`. Once what the plan replaces has stopped, the file
-  is renamed to `prepared.json`. If the rename fails or is not answered within
-  10 s, everything is stopped and `apply` says why. The same happens when a new
-  module cannot be started and the state cannot be written either.
+  is renamed to `prepared.json`, which nothing reads: it is a record.
+  - With component hosts the rename is not waited for. The new hosts start at
+    once; if it fails, the owner logs `the plan on record is not the one that
+    runs` in `.reiny/owner.log`, and `apply` does not say so.
+  - With process modules, a rename that fails or is not answered within 10 s stops
+    everything, and `apply` says why. The same happens when a new module cannot be
+    started and the state cannot be written either.
 - Where the owner runs inside a longer-lived process and ends while the disk still
   holds a write, the deployment's lock is kept until that write has returned: it
   would otherwise land on the state of a new owner.

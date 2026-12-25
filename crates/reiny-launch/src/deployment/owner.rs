@@ -676,10 +676,14 @@ impl Owner<'_> {
             return Err(error);
         }
         // Stopping what the plan replaces takes a while, in which a stop may arrive.
+        // Component hosts do not wait for the record, process modules do.
         let recorded = if (since.interrupted)() {
             Ok(())
-        } else {
+        } else if prepared.components.is_empty() {
             self.commit_plan(staged, since.interrupted)
+        } else {
+            self.record_later(staged);
+            Ok(())
         };
         if (since.interrupted)() {
             self.stop_all()?;

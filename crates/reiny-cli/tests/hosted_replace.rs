@@ -45,5 +45,6 @@ fn main() -> anyhow::Result<()> {
     scenarios::a_loop_stuck_while_every_host_restarts_lets_go_of_the_new_ones()?;
     scenarios::a_record_that_hangs_on_a_removal_stops_nothing()?;
     scenarios::a_stop_is_answered_while_the_record_of_a_removal_hangs()?;
+    scenarios::a_record_that_cannot_be_renamed_holds_no_host_back()?;
     scenarios::an_old_host_that_fails_its_stop_suspends_nothing()
 }

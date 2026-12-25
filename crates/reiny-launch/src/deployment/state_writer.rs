@@ -186,7 +186,6 @@ impl StateWriter {
         }
     }
 
-    /// The error of a write that failed, told once.
     /// The failed write that [`Self::failure`] has yet to tell, which stays for it.
     pub(super) fn failing(&self) -> Option<String> {
         self.0
@@ -196,6 +195,7 @@ impl StateWriter {
             .map(|error| format!("{error:#}"))
     }
 
+    /// The error of a write that failed, told once.
     pub(super) fn failure(&self) -> Result<()> {
         match self.0.queue().error.take() {
             Some(error) => Err(error),
