@@ -139,7 +139,9 @@ LocalBus sessions communicate only with sessions attached to that same object.
 Use the generated `.kt` source in package `dev.mechanicalgirl.reiny`, the
 native library for each target architecture, and JNA 5. The generated source
 specifies its imports; Kotlin objects support deterministic `.use { ... }`
-cleanup. Compile `bindings/kotlin/Smoke.kt` together with the generated source:
+cleanup. The text of an error is in `FfiException.Failure.reason` here, not
+`message` as in the other languages, because `Throwable` has a `message` of its
+own. Compile `bindings/kotlin/Smoke.kt` together with the generated source:
 
 ```sh
 kotlinc bindings/generated/kotlin/dev/mechanicalgirl/reiny/*.kt bindings/kotlin/Smoke.kt \
