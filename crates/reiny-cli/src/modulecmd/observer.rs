@@ -1,6 +1,8 @@
 use super::{BTreeMap, Context, Duration, KEY_ROOT, PreparedDeployment, Result, RwLock, Wait};
 use super::{ZenohOptions, zenoh};
 use reiny_engine_zenoh::zenoh::query::ConsolidationMode;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Mutex, PoisonError};
 
 pub(super) mod bounded;
 
@@ -12,6 +14,7 @@ type Sessions = BTreeMap<String, (String, zenoh::Session)>;
 pub(super) struct BusObserver {
     domain: String,
     sessions: RwLock<Sessions>,
+    closer: Closer<Sessions>,
 }
 
 impl BusObserver {
@@ -19,6 +22,7 @@ impl BusObserver {
         Self {
             domain,
             sessions: RwLock::new(BTreeMap::new()),
+            closer: Closer(Mutex::new(None)),
         }
     }
 
@@ -80,10 +84,8 @@ impl bounded::Bus for BusObserver {
                 .map_err(|_| anyhow::anyhow!("observer registry poisoned"))?,
             sessions,
         );
-        // Closing a session may wait for the bus. Without a thread it is closed here.
-        if let Err(error) = std::thread::Builder::new().spawn(move || drop(unused)) {
-            tracing::warn!(%error, "closed the unused bus sessions in place");
-        }
+        // Closing a session may wait for the bus.
+        self.closer.drop_aside(unused);
         Ok(())
     }
 
@@ -125,6 +127,34 @@ impl bounded::Bus for BusObserver {
     }
 }
 
+/// Drops on one thread what may hang in being dropped. A later value waits for an earlier
+/// one, so that no number of hanging ones adds a thread.
+struct Closer<T>(Mutex<Option<Sender<T>>>);
+
+impl<T: Send + 'static> Closer<T> {
+    /// Without a thread, `value` is dropped here.
+    fn drop_aside(&self, value: T) {
+        let mut queue = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.is_none() {
+            let (sender, values) = channel::<T>();
+            match std::thread::Builder::new()
+                .name("reiny-close".into())
+                .spawn(move || values.into_iter().for_each(drop))
+            {
+                Ok(_) => *queue = Some(sender),
+                Err(error) => {
+                    tracing::warn!(%error, "closed the unused bus sessions in place");
+                    return;
+                }
+            }
+        }
+        if let Some(queue) = queue.as_ref() {
+            // The thread ends only with this sender.
+            drop(queue.send(value));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -135,6 +165,40 @@ mod tests {
 
     use super::bounded::{Bounded, Bus, LIMITS};
     use super::*;
+
+    /// Says that it is being dropped, and then hangs until `release` is gone.
+    struct Hangs(
+        std::sync::mpsc::Sender<()>,
+        Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    );
+
+    impl Drop for Hangs {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            drop(self.1.lock().map(|release| release.recv()));
+        }
+    }
+
+    #[test]
+    fn hanging_drops_share_one_thread() -> Result<()> {
+        let closer = Closer(std::sync::Mutex::new(None));
+        let (begun, begins) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let released = Arc::new(std::sync::Mutex::new(released));
+        for _ in 0..3 {
+            closer.drop_aside(Hangs(begun.clone(), Arc::clone(&released)));
+        }
+        begins.recv_timeout(Duration::from_secs(10))?;
+        ensure!(
+            begins.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second drop began beside the hanging one"
+        );
+        drop(release);
+        for _ in 0..2 {
+            begins.recv_timeout(Duration::from_secs(10))?;
+        }
+        Ok(())
+    }
 
     fn failed<E: std::fmt::Display>(error: E) -> anyhow::Error {
         anyhow::anyhow!("{error}")
