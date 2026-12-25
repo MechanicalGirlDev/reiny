@@ -84,7 +84,7 @@ fn cleans_up_without_a_log(mode: &str) -> ! {
     };
     for stream in [1, 2] {
         // SAFETY: both descriptors are open; the call touches no memory.
-        assert!(unsafe { libc::dup2(lost.as_raw_fd(), stream) } == stream);
+        assert_eq!(unsafe { libc::dup2(lost.as_raw_fd(), stream) }, stream);
     }
     let cleaned = std::env::var_os(CLEANED).expect("marker");
     let mut options = options("driver");
