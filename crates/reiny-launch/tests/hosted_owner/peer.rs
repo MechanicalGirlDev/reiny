@@ -147,6 +147,8 @@ pub(super) fn run() -> Result<()> {
     } else {
         Fault::Healthy
     };
+    // Held open until the host ends.
+    let _strangers = stranger::connect(fault, bootstrap.address, &bootstrap.identity)?;
     let mut peer = Peer {
         socket: TcpStream::connect(bootstrap.address)?,
         events: TcpStream::connect(config.address)?,
@@ -175,7 +177,10 @@ pub(super) fn run() -> Result<()> {
             let command = peer.command()?;
             return peer.finish(&command);
         }
-        Fault::Nonce
+        Fault::BinaryStranger
+        | Fault::SilentStranger
+        | Fault::Strangers
+        | Fault::Nonce
         | Fault::Digest
         | Fault::Generation
         | Fault::Sequence
@@ -230,3 +235,5 @@ mod authentication;
 
 #[path = "peer/reports.rs"]
 mod reports;
+#[path = "peer/stranger.rs"]
+mod stranger;
