@@ -12,8 +12,8 @@
   module built on the SDK then shuts down with its own cleanup, so a bus that hangs
   does not cost it. Each module now has a lease pipe of its own.
 - With such a bus `reiny stop` takes up to about 4 s, and up to about 8 s while failed
-  modules are still being stopped. Where the bus has only just fallen silent, up to 3 s
-  come on top of either: up to about 11 s, more than a container's 10 s.
+  modules are still being stopped. A stop does not wait for a readiness answer that is
+  under way.
 - The owner no longer closes its bus sessions when it ends, so a peer that does not
   answer cannot delay its exit.
 - A module's answer to a stop request now reaches the owner at once, also while
