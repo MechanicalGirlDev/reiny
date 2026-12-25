@@ -34,9 +34,11 @@
   them for all inputs together, writes them after Ctrl+C, `--duration` or a stop,
   and counts what reached it and is not in the file. The log time of a sample is
   when it arrived, not when it was written.
-- The last line is `<file> — N messages, 0 dropped` (exit 0),
-  `<file> — complete file, M samples lost (N messages written)` (exit 1) or
-  `<file> — incomplete file: <why>` (exit 1). Update scripts that read
+- The last line is `<file> — N messages, 0 dropped` (exit 0), or with exit 1
+  `<file> — complete file, M samples lost (N messages written)`,
+  `<file> — complete file, but the transport closed: what was sent after that is
+  missing (N messages written)`, `<file> — moved or removed while recording: …` or
+  `<file> — incomplete file: <why>`. Update scripts that read
   `<file> — N messages`.
 - When a deployment stops the recorder, it writes for at most 1 s and then
   completes the file. 1.8 s after the stop it prints the `incomplete file` line if
