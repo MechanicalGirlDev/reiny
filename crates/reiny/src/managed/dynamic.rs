@@ -12,7 +12,7 @@ use crate::encoded::EncodedType;
 use crate::engine::Key;
 use crate::pubsub::PublisherCore;
 use crate::service::{DeclaredRpcClient, DeclaredRpcServer};
-use crate::{ModuleContext, RawSubscriber, Result, validate_segment};
+use crate::{ModuleContext, RawEnvelope, RawSubscriber, Result, validate_segment};
 
 /// An owned, declared publisher of encoded protobuf messages.
 pub struct DeclaredPublisher {
@@ -121,6 +121,46 @@ impl ModuleContext {
 
     /// Subscribe to a named input's exact prepared sources and receive encoded protobuf.
     pub fn raw_input(&self, name: &str, type_name: &str, schema: u64) -> Result<RawSubscriber> {
+        self.declare_raw_input(name, type_name, schema, None)
+    }
+
+    /// Whether the transport closed under the module. Nothing sent after that arrived, and how
+    /// much that was cannot be known.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn transport_closed(&self) -> bool {
+        self.shutdown_handle().is_transport_closed()
+    }
+
+    /// [`raw_input`](Self::raw_input) whose samples go to `each` as they arrive, for a program
+    /// that keeps every one itself: reiny holds and drops none, so the input's `buffer` does not
+    /// apply and [`SubscriberStats::dropped`](crate::SubscriberStats::dropped) stays 0. `None`
+    /// stands for a sample of another schema than the input's. The retained values of a latched
+    /// input come through `each` too, while [`RawSubscriber::recv`] is polled.
+    ///
+    /// `each` runs on the thread the engine receives on, which every other subscription and
+    /// `reiny stop` wait for. It must never block, wait for anyone who can block, do I/O, or
+    /// write a log line (a pipe nobody reads blocks it). A panic in it ends the engine, as in
+    /// any callback; for a retained value, which comes through `recv`, it unwinds out of `recv`
+    /// instead and the engine stays up.
+    #[doc(hidden)]
+    pub fn raw_input_each(
+        &self,
+        name: &str,
+        type_name: &str,
+        schema: u64,
+        each: impl Fn(Option<RawEnvelope>) + Send + Sync + 'static,
+    ) -> Result<RawSubscriber> {
+        self.declare_raw_input(name, type_name, schema, Some(Box::new(each)))
+    }
+
+    fn declare_raw_input(
+        &self,
+        name: &str,
+        type_name: &str,
+        schema: u64,
+        each: Option<crate::pubsub::Each>,
+    ) -> Result<RawSubscriber> {
         let contract = self.named_contract(name, true, PortKind::Stream)?;
         let mut ports = self.lock_ports(name, true)?;
         let live = Arc::new(());
@@ -145,6 +185,7 @@ impl ModuleContext {
             contract.replay == Replay::Last,
             latest_depth(contract),
             Some((&key, schema)),
+            each,
         )?
         .retain_port_lease(Box::new(self.port_lease(live)));
         ports.inputs.insert(name.to_owned(), registration);

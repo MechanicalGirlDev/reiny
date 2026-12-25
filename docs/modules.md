@@ -565,7 +565,7 @@ The value counts for everything of that module that blocks: `command` puts,
 queries and replies. The price is that a link which only stalls, as on Wi-Fi, is
 closed sooner, and what is sent meanwhile is lost although `put` returns `Ok`.
 With a 100 Hz `command` beside a 500 KB/s `sensor` stream and a 6 s stall,
-nothing was lost with the default, and 212 to 310 of about 600 samples with
+nothing was lost with the default, and about 200 to 350 of 600 samples with
 500 ms. A component host cannot set it: its `zenoh_config` accepts only connect
 and listen endpoints and multicast scouting.
 
@@ -1233,6 +1233,22 @@ carry data:
 Component deployments (`component_hosts`) are an exception: a changed `apply`
 stops every host before the owner admits the new plan. If that plan then fails,
 nothing that ran before it is still running.
+
+### A recorder in a deployment
+
+`reiny bag record` as a module has limits that the exit status of `reiny stop`
+does not show:
+
+- `reiny stop` ending with 0 does not say that the recording is good. The
+  recorder is killed 2 s after the stop, and on a slow disk 994 of 9000 samples
+  could be read afterwards. Look at the last line in the module's log, and at the
+  file.
+- A link that broke and came back is not seen: a recorder frozen for 8 s was
+  missing 20006 of 26000 samples and ended with `0 dropped`, exit 0 and nothing
+  in its log, also when the publisher had ended meanwhile. `0 dropped` counts
+  what the recorder received and could not write.
+- A frozen recorder (SIGSTOP, a debugger) holds up publishers with
+  `qos: command` for up to 5 s.
 
 ### Stopping during an `apply`
 
