@@ -607,7 +607,7 @@ fn a_file_that_could_not_be_written_is_called_incomplete() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-/// A disk that can be made to hang: while the file `$HOLD` is there, a write to a recording waits.
+/// A disk that can be made to hang: while the file `$HOLD` is there, a write to a recording waits, or with `$SLOW` takes that many microseconds.
 #[cfg(target_os = "linux")]
 const HANGING_DISK: &str = r#"
 #define _GNU_SOURCE
@@ -625,8 +625,12 @@ ssize_t write(int fd, const void *buffer, size_t count) {
   ssize_t n = hold ? readlink(link, path, sizeof path - 1) : 0;
   path[n > 0 ? n : 0] = 0;
   // A file another recorder moved aside keeps its old name here, followed by more.
+  const char *slow = getenv("SLOW");
   if (strstr(path, ".mcap"))
-    while (access(hold, F_OK) == 0) usleep(10000);
+    while (access(hold, F_OK) == 0) {
+      usleep(slow ? atoi(slow) : 10000);
+      if (slow) break;
+    }
   return real(fd, buffer, count);
 }
 "#;
@@ -805,10 +809,11 @@ fn a_recorder_that_gives_up_names_its_own_file() {
     assert!(finish(second).status.success());
 }
 
-/// `--ready-json` catches the same signals: a disk that hangs must not leave only `kill -9`.
+/// A disk that is slow but answers every write gets a `--ready-json` recording complete, however
+/// long that takes.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_ready_json_recorder_does_not_stay_on_a_hanging_disk() {
+fn a_ready_json_recorder_completes_its_file_on_a_slow_disk() {
     let launch = Launch::new();
     let (shim, hold) = hanging_disk(&launch);
     let mut recorder = Command::new(BIN)
@@ -820,6 +825,7 @@ fn a_ready_json_recorder_does_not_stay_on_a_hanging_disk() {
         .arg(launch.path("run.mcap"))
         .env("LD_PRELOAD", &shim)
         .env("HOLD", &hold)
+        .env("SLOW", "100000")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -829,14 +835,25 @@ fn a_ready_json_recorder_does_not_stay_on_a_hanging_disk() {
     stdout.read_line(&mut ready).expect("ready");
     assert!(ready.contains("bag_ready"), "{ready}");
     std::thread::sleep(Duration::from_millis(300));
-    launch.publish(3, 0);
-    std::thread::sleep(Duration::from_millis(300));
-    std::fs::write(&hold, "").expect("hold");
-    signal(&recorder, "-TERM");
-    let output = finish(recorder);
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains("run.mcap — incomplete file"), "{said}");
-    let rest: Vec<_> = stdout.lines().map(|line| line.expect("line")).collect();
-    assert!(rest.is_empty(), "stdout carries events only: {rest:?}");
+    std::fs::write(&hold, "").expect("slow");
+    for seq in 0..220 {
+        launch.publish_large(seq, 64 << 10);
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let begin = Instant::now();
+    signal(&recorder, "-INT");
+    while recorder.try_wait().expect("record").is_none() {
+        assert!(begin.elapsed() < Duration::from_secs(90), "still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let took = begin.elapsed();
+    let output = recorder.wait_with_output().expect("record");
+    let said: Vec<_> = stdout.lines().map(|line| line.expect("line")).collect();
+    assert!(output.status.success(), "after {took:?}: {output:?}");
+    assert!(
+        said.iter()
+            .any(|line| line.contains("bag_finished") && line.contains("220")),
+        "{said:?}"
+    );
+    assert_eq!(recorded(&launch.path("run.mcap")).len(), 220);
 }
