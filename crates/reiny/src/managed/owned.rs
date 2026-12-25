@@ -54,6 +54,33 @@ pub(crate) fn is_listed(pid: u32) -> bool {
     running().contains_key(&pid)
 }
 
+/// How long a process has to end once the SDK asks it to from within: the grace of `reiny stop`.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// `stop`, and `end` the process [`EXIT_GRACE`] later, whatever has become of that. `stop` and
+/// then `say` run on a thread named `name`, beside this one, which keeps the time: neither a
+/// stop hook nor a full log pipe may hold back the forced exit. Without a thread, only `stop`
+/// runs, here.
+pub(super) fn stop_then_end(
+    name: &str,
+    stop: impl Fn() + Clone + Send + 'static,
+    say: impl FnOnce() + Send + 'static,
+    end: impl FnOnce(),
+) {
+    let stopping = stop.clone();
+    let spawned = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            stopping();
+            say();
+        });
+    if spawned.is_err() {
+        stop();
+    }
+    std::thread::sleep(EXIT_GRACE);
+    end();
+}
+
 /// Kill the owned children and end the process, as [`leave`] does.
 pub(crate) fn exit_now(code: i32) -> ! {
     // Held to the end: no child can be spawned behind this. Nothing is logged while it is held.

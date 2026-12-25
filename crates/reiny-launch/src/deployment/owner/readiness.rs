@@ -12,10 +12,12 @@ pub(super) fn withdrawn(report: &Path) -> bool {
     mark(report).exists()
 }
 
-/// Whether the mark beside `report` says that the transport closed under the module. A mark that
-/// says nothing is a withdrawal like any other, and so is the mark of an older SDK.
+/// Whether the SDK said, by the name of a second file, that the transport closed under the
+/// module. Without it a mark is a withdrawal like any other, as the mark of an older SDK.
 pub(super) fn transport_closed(report: &Path) -> bool {
-    std::fs::read_to_string(mark(report)).is_ok_and(|said| said.starts_with("transport-closed"))
+    let mut closed = mark(report).into_os_string();
+    closed.push(".transport-closed");
+    Path::new(&closed).is_file()
 }
 
 fn mark(report: &Path) -> PathBuf {

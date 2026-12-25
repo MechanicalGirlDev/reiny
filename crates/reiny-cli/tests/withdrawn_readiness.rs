@@ -8,6 +8,8 @@
 
 #[path = "withdrawn_readiness/owner_log.rs"]
 mod owner_log;
+#[path = "withdrawn_readiness/unmarked.rs"]
+mod unmarked;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -51,12 +53,58 @@ fn module() {
     let (Some(mode), Some(root)) = (argument("mode="), argument("root=")) else {
         return;
     };
+    if std::env::args().any(|argument| argument == "alone=yes") {
+        // SAFETY: `setsid` changes only the session and group of this process.
+        assert!(unsafe { libc::setsid() } > 0, "no session of its own");
+    }
     if mode.starts_with("own-") {
         own_session(&mode, &PathBuf::from(root));
         return;
     }
     let options = RuntimeOptions::from_args("module", ZenohOptions::default());
+    if mode == "blocked-host" {
+        blocked_host(options, &PathBuf::from(root));
+        return;
+    }
     reiny::run_with(options, |cloudy| serve(cloudy, mode, PathBuf::from(root))).expect("module");
+}
+
+/// A host that withdraws its readiness while the one thread that would act on it is blocked.
+fn blocked_host(options: RuntimeOptions, root: &Path) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let cloudy = ModuleContext::open(options).await.expect("module");
+        let directory = root.join("host-runtime");
+        std::fs::create_dir(&directory).expect("directory");
+        let program = cloudy.artifact("child").expect("child");
+        let mut command = tokio::process::Command::new(program);
+        command.arg(format!("root={}", root.display()));
+        // As a driver that detaches: nothing but this module knows it then.
+        command.arg("alone=yes");
+        let mut child = cloudy
+            .spawn_owned_child("driver", &mut command, &directory)
+            .expect("child");
+        child.wait_ready().await.expect("child ready");
+        cloudy.ready().expect("ready");
+        std::fs::write(
+            root.join("blocked-host.pid"),
+            std::process::id().to_string(),
+        )
+        .expect("pid");
+        while !root.join("fail").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Holds the only worker, on which the supervisor of the child would run.
+        tokio::spawn(async { std::thread::sleep(Duration::from_secs(60)) });
+        std::thread::sleep(Duration::from_millis(200));
+        drop(cloudy);
+        std::thread::sleep(Duration::from_secs(60));
+        drop(child);
+    });
 }
 
 /// The session the owner's arguments describe, opened by the program itself.
@@ -134,9 +182,12 @@ fn own_session(mode: &str, root: &Path) {
         match mode {
             "own-panics" => panic_a_callback(&engine),
             "own-panics-unmarked" => {
-                // A directory where the mark goes: it cannot be written, as on a full disk.
+                // Directories where the mark and the file that says why go: neither can be
+                // created, as where no new file is taken.
                 let mut mark = std::env::var_os("REINY_MODULE_REPORT").expect("report");
                 mark.push(".withdrawn");
+                std::fs::create_dir(&mark).expect("directory");
+                mark.push(".transport-closed");
                 std::fs::create_dir(mark).expect("directory");
                 panic_a_callback(&engine);
             }
@@ -199,6 +250,16 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
         }
         "port-dropped" => drop(output),
         "ends" => return Ok(()),
+        // Asked to stop, it cleans up and returns as after any stop.
+        "port-dropped-heeds" => {
+            drop(output);
+            cloudy.shutdown().await;
+            // Longer than the SDK waits before it gives the module up: the port that went has
+            // requested the shutdown already.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            std::fs::write(root.join(format!("{mode}.cleaned")), "")?;
+            return Ok(());
+        }
         other => panic!("unknown mode {other}"),
     }
     std::future::pending().await
@@ -290,7 +351,7 @@ impl Deployment {
             if mode.starts_with("own-") && *mode != "own-stops-then-closes" {
                 manifest["run"]["kind"] = json!("task");
             }
-            if *mode == "host" {
+            if mode.ends_with("host") {
                 manifest["run"]["companions"] = json!(["child"]);
                 manifest["owned_children"] = json!({ "driver": { "outputs": ["value"] } });
             }

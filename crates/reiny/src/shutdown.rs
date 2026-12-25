@@ -27,6 +27,7 @@ pub(crate) struct Shutdown {
 struct Inner {
     flag: AtomicBool,
     transport_closed: AtomicBool,
+    given_up: AtomicBool,
     notify: Notify,
     hosted: Option<watch::Sender<Option<HostedEvent>>>,
     stop_hook: OnceLock<Arc<dyn StopHook>>,
@@ -108,6 +109,16 @@ impl Shutdown {
 
     pub(crate) fn is_transport_closed(&self) -> bool {
         self.inner.transport_closed.load(Ordering::SeqCst)
+    }
+
+    /// Readiness was withdrawn and could not be marked: shut down, and remember why.
+    pub(crate) fn give_up(&self) {
+        self.inner.given_up.store(true, Ordering::SeqCst);
+        self.trigger();
+    }
+
+    pub(crate) fn has_given_up(&self) -> bool {
+        self.inner.given_up.load(Ordering::SeqCst)
     }
 
     /// Poll whether it has been triggered.
