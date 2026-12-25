@@ -18,9 +18,11 @@ unchanged.
 
 - Dropping an `Iceoryx2` engine did not wait for its thread, so a process that
   ended right after left files in shared memory, even when it ended normally.
-  `Drop` now waits for the thread, for at most 500 ms: a callback that never
-  returns cannot hold it up longer, and a callback that drops the engine itself
-  does not wait. Nothing more is delivered once the engine is being dropped.
+  `Drop` now waits for the thread. A callback that never returns cannot hold it
+  up: all engines of a process together wait at most 500 ms (each at least
+  50 ms), a limit that is whole again after 2 s. A callback that drops the engine
+  itself does not wait. Nothing more is delivered once the engine is being
+  dropped.
 
 ## 0.12.3 - 2026-12-30
 

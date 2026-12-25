@@ -74,9 +74,16 @@ const INITIAL_SLICE: usize = 1024;
 const REQUESTS: usize = 4;
 /// How often presence (`Service::list`) is read = the upper bound on `watch_alive`'s lag.
 const POLL: Duration = Duration::from_millis(200);
-/// How long `Drop` waits for the engine thread. A round of it is over within [`POLL`] unless a
-/// callback holds it, and a module has 2 s to stop, so this leaves the rest of them alone.
+/// How long the drops of all engines of the process wait, in all, for their threads. A round of
+/// one is over within [`POLL`] unless a callback holds it, and a module has 2 s to stop, so this
+/// leaves the rest of them alone.
 const STOP_PATIENCE: Duration = Duration::from_millis(500);
+/// What a drop may wait even when nothing is left of that: a thread that is not held ends in it.
+const STOP_AT_LEAST: Duration = Duration::from_millis(50);
+/// The limit is whole again this long after the drop that began to use it up.
+const STOP_RENEWED_AFTER: Duration = Duration::from_secs(2);
+/// Since when drops have been waiting, and for how long in all.
+static WAITED: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
 /// The poll interval while waiting for a query's reply. `// ponytail: 1 ms poll; wait on a qev listener if a µs call is ever needed`
 const REPLY_POLL: Duration = Duration::from_millis(1);
 /// Longer query timeouts are cut to this (30 years), which an `Instant` can still hold.
@@ -467,8 +474,9 @@ fn end(dead: &AtomicBool, state: &Mutex<State>, tokens: &Tokens) {
 }
 
 /// Waits for the engine thread, so that what the engine holds in shared memory is gone when the
-/// process ends right after. It gives up after 500 ms: a callback of the program may hold the
-/// thread for ever. Dropped by one of its own callbacks, it does not wait.
+/// process ends right after. A callback of the program may hold the thread for ever, so it gives
+/// up: the drops of all engines of the process wait 500 ms in all (each at least 50 ms), and the
+/// limit is whole again after 2 s. Dropped by one of its own callbacks, it does not wait.
 impl Drop for Iceoryx2 {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -480,17 +488,29 @@ impl Drop for Iceoryx2 {
             return;
         }
         let began = Instant::now();
-        while !thread.is_finished() {
-            if began.elapsed() >= STOP_PATIENCE {
-                // Aside: a log that hangs must not hold up what waited long enough already.
-                let _ = std::thread::Builder::new().spawn(|| {
-                    tracing::warn!(
-                        "iceoryx2: a callback still holds the engine thread; leaving it behind"
-                    );
-                });
-                return;
+        let allowed = match *lock(&WAITED) {
+            Some((since, spent)) if since.elapsed() < STOP_RENEWED_AFTER => {
+                STOP_PATIENCE.saturating_sub(spent).max(STOP_AT_LEAST)
             }
+            _ => STOP_PATIENCE,
+        };
+        while !thread.is_finished() && began.elapsed() < allowed {
             std::thread::sleep(Duration::from_millis(1));
+        }
+        match &mut *lock(&WAITED) {
+            Some((since, spent)) if since.elapsed() < STOP_RENEWED_AFTER => {
+                *spent += began.elapsed();
+            }
+            waited => *waited = Some((began, began.elapsed())),
+        }
+        if !thread.is_finished() {
+            // Aside: a log that hangs must not hold up what waited long enough already.
+            let _ = std::thread::Builder::new().spawn(|| {
+                tracing::warn!(
+                    "iceoryx2: a callback still holds the engine thread; leaving it behind"
+                );
+            });
+            return;
         }
         // It has ended; a panic in it was reported when it happened.
         let _ = thread.join();

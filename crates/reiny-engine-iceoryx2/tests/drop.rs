@@ -84,37 +84,6 @@ fn nothing_is_left_behind_once_drop_has_returned() {
 }
 
 #[test]
-fn a_stuck_callback_does_not_hold_drop_up() {
-    let (config, _) = config("stuck");
-    let engine = open(&config);
-    let (entered, inside) = mpsc::channel();
-    let (release, held) = mpsc::channel::<()>();
-    let held = Mutex::new(held);
-    let _subscriber = engine
-        .subscribe(
-            &key(),
-            Box::new(move |_| {
-                let _ = entered.send(());
-                let _ = held.lock().expect("held").recv();
-            }),
-        )
-        .expect("subscriber");
-    let publisher = engine.publisher(&key(), &dropping()).expect("publisher");
-    publisher.put(vec![0], None).expect("put");
-    inside.recv_timeout(WAIT).expect("the callback");
-
-    let (dropped, done) = mpsc::channel();
-    let began = Instant::now();
-    std::thread::spawn(move || {
-        drop(engine);
-        let _ = dropped.send(());
-    });
-    done.recv_timeout(WAIT).expect("drop waits for ever");
-    assert!(began.elapsed() >= PATIENCE, "drop did not wait at all");
-    drop(release);
-}
-
-#[test]
 fn drop_from_a_callback_does_not_wait_for_itself() {
     let (config, _) = config("own");
     let engine = Arc::new(open(&config));

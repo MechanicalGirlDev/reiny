@@ -27,9 +27,10 @@ Sharing a native service by protobuf type does not connect same-type ports.
 Stream samples, RPC requests, and successful or error replies must match the
 declared endpoint target. Old key epochs are rejected.
 
-Dropping the engine waits for its thread, at most 500 ms, so that a process which
-ends right after leaves nothing of it in shared memory. A callback that never
-returns is left behind, and then so are the files.
+Dropping the engine waits for its thread, so that a process which ends right
+after leaves nothing of it in shared memory. A callback that never returns is
+left behind, and then so are the files. The engines of one process wait 500 ms
+for such threads in all, not each; the limit is whole again after 2 s.
 
 iceoryx2 is single-host. To see these launches from another machine (or from
 `reiny topic` / `reiny bag`, which stay on zenoh) run one `reiny bridge iceoryx2`.
