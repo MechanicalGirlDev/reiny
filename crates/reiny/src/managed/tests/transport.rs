@@ -233,6 +233,7 @@ async fn a_responder_dropped_by_an_engine_that_says_ok_ends_the_module() {
         .expect("module");
     let shutdown = cloudy.shutdown_handle();
     assert!(shutdown.is_transport_closed() && shutdown.is_triggered());
+    assert!(cloudy.transport_closed());
 }
 
 /// Until the reason is written no shutdown shows, but the loss counts already: `ready` must not
