@@ -2,8 +2,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP};
 use super::*;
@@ -18,6 +19,9 @@ struct Recorded {
     asked: Mutex<Vec<(String, Instant)>>,
     /// The module whose readiness cannot be read.
     unreadable: Mutex<Option<String>>,
+    /// A request does not return before this many have been made, for 5 s at most.
+    together: AtomicUsize,
+    made: Condvar,
 }
 
 impl Recorded {
@@ -42,6 +46,13 @@ impl ModuleObserver for Recorded {
         let name = namespace.rsplit('/').next().unwrap_or_default();
         let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
         asked.push((name.to_owned(), Instant::now()));
+        self.made.notify_all();
+        let wanted = self.together.load(Ordering::SeqCst);
+        let limit = Duration::from_secs(5);
+        drop(
+            self.made
+                .wait_timeout_while(asked, limit, |asked| asked.len() < wanted),
+        );
         Ok(())
     }
 }
@@ -635,4 +646,112 @@ fn a_stop_beside_a_fault_shows_that_the_deployment_is_stopping() -> Result<()> {
     let answer = answer_of(client)?;
     assert!(answer.contains("deployment Stopping"), "{answer}");
     Ok(())
+}
+
+/// `serve` puts a thread behind each request: one that is not answered holds no other back.
+#[test]
+fn the_served_owner_asks_while_a_request_is_unanswered() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-arm", "b-arm"], &["a-arm", "b-arm"])?;
+    withdraw(&mut deployment, observer, &["a-arm", "b-arm"])?;
+    observer.together.store(2, Ordering::SeqCst);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopper = Arc::clone(&stop);
+    let watcher = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let both = || observer.asked("a-arm").and(observer.asked("b-arm"));
+        while both().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stopper.store(true, Ordering::Release);
+    });
+    let Deployment { owner, .. } = deployment;
+    owner.serve(&stop, &|| Ok(()))?;
+    ensure!(watcher.join().is_ok(), "the watcher panicked");
+    let first = observer.asked("a-arm").context("a-arm not asked")?;
+    let second = observer.asked("b-arm").context("b-arm not asked")?;
+    let apart = first.max(second) - first.min(second);
+    assert!(apart < STOP_GRACE, "asked {apart:?} apart");
+    Ok(())
+}
+
+#[test]
+fn a_suspension_keeps_its_reason_as_the_error_of_the_deployment() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &["module"])?;
+    withdraw(&mut deployment, observer, &["module"])?;
+    until_suspended(&mut deployment)?;
+    let reason = format!("{}: {WITHDREW}", deployment.sibling("module"));
+    assert_eq!(deployment.owner.status.error, Some(reason));
+    Ok(())
+}
+
+#[test]
+fn a_restart_that_was_waiting_is_dropped_by_a_suspension() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &["module"])?;
+    let camera = deployment.sibling("camera");
+    let reaped = deployment.owner.reap(&camera);
+    reaped.map_err(anyhow::Error::msg)?;
+    deployment.owner.failed(&camera, "gone", true)?;
+    let later = Instant::now() + Duration::from_secs(600);
+    let due = deployment.owner.retries.get_mut(&camera);
+    *due.context("no restart waits")? = later;
+    withdraw(&mut deployment, observer, &["module"])?;
+    deployment.owner.observe()?;
+    assert!(deployment.owner.retiring.suspending());
+    // Had the restart been kept, it would be due now.
+    if let Some(due) = deployment.owner.retries.get_mut(&camera) {
+        *due = Instant::now();
+    }
+    // Nothing is restarted while the state is unwritten.
+    assert!(deployment.owner.writer.wait(IO_TIMEOUT));
+    deployment.owner.observe()?;
+    assert!(!running_still(&deployment, "camera"));
+    deployment.settle()
+}
+
+#[test]
+fn an_apply_during_the_stop_of_a_fault_starts_the_module_again() -> Result<()> {
+    let (mut deployment, _observer) = running(&["camera"], &[])?;
+    let before = status(&deployment, "camera").pid;
+    stop_failed(&mut deployment, "camera")?;
+    let prepared = deployment.owner.desired.clone();
+    deployment.owner.adopt(prepared, &|| false)?;
+    let after = status(&deployment, "camera");
+    assert!(after.pid.is_some() && after.pid != before, "{after:?}");
+    assert_eq!(after.error, None);
+    deployment.owner.stop_all()
+}
+
+/// An answer brings the grace, but never moves the limit of the request further out.
+#[test]
+fn a_late_answer_does_not_move_the_limit_of_the_request() -> Result<()> {
+    let (mut deployment, _observer) = running(&["camera"], &[])?;
+    let requests = hold_requests(&mut deployment);
+    stop_failed(&mut deployment, "camera")?;
+    let asked_at = Instant::now();
+    answer(&requests, "camera");
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_secs(3))?;
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_millis(3900))?;
+    assert!(running_still(&deployment, "camera"));
+    deployment
+        .owner
+        .advance(asked_at + Duration::from_secs(4))?;
+    assert!(!running_still(&deployment, "camera"));
+    deployment.settle()
+}
+
+/// What a blocking path has waited for is on record before it goes on.
+#[test]
+fn the_end_of_the_stops_is_recorded_before_what_follows() -> Result<()> {
+    let (mut deployment, _observer) = running(&["camera"], &[])?;
+    stop_failed(&mut deployment, "camera")?;
+    deployment.owner.finish_retiring()?;
+    assert!(deployment.owner.writer.wait(IO_TIMEOUT));
+    let record = crate::last_status(&deployment.owner.desired.root)?.context("no record")?;
+    let camera = &record.modules[&deployment.sibling("camera")];
+    assert_eq!(camera.phase, DeploymentPhase::Failed);
+    deployment.owner.stop_all()
 }
