@@ -5,6 +5,9 @@ use std::time::SystemTime;
 
 use super::{Context, DeploymentPhase, Owner, Result, STOP_GRACE};
 
+/// Why a module that withdrew its readiness itself, and did not end, has failed.
+pub(super) const WITHDREW: &str = "application withdrew its readiness";
+
 /// Whether the SDK left its mark beside `report`: it withdrew the readiness itself, after a
 /// fault or at the end of the module. A lost connection or a stalled process leaves none, and
 /// neither does an SDK older than the mark.
@@ -70,7 +73,7 @@ impl Owner<'_> {
             // A fault or the end of the module, and it has not exited within the grace of a
             // stop. It has been `Ready`, so the start deadline says nothing about it.
             Some(DeploymentPhase::Degraded) if withdrawn_for.is_some_and(|it| it >= STOP_GRACE) => {
-                Some("application withdrew its readiness")
+                Some(WITHDREW)
             }
             _ => None,
         })

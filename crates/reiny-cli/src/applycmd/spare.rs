@@ -1,11 +1,14 @@
 //! Whether a failed or cancelled `apply` leaves the deployment to its owner.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
 
 use crate::control::Control;
+
+const POLL: Duration = Duration::from_millis(50);
 
 /// What became of the plan this `apply` had for a running owner.
 pub(super) enum Plan {
@@ -39,6 +42,30 @@ pub(super) fn unsent(path: Option<&Path>, control: &Control) -> Option<Spared> {
     let root = crate::modulecmd::root_dir(path?).ok()?;
     let client = DeploymentClient::find(&root).ok()??;
     spare(|| client.status(), control, &root, &Plan::NotSent)
+}
+
+/// The status once nothing is being stopped, or the last one after `limit`. The owner
+/// answers while it stops modules, and what it leaves running can be told only afterwards.
+/// Component hosts stop without holding the owner, so theirs is taken as it is.
+pub(super) fn settled(
+    mut read_status: impl FnMut() -> Result<DeploymentStatus>,
+    control: &Control,
+    limit: Duration,
+) -> Result<DeploymentStatus> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let status = read_status()?;
+        let stopping = status.component_hosts.is_empty()
+            && (status.phase == DeploymentPhase::Stopping
+                || status
+                    .modules
+                    .values()
+                    .any(|module| module.phase == DeploymentPhase::Stopping));
+        if !stopping || control.check().is_err() || Instant::now() >= deadline {
+            return Ok(status);
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// Decide for a deployment that was running before this `apply`; `None` stops it, as
@@ -192,6 +219,35 @@ mod tests {
     fn running_component_hosts_may_have_been_restarted() -> Result<()> {
         let note = note("degraded", None, Some(7))?.unwrap_or_default();
         assert!(note.contains("restarts every component host"), "{note}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_status_is_read_again_while_a_module_is_being_stopped() -> Result<()> {
+        let mut stopping = status("degraded", Some(7), None)?;
+        for module in stopping.modules.values_mut() {
+            module.phase = DeploymentPhase::Stopping;
+        }
+        let suspended = status("suspended", None, None)?;
+        let mut answers = vec![suspended, stopping.clone()];
+        let control = Control::default();
+        let minute = Duration::from_secs(60);
+
+        let read = || {
+            answers
+                .pop()
+                .ok_or_else(|| anyhow::anyhow!("read too often"))
+        };
+        assert_eq!(
+            settled(read, &control, minute)?.phase,
+            DeploymentPhase::Suspended
+        );
+        // Not for ever.
+        let read = || Ok(stopping.clone());
+        assert_eq!(
+            settled(read, &control, Duration::ZERO)?.phase,
+            DeploymentPhase::Degraded
+        );
         Ok(())
     }
 
