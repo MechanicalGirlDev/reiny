@@ -436,7 +436,8 @@ fn a_ready_module_is_degraded_while_the_bus_is_silent_and_ready_again() -> Resul
     Ok(())
 }
 
-/// `reiny status` waits 5 s for its answer; a query that hangs must not use that up.
+/// `reiny status` says after 5 s that the owner does not answer; a query that hangs must not
+/// use that up.
 #[test]
 fn status_is_answered_while_the_first_query_hangs() -> Result<()> {
     let running = Running::start(YES, YES)?;
