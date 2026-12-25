@@ -1382,8 +1382,11 @@ plan needs. An answer that comes later is ignored.
 - During an `apply` that needs new sessions, `status` is not answered until they are
   open, 30 s at most for each. A stop cuts that wait short after 1 s.
 - A stop request that the owner gave up on may still leave it later, when the bus moves
-  again, and it names the module, not the process: a module restarted in between can
-  receive it and shut down.
+  again, and it names the module, not the process. It says when the owner asked for it, and a
+  process that the same owner has started since ignores it, with one line in its log. Update
+  the CLI and the modules together: a module built with reiny 0.12.0 obeys such a request,
+  and because the lease of its predecessor now ends early, it can get one that was not meant
+  for it in cases where with 0.12.0 it did not. On Windows every request is obeyed, as before.
 - At most 8 stop requests of one module are left hanging. A further one is not sent, and
   that module's lease ends at once.
 - A `reiny stop` whose request never reached the living owner leaves its note behind. Every

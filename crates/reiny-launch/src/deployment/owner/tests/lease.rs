@@ -119,3 +119,23 @@ fn restarts_do_not_pile_up_leases() -> Result<()> {
     );
     owner.stop_all()
 }
+
+#[test]
+fn a_request_without_an_answer_ends_the_lease_itself() -> Result<()> {
+    struct Silent;
+    impl crate::deployment::ModuleObserver for Silent {
+        fn ready(&self, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn request_stop(&self, _: &str) -> Result<()> {
+            Err(std::io::Error::other("no answer").into())
+        }
+    }
+    let (lease, _read) = crate::deployment::lease::OwnerLease::hand_to(
+        &mut crate::deployment::Command::new("true"),
+    )?;
+    super::super::retiring::request(&Silent, "module", Some(&lease));
+    assert!(!lease.is_read(), "still open");
+    Ok(())
+}

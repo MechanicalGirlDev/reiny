@@ -8,6 +8,33 @@ use super::{
 };
 
 /// Allocates one monotonic generation sequence for both process modes.
+/// Read by the SDK, as `<owner>:<nanoseconds>` on the owner's monotonic clock: a stop request of
+/// this owner that is older was meant for an earlier process.
+const SPAWNED_ENV: &str = "REINY_SPAWNED";
+
+/// The value of [`SPAWNED_ENV`] for a process started now.
+#[cfg(unix)]
+fn spawned(owner: &str) -> Option<String> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock is written into one live `timespec`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    let now = seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?;
+    Some(format!("{owner}:{now}"))
+}
+
+/// Without the value every stop request is obeyed.
+#[cfg(not(unix))]
+fn spawned(_owner: &str) -> Option<String> {
+    None
+}
+
 pub(super) struct ProcessLauncher {
     generation: u64,
     directory: PathBuf,
@@ -47,6 +74,7 @@ impl ProcessLauncher {
         &mut self,
         node: &PreparedModule,
         domain: &str,
+        owner: &str,
     ) -> Result<(u64, OwnedProcess)> {
         let generation = self
             .next_generation()
@@ -86,6 +114,11 @@ impl ProcessLauncher {
         for endpoint in &node.provider.connect {
             command.arg("--connect").arg(endpoint);
         }
+        // The owner may itself have been started by a process that has one.
+        match spawned(owner) {
+            Some(spawned) => command.env(SPAWNED_ENV, spawned),
+            None => command.env_remove(SPAWNED_ENV),
+        };
         let (lease, _read_end) = OwnerLease::hand_to(&mut command)?;
         let process = self
             .spawn(

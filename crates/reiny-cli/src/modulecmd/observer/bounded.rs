@@ -36,9 +36,13 @@ pub(crate) trait Bus: Send + Sync + 'static {
     /// Use `plan` from now on. Must not wait for the bus.
     fn install(&self, plan: Self::Plan) -> Result<()>;
     fn ready(&self, namespace: &str) -> Result<bool>;
+    /// What a request made now carries, to say whom it is meant for. Must not wait.
+    fn stamp(&self) -> Vec<u8> {
+        Vec::new()
+    }
     /// `Ok` only when the module has answered: the owner gives such a module longer to end.
     /// No answer, however it came about, is an `Err`.
-    fn request_stop(&self, namespace: &str) -> Result<()>;
+    fn request_stop(&self, namespace: &str, stamp: Vec<u8>) -> Result<()>;
 }
 
 #[derive(Clone, Copy)]
@@ -233,8 +237,11 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
                 "the bus does not answer; no further stop request is sent"
             );
         }
+        // Now, not when the call leaves: a request that is slow to go still says when it was
+        // made.
+        let stamp = self.bus.stamp();
         let (bus, name) = (Arc::clone(&self.bus), namespace.to_owned());
-        let (thread, answers) = self.call(move || bus.request_stop(&name))?;
+        let (thread, answers) = self.call(move || bus.request_stop(&name, stamp))?;
         match answers.recv_timeout(self.limits.stop) {
             Ok(answer) => answer,
             Err(RecvTimeoutError::Timeout) => {

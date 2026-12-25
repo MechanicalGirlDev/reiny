@@ -15,6 +15,8 @@ pub(super) struct BusObserver {
     domain: String,
     sessions: RwLock<Sessions>,
     closer: Closer<Sessions>,
+    /// The `owner_generation` of this owner; `None` while it cannot be read.
+    owner: RwLock<Option<String>>,
 }
 
 impl BusObserver {
@@ -23,6 +25,7 @@ impl BusObserver {
             domain,
             sessions: RwLock::new(BTreeMap::new()),
             closer: Closer(Mutex::new(None)),
+            owner: RwLock::new(None),
         }
     }
 
@@ -49,6 +52,13 @@ impl bounded::Bus for BusObserver {
 
     fn open(&self, prepared: &PreparedDeployment, opened: &dyn Fn()) -> Result<Sessions> {
         anyhow::ensure!(prepared.domain == self.domain, "deployment domain changed");
+        // The owner has recorded its state before it asks for its sessions.
+        if let Ok(mut owner) = self.owner.write() {
+            *owner = reiny_launch::last_status(&prepared.root)
+                .ok()
+                .flatten()
+                .map(|status| status.owner_generation);
+        }
         let previous = self.sessions()?;
         let mut sessions = BTreeMap::new();
         for node in &prepared.nodes {
@@ -105,12 +115,34 @@ impl bounded::Bus for BusObserver {
         }))
     }
 
-    fn request_stop(&self, namespace: &str) -> Result<()> {
+    /// `<owner>:<nanoseconds>` on the monotonic clock, as the owner tells each process when it
+    /// started it.
+    #[cfg(unix)]
+    fn stamp(&self) -> Vec<u8> {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the clock is written into one live `timespec`.
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) } == 0;
+        let owner = self.owner.read().ok().and_then(|owner| owner.clone());
+        let seconds = u64::try_from(now.tv_sec).ok();
+        let nanos = u64::try_from(now.tv_nsec).ok();
+        match (read, owner, seconds, nanos) {
+            (true, Some(owner), Some(seconds), Some(nanos)) => seconds
+                .checked_mul(1_000_000_000)
+                .and_then(|time| time.checked_add(nanos))
+                .map_or_else(Vec::new, |time| format!("{owner}:{time}").into_bytes()),
+            _ => Vec::new(),
+        }
+    }
+
+    fn request_stop(&self, namespace: &str, stamp: Vec<u8>) -> Result<()> {
         let key = format!("{KEY_ROOT}/{}/{namespace}/@stop", self.domain);
         let replies = self
             .session(namespace)?
             .get(&key)
-            .payload(Vec::<u8>::new())
+            .payload(stamp)
             // The default holds an answer back until every holder of the key is done.
             .consolidation(ConsolidationMode::None)
             .timeout(Duration::from_secs(2))

@@ -127,7 +127,7 @@ impl Bus for Stub {
         Ok(self.act(act))
     }
 
-    fn request_stop(&self, _: &str) -> Result<()> {
+    fn request_stop(&self, _: &str, _: Vec<u8>) -> Result<()> {
         let act = {
             let mut script = self.script();
             script.asked_stop += 1;

@@ -236,6 +236,7 @@ fn launch(
             .env("REINY_BUNDLE_DIR", &host.bundle_dir)
             .env_remove("REINY_CONFIG_DIR")
             .env_remove("REINY_MODULE_REPORT")
+            .env_remove("REINY_SPAWNED")
             .stdout(File::create(directory.join("stdout.log"))?);
         command
     };

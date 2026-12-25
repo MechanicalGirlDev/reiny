@@ -885,7 +885,11 @@ impl Owner<'_> {
     }
 
     fn spawn(&mut self, node: &PreparedModule) -> Result<()> {
-        let (generation, process) = self.launcher.launch_module(node, &self.desired.domain)?;
+        let (generation, process) = self.launcher.launch_module(
+            node,
+            &self.desired.domain,
+            &self.status.owner_generation,
+        )?;
         let pid = process.id().context("spawned child has no process ID")?;
         self.children.insert(node.namespace.clone(), process);
         let status = self
