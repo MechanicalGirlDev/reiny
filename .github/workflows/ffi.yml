@@ -27,6 +27,7 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       REINY_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreiny_ffi.so
     steps:
@@ -66,7 +67,7 @@ jobs:
       # The toolchains of the next three come with the runner image.
       - name: Kotlin native smoke
         run: |
-          curl -sSfLO https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar
+          curl -sSfLO --max-time 60 --retry 3 https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar
           echo "b3a9408e7c51e08ef0e3bfcc08f443f6ec0f6191ba8cd7c18d53d2b22e5bdbc0  jna-5.17.0.jar" | sha256sum --check
           kotlinc bindings/generated/kotlin/dev/mechanicalgirl/reiny/*.kt bindings/kotlin/Smoke.kt \
             -cp jna-5.17.0.jar -include-runtime -d target/reiny-kotlin-smoke.jar
@@ -84,7 +85,7 @@ jobs:
           LD_LIBRARY_PATH="target/debug:$generated" target/reiny-swift-smoke
       - name: Ruby native smoke
         run: |
-          gem install --user-install --no-document ffi --version '~> 1.17'
+          gem install --user-install --no-document ffi --version 1.17.4
           LD_LIBRARY_PATH=target/debug ruby -I bindings/generated/ruby bindings/ruby/smoke.rb
       - name: C and C++ native smoke
         run: |
