@@ -210,22 +210,16 @@ impl<'a> Owner<'a> {
                 Holds::ToItsEnd => true,
             });
         if !waiting {
-            self.begin_stopping_the_rest()?;
+            let healthy: Vec<_> = self
+                .children
+                .keys()
+                .filter(|name| !self.retiring.contains(name))
+                .cloned()
+                .collect();
+            for name in healthy {
+                self.begin_stopping(&name, None, Holds::Nothing)?;
+            }
             self.retiring.suspension = Some(Suspension::Everyone);
-        }
-        Ok(())
-    }
-
-    /// Have every module that is not being stopped yet stopped, too.
-    fn begin_stopping_the_rest(&mut self) -> Result<()> {
-        let rest: Vec<_> = self
-            .children
-            .keys()
-            .filter(|name| !self.retiring.contains(name))
-            .cloned()
-            .collect();
-        for name in rest {
-            self.begin_stopping(&name, None, Holds::Nothing)?;
         }
         Ok(())
     }
@@ -317,15 +311,18 @@ impl<'a> Owner<'a> {
         Ok(())
     }
 
-    /// Bring what is being stopped to its end for a stop, which goes first: whoever was
-    /// waiting for that end is asked now.
-    pub(super) fn retire_all_now(&mut self) -> Result<()> {
+    /// For `stop_all`, which every end of the deployment goes through: the modules that are
+    /// being stopped for a fault end first, as they may need the healthy ones to come to
+    /// rest. Nothing is started meanwhile, and the record says `Stopping`.
+    pub(super) fn retire_before_stop(&mut self) -> Result<()> {
         if !self.retiring.busy() {
             return Ok(());
         }
-        let rest = self.begin_stopping_the_rest();
+        // A suspension would ask the healthy modules after one grace.
+        self.retiring.suspension = None;
         self.status.phase = DeploymentPhase::Stopping;
-        rest.and(self.finish_retiring())
+        let noted = self.note();
+        noted.and(self.finish_retiring())
     }
 
     /// Bring what is being stopped to its end, for the paths that still block.

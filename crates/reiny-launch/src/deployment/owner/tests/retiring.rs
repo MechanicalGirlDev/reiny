@@ -721,7 +721,7 @@ fn the_end_of_the_stops_is_recorded_before_what_follows() -> Result<()> {
 /// A suspension asks the healthy modules after one grace; a stop waits for the faulty ones.
 #[test]
 fn stop_all_in_a_suspension_waits_for_a_faulty_module_past_the_grace() -> Result<()> {
-    let (mut deployment, _observer) = running(&["a-logger", "driver"], &[])?;
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
     let asked = Rc::new(RefCell::new(Vec::new()));
     let held = Rc::clone(&asked);
     // Never answered: the faulty module has until the limit of its request.
@@ -738,7 +738,7 @@ fn stop_all_in_a_suspension_waits_for_a_faulty_module_past_the_grace() -> Result
     };
     let logger = at("a-logger").context("logger not asked")?;
     // The healthy ones are asked through the observer once the logger is gone.
-    let driver = _observer.asked("driver").context("driver not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
     let waited = driver.saturating_duration_since(logger);
     assert!(
         waited > STOP_GRACE + Duration::from_secs(1),
