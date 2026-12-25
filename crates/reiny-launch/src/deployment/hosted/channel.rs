@@ -137,11 +137,6 @@ impl Channel {
     }
 
     fn frame(&mut self) -> Result<Option<Envelope<HostMessage>>> {
-        ensure!(
-            self.read_deadline
-                .is_none_or(|deadline| Instant::now() < deadline),
-            "host partial frame timed out"
-        );
         let mut budget = 64 * 1024;
         while budget > 0 {
             let reading_header = self.header_used < self.header.len();
@@ -154,7 +149,16 @@ impl Channel {
             let count = match (&*self.socket).read(buffer) {
                 Ok(0) => bail!("host control disconnected"),
                 Ok(count) => count,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                // Judged only when nothing is left to read: what arrived while the owner was
+                // stopped is not late.
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    ensure!(
+                        self.read_deadline
+                            .is_none_or(|deadline| Instant::now() < deadline),
+                        "host partial frame timed out"
+                    );
+                    return Ok(None);
+                }
                 Err(error) => return Err(error.into()),
             };
             budget -= count;

@@ -5,23 +5,25 @@
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::sync::Arc;
-use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use reiny_core::host_protocol::{Envelope, HostMessage, Nonce, SessionIdentity};
 
+#[cfg(test)]
 use super::super::IO_TIMEOUT;
 use super::super::lifelines::Lifelines;
 use super::channel::Channel;
 
 /// How many connections that have not authenticated are held. The oldest gives way.
+///
+/// A silent one has no limit of its own: it keeps nobody waiting, and the bytes of the host
+/// can be long in coming, over SSH.
 const UNPROVEN: usize = 16;
 
 /// The listener of a session until its host is in. Dropped with every other connection.
 pub(super) struct Door {
     listener: Arc<TcpListener>,
-    /// Each with the time by which it has to have authenticated.
-    waiting: Vec<(Channel, Instant)>,
+    waiting: Vec<Channel>,
     /// Why a connection was dropped, for the failure of a start that no host came to.
     turned_away: Option<String>,
 }
@@ -53,30 +55,26 @@ impl Door {
                     ensure!(address.ip().is_loopback(), "non-loopback host connection");
                     let channel = Channel::new(stream, identity.clone())?;
                     lifelines.hold_stream(channel.socket());
-                    if self.waiting.len() == UNPROVEN {
-                        self.waiting.remove(0);
-                    }
-                    self.waiting.push((channel, Instant::now() + IO_TIMEOUT));
+                    self.waiting.push(channel);
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) => return Err(error.into()),
             }
         }
         let mut index = 0;
-        while let Some((channel, until)) = self.waiting.get_mut(index) {
+        while let Some(channel) = self.waiting.get_mut(index) {
             match channel.proof(nonce) {
-                Ok(Some(first)) => return Ok(Some((self.waiting.remove(index).0, first))),
-                Ok(None) if Instant::now() < *until => index += 1,
-                Ok(None) => {
-                    self.turned_away = Some("it did not authenticate in time".to_owned());
-                    self.waiting.remove(index);
-                }
+                Ok(Some(first)) => return Ok(Some((self.waiting.remove(index), first))),
+                Ok(None) => index += 1,
                 Err(error) => {
                     self.turned_away = Some(format!("{error:#}"));
                     self.waiting.remove(index);
                 }
             }
         }
+        // Only now: a proof that was waiting to be read is not pushed out by those after it.
+        self.waiting
+            .drain(..self.waiting.len().saturating_sub(UNPROVEN));
         Ok(None)
     }
 }
@@ -85,9 +83,8 @@ impl Door {
 mod tests {
     use std::io::Write as _;
     use std::net::TcpStream;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use anyhow::Context as _;
     use reiny_core::host_protocol::{
         Authenticate, Compatibility, GraphGeneration, HostGeneration, HostId, OwnerGeneration,
         PreparedDigest, ProtocolVersion, Sequence,
@@ -96,12 +93,11 @@ mod tests {
     use super::super::codec;
     use super::*;
 
-    #[test]
-    fn a_silent_connection_does_not_keep_the_host_waiting() -> Result<()> {
+    /// A door, its address, and the identity and proof of the host that is expected.
+    fn door() -> Result<(Door, std::net::SocketAddr, SessionIdentity, Vec<u8>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let mut door = Door::new(Arc::new(listener));
         let identity = SessionIdentity {
             owner_generation: OwnerGeneration(1),
             graph_generation: GraphGeneration(1),
@@ -110,9 +106,7 @@ mod tests {
             graph_digest: PreparedDigest("a".repeat(64)),
             bundle_digest: PreparedDigest("b".repeat(64)),
         };
-        let _silent = TcpStream::connect(address)?;
-        let mut host = TcpStream::connect(address)?;
-        host.write_all(&codec::frame(&Envelope {
+        let proof = codec::frame(&Envelope {
             version: ProtocolVersion,
             session: identity.clone(),
             sequence: Sequence(0),
@@ -121,20 +115,76 @@ mod tests {
                 compatibility: Compatibility::current(3),
                 registrations: Vec::new(),
             }),
-        })?)?;
+        })?;
+        Ok((Door::new(Arc::new(listener)), address, identity, proof))
+    }
+
+    /// Look, as the owner does at each tick, until the host is in or `patience` is over.
+    fn admitted(door: &mut Door, identity: &SessionIdentity, patience: Duration) -> Result<bool> {
         let began = Instant::now();
-        let admitted = loop {
-            if let Some(admitted) =
-                door.admit(&identity, &Nonce::new([7; 32]), &Lifelines::default())?
+        loop {
+            let nonce = Nonce::new([7; 32]);
+            if door
+                .admit(identity, &nonce, &Lifelines::default())?
+                .is_some()
             {
-                break Some(admitted);
+                return Ok(true);
             }
-            if began.elapsed() > IO_TIMEOUT / 2 {
-                break None;
+            if began.elapsed() > patience {
+                return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(1));
-        };
-        admitted.context("the host waits behind a silent connection")?;
+        }
+    }
+
+    /// Long enough for the owner to see what was sent, short of any limit.
+    const SEEN: Duration = Duration::from_millis(200);
+    /// Past the limit for a message that has begun.
+    const PAUSE: Duration = IO_TIMEOUT.saturating_add(Duration::from_secs(1));
+
+    #[test]
+    fn a_silent_connection_does_not_keep_the_host_waiting() -> Result<()> {
+        let (mut door, address, identity, proof) = door()?;
+        let _silent = TcpStream::connect(address)?;
+        TcpStream::connect(address)?.write_all(&proof)?;
+        assert!(admitted(&mut door, &identity, IO_TIMEOUT / 2)?);
+        Ok(())
+    }
+
+    /// As over SSH, where the connection to the owner can be there long before the bytes.
+    #[test]
+    fn a_host_whose_proof_is_long_in_coming_is_let_in() -> Result<()> {
+        let (mut door, address, identity, proof) = door()?;
+        let mut host = TcpStream::connect(address)?;
+        assert!(!admitted(&mut door, &identity, PAUSE)?);
+        host.write_all(&proof)?;
+        assert!(admitted(&mut door, &identity, SEEN)?);
+        Ok(())
+    }
+
+    /// The owner was stopped, or suspended, after it had read a part of the proof.
+    #[test]
+    fn a_proof_that_arrived_while_the_owner_paused_is_read_before_it_is_judged() -> Result<()> {
+        let (mut door, address, identity, proof) = door()?;
+        let mut host = TcpStream::connect(address)?;
+        host.write_all(&proof[..7])?;
+        assert!(!admitted(&mut door, &identity, SEEN)?);
+        host.write_all(&proof[7..])?;
+        std::thread::sleep(PAUSE);
+        assert!(admitted(&mut door, &identity, SEEN)?);
+        Ok(())
+    }
+
+    /// And strangers came meanwhile, as many as are held.
+    #[test]
+    fn strangers_that_came_later_do_not_push_out_a_proof_that_has_arrived() -> Result<()> {
+        let (mut door, address, identity, proof) = door()?;
+        let mut host = TcpStream::connect(address)?;
+        assert!(!admitted(&mut door, &identity, SEEN)?);
+        host.write_all(&proof)?;
+        let strangers = (0..UNPROVEN).map(|_| TcpStream::connect(address));
+        let _strangers = strangers.collect::<std::io::Result<Vec<_>>>()?;
+        assert!(admitted(&mut door, &identity, SEEN)?);
         Ok(())
     }
 }
