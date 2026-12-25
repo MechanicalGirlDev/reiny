@@ -79,6 +79,7 @@ struct Owner<'a> {
     remote: BTreeMap<String, remote::SshTarget>,
     waiters: Vec<Waiter>,
     launcher: ProcessLauncher,
+    retiring: retiring::Retiring<'a>,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
 }
@@ -164,6 +165,7 @@ impl<'a> Owner<'a> {
             remote,
             waiters: Vec::new(),
             launcher,
+            retiring: retiring::Retiring::new(observer),
             applies: VecDeque::new(),
         };
         owner.install_desired_status();
@@ -278,7 +280,16 @@ impl<'a> Owner<'a> {
 }
 
 impl Owner<'_> {
-    fn serve(mut self, stop: &AtomicBool, on_listening: &dyn Fn() -> Result<()>) -> Result<()> {
+    fn serve(self, stop: &AtomicBool, on_listening: &dyn Fn() -> Result<()>) -> Result<()> {
+        // The owner is gone before the last stop request is joined.
+        std::thread::scope(|scope| self.asking_from(scope).run_to_end(stop, on_listening))
+    }
+
+    fn run_to_end(
+        mut self,
+        stop: &AtomicBool,
+        on_listening: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         // A stop from here on means that nothing is started.
         let stops = StopNotice::watch(&self.desired.root);
         let mut result = (|| {
@@ -477,6 +488,13 @@ impl Owner<'_> {
 
     fn wait_outcome(&self, waiter: &Waiter) -> Option<Result<DeploymentStatus>> {
         match waiter.action {
+            // A module being stopped for a fault fails a wait for `Ready` at once.
+            Action::WaitReady { .. } if self.retiring.fault().is_some() => {
+                return self.retiring.fault().map(|fault| {
+                    let phase = self.status.phase;
+                    Err(anyhow::anyhow!("deployment {phase:?}: {fault}"))
+                });
+            }
             Action::WaitReady { .. } => match self.status.phase {
                 DeploymentPhase::Ready | DeploymentPhase::Completed => {
                     return Some(Ok(self.status.clone()));
@@ -515,14 +533,19 @@ impl Owner<'_> {
             .then(|| Err(self.wait_timeout_error()))
     }
 
-    /// The timeout, followed by one line per module that is `Failed` or has lost its
-    /// readiness at this moment.
+    /// The timeout, followed by one line per module that is `Failed`, is being stopped for
+    /// a failure, or has lost its readiness at this moment.
     fn wait_timeout_error(&self) -> anyhow::Error {
         let failed: Vec<_> = self
             .status
             .modules
             .iter()
-            .filter(|(_, module)| module.phase == DeploymentPhase::Failed)
+            .filter(|(_, module)| {
+                matches!(
+                    module.phase,
+                    DeploymentPhase::Failed | DeploymentPhase::Stopping
+                )
+            })
             .filter_map(|(name, module)| Some(format!("\n  {name}: {}", module.error.as_ref()?)))
             .collect();
         let degraded: Vec<_> = self
@@ -573,6 +596,7 @@ impl Owner<'_> {
                 && prepared.domain == self.desired.domain,
             "apply cannot change owner root, deployment, or domain"
         );
+        self.finish_retiring()?;
         if self.hosted.is_some() || !prepared.components.is_empty() {
             if self.identical_hosted(&prepared)? {
                 return Ok(());
@@ -667,7 +691,7 @@ impl Owner<'_> {
         for node in missing {
             if let Err(error) = self.spawn(&node) {
                 self.failed(&node.namespace, &format!("{error:#}"), false)?;
-                if self.status.phase == DeploymentPhase::Suspended {
+                if self.retiring.suspending() {
                     break;
                 }
             }
@@ -749,27 +773,9 @@ impl Owner<'_> {
                 }
             }
             for name in done {
-                let result = self
-                    .children
-                    .get_mut(&name)
-                    .context("missing stopping process")?
-                    .terminate();
                 pending.remove(&name);
-                if let Err(error) = result {
-                    let error = format!("{name}: {error:#}");
-                    if let Some(status) = self.status.modules.get_mut(&name) {
-                        status.phase = DeploymentPhase::Failed;
-                        status.error = Some(error.clone());
-                    }
+                if let Err(error) = self.reap(&name) {
                     errors.push(error);
-                    continue;
-                }
-                self.children.remove(&name);
-                if let Some(status) = self.status.modules.get_mut(&name) {
-                    status.pid = None;
-                    status.actual_fingerprint = None;
-                    status.report = None;
-                    status.phase = DeploymentPhase::Stopped;
                 }
             }
             if !pending.is_empty() {
@@ -784,13 +790,39 @@ impl Owner<'_> {
         Ok(())
     }
 
+    /// Kill what is left of the process of `name` and reap it; if that fails it stays owned.
+    fn reap(&mut self, name: &str) -> std::result::Result<(), String> {
+        let Some(process) = self.children.get_mut(name) else {
+            return Ok(());
+        };
+        if let Err(error) = process.terminate() {
+            let error = format!("{name}: {error:#}");
+            if let Some(status) = self.status.modules.get_mut(name) {
+                status.phase = DeploymentPhase::Failed;
+                status.error = Some(error.clone());
+            }
+            return Err(error);
+        }
+        self.children.remove(name);
+        if let Some(status) = self.status.modules.get_mut(name) {
+            status.pid = None;
+            status.actual_fingerprint = None;
+            status.report = None;
+            status.phase = DeploymentPhase::Stopped;
+        }
+        Ok(())
+    }
+
     fn stop_all(&mut self) -> Result<()> {
         if self.hosted.is_some() {
             return self.stop_hosted();
         }
+        // What is being stopped for a fault ends first; a failure there keeps nobody running.
+        let finished = self.retire_before_stop();
         self.retries.clear();
         let names: Vec<_> = self.children.keys().cloned().collect();
-        self.stop_names(&names)
+        let stopped = self.stop_names(&names);
+        finished.and(stopped)
     }
 
     fn start_hosted(&mut self) -> Result<()> {
@@ -874,6 +906,11 @@ impl Owner<'_> {
     }
 
     fn observe(&mut self) -> Result<()> {
+        self.observe_modules()?;
+        self.advance(Instant::now())
+    }
+
+    fn observe_modules(&mut self) -> Result<()> {
         if self.hosted.is_some() {
             return self.observe_hosted();
         }
@@ -889,9 +926,9 @@ impl Owner<'_> {
         }
         let names: Vec<_> = self.children.keys().cloned().collect();
         for name in names {
-            self.observe_process(&name)?;
-            if self.status.phase == DeploymentPhase::Suspended {
-                return Ok(());
+            // What is being stopped is no longer observed.
+            if !self.retiring.contains(&name) {
+                self.observe_process(&name)?;
             }
         }
         // A start writes files: while the disk does not even take the state, it could hold
@@ -915,6 +952,10 @@ impl Owner<'_> {
             if let Err(error) = self.spawn(&node) {
                 self.failed(&name, &format!("{error:#}"), true)?;
             }
+        }
+        // A suspension starts nothing and keeps its reason as the deployment's error.
+        if self.retiring.suspending() {
+            return Ok(());
         }
         if self.enforce_connections()? {
             return Ok(());
@@ -1051,24 +1092,21 @@ impl Owner<'_> {
                     attempts.report_accepted();
                 }
             }
-            Some(Err(error)) => {
-                self.stop_names(&[name.to_owned()])?;
-                return self.failed(name, &format!("{error:#}"), false);
-            }
+            Some(Err(error)) => return self.stop_failed(name, &format!("{error:#}")),
             // The accepted report stands when its file has gone since.
             None if was_ready => self.record_readiness(name, ready),
             None if overdue => {
-                self.stop_names(&[name.to_owned()])?;
-                return self.failed(name, "application readiness report timed out", false);
+                return self.stop_failed(name, "application readiness report timed out");
             }
             None => {}
         }
         let Some(error) = self.readiness_failure(name, overdue, withdrawn)? else {
             return Ok(());
         };
-        self.stop_names(&[name.to_owned()])?;
-        self.failed(name, error, false)
+        self.stop_failed(name, error)
     }
+
+    /// Record that the process of `name`, which is gone, failed.
     fn failed(&mut self, name: &str, error: &str, restart: bool) -> Result<()> {
         let status = self
             .status
@@ -1090,14 +1128,9 @@ impl Owner<'_> {
             .run
             .on_failure;
         match policy {
-            FailurePolicy::SuspendDeployment => {
-                self.status.error = Some(format!("{name}: {error}"));
-                self.retries.clear();
-                self.stop_all()?;
-                self.status.phase = DeploymentPhase::Suspended;
-            }
+            FailurePolicy::SuspendDeployment => self.suspend(name, error),
             FailurePolicy::Report => {
-                if restart {
+                if restart && !self.retiring.suspending() {
                     self.schedule_restart(name, report_accepted)?;
                 }
             }
@@ -1163,5 +1196,6 @@ mod applying;
 mod attempts;
 mod connections;
 mod readiness;
+mod retiring;
 #[cfg(test)]
 mod tests;
