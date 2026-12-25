@@ -35,10 +35,12 @@ impl Hosted {
             if self.sessions.contains_key(name) {
                 continue;
             }
+            self.lifelines.check()?;
             let started = match staged.remove(name) {
                 None => self.spawn_one(desired, deployment, launcher, name, targets.get(name)),
                 Some(staged) => self.start_staged(desired, deployment, launcher, staged),
             };
+            self.lifelines.progress();
             if let Err(error) = started {
                 self.fail(desired, deployment, name, &format!("{error:#}"))?;
                 break;
@@ -71,6 +73,7 @@ impl Hosted {
             &host.fingerprint,
         )?;
         let (nonce, listener) = endpoint()?;
+        self.lifelines.hold_listener(&listener);
         let bootstrap = bootstrap(
             listener.local_addr()?,
             target.map(|target| target.control_port),
@@ -102,6 +105,7 @@ impl Hosted {
         let process = launcher
             .spawn(command, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;
+        self.lifelines.check()?;
         let pid = process.id().context("spawned host has no PID")?;
         self.children.insert(name.to_owned(), process);
         let mut local_bootstrap = None;
@@ -154,10 +158,12 @@ impl Hosted {
             &host.fingerprint,
         )?;
         let (nonce, listener) = endpoint()?;
+        self.lifelines.hold_listener(&listener);
         let bootstrap = bootstrap(listener.local_addr()?, None, &identity, &nonce)?;
         let process = launcher
             .spawn(command, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;
+        self.lifelines.check()?;
         let pid = process.id().context("spawned host has no PID")?;
         self.children.insert(name.clone(), process);
         let session = self.session(
@@ -177,7 +183,7 @@ impl Hosted {
     #[allow(clippy::too_many_arguments)]
     fn session(
         &self,
-        listener: TcpListener,
+        listener: Arc<TcpListener>,
         identity: SessionIdentity,
         nonce: protocol::Nonce,
         assignments: Vec<protocol::ComponentAssignment>,
@@ -304,12 +310,12 @@ fn assignments(
     Ok(assignments)
 }
 
-fn endpoint() -> Result<(protocol::Nonce, TcpListener)> {
+fn endpoint() -> Result<(protocol::Nonce, Arc<TcpListener>)> {
     let mut secret = [0; 32];
     getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("host nonce entropy unavailable"))?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     listener.set_nonblocking(true)?;
-    Ok((protocol::Nonce::new(secret), listener))
+    Ok((protocol::Nonce::new(secret), Arc::new(listener)))
 }
 
 fn local_command(host: &crate::PreparedComponentHost, directory: &Path) -> Result<Command> {

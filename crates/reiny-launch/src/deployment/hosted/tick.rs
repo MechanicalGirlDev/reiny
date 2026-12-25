@@ -2,6 +2,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use super::super::PreparedDeployment;
+use super::super::lifelines::Lifelines;
 
 use reiny_core::bindings::{ReportEntry, validate_graph};
 
@@ -25,7 +26,7 @@ impl Hosted {
                 .sessions
                 .get_mut(&name)
                 .context("missing host session")?;
-            let result = session.poll(&desired.root, deployment);
+            let result = session.poll(&desired.root, deployment, &self.lifelines);
             if let Some(error) = self
                 .sessions
                 .get_mut(&name)
@@ -185,7 +186,12 @@ impl Hosted {
 }
 
 impl Session {
-    fn poll(&mut self, root: &Path, deployment: &mut DeploymentStatus) -> Result<()> {
+    fn poll(
+        &mut self,
+        root: &Path,
+        deployment: &mut DeploymentStatus,
+        lifelines: &Lifelines,
+    ) -> Result<()> {
         if self.phase == Phase::Authenticating
             && let Some(gate) = &mut self.gate
         {
@@ -195,7 +201,9 @@ impl Session {
             match listener.accept() {
                 Ok((stream, address)) => {
                     ensure!(address.ip().is_loopback(), "non-loopback host connection");
-                    self.channel = Some(channel::Channel::new(stream, self.identity.clone())?);
+                    let channel = channel::Channel::new(stream, self.identity.clone())?;
+                    lifelines.hold_stream(channel.socket());
+                    self.channel = Some(channel);
                     self.listener = None;
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),

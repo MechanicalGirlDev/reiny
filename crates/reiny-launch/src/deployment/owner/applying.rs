@@ -199,6 +199,7 @@ impl Owner<'_> {
         };
         let result = self.adopt(prepared, &since).map(|()| self.status.clone());
         self.staged.clear();
+        let result = self.lifelines.check().and(result);
         reply(apply.stream, result);
     }
 

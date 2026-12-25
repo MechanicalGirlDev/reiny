@@ -21,6 +21,7 @@ mod events;
 mod replace;
 mod shutdown;
 mod spawn;
+use super::lifelines::Lifelines;
 pub(super) use spawn::{Staged, stage};
 mod status;
 mod tick;
@@ -48,7 +49,7 @@ enum Admission {
 }
 
 struct Session {
-    listener: Option<TcpListener>,
+    listener: Option<Arc<TcpListener>>,
     channel: Option<channel::Channel>,
     identity: SessionIdentity,
     nonce: Option<protocol::Nonce>,
@@ -68,6 +69,8 @@ struct Session {
 }
 
 pub(super) struct Hosted {
+    /// Set by the owner, which watches its loop while hosts are replaced.
+    pub(in crate::deployment) lifelines: Lifelines,
     // Drop the processes before sessions: SSH verification readers wait for EOF.
     children: BTreeMap<String, OwnedProcess>,
     sessions: BTreeMap<String, Session>,
@@ -90,6 +93,7 @@ impl Hosted {
         writer: Arc<StateWriter>,
     ) -> Result<Self> {
         Ok(Self {
+            lifelines: Lifelines::default(),
             writer,
             children: BTreeMap::new(),
             sessions: BTreeMap::new(),

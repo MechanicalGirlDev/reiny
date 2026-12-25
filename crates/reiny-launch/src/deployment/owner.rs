@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use attempts::{Attempts, FAILED_START_LIMIT};
 
 use super::contracts::validate_report;
+use super::lifelines::Lifelines;
 use super::state_writer::StateWriter;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
@@ -79,6 +80,8 @@ struct Owner<'a> {
     remote: BTreeMap<String, remote::SshTarget>,
     waiters: Vec<Waiter>,
     launcher: ProcessLauncher,
+    /// Watches the loop while component hosts are replaced.
+    lifelines: Lifelines,
     /// Hosts whose start needs nothing more from the disk, and whose plan is recorded.
     staged: BTreeMap<String, hosted::Staged>,
     retiring: retiring::Retiring<'a>,
@@ -168,6 +171,7 @@ impl<'a> Owner<'a> {
             waiters: Vec::new(),
             launcher,
             staged: BTreeMap::new(),
+            lifelines: Lifelines::default(),
             retiring: retiring::Retiring::new(observer),
             applies: VecDeque::new(),
         };
@@ -312,6 +316,10 @@ impl Owner<'_> {
             self.publish()?;
             self.run(stop)
         })();
+        // What the loop was stuck on is not the reason: that it let go of the hosts is.
+        if let Err(let_go) = self.lifelines.check() {
+            result = Err(let_go);
+        }
         let refusal = result.as_ref().err().map_or_else(
             || applying::STOPPED.to_owned(),
             |error| format!("the deployment owner failed; nothing was started: {error:#}"),
@@ -337,6 +345,7 @@ impl Owner<'_> {
                 }
             });
         }
+        self.lifelines.answering();
         self.status.owner_alive = false;
         if let Err(error) = &result {
             self.status.phase = DeploymentPhase::Failed;
@@ -376,6 +385,7 @@ impl Owner<'_> {
         let mut connections: Vec<Connection> = Vec::new();
         while !stop.load(Ordering::Acquire) {
             self.observe()?;
+            self.lifelines.check()?;
             self.publish()?;
             for _ in 0..MAX_CONNECTIONS {
                 match self.listener.accept() {
@@ -461,8 +471,10 @@ impl Owner<'_> {
                     }
                 }
             }
+            self.lifelines.answering();
             // After the requests, so that a stop among them wins.
             self.advance_apply(stop);
+            self.lifelines.check()?;
             self.notify_waiters();
             std::thread::park_timeout(TICK);
         }
@@ -623,6 +635,9 @@ impl Owner<'_> {
                 && self.replace_hosts(&prepared, since)?
             {
                 return Ok(());
+            }
+            if self.hosted.is_some() {
+                self.lifelines.watch()?;
             }
             self.stop_all()?;
             super::remote::refuse_unresolved(&self.desired.root)?;
@@ -856,11 +871,12 @@ impl Owner<'_> {
             .graph_generation
             .checked_add(1)
             .context("graph generation exhausted")?;
-        let hosted = hosted::Hosted::new(
+        let mut hosted = hosted::Hosted::new(
             &self.desired,
             self.graph_generation,
             Arc::clone(&self.writer),
         )?;
+        hosted.lifelines = self.lifelines.clone();
         self.hosted.insert(hosted).spawn(
             &self.desired,
             &mut self.status,
@@ -871,6 +887,7 @@ impl Owner<'_> {
     }
 
     fn observe_hosted(&mut self) -> Result<()> {
+        self.lifelines.progress();
         self.hosted
             .as_mut()
             .context("missing hosted owner state")?

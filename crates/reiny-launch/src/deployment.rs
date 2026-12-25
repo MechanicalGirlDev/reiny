@@ -120,6 +120,7 @@ mod contracts;
 mod hosted;
 mod io;
 mod lease;
+mod lifelines;
 mod owner;
 mod process;
 mod remote;
