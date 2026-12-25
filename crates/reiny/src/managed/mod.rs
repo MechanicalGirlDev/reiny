@@ -24,7 +24,10 @@ pub use dynamic::DeclaredPublisher;
 #[cfg(unix)]
 pub(crate) mod lease;
 mod owned;
+pub(crate) use files::{PATIENCE, log_aside};
 pub(crate) use owned::exit_now;
+mod decision;
+mod files;
 mod ports;
 mod report;
 mod stop_request;
@@ -58,15 +61,23 @@ impl Drop for ModuleRuntime {
     fn drop(&mut self) {
         let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
         ports.ready = None;
+        let mut unsupervised = Vec::new();
         for (name, child) in &ports.children {
             if child.kill.send(owned::Termination::Cooperative).is_err() && !child.exited {
-                tracing::warn!(
-                    child = name,
-                    "owned child supervisor ended before reporting process exit"
-                );
+                unsupervised.push(name.clone());
             }
         }
         drop(ports);
+        if !unsupervised.is_empty() {
+            files::log_aside(files::PATIENCE, move || {
+                for child in unsupervised {
+                    tracing::warn!(
+                        child,
+                        "owned child supervisor ended before reporting process exit"
+                    );
+                }
+            });
+        }
         // Last: the module is no longer ready and its children have been told to stop.
         self.stop_answers.wait(STOP_ANSWER_PATIENCE);
     }
@@ -79,6 +90,8 @@ struct Ports {
     children: BTreeMap<String, owned::ChildState>,
     ready: Option<report::Announced>,
     admission: Option<Arc<()>>,
+    /// The mark of every `ready` that is writing its report now.
+    writing: Vec<PathBuf>,
 }
 
 struct Registration {
@@ -111,11 +124,18 @@ impl Drop for ManagedPort {
             drop(self.live.take());
             let admitted = ports.admission.take().is_some();
             let ready = ports.ready.take().is_some();
+            // A `ready` that is writing is withdrawn here: on a disk that hangs it does not
+            // come back, and nothing else would ask the module to stop.
+            let writing = ports.writing.first().cloned().filter(|_| !ready);
             if admitted {
                 self.shutdown.hosted_event(HostedEvent::ReadinessLost);
             }
-            if admitted || ready {
+            if admitted || ready || writing.is_some() {
                 self.shutdown.trigger();
+            }
+            drop(ports);
+            if let Some(mark) = writing {
+                report::withdraw(&mark, &self.shutdown, decision::Event::Unannounced);
             }
         }
     }
@@ -172,10 +192,6 @@ impl Registration {
 
 /// What the log and the error of a module say when its transport closed under it.
 pub(crate) const TRANSPORT_CLOSED: &str = "the transport closed";
-/// How long the dropped callback waits for the mark, which has to be there once the program can
-/// see the shutdown: one that goes by `is_shutdown()` alone may exit at once.
-const MARK_PATIENCE: Duration = Duration::from_millis(500);
-
 /// The responder of `@stop`. An engine that drops its callback while the module still holds it has
 /// closed the transport: the module can no longer be reached or stopped, and ends itself.
 struct StopPort {
@@ -252,7 +268,7 @@ impl Loss {
             .spawn(move || loss.report(marked));
         // Without the thread the shutdown stands; the mark is missing then.
         drop(report);
-        let _ = marking.recv_timeout(MARK_PATIENCE);
+        let _ = marking.recv_timeout(files::PATIENCE);
         self.shutdown.close_transport();
     }
 
@@ -269,13 +285,19 @@ impl Loss {
         // The reason is the name of an empty file of its own: a disk that takes no data often
         // still takes a name, and a name is never half written. The mark itself is for every
         // owner, and is there also when this module was never ready.
+        // Waited for only so long, so that a disk that hangs does not keep the token.
         let failed = self.mark.as_deref().and_then(|mark| {
-            let why = std::fs::File::create(report::transport_closed_mark(mark));
-            let marked = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(mark);
-            why.and(marked).err()
+            let path = mark.to_owned();
+            let marking = files::start(mark, move || {
+                let why = std::fs::File::create(report::transport_closed_mark(&path));
+                let marked = files::create(&path);
+                why.map(drop).and(marked)
+            });
+            match marking.map(|marking| marking.recv_timeout(files::PATIENCE)) {
+                Ok(Ok(marked)) => marked.err().map(|error| error.to_string()),
+                Ok(Err(_)) => Some("the disk does not answer".to_owned()),
+                Err(error) => Some(error.to_string()),
+            }
         });
         drop(withdrawn);
         let said = format!(

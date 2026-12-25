@@ -565,7 +565,7 @@ The value counts for everything of that module that blocks: `command` puts,
 queries and replies. The price is that a link which only stalls, as on Wi-Fi, is
 closed sooner, and what is sent meanwhile is lost although `put` returns `Ok`.
 With a 100 Hz `command` beside a 500 KB/s `sensor` stream and a 6 s stall,
-nothing was lost with the default, and 212 to 310 of about 600 samples with
+nothing was lost with the default, and about 200 to 350 of 600 samples with
 500 ms. A component host cannot set it: its `zenoh_config` accepts only connect
 and listen endpoints and multicast scouting.
 
@@ -1104,6 +1104,33 @@ its own loop, as in Python or C, that returns 0 once it is asked to counts as
 `Completed`, for example on a read-only disk. A network that is lost, or a module
 that is merely not ready, never does this.
 
+A disk that hangs does not change this. While a port is released, a module is
+stopped or it ends, no file and no log line that the SDK writes holds the program
+up for more than 500 ms (100 ms once shutdown is requested): the write goes on on
+a thread of its own, and until it is done the mark counts as not left. `ready()`
+waits for the disk as long as it takes, but 500 ms once shutdown is requested.
+Directly before the SDK ends the process it tries the mark once more. If that
+works, or the late write has arrived, it leaves the module to the owner, which
+stops it and does not restart it; the SDK ends it 5 s later if the owner has not.
+
+Limits. The program's own file operations and log lines are its own, and so is the
+`tracing` subscriber that `run_with` installs: it writes to stdout on the thread
+that logs, so a line in the cleanup, also one of zenoh, stands as long as the disk
+does. Release the motors before you
+log and before you drop the context. If the disk that the log goes to hangs, a
+cleanup that logs first, and the drop of the context, stand still, and the SDK
+ends the process after about 4 s without the rest of the cleanup. The module's own
+`println!` and `eprintln!` still panic when nothing can be written. Do not
+drop a port on the thread of the control loop: on a hanging disk that call takes up
+to 500 ms. A module that makes its context anew and calls `ready()` again is ended
+if the disk stands still for about 4 s meanwhile, **and no cleanup runs then**;
+until now it became ready once the disk was back. Release the motors before making
+a context anew. A program that
+ends by itself before the SDK ends it is restarted as `restart` says, also when the
+disk is back by then. A file system that hangs in uninterruptible sleep keeps the
+process until it answers. The start of a module and of an owned child still waits
+for the disk.
+
 This holds right after the start too, once the module has been ready; before that
 only the 30 s limit applies. **So release the motors first, before any cleanup
 that takes long:** a module that needs more than 2 s after a fault, or a task that
@@ -1240,6 +1267,22 @@ carry data:
 Component deployments (`component_hosts`) are an exception: a changed `apply`
 stops every host before the owner admits the new plan. If that plan then fails,
 nothing that ran before it is still running.
+
+### A recorder in a deployment
+
+`reiny bag record` as a module has limits that the exit status of `reiny stop`
+does not show:
+
+- `reiny stop` ending with 0 does not say that the recording is good. The
+  recorder is killed 2 s after the stop, and on a slow disk 994 of 9000 samples
+  could be read afterwards. Look at the last line in the module's log, and at the
+  file.
+- A link that broke and came back is not seen: a recorder frozen for 8 s was
+  missing 20006 of 26000 samples and ended with `0 dropped`, exit 0 and nothing
+  in its log, also when the publisher had ended meanwhile. `0 dropped` counts
+  what the recorder received and could not write.
+- A frozen recorder (SIGSTOP, a debugger) holds up publishers with
+  `qos: command` for up to 5 s.
 
 ### Stopping during an `apply`
 
