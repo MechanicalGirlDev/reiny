@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Breaking: `bag record` keeps what arrived, and exits 1 when it could not
+
+- A disk that fell behind for longer than the input buffers covered lost samples
+  without a word, and the exit status was 0. The recorder now holds up to 256 MiB
+  of samples, writes them after Ctrl+C, `--duration` or a stop, and counts what
+  reached it and is not in the file. The memory grows only as the buffer fills.
+- The last line is `<file> — N messages, 0 dropped` (exit 0),
+  `<file> — complete file, M samples lost (N messages written)` (exit 1) or
+  `<file> — incomplete file: <why>` (exit 1). Update scripts that read
+  `<file> — N messages`.
+- When a deployment stops the recorder, it writes for at most 1 s and gives up on
+  the file 1.8 s after the stop, before the owner kills it.
+- In a deployment, an `--out` that is already there and not empty is renamed to
+  `<name>.<n>.<extension>` instead of being written over, so `restart: on_failure`
+  keeps what was recorded. Nothing deletes these files.
+
 ### `reiny stop` with a read-only `.reiny` says that everything stopped
 
 - It reported `deployment has no live owner: removing owner endpoint ...`. It now says
