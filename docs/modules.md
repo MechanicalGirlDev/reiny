@@ -1228,6 +1228,9 @@ or does not answer holds back neither a stop nor failure handling.
 - An `apply` writes the state once more before it changes anything. If that fails,
   the `apply` is refused with `the state cannot be saved, so nothing was changed`
   and the deployment goes on as before.
+- It then writes the new plan to `.reiny/prepared.json`, also before it stops
+  anything. If that fails, it is refused with `the new plan cannot be recorded, so
+  nothing was changed`.
 - Where the owner runs inside a longer-lived process and ends while the disk still
   holds a write, the deployment's lock is kept until that write has returned: it
   would otherwise land on the state of a new owner.
@@ -1235,8 +1238,8 @@ or does not answer holds back neither a stop nor failure handling.
   taken over). The one exception is the reservation of a remote host, which must be
   on disk before SSH is run: the owner waits up to 10 s for it and otherwise does
   not start the host. A `reiny stop` that arrives meanwhile waits that long too.
-- Not covered: the bindings and the plan are still written, without the sync, on
-  the owner's loop. A file system on which such a `write`, or creating a directory
+- Not covered: the bindings are still written, without the sync, on the owner's
+  loop. A file system on which such a `write`, or creating a directory
   or a module's log file, blocks still holds a start or an `apply`.
 
 ### Cancelling `apply`
