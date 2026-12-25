@@ -311,6 +311,23 @@ fn a_failed_fetch_keeps_the_cache() {
     assert!(marker.is_file(), "{}", output_text(&output));
 }
 
+/// The lock file is written before `update` reports: a report that is lost has to say so.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_update_that_cannot_be_reported_says_that_the_lock_file_is_written() {
+    let fixture = Fixture::new();
+    fixture.plan();
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+    let mut update = fixture.reiny(&["update", "."]);
+    let output = update.stdout(full.unwrap()).output().unwrap();
+    let said = output_text(&output);
+    assert_eq!(output.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("lock file of the Git modules has been written"),
+        "{said}"
+    );
+}
+
 /// Rebuilding needs the remote; without it the damaged cache is still there afterwards.
 #[test]
 fn a_damaged_cache_survives_an_unreachable_remote() {
