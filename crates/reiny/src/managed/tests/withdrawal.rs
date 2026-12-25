@@ -354,11 +354,18 @@ fn mark_hangs(module: &Module) {
 #[cfg(unix)]
 fn mark_answers(module: &Module) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
+    let mark = module.directory.0.join(MARK);
+    let reader = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(module.directory.0.join(MARK))
-        .expect("reader")
+        .open(&mark)
+        .expect("reader");
+    // Nothing of the SDK still writes there when the fixture is removed.
+    super::super::files::start(&mark, || ())
+        .expect("queued")
+        .recv_timeout(PATIENCE)
+        .expect("the disk answers");
+    reader
 }
 
 /// Drop `value` on a thread of its own, as it may not return.
@@ -507,4 +514,23 @@ async fn a_port_released_while_the_report_is_written_is_not_announced() {
             .ready
             .is_none()
     );
+}
+
+/// The owner kills the process 2 s after it asked it to stop; the cleanup needs that time.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_release_waits_less_once_shutdown_is_requested() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    mark_hangs(&module);
+    module.cloudy.shutdown.trigger();
+    let released = std::time::Instant::now();
+
+    let dropped = drop_aside(output).recv_timeout(Duration::from_secs(2));
+    let took = released.elapsed();
+    let _reader = mark_answers(&module);
+
+    assert!(dropped.is_ok(), "the release waits for the disk");
+    assert!(took < Duration::from_millis(400), "{took:?}");
 }

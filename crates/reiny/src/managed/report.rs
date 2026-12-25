@@ -48,15 +48,20 @@ impl Drop for Announced {
         // Counted also where the mark can be written.
         let last = unmarked::withdrawn(mark);
         // The program releases what it holds behind this, so a disk that hangs is left to it.
+        let patience = if shutdown.is_triggered() {
+            files::WHILE_STOPPING
+        } else {
+            files::PATIENCE
+        };
         let marking = files::start(mark, {
             let mark = mark.clone();
             move || files::create(&mark)
         });
         let why = match &marking {
-            Ok(result) => match result.recv_timeout(files::PATIENCE) {
+            Ok(result) => match result.recv_timeout(patience) {
                 Ok(Ok(())) => return,
                 Ok(Err(error)) => error.to_string(),
-                Err(_) => "the disk does not answer".to_owned(),
+                Err(_) => "the disk has not answered yet".to_owned(),
             },
             Err(error) => error.to_string(),
         };
@@ -65,7 +70,7 @@ impl Drop for Announced {
             unmarked::end_unless_ready_again(mark, shutdown, last, withdrawn, marking.ok());
         }
         let mark = mark.clone();
-        let patience = files::PATIENCE.saturating_sub(withdrawn.elapsed());
+        let patience = patience.saturating_sub(withdrawn.elapsed());
         files::log_aside(patience, move || {
             tracing::warn!(
                 path = %mark.display(),

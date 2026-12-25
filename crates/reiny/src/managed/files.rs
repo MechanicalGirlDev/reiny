@@ -14,6 +14,9 @@ use crate::shutdown::Shutdown;
 
 /// How long the program is held up for a disk or a log.
 pub(crate) const PATIENCE: Duration = Duration::from_millis(500);
+/// How long a release is held up once shutdown is requested: the owner kills the process 2 s
+/// after it asked, and the cleanup needs that time.
+pub(super) const WHILE_STOPPING: Duration = Duration::from_millis(100);
 
 type Job = Box<dyn FnOnce() + Send>;
 
