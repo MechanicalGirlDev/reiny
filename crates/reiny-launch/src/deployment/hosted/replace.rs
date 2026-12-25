@@ -14,7 +14,8 @@ use crate::deployment::suspends_anywhere;
 use crate::prepared::PreparedDeployment;
 
 /// Why applying `prepared` to the `running` component deployment restarts every component
-/// host, or `None` if it replaces only the affected ones.
+/// host, or `None` if it replaces only the affected ones, or if the user changed each of
+/// them.
 ///
 /// Every host is given the placement of all components when it starts, so a host that
 /// keeps running does not know a namespace that was added or has moved since.
@@ -38,7 +39,7 @@ pub fn restarts_every_component_host(
     {
         return Some(format!("component host {host} is added"));
     }
-    prepared.components.iter().find_map(|component| {
+    let placed = prepared.components.iter().find_map(|component| {
         let namespace = &component.namespace;
         match running.components.get(namespace) {
             None => Some(format!("{namespace} is added")),
@@ -48,7 +49,44 @@ pub fn restarts_every_component_host(
             )),
             Some(_) => None,
         }
-    })
+    });
+    placed.or_else(|| every_host_changes(running, prepared))
+}
+
+/// Why no running host stays, where the manifests may not say so: hosts that share a
+/// `bin_dir` share its bundle, so one binary in it changes all of them.
+fn every_host_changes(running: &DeploymentStatus, prepared: &PreparedDeployment) -> Option<String> {
+    const SHARED: &str = "hosts that share a `bin_dir` change together; a `bin_dir` for each \
+                          host restarts only what changed";
+    let remaining: Vec<_> = prepared
+        .component_hosts
+        .iter()
+        .filter_map(|(name, new)| {
+            let now = running.component_hosts.get(name)?;
+            now.pid.map(|_| (new, now))
+        })
+        .collect();
+    let (first, _) = remaining.first()?;
+    if remaining
+        .iter()
+        .any(|(new, now)| new.fingerprint == now.desired_fingerprint)
+    {
+        return None;
+    }
+    if let Some((removed, _)) = running
+        .component_hosts
+        .iter()
+        .find(|(name, now)| now.pid.is_some() && !prepared.component_hosts.contains_key(*name))
+    {
+        return Some(format!(
+            "component host {removed} is removed and every other one has changed ({SHARED})"
+        ));
+    }
+    let one_bundle = remaining
+        .iter()
+        .all(|(new, _)| new.bundle_dir == first.bundle_dir);
+    (remaining.len() > 1 && one_bundle)
+        .then(|| format!("every component host has changed ({SHARED})"))
 }
 
 impl Hosted {
