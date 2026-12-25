@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
         // A buffer nobody reads keeps the newest 256 samples and counts what it gave up.
         for (int i = 0; i < 300; ++i) pub.send(binary);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (sub.stats().received < 302) {
+        while (sub.stats().received < 302 || sub.stats().dropped < 44) {
             if (std::chrono::steady_clock::now() > deadline)
                 throw std::runtime_error("samples did not arrive");
         }

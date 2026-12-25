@@ -197,6 +197,10 @@ reiny_exec_status reiny_exec_presence_next(reiny_exec_handle, uint64_t timeout_n
 reiny_exec_status reiny_exec_publisher_send(reiny_exec_handle, reiny_exec_bytes);
 reiny_exec_status reiny_exec_subscription_receive(reiny_exec_handle, uint64_t timeout_ns,
     reiny_exec_handle *message);
+/* JSON {"received", "dropped", "blocked"}. received is every live sample that reached
+ * the receive buffer, those dropped later included, and dropped is the received samples
+ * that a full buffer threw away before they could be read; a retained value of
+ * `replay: last` is in neither. blocked is always 0. */
 reiny_exec_status reiny_exec_subscription_stats(reiny_exec_handle, uint64_t timeout_ns,
     reiny_exec_handle *json_buffer);
 reiny_exec_status reiny_exec_message_copy(reiny_exec_handle, uint32_t field,

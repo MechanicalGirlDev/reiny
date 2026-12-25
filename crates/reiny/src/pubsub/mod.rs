@@ -310,9 +310,10 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
 /// whatever the publisher's `QoS`. These counters, with the `warn!` beside them, are how to notice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubscriberStats {
-    /// Samples the engine handed to this subscriber's buffer (the dropped ones included).
+    /// Every live sample that reached the subscriber's receive buffer, those dropped later
+    /// included. A retained value of `replay: last` is in neither count.
     pub received: u64,
-    /// Samples thrown away because the buffer was full.
+    /// The received samples that a full buffer threw away before they could be read.
     pub dropped: u64,
     /// Always 0: no buffer makes the engine's thread wait. Kept so that existing code compiles.
     pub blocked: u64,
@@ -721,6 +722,14 @@ impl RawSubscriber {
                 return Some(envelope);
             }
         }
+    }
+
+    /// [`stats`](Self::stats) for who cannot reach the subscriber while it waits in
+    /// [`recv`](Self::recv).
+    #[doc(hidden)]
+    pub fn stats_reader(&self) -> impl Fn() -> SubscriberStats + Send + Sync + 'static {
+        let counters = Arc::clone(&self.core.counters);
+        move || counters.snapshot()
     }
 
     /// What the receive buffer has done so far ([`Subscriber::stats`]).

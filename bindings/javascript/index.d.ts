@@ -7,6 +7,13 @@ export interface Message {
   readonly timestamp: bigint | undefined;
 }
 
+export interface SubscriberStats {
+  /** Every live sample that reached the receive buffer, those dropped later included. */
+  readonly received: bigint;
+  /** The received samples that a full buffer threw away before they could be read. */
+  readonly dropped: bigint;
+}
+
 export class ReinyError extends Error {
   readonly status: number;
   constructor(message: string, status: number);
@@ -43,5 +50,6 @@ export class Subscription {
   private constructor();
   /** Blocks the calling thread until a message arrives or the deadline expires. */
   receive(timeoutMs: number): Message | undefined;
+  stats(): SubscriberStats;
   dispose(): void;
 }

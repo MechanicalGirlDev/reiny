@@ -190,3 +190,9 @@ Exact fixed-fixture report/edge assertions do not replace Rust `validate_graph`
 for arbitrary application graphs. Direct child reaping is verified; descendant
 process-tree containment, production owner reconciliation and mixed-language
 protobuf codec interoperability are not claimed.
+
+## Subscription statistics
+
+In `stats()`, `received` is every live sample that reached the subscription's receive buffer, those
+dropped later included, and `dropped` is the received samples that a full buffer threw
+away before they could be read; a retained value of `replay: last` is in neither.

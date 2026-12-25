@@ -25,7 +25,7 @@ let before = subscriber.stats()
 precondition(before.dropped == 0)
 for _ in 0..<300 { try publisher.send(payload: payload) }
 let deadline = Date().addingTimeInterval(5)
-while subscriber.stats().received < before.received + 300 {
+while subscriber.stats().received < before.received + 300 || subscriber.stats().dropped < 44 {
     precondition(Date() < deadline, "Samples did not arrive")
 }
 let after = subscriber.stats()

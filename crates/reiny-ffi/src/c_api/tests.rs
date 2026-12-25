@@ -108,6 +108,7 @@ fn panic_is_an_error() {
 /// A buffer nobody reads gives up its oldest samples and says so, also while a receive waits,
 /// after a shutdown, and never on a handle that is gone.
 #[test]
+#[allow(clippy::similar_names)]
 fn subscription_stats_count_a_real_drop() {
     const SENT: u64 = 300; // the default fifo holds 256
     let fixture = |name: &str| {
@@ -155,7 +156,7 @@ fn subscription_stats_count_a_real_drop() {
             assert_eq!(reiny_publisher_send(publisher, [1].as_ptr(), 1), 0);
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while stats().0 < SENT {
+        while stats() != (SENT, SENT - 256) {
             assert!(std::time::Instant::now() < deadline, "{:?}", stats());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }

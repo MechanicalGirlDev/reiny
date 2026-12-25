@@ -44,7 +44,7 @@ try {
   assert.equal(before.dropped, 0n);
   for (let i = 0; i < 300; i += 1) isolatedPublisher.send(Uint8Array.of(5));
   const deadline = Date.now() + 5000;
-  while (domainFiltered.stats().received < before.received + 300n) assert.ok(Date.now() < deadline);
+  while (domainFiltered.stats().received < before.received + 300n || domainFiltered.stats().dropped < 44n) assert.ok(Date.now() < deadline);
   assert.deepEqual(domainFiltered.stats(), { received: before.received + 300n, dropped: 44n });
   domainFiltered.dispose();
   assert.throws(() => domainFiltered.stats());

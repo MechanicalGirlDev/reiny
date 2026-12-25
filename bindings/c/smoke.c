@@ -71,7 +71,7 @@ int main(int argc, char **argv) {
     do {
         REQUIRE(time(NULL) <= deadline);
         OK(reiny_subscription_stats(sub, &received, &dropped));
-    } while (received < 302);
+    } while (received < 302 || dropped < 44);
     REQUIRE(received == 302 && dropped == 44);
     REQUIRE(reiny_subscription_stats(sub, NULL, &dropped) == -1);
     REQUIRE(reiny_subscription_stats(b, &received, &dropped) == -1);

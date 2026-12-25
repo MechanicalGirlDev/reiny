@@ -24,7 +24,7 @@ fun main(args: Array<String>) {
                         check(before.dropped == 0uL)
                         repeat(300) { publisher.send(payload) }
                         val deadline = System.nanoTime() + 5_000_000_000
-                        while (subscriber.stats().received < before.received + 300uL) {
+                        while (subscriber.stats().received < before.received + 300uL || subscriber.stats().dropped < 44uL) {
                             check(System.nanoTime() < deadline)
                         }
                         val after = subscriber.stats()

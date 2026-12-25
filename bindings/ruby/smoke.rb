@@ -22,7 +22,7 @@ before = subscriber.stats
 raise "Dropped too early" unless before.dropped == 0
 300.times { publisher.send(payload) }
 deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
-while subscriber.stats.received < before.received + 300
+while subscriber.stats.received < before.received + 300 || subscriber.stats.dropped < 44
   raise "Samples did not arrive" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
 end
 after = subscriber.stats

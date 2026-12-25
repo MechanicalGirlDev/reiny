@@ -35,7 +35,7 @@ def main() -> None:
     for _ in range(300):
         publisher.send(payload)
     deadline = time.monotonic() + 5
-    while subscription.stats().received < before.received + 300:
+    while subscription.stats().received < before.received + 300 or subscription.stats().dropped < 44:
         assert time.monotonic() < deadline, "samples did not arrive"
         time.sleep(0.01)
     after = subscription.stats()

@@ -53,7 +53,7 @@ var before = domainFiltered.Stats();
 Require(before.Dropped == 0, "Nothing dropped yet");
 for (var i = 0; i < 300; i++) isolatedPublisher.Send([5]);
 var deadline = DateTime.UtcNow.AddSeconds(5);
-while (domainFiltered.Stats().Received < before.Received + 300)
+while (domainFiltered.Stats().Received < before.Received + 300 || domainFiltered.Stats().Dropped < 44)
     Require(DateTime.UtcNow < deadline, "Samples did not arrive");
 Require(domainFiltered.Stats() == new SubscriberStats(before.Received + 300, 44), "Dropped samples");
 // Stats do not wait for a Receive in progress on the same subscription.
