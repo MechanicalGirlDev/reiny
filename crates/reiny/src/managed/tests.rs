@@ -22,6 +22,7 @@ use crate::engine::{Engine, Key, Local, Presence, QueryParams};
 use crate::{Descriptor, MessageType, ModuleContext, Qos, RuntimeOptions};
 
 mod bridge;
+mod decision;
 mod delegation;
 mod dynamic;
 mod encoded_rpc;

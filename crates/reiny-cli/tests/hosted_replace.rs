@@ -41,5 +41,8 @@ fn main() -> anyhow::Result<()> {
     scenarios::an_abandoned_replacement_keeps_its_reason_on_a_broken_disk()?;
     scenarios::a_new_host_that_the_disk_keeps_from_starting_stops_everything()?;
     scenarios::a_disk_that_hangs_on_a_new_host_stops_nothing()?;
-    scenarios::a_loop_stuck_in_a_replacement_lets_go_of_every_host()
+    scenarios::a_loop_stuck_in_a_replacement_lets_go_of_every_host()?;
+    scenarios::a_loop_stuck_while_every_host_restarts_lets_go_of_the_new_ones()?;
+    scenarios::a_record_that_hangs_on_a_removal_stops_nothing()?;
+    scenarios::an_old_host_that_fails_its_stop_suspends_nothing()
 }

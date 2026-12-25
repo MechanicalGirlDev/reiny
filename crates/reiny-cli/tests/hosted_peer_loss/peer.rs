@@ -214,6 +214,8 @@ pub(crate) struct Settings {
     pub(crate) prepare_millis: u64,
     /// How long the component takes to stop, after it has reported that it was asked to.
     pub(crate) stop_millis: u64,
+    /// The stop hook fails, after `stop_millis`.
+    pub(crate) fail_stop: bool,
 }
 
 /// Set by a component told to fail: its host then lingers after reporting the failure, so
@@ -352,6 +354,9 @@ impl Component for Node {
             self.work.clear();
             self.report(context.id(), "stop")?;
             tokio::time::sleep(Duration::from_millis(self.settings.stop_millis)).await;
+            if self.settings.fail_stop {
+                return Err(std::io::Error::other("told to fail its stop").into());
+            }
             Ok(())
         })
     }

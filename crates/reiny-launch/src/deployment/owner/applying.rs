@@ -482,4 +482,101 @@ mod tests {
         assert!(error.contains("was suspended"), "{error}");
         Ok(())
     }
+
+    /// The running plan, a plan that differs from it, and an owner of the first.
+    fn owner_and_another_plan(
+        root: &std::path::Path,
+    ) -> Result<(Owner<'static>, PreparedDeployment)> {
+        let owner = Owner::new(empty(root)?, &NoProcesses, BTreeMap::new())?;
+        let mut other = owner.desired.clone();
+        other.domain.push_str("-other");
+        Ok((owner, other))
+    }
+
+    fn record(owner: &Owner<'_>) -> Option<serde_json::Value> {
+        let bytes = std::fs::read(owner.cache.join("prepared.json")).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Staging whose `apply` was refused while it waited must not record the refused plan,
+    /// also when nothing puts the record back afterwards.
+    #[test]
+    fn a_given_up_staging_does_not_record_its_plan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut owner, other) = owner_and_another_plan(root.path())?;
+        let before = record(&owner);
+        let (release, held) = sync_channel::<()>(0);
+        owner.writer.write(owner.cache.join("held"), move |_| {
+            let _ = held.recv();
+            Ok(())
+        });
+        let staging = owner.stage_hosts(&other, Vec::new())?;
+
+        staging.given_up.store(true, Ordering::Release);
+        release.send(())?;
+
+        assert!(staging.answer.recv_timeout(IO_TIMEOUT)?.is_err());
+        assert_eq!(record(&owner), before);
+        Ok(())
+    }
+
+    /// Refused after its plan was recorded: the record is that of the running plan again.
+    #[test]
+    fn a_refusal_after_staging_puts_the_record_back() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (mut owner, other) = owner_and_another_plan(root.path())?;
+        let (mut client, _verification) = verifying(&mut owner, CancelToken::default())?;
+        let mut apply = owner.applies.pop_front().context("queued apply")?;
+        let staging = owner.stage_hosts(&other, Vec::new())?;
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while owner.writer.behind() {
+            anyhow::ensure!(Instant::now() < deadline, "staging does not end");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(record(&owner), Some(serde_json::to_value(&other)?));
+        apply.plan = Plan::Staging(Box::new(other), staging);
+
+        owner.refuse(apply, "refused");
+
+        while owner.writer.behind() {
+            anyhow::ensure!(Instant::now() < deadline, "the record is not written");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(record(&owner), Some(serde_json::to_value(&owner.desired)?));
+        assert!(answer(&mut client)?.contains("refused"));
+        Ok(())
+    }
+
+    /// Once the hosts have been let go of, no further one is started.
+    #[test]
+    fn no_host_is_started_after_the_hosts_were_let_go_of() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for directory in ["bin", "app"] {
+            std::fs::create_dir(root.path().join(directory))?;
+        }
+        let host = format!("host{}", std::env::consts::EXE_SUFFIX);
+        std::fs::write(root.path().join("bin").join(host), "host bytes")?;
+        std::fs::write(
+            root.path().join("app/main.yaml"),
+            "version: 4\ncomponent: {factory: unit, factory_revision: '1'}\n",
+        )?;
+        let name = empty(root.path())?.deployment;
+        std::fs::write(
+            root.path().join("main.yaml"),
+            format!(
+                "version: 4\ndeployment: {name}\ndomain: {name}\nproviders:\n  local: \
+                 {{type: process, bin_dir: bin}}\ncomponent_hosts:\n  host: {{provider: local, \
+                 bin: host}}\nplacement:\n  {name}/app: host\nmodules:\n  app: {{source: app}}\n"
+            ),
+        )?;
+        let prepared = crate::DeploymentPlan::load(root.path(), false)?.prepare()?;
+        let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
+        owner.lifelines.let_go();
+
+        let started = owner.start_hosted();
+
+        let error = format!("{:#}", started.err().context("a host was started")?);
+        assert!(error.contains("let go of all of them"), "{error}");
+        Ok(())
+    }
 }

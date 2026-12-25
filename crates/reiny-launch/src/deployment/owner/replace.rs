@@ -29,9 +29,12 @@ impl Owner<'_> {
             return Ok(false);
         }
         let digest = digest(&serde_json::to_vec(prepared)?);
-        self.lifelines.watch()?;
         // Saved before anything stops, so that a failure here leaves every host running.
         self.retire(&[], prepared)
+            .inspect_err(|_| self.restore_record())?;
+        // From the first stop on. A hang before it leaves every host running.
+        self.lifelines
+            .watch()
             .inspect_err(|_| self.restore_record())?;
         self.status.error = None;
         self.status.phase = DeploymentPhase::Starting;
