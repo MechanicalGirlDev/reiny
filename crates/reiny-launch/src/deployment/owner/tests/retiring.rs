@@ -928,3 +928,26 @@ fn the_pass_that_ends_the_last_module_does_not_say_that_it_still_starts() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn a_stop_lets_every_module_that_reported_a_fault_end_first() -> Result<()> {
+    let faulty = ["a-controller", "b-controller"];
+    let (mut deployment, observer) = running(&["a-controller", "b-controller", "driver"], &[])?;
+    withdraw_readiness(&mut deployment, observer, &faulty)?;
+    deployment.owner.stop_all()?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    for name in faulty {
+        let asked = observer.asked(name).context("faulty module not asked")?;
+        let waited = driver.saturating_duration_since(asked);
+        assert!(
+            waited >= STOP_GRACE,
+            "{name}: driver asked {waited:?} later"
+        );
+        assert_eq!(
+            status(&deployment, name).phase,
+            DeploymentPhase::Failed,
+            "{name}"
+        );
+    }
+    Ok(())
+}
