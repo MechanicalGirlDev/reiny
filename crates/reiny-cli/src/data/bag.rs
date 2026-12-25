@@ -323,20 +323,21 @@ fn late(
     stopped_by_owner: impl FnOnce() -> bool + Send + 'static,
 ) -> impl FnOnce(u64) + Send + 'static {
     move |written| {
-        let stay = if stopped_by_owner() {
-            OUTLASTS_THE_KILL
+        // An owner kills soon after the line.
+        let (stay, patience) = if stopped_by_owner() {
+            (OUTLASTS_THE_KILL, Duration::from_millis(100))
         } else {
-            Duration::ZERO
+            (Duration::ZERO, LOOKUP)
         };
-        let out = name_when_late(created, out);
+        let out = name_when_late(created, out, patience);
         give_up(&out, written, stay)
     }
 }
 
 /// How the recording's file, created at `out`, is called by a recorder that gives up on a disk
-/// that does not answer: by the name it is under now if that can be told at once, and never by one
-/// that may be another recorder's file.
-fn name_when_late(created: std::fs::File, out: PathBuf) -> String {
+/// that does not answer: by the name it is under now if that can be told within `patience`, and
+/// never by one that may be another recorder's file.
+fn name_when_late(created: std::fs::File, out: PathBuf, patience: Duration) -> String {
     let shown = format!("the file created as {}", out.display());
     let (tell, told) = std::sync::mpsc::sync_channel(1);
     // The directory may be on the disk that hangs.
@@ -348,10 +349,11 @@ fn name_when_late(created: std::fs::File, out: PathBuf) -> String {
             let _ = tell.send(found.display().to_string());
         }
     });
-    // An owner kills soon after the line.
-    told.recv_timeout(Duration::from_millis(50))
-        .unwrap_or(shown)
+    told.recv_timeout(patience).unwrap_or(shown)
 }
+
+/// How long a recorder that nobody is about to kill looks for the name of its file.
+const LOOKUP: Duration = Duration::from_secs(1);
 
 /// Longer than an owner waits before it kills, and an end for a recorder nobody kills.
 const OUTLASTS_THE_KILL: Duration = Duration::from_secs(5);
@@ -535,9 +537,9 @@ async fn bound_the_end(
     // Not a task: the runtime may be what waits for the disk.
     std::thread::spawn(move || {
         std::thread::sleep(queue::LIMITS.drain + queue::LIMITS.finish);
-        let name = created
-            .get()
-            .and_then(|(file, out)| Some(name_when_late(file.try_clone().ok()?, out.clone())));
+        let name = created.get().and_then(|(file, out)| {
+            Some(name_when_late(file.try_clone().ok()?, out.clone(), LOOKUP))
+        });
         // Stdout carries events only.
         let line = format!(
             "{} — incomplete file: the disk did not take the rest in time",
@@ -1489,7 +1491,10 @@ mod ending_tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("run.mcap");
         let file = outfile::create(&out).unwrap();
-        let name = |file: &std::fs::File| name_when_late(file.try_clone().unwrap(), out.clone());
+        // A test host under load is slower than any of the recorder's limits.
+        let patience = std::time::Duration::from_secs(30);
+        let name =
+            |file: &std::fs::File| name_when_late(file.try_clone().unwrap(), out.clone(), patience);
         let as_created = format!("the file created as {}", out.display());
         #[cfg(unix)]
         {
