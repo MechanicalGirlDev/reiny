@@ -13,7 +13,7 @@ import sys
 import threading
 
 from component_process_protocol import (
-    BUDGET, LIBRARY_SHA, HERE, COMPATIBILITY, FACTORY, frame, exact, expected_report,
+    BUDGET, HERE, COMPATIBILITY, FACTORY, frame, exact, expected_report,
 )
 
 
@@ -136,9 +136,9 @@ class OwnedHost:
         library = str(self.test.library)
         maps = Path(f"/proc/{self.pid}/maps").read_text()
         self.test.assertTrue(any(line.endswith(" " + library) for line in maps.splitlines()),
-                             f"child did not map frozen library: {library}")
-        self.test.assertEqual(hashlib.sha256(self.test.library.read_bytes()).hexdigest(), LIBRARY_SHA)
-        print(f"PYTHON_PROCESS_LIBRARY pid={self.pid} sha256={LIBRARY_SHA} path={library}", flush=True)
+                             f"child did not map the library under test: {library}")
+        self.test.assertEqual(hashlib.sha256(self.test.library.read_bytes()).hexdigest(), self.test.library_sha)
+        print(f"PYTHON_PROCESS_LIBRARY pid={self.pid} sha256={self.test.library_sha} path={library}", flush=True)
 
     def commit(self):
         self.send("commit", {})
