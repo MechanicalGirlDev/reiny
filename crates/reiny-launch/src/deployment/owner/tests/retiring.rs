@@ -22,6 +22,8 @@ struct Recorded {
     /// A request does not return before this many have been made, for 5 s at most.
     together: AtomicUsize,
     made: Condvar,
+    /// The state is made unwritable at the next query of a module that is not ready.
+    breaks: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Recorded {
@@ -39,6 +41,13 @@ impl ModuleObserver for Recorded {
             .unwrap_or_else(PoisonError::into_inner);
         ensure!(unreadable.as_deref() != Some(namespace), "no answer");
         let unready = self.unready.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut breaks = self.breaks.lock().unwrap_or_else(PoisonError::into_inner);
+        if unready.contains(namespace)
+            && let Some(state) = breaks.take()
+        {
+            std::fs::remove_file(&state)?;
+            std::fs::create_dir(&state)?;
+        }
         Ok(!unready.contains(namespace))
     }
 
@@ -707,4 +716,69 @@ fn the_end_of_the_stops_is_recorded_before_what_follows() -> Result<()> {
     let camera = &record.modules[&deployment.sibling("camera")];
     assert_eq!(camera.phase, DeploymentPhase::Failed);
     deployment.owner.stop_all()
+}
+
+/// A suspension asks the healthy modules after one grace; a stop waits for the faulty ones.
+#[test]
+fn stop_all_in_a_suspension_waits_for_a_faulty_module_past_the_grace() -> Result<()> {
+    let (mut deployment, _observer) = running(&["a-logger", "driver"], &[])?;
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let held = Rc::clone(&asked);
+    // Never answered: the faulty module has until the limit of its request.
+    deployment.owner.retiring.ask = Box::new(move |name, answered| {
+        held.borrow_mut().push((name, Instant::now(), answered));
+    });
+    stop_failed(&mut deployment, "a-logger")?;
+    deployment.owner.suspend("module", "broken");
+    deployment.owner.stop_all()?;
+    let asked = asked.borrow();
+    let at = |name: &str| {
+        let name = deployment.sibling(name);
+        asked.iter().find(|it| it.0 == name).map(|it| it.1)
+    };
+    let logger = at("a-logger").context("logger not asked")?;
+    // The healthy ones are asked through the observer once the logger is gone.
+    let driver = _observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger);
+    assert!(
+        waited > STOP_GRACE + Duration::from_secs(1),
+        "asked after {waited:?}"
+    );
+    Ok(())
+}
+
+/// An owner that fails while a fault is being stopped ends through `stop_all` as well.
+#[test]
+fn an_owner_that_fails_during_the_stop_of_a_fault_leaves_the_driver_to_the_end() -> Result<()> {
+    let (mut deployment, observer) = running(&["controller"], &["controller"])?;
+    withdraw(&mut deployment, observer, &["controller"])?;
+    // The first write to fail is then the one that records the stop of the controller.
+    let state = deployment.owner.cache.join("state.json");
+    *observer
+        .breaks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(state);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let limit = Arc::clone(&stop);
+    let watchdog = std::thread::spawn(move || {
+        if ended.recv_timeout(Duration::from_secs(20)).is_err() {
+            limit.store(true, Ordering::Release);
+        }
+    });
+    let Deployment { owner, .. } = deployment;
+    let served = owner.serve(&stop, &|| Ok(()));
+    drop(done);
+    ensure!(watchdog.join().is_ok(), "the watchdog panicked");
+    assert!(served.is_err(), "the owner did not fail");
+    let controller = observer
+        .asked("controller")
+        .context("controller not asked")?;
+    let driver = observer.asked("module").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(controller);
+    assert!(
+        waited >= STOP_GRACE,
+        "asked {waited:?} after the controller"
+    );
+    Ok(())
 }

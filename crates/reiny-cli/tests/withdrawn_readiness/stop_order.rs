@@ -100,18 +100,19 @@ fn stop_while_parking(how: How, on_failure: &str) -> Result<()> {
         How::CtrlC => send("-INT", &format!("-{}", apply.id()))?,
     }
 
-    // The owner goes on answering, and says at once that it is stopping.
+    // The record says at once that the deployment is stopping.
     let mut shown = false;
     wait_until("the end of the parking", || {
-        shown |= deployment
-            .status()
-            .is_ok_and(|status| status.phase == DeploymentPhase::Stopping);
+        shown |= reiny_launch::last_status(&root)
+            .ok()
+            .flatten()
+            .is_some_and(|status| status.phase == DeploymentPhase::Stopping);
         root.join("parked").exists()
     })?;
     assert_eq!(parked(&root)?, WITH);
     assert!(
         shown,
-        "the status did not show the stop while it was under way"
+        "the record did not show the stop while it was under way"
     );
     if let Some(mut stop) = stop {
         ensure!(stop.wait()?.success(), "stop failed");
