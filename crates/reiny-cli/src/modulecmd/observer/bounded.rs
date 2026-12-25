@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -26,6 +27,9 @@ const HUNG_STOPS: usize = 8;
 const SETTLE: Duration = Duration::from_secs(1);
 /// How often a wait for sessions looks whether a stop was asked for.
 const SLICE: Duration = Duration::from_millis(100);
+/// A working bus answers a readiness query within this, as the query's own limit is 200 ms.
+/// A stop cuts the wait for one that takes longer.
+const PROMPT: Duration = Duration::from_millis(250);
 
 /// The bus as the owner uses it, each call as slow as the bus is.
 pub(crate) trait Bus: Send + Sync + 'static {
@@ -79,6 +83,8 @@ pub(crate) struct Bounded<B: Bus> {
     /// Watched from the first opening on, which is the owner's start: a stop asked for
     /// before a later one, while replaced modules were ending, counts for it too.
     stops: OnceLock<StopNotice>,
+    /// The deployment this is the bus of.
+    root: OnceLock<PathBuf>,
     /// Set by a test: no thread can be started.
     #[cfg(test)]
     pub(crate) no_threads: AtomicBool,
@@ -95,8 +101,37 @@ impl<B: Bus> Bounded<B> {
             late_open: Mutex::default(),
             silent: AtomicBool::new(false),
             stops: OnceLock::new(),
+            root: OnceLock::new(),
             #[cfg(test)]
             no_threads: AtomicBool::new(false),
+        }
+    }
+
+    /// The answer to the readiness query just made. It is waited for up to the limit, or, once
+    /// it is late and a stop has been asked for, no longer: the loop has to carry that out.
+    fn readiness(
+        &self,
+        answers: &Receiver<Result<bool>>,
+    ) -> std::result::Result<Result<bool>, RecvTimeoutError> {
+        // Watched anew for each query: a note that never stopped the owner cuts no later one.
+        let noted = self.root.get().map(|root| StopNotice::watch(root));
+        let asked = Instant::now();
+        loop {
+            let waited = asked.elapsed();
+            if waited >= self.limits.ready {
+                self.heard(false);
+                return Err(RecvTimeoutError::Timeout);
+            }
+            if waited >= PROMPT
+                && (self.stop.load(Ordering::Acquire)
+                    || noted.as_ref().is_some_and(StopNotice::arrived))
+            {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            match answers.recv_timeout(SLICE.min(self.limits.ready.saturating_sub(waited))) {
+                Err(RecvTimeoutError::Timeout) => {}
+                answer => return answer,
+            }
         }
     }
 
@@ -159,6 +194,7 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
             bail!("the bus does not answer: sessions asked for earlier are still being opened");
         }
         let stops = self.stops.get_or_init(|| StopNotice::watch(&prepared.root));
+        self.root.get_or_init(|| prepared.root.clone());
         let (bus, plan) = (Arc::clone(&self.bus), prepared.clone());
         let (report, reports) = channel();
         let (thread, answers) = self.call(move || {
@@ -211,14 +247,13 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
                 return Ok(false);
             }
         };
-        match answers.recv_timeout(self.limits.ready) {
+        match self.readiness(&answers) {
             Ok(answer) => {
                 self.heard(true);
                 answer
             }
             Err(RecvTimeoutError::Timeout) => {
                 *lock(&self.late_ready) = Some(thread);
-                self.heard(false);
                 Ok(false)
             }
             Err(RecvTimeoutError::Disconnected) => bail!("the readiness query panicked"),

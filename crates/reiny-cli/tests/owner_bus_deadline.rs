@@ -1241,3 +1241,77 @@ fn each_session_has_the_whole_time_to_open() -> Result<()> {
     ensure!(stub.script().installed == 1);
     Ok(())
 }
+
+/// Far beyond what these tests wait, so that only a stop can end a query.
+const SILENT: Limits = Limits {
+    ready: Duration::from_secs(60),
+    ..LIMITS
+};
+
+/// An owner whose readiness queries have just stopped returning is asked to stop by `ask`.
+fn stops_while_a_query_is_waited_for(ask: fn(&Running) -> Result<()>) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plan = prepared(directory.path())?;
+    let mut running = Running::serving_with(directory, plan, Stub::new(YES, YES), SILENT)?;
+    let pids = all_ready(&running)?;
+    running.stub.script().ready = HANG;
+    std::thread::sleep(Duration::from_millis(500));
+    let asked = Instant::now();
+    ask(&running)?;
+    gone(&[pids["node"]])?;
+    let owner = running.owner.take().context("owner")?;
+    within(Duration::from_secs(20), "the owner", move || owner.join())?
+        .map_err(|_| anyhow::anyhow!("the owner panicked"))??;
+    // The request is answered, so the module has its grace of 2 s.
+    let took = asked.elapsed();
+    ensure!(took < Duration::from_secs(4), "stopped after {took:?}");
+    Ok(())
+}
+
+#[test]
+fn a_stop_does_not_wait_for_a_readiness_answer() -> Result<()> {
+    stops_while_a_query_is_waited_for(|running| {
+        let root = std::fs::canonicalize(running.directory.path())?;
+        std::thread::spawn(move || reiny_launch::stop(&root));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_signal_does_not_wait_for_a_readiness_answer() -> Result<()> {
+    stops_while_a_query_is_waited_for(|running| {
+        running.stop.store(true, Ordering::Release);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_query_a_stop_cuts_short_leaves_nothing_behind() -> Result<()> {
+    let stub = Stub::new(HANG, YES);
+    let stop = Arc::new(AtomicBool::new(true));
+    let observer = Arc::new(Bounded::new(stub.clone(), SILENT, stop));
+    assert!(!ready(&observer)?, "cut short");
+    assert!(!ready(&observer)?, "while that one is late");
+    assert_eq!(stub.script().asked_ready, 1, "no second thread");
+    // What it says late counts for nothing: the next query is a new one.
+    stub.release(true);
+    stub.script().ready = Act::Slow(Duration::from_millis(100));
+    assert!(ready(&observer)?, "a prompt answer counts during a stop");
+    assert_eq!(stub.script().asked_ready, 2);
+    Ok(())
+}
+
+#[test]
+fn a_stop_noted_before_a_query_does_not_cut_it_short() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plan = prepared(directory.path())?;
+    std::fs::create_dir(plan.root.join(".reiny"))?;
+    let stub = Stub::new(Act::Slow(Duration::from_millis(600)), YES);
+    let observer = bounded(&stub, LIMITS);
+    configure(&observer, &plan)??;
+    // No owner hears this one.
+    assert!(reiny_launch::stop(&plan.root).is_err(), "an owner");
+    assert!(plan.root.join(".reiny/stop-request").is_file(), "no note");
+    assert!(ready(&observer)?, "a slow answer counts");
+    Ok(())
+}
