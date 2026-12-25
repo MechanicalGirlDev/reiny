@@ -1155,6 +1155,42 @@ fn a_bus_silent_during_an_apply_keeps_no_cleanup_back() -> Result<()> {
     cleans_up_while_the_loop_waits(Duration::from_millis(1500), true)
 }
 
+/// A module that has just reported a fault is asked first by a stop. Without an answer its
+/// lease ends as any other's, and the healthy one is asked only after it.
+#[test]
+fn a_stop_without_answers_lets_a_reported_module_clean_up_first() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plan = cleaning(directory.path(), &["a", "b"], false)?;
+    let root = plan.root.clone();
+    let stub = Stub::new(YES, HANG);
+    let running = Running::serving(directory, plan, stub.clone())?;
+    let pids = all_ready(&running)?;
+    let environment = std::fs::read(format!("/proc/{}/environ", pids["a"]))?;
+    let mut mark = environment
+        .split(|byte| *byte == 0)
+        .find_map(|it| it.strip_prefix(b"REINY_MODULE_REPORT="))
+        .map(|it| String::from_utf8_lossy(it).into_owned())
+        .context("the report of a")?;
+    mark.push_str(".withdrawn");
+    std::fs::write(mark, b"")?;
+    stub.script().ready = Act::Say(false);
+    running.module_in(DeploymentPhase::Degraded, Duration::from_secs(20))?;
+    // Within the grace of the fault: the owner has not asked it to stop yet.
+    ensure!(stub.script().asked_stop == 0, "asked already");
+    let at = root.clone();
+    within(Duration::from_secs(60), "stop", move || {
+        reiny_launch::stop(&at)
+    })??;
+    let cleaned = |name: &str| std::fs::metadata(root.join(name))?.modified();
+    let (first, second) = (cleaned("a")?, cleaned("b")?);
+    let between = second.duration_since(first).context("b before a")?;
+    ensure!(
+        between >= Duration::from_secs(1),
+        "{between:?} between them"
+    );
+    Ok(())
+}
+
 /// A module that answered is ending on its own account: nothing else is done to it.
 #[test]
 fn a_module_that_answered_keeps_its_lease() -> Result<()> {
