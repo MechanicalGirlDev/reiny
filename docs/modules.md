@@ -373,7 +373,9 @@ not add step execution to manifests or provide remote process supervision.
 
 - Give the driver its own watchdog for commands. Nothing tells it that the host
   which sends them is gone or hangs, and it keeps the last command.
-- `reiny stop` is no emergency stop: the hardware needs one of its own.
+- `reiny stop` is no emergency stop: the hardware needs one of its own. All
+  hosts are asked at once: a driver lets go within 0.1 s, while a controller in
+  another host is still parking.
 - Send no command in `prepare`. It reaches a driver that stays, even when the
   `apply` is then refused.
 - Put `on_failure: suspend_deployment` on every host. Once the hosts are running,
@@ -395,9 +397,14 @@ not add step execution to manifests or provide remote process supervision.
   about 4 s. Nothing more is started. The owner process itself goes on; once it
   gets past the hang, the deployment is `Failed` with that reason and the next
   `apply` starts it anew.
+  - If the disk hangs while a commanding host is replaced, the driver that stays
+    holds its last command for about 13 s. It needs a watchdog of its own on the
+    age of its commands.
   - `reiny stop` during the hang gets no answer and exits 1, saying that the
     deployment may still be running, although its hosts stop within 14 s.
-  - If the hang never ends, end the owner with `kill -9`.
+  - If the hang never ends, end every `reiny apply` that is still waiting, then
+    the owner with `kill -9`. A waiting `apply` otherwise starts the whole
+    deployment, drivers included, as soon as the owner is gone.
   - A host that does not end when its control connection closes keeps running: the
     owner cannot kill it until it gets past the hang. Hosts on SSH are never
     replaced.
