@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### A stray connection no longer fails the start of a component host
+
+- The owner took the first connection on the host's loopback port for the host. A
+  port that had been used before can still be dialled by whoever had it, such as a
+  Zenoh peer that retries a router which is gone, and then the host, also one that
+  replaces a running driver host, did not start. The owner now takes the connection
+  that authenticates with the session's nonce and drops any other. Hosts that are
+  built already work unchanged.
+
 ### Failed modules are stopped side by side
 
 The deployment owner no longer stops modules that have failed one after another.

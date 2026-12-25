@@ -8,7 +8,8 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use reiny_core::host_protocol::{
-    Envelope, HostMessage, OwnerMessage, ProtocolVersion, Sequence, SessionIdentity, payload_length,
+    Envelope, HostMessage, Nonce, OwnerMessage, ProtocolVersion, Sequence, SessionIdentity,
+    payload_length,
 };
 
 use super::super::IO_TIMEOUT;
@@ -102,6 +103,40 @@ impl Channel {
     }
 
     pub(super) fn next(&mut self) -> Result<Option<HostMessage>> {
+        let Some(envelope) = self.frame()? else {
+            return Ok(None);
+        };
+        self.believe(envelope).map(Some)
+    }
+
+    /// The first message of a connection that nothing is known of yet, if it authenticates
+    /// with `nonce`. Anything else is an error. Nothing else of it has been checked.
+    pub(super) fn proof(&mut self, nonce: &Nonce) -> Result<Option<Envelope<HostMessage>>> {
+        let Some(envelope) = self.frame()? else {
+            return Ok(None);
+        };
+        let HostMessage::Authenticate(proof) = &envelope.body else {
+            bail!("first host message must authenticate");
+        };
+        let difference = nonce
+            .as_bytes()
+            .iter()
+            .zip(proof.nonce.as_bytes())
+            .fold(0_u8, |difference, (left, right)| {
+                difference | (left ^ right)
+            });
+        ensure!(difference == 0, "host authentication rejected");
+        Ok(Some(envelope))
+    }
+
+    /// The message of `envelope`, if it is of this session and in order.
+    pub(super) fn believe(&mut self, envelope: Envelope<HostMessage>) -> Result<HostMessage> {
+        envelope.check(&self.identity, self.previous)?;
+        self.previous = Some(envelope.sequence);
+        Ok(envelope.body)
+    }
+
+    fn frame(&mut self) -> Result<Option<Envelope<HostMessage>>> {
         ensure!(
             self.read_deadline
                 .is_none_or(|deadline| Instant::now() < deadline),
@@ -133,14 +168,12 @@ impl Channel {
             } else {
                 self.payload_used += count;
                 if self.payload_used == self.payload.len() {
-                    let envelope: Envelope<HostMessage> = codec::decode(&self.payload)?;
-                    envelope.check(&self.identity, self.previous)?;
-                    self.previous = Some(envelope.sequence);
+                    let envelope = codec::decode(&self.payload)?;
                     self.header_used = 0;
                     self.payload.clear();
                     self.payload_used = 0;
                     self.read_deadline = None;
-                    return Ok(Some(envelope.body));
+                    return Ok(Some(envelope));
                 }
             }
         }
