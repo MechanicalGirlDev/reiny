@@ -1133,8 +1133,9 @@ How long it takes, measured with real processes, from the withdrawal:
 
 - The mark cannot be written: the process is ended after about 4.1 s.
 - A mark that was written is removed again more than 2 s later (a removal that had been
-  waiting for the disk): the process is ended about 2.1 s after the mark has gone, and not
-  before 4.1 s.
+  waiting for the disk): the process is ended 2 s after that removal has returned, however
+  late that is, and not before 4.1 s. A disk that was back 3, 5 and 8.5 s after the
+  withdrawal ended it at 5.1, 7.1 and 10.6 s; before, that took 4.1, 5.1 and 8.6 s.
 - The mark is written only after the program was asked to stop: the owner stops the
   process, or the SDK ends it after about 9 s in all.
 - A program that calls `ready()` again and again, and fails each time less than 2 s later,

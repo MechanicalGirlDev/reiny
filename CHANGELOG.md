@@ -6,7 +6,9 @@
 
 - The process is ended no sooner than 2 s after the program was asked to stop. Where a
   mark stood and was removed late, the request came at 4 s or later and the end 0.1 s
-  after it.
+  after it; that end now comes up to about 2 s later. Releasing a port of a ready module
+  requests shutdown at once, so most programs can begin their cleanup then: the 2 s help
+  only a program that begins it at the later request.
 - A context that becomes ready after the end has been decided, and before the SDK
   begins to exit, keeps the process. One that becomes ready while the exit waits for an
   owned child that is being started is still ended with it.
