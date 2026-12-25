@@ -764,7 +764,11 @@ fn an_apply_during_the_stop_of_a_fault_starts_the_module_again() -> Result<()> {
     let before = status(&deployment, "camera").pid;
     stop_failed(&mut deployment, "camera")?;
     let prepared = deployment.owner.desired.clone();
-    deployment.owner.adopt(prepared, &|| false)?;
+    let since = applying::Since {
+        interrupted: &|| false,
+        failed: false,
+    };
+    deployment.owner.adopt(prepared, &since)?;
     let after = status(&deployment, "camera");
     assert!(after.pid.is_some() && after.pid != before, "{after:?}");
     assert_eq!(after.error, None);

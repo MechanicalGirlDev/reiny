@@ -53,6 +53,7 @@ mod bus_metadata;
 pub mod component;
 #[path = "managed/config.rs"]
 mod contract_io;
+mod deferred_log;
 pub mod encoded;
 pub mod engine;
 pub mod job;

@@ -94,6 +94,60 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
   validated only when it arrives. The checks, the API and the wire format are
   unchanged.
+### A repeated `apply` of a component deployment keeps the hosts it does not change
+
+- A repeated `apply` replaces only the affected component hosts: those whose
+  fingerprint or whose components' fingerprints differ, and those not running
+  without error. It used to stop and start every host, so a failed one left
+  nothing running; now the other hosts keep their processes. Changed `resources`
+  alone restart nothing, and a removed host is stopped.
+- Every host is still restarted, and `apply` says why before anything stops, when
+  a namespace is added or moves, and when no running host stays as it was while
+  two of them share a `bin_dir` or a host is removed. Give each host its own
+  `bin_dir`.
+- A host that hangs counts as running and is kept. It used to be restarted with
+  the others: use `reiny stop`, then `apply`.
+- If the replacement fails and a host had or has `on_failure: suspend_deployment`
+  in the old or the new plan, everything is stopped. A `stop` or a suspension
+  while the old hosts are ending means that no new host is started.
+- `reiny_launch::restarts_every_component_host` tells whether a plan restarts
+  every host.
+- Waiting for readiness fails at once, with the reason, when a component
+  deployment is degraded after admission: no host is restarted, so it cannot
+  become ready.
+
+### Breaking: a full `fifo` input drops its oldest sample
+
+Up to 0.12.0 a subscriber with the default `fifo` buffer that held 256 unread
+samples made the engine's receive thread wait. That held back the publisher of a
+`command` stream, and everything else the module received, the request of
+`reiny stop` among it, so a module could be killed without its cleanup.
+
+Now nothing waits: the oldest sample is thrown away, for every `qos`, `command`
+included. A **fast** reader loses samples too when more than 256 arrive before it
+gets to them: in one measurement, of 20 000 samples sent at full speed it lost
+between 21 and 2320, where it lost none before; at 1 kHz it lost none.
+`SubscriberStats::dropped` counts them and `blocked` is always 0.
+
+The same buffer stands behind `reiny bridge`, the side of `reiny-ros2` that sends
+to ROS, and the inputs of components: where they used to make the sender wait,
+they now lose samples. `reiny topic echo` reads through it too, so with `--count`
+it may not reach its number when samples arrive faster than it prints them.
+`reiny topic hz` and `bw` may show too little for the same reason.
+
+When you update, look for inputs whose every sample matters. A command that is
+sent once belongs in an RPC whose reply is checked; a stream that must be complete
+needs a reader that keeps up. For a command of which only the newest value counts,
+set `buffer: { latest: 1 }` in the manifest of the module that receives it
+(see [docs/modules.md](docs/modules.md)).
+
+### Warnings about received messages no longer run on the engine's threads
+
+A log write that blocks (a pipe nobody reads) or panics (a full disk) on such a
+thread kept `reiny stop` from the module. reiny now writes these lines on a thread
+of its own: 64 may wait, further ones are dropped, and a process that is killed
+may not write the last ones. The log subscriber that reiny installs no longer
+reports a failed write on standard error.
 
 ### A foreground `run` or `apply` of components fails when its stop is not recorded
 
@@ -210,6 +264,17 @@ same high number, which a Node wrapper hands on to the programs it starts: an SD
 program among them now stops when the owner is gone, unless the wrapper runs
 `delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
 "When the owner is gone".
+
+### Fixed
+
+- What new component hosts need from the disk (directories, log files,
+  `zenoh_config`, the plan record) is made before anything is stopped, and not on
+  the owner's loop. A disk that fails or hangs there refuses the `apply`; before,
+  it could hang the owner after the old host had ended.
+- An owner that hangs in a replacement of component hosts after its first stop,
+  wherever that is, lets go of all of them after 10 s without progress: each
+  stops as if the owner were gone, and nothing more is started.
+- The notice of a full restart counts a stopped host that shares a `bin_dir`.
 
 ## 0.12.0 - 2026-12-25
 
