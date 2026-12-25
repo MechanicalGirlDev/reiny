@@ -301,13 +301,18 @@ session and their reports.
 - A namespace that is added or moves, and so an added host, restarts every host:
   a host is told the placement of all components only when it starts. `apply`
   says so before it stops anything.
+- Hosts that share a `bin_dir` share its frozen bundle: a change to any binary or
+  library in it changes every one of them. When that, or the removal of a host,
+  leaves no running host as it was, every host is restarted and `apply` says so
+  before it stops anything. A `bin_dir` for each host restarts only what changed.
 - A removed host is stopped. A host that read from it is affected through its
   bindings; the others keep its entry in their placement.
 - The new hosts are admitted against the reports of the running ones. If one
   fails to start or the graph does not match, `apply` fails with the reason. The
-  new hosts are then stopped and the others keep running, unless at least one host
-  of the new plan has `on_failure: suspend_deployment`: then everything is
-  stopped, whichever host failed and whatever its own policy says.
+  new hosts are then stopped and the others keep running, unless a host of the
+  running plan or of the new one has `on_failure: suspend_deployment`, a removed
+  host included: then everything is stopped, whichever host failed and whatever
+  its own policy says.
 - A kept host that fails meanwhile is handled by its own `on_failure`, as is every
   host once the new ones are admitted.
 - A `stop`, a signal or a suspension that comes while the replaced hosts are
@@ -361,6 +366,25 @@ supervision or distributed synchronous step execution.
 Applications that already own authenticated process connections can use the
 separate [native process-step API](process-steps.md). That explicit owner does
 not add step execution to manifests or provide remote process supervision.
+
+#### Before you use component hosts on a robot
+
+- Give the driver its own watchdog for commands. Nothing tells it that the host
+  which sends them is gone or hangs, and it keeps the last command.
+- Put `on_failure: suspend_deployment` on every host. Once the hosts are running,
+  only the setting of the host that fails counts: one on the driver does not stop
+  it when the commanding host fails.
+- Give every host its own `bin_dir`. Hosts that share one are all restarted, the
+  driver too, when one of their binaries changes.
+- Stop with `reiny stop`. Ctrl+C at an `apply` of a running deployment only stops
+  waiting: the hosts are still replaced and the new ones started, as for process
+  modules.
+- A component has 2 s to clean up when its host is stopped. Then the host is
+  killed, and the `apply` that asked for it still ends with exit status 0.
+- Exit status 0 of `apply` does not promise that the hosts go on running: look at
+  `reiny status` afterwards.
+- A host that hangs stays `ready`, and another `apply` keeps it. Recover with
+  `reiny stop`, then `apply`.
 
 ### Explicit Local-only hosts
 
