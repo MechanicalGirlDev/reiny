@@ -1171,6 +1171,11 @@ driver. A module that reported its fault ends as `Failed`, also if it would have
 exited successfully by itself. Such a stop takes up to 4 s longer than the stop
 of a healthy deployment. None of this waits for the disk.
 
+This holds for the reports that the owner has seen. While it replaces modules for
+an `apply`, or is already waiting in such a stop for a faulty module, it reads
+none, for up to about 4 s each: a module that reports a fault then is asked
+together with the others and can lose its driver.
+
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, and for a process that publishes its report without
 the SDK. A module built with 0.12.0 that cannot write the mark only logs it and
