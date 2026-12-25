@@ -718,8 +718,9 @@ fn a_wrong_connection_stays_the_reason_beside_a_module_that_reported_a_fault() -
     graph.assert_everything_stopped(DeploymentPhase::Suspended);
     let error = graph.0.owner.status.error.clone().unwrap_or_default();
     assert!(error.contains("schema mismatch"), "{error}");
-    let mut answer = String::new();
-    std::io::Read::read_to_string(&mut client, &mut answer)?;
+    let mut answer = Vec::new();
+    std::io::Read::read_to_end(&mut client, &mut answer)?;
+    let answer = String::from_utf8_lossy(&answer);
     assert!(answer.contains("schema mismatch"), "{answer}");
     Ok(())
 }
