@@ -13,9 +13,8 @@ pub(super) async fn plan(hosts: &Hosts, endpoint: &str) -> Result<()> {
     let _acknowledged = events.wait("sender", "delivered").await?;
     let before = fixture.status().await?;
 
-    let record = fixture.path().join(".reiny/prepared.json");
-    std::fs::remove_file(&record)?;
-    std::fs::create_dir(&record)?;
+    // Where the new plan is written before anything is stopped for it.
+    std::fs::create_dir(fixture.path().join(".reiny/prepared.json.next"))?;
     let settings = fixture.path().join("sender/settings.toml");
     let changed = std::fs::read_to_string(&settings)?.replace("sender.ran", "sender.again");
     std::fs::write(&settings, changed)?;

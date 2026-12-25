@@ -165,9 +165,25 @@ impl Served {
         self.prepared.root.join(".reiny/prepared.json")
     }
 
-    /// What to refuse or hold for the write of that record alone.
-    fn record_write(&self) -> PathBuf {
-        self.record().with_extension("write")
+    /// Where a new plan is written in full before anything is stopped for it.
+    fn staged(&self) -> PathBuf {
+        self.prepared.root.join(".reiny/prepared.json.next")
+    }
+
+    /// What to refuse or hold for its rename into place.
+    fn rename(&self) -> PathBuf {
+        self.record().with_extension("rename")
+    }
+
+    /// `client.apply` on a thread of its own.
+    fn apply_in_background(
+        &self,
+        plan: PreparedDeployment,
+    ) -> Result<Receiver<Result<DeploymentStatus>>> {
+        let client = self.client.clone();
+        let (sender, answer) = sync_channel(1);
+        std::thread::Builder::new().spawn(move || drop(sender.send(client.apply(&plan))))?;
+        Ok(answer)
     }
 
     /// The plan without the two modules beside `module`.
@@ -592,7 +608,8 @@ fn an_interrupted_apply_whose_record_fails_tells_no_waiter_that_it_stopped() -> 
     std::fs::remove_file(&state)?;
     std::fs::create_dir(&state)?;
 
-    let adopted = owner.adopt(owner.desired.clone(), &|| true);
+    let staged = owner.stage_plan(&owner.desired).recv()??;
+    let adopted = owner.adopt(owner.desired.clone(), staged, &|| true);
     // As the loop does right after it.
     owner.notify_waiters();
 
@@ -607,15 +624,14 @@ fn an_interrupted_apply_whose_record_fails_tells_no_waiter_that_it_stopped() -> 
 #[test]
 fn an_apply_whose_plan_finds_the_disk_full_stops_nothing() -> Result<()> {
     let mut served = Served::start(|_| {})?;
-    served.refused = Some(refuse(&served.record_write()));
+    served.refused = Some(refuse(&served.staged()));
     served.refuses(&served.smaller(), "nothing was changed")
 }
 
 #[test]
 fn an_apply_whose_record_cannot_be_written_stops_nothing() -> Result<()> {
     let served = Served::start(|_| {})?;
-    std::fs::remove_file(served.record())?;
-    std::fs::create_dir(served.record())?;
+    std::fs::create_dir(served.staged())?;
     served.refuses(&served.smaller(), "nothing was changed")
 }
 
@@ -623,14 +639,12 @@ fn an_apply_whose_record_cannot_be_written_stops_nothing() -> Result<()> {
 fn a_record_that_hangs_holds_back_no_stop() -> Result<()> {
     let mut served = Served::start(|_| {})?;
     let before = std::fs::read(served.record())?;
-    served.held = Some(hold(&served.record_write()));
-    let (client, plan) = (served.client.clone(), served.smaller());
-    let (sender, applied) = sync_channel(1);
-    std::thread::Builder::new().spawn(move || drop(sender.send(client.apply(&plan))))?;
-    // Nothing is stopped for a plan that is not on record yet.
+    served.held = Some(hold(&served.staged()));
+    let applied = served.apply_in_background(served.smaller())?;
+    // Nothing is stopped for a plan that is not on the disk yet.
     ensure!(
         applied.recv_timeout(Duration::from_secs(1)).is_err(),
-        "answered while the plan is being recorded"
+        "answered while the plan is being written"
     );
     ensure!(
         served.pids.iter().all(|pid| alive(*pid)),
@@ -639,19 +653,129 @@ fn a_record_that_hangs_holds_back_no_stop() -> Result<()> {
 
     let answer = served.stop_in_background()?;
 
-    // While the record still waits for the disk.
+    // While the plan still waits for the disk.
     gone(&served.pids, USUAL)?;
     served.held = None;
-    let refused = applied
-        .recv_timeout(PATIENCE)
-        .context("no answer to apply")?;
+    let refused = applied.recv_timeout(PATIENCE).context("apply")?;
     let error = format!("{:#}", refused.err().context("applied")?);
     assert!(error.contains("nothing was started"), "{error}");
-    answer
-        .recv_timeout(PATIENCE)
-        .context("no answer to stop")??;
+    answer.recv_timeout(PATIENCE).context("stop")??;
     served.ended.recv_timeout(USUAL).context("the owner")?;
     // The plan that was never taken over is not what is on record.
     assert_eq!(std::fs::read(served.record())?, before);
+    Ok(())
+}
+
+/// Once the modules are stopped, all a disk can refuse of the plan is its rename. It does:
+/// everything stops.
+#[test]
+fn a_plan_that_cannot_be_renamed_into_place_stops_everything() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let before = std::fs::read(served.record())?;
+    served.refused = Some(refuse(&served.rename()));
+
+    let answer = served.client.apply(&served.smaller());
+
+    let error = format!("{:#}", answer.err().context("applied")?);
+    assert!(error.contains("the new plan cannot be recorded"), "{error}");
+    gone(&served.pids, USUAL)?;
+    assert_eq!(std::fs::read(served.record())?, before);
+    Ok(())
+}
+
+#[test]
+fn a_rename_that_hangs_holds_back_no_stop() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.held = Some(hold(&served.rename()));
+    let applied = served.apply_in_background(served.smaller())?;
+    // The two modules that the plan leaves out end before the rename.
+    gone(&served.pids[1..], USUAL)?;
+
+    let answer = served.stop_in_background()?;
+
+    gone(&served.pids, USUAL)?;
+    served.held = None;
+    let refused = applied.recv_timeout(PATIENCE).context("apply")?;
+    let error = format!("{:#}", refused.err().context("applied")?);
+    assert!(error.contains("nothing was started"), "{error}");
+    answer.recv_timeout(PATIENCE).context("stop")??;
+    Ok(())
+}
+
+#[test]
+fn a_rename_that_never_answers_stops_everything() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.held = Some(hold(&served.rename()));
+
+    let applied = served.apply_in_background(served.smaller())?;
+
+    let refused = applied.recv_timeout(PATIENCE).context("apply")?;
+    let error = format!("{:#}", refused.err().context("applied")?);
+    assert!(error.contains("the disk does not answer"), "{error}");
+    gone(&served.pids, USUAL)?;
+    Ok(())
+}
+
+/// The plan that keeps `module` and replaces the two others by a new one.
+fn replacing(served: &Served) -> Result<PreparedDeployment> {
+    let mut plan = served.smaller();
+    add_modules(&mut plan, &[("three", &reporting("exec sleep 600")?)]);
+    Ok(plan)
+}
+
+/// A file where the next starts would make their directory refuses them, and nothing that
+/// runs.
+fn refuse_starts(served: &Served) -> Result<()> {
+    let generations = served.prepared.root.join(".reiny/generations");
+    let owner = std::fs::read_dir(generations)?.next().context("owner")??;
+    for generation in 4..8 {
+        std::fs::write(owner.path().join(generation.to_string()), "")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_disk_that_takes_neither_a_start_nor_the_state_stops_everything() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.held = Some(hold(&served.rename()));
+    let applied = served.apply_in_background(replacing(&served)?)?;
+    gone(&served.pids[1..], USUAL)?;
+    // The disk fills while the old modules clean up.
+    refuse_starts(&served)?;
+    served.refused = Some(refuse(&served.prepared.root.join(".reiny/state.json")));
+    served.held = None;
+
+    let refused = applied.recv_timeout(PATIENCE).context("apply")?;
+
+    let error = format!("{:#}", refused.err().context("applied")?);
+    assert!(error.contains("cannot be started"), "{error}");
+    gone(&served.pids, USUAL)?;
+    Ok(())
+}
+
+#[test]
+fn a_start_that_fails_on_a_disk_that_takes_the_state_stops_nothing_else() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    let plan = replacing(&served)?;
+    refuse_starts(&served)?;
+
+    let status = served.client.apply(&plan)?;
+
+    let new = format!("{}/three", served.prepared.deployment);
+    assert_eq!(status.modules[&new].phase, DeploymentPhase::Failed);
+    ensure!(alive(served.pids[0]), "the module that stays was stopped");
+    Ok(())
+}
+
+#[test]
+fn what_a_crash_left_beside_the_record_is_no_plan() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    std::fs::write(served.staged(), "{ torn")?;
+
+    served.client.apply(&served.smaller())?;
+
+    let recorded: PreparedDeployment = serde_json::from_slice(&std::fs::read(served.record())?)?;
+    assert_eq!(recorded.nodes.len(), 1);
+    ensure!(!served.staged().exists(), "left behind");
     Ok(())
 }
