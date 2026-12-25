@@ -855,11 +855,11 @@ async fn after_a_late_mark_was_removed_a_later_withdrawal_still_ends_the_module(
     assert!(ended, "lives on with nobody ready");
 }
 
-/// A context is made anew on a disk that hangs for a while: nobody is asked to stop, as the
-/// request would only make `run_with` fail at the end of a module that has recovered.
+/// A context is made anew on a disk that does not come back: the old one is asked at 2 s all
+/// the same, so that its cleanup has 2 s before the end.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn a_disk_back_before_the_end_asks_nothing_of_a_context_made_anew() {
+async fn a_ready_that_waits_for_a_hanging_disk_does_not_put_off_the_request() {
     let module = module(&["outgoing"]).await;
     let second = second_context(&module).await;
     let _first_output = open(&module.cloudy);
@@ -868,12 +868,16 @@ async fn a_disk_back_before_the_end_asks_nothing_of_a_context_made_anew() {
     mark_hangs(&module);
     withdraw(&module.cloudy);
     std::thread::scope(|scope| {
-        let writing = scope.spawn(|| second.ready());
+        let writing = scope.spawn(|| second.ready().is_ok());
         std::thread::sleep(Duration::from_secs(3));
+        let asked = module.cloudy.shutdown.is_triggered();
+        let early = ended(&module);
+        std::thread::sleep(Duration::from_secs(2));
+        let ended = ended(&module);
         let _reader = mark_answers(&module);
-        writing.join().expect("join").expect("second ready");
-        std::thread::sleep(PAST_THE_END);
-        assert!(!module.cloudy.shutdown.is_triggered(), "asked to stop");
-        assert!(!ended(&module));
+        writing.join().expect("join");
+        assert!(asked, "not asked at 2 s");
+        assert!(!early, "ended early");
+        assert!(ended, "not ended at 4 s");
     });
 }

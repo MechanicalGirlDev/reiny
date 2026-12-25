@@ -50,14 +50,12 @@ struct World {
     /// Whether one has gone since anyone last became ready. The model's own record, so that
     /// sentence (b) does not take the state's word for it.
     withdrawn: bool,
-    /// Whether the program has been asked to stop since then.
-    asked: bool,
+    /// When the program was first asked to stop since then.
+    asked_at: Option<u32>,
     /// Whether a mark has stood since then.
     marked_since: bool,
-    /// Seconds for which nobody has been ready and no mark has stood since the withdrawal, and
-    /// of those the last during which nobody was in `ready` either.
+    /// Seconds for which nobody has been ready and no mark has stood since the withdrawal.
     never_marked_for: u32,
-    idle_unmarked_for: u32,
     /// No thread can be started to write a mark.
     no_threads: bool,
 }
@@ -117,14 +115,17 @@ impl World {
                 Step::Remove => self.queue.push(Job::Remove),
                 Step::End => {
                     assert!(!self.anyone_ready(), "(a) ended while a context is ready");
-                    // A mark that stands leaves a module that was not asked to the owner.
                     assert!(
-                        self.asked || self.mark.is_none(),
-                        "(d) ended with its mark written, and never asked"
+                        self.asked_at.is_some_and(|at| self.seconds >= at + 2),
+                        "(d) ended at {}s, asked at {:?}",
+                        self.seconds,
+                        self.asked_at
                     );
                     self.ended = true;
                 }
-                Step::Ask => self.asked = true,
+                Step::Ask => {
+                    self.asked_at.get_or_insert(self.seconds);
+                }
                 Step::Nothing => {}
             }
             step = self.state.step(Event::Tick, now);
@@ -175,7 +176,7 @@ impl World {
             Move::Announce(index) => {
                 world.contexts[index] = Context::Ready;
                 world.withdrawn = false;
-                world.asked = false;
+                world.asked_at = None;
                 world.marked_since = false;
                 world.mark = world.mark.map(|_| true);
                 for job in &mut world.queue {
@@ -210,12 +211,6 @@ impl World {
                 let unmarked = world.unready() && world.mark.is_none() && !world.ended;
                 if unmarked && !world.marked_since {
                     world.never_marked_for += 1;
-                    let in_ready = world.contexts.iter().any(|it| *it != Context::Idle);
-                    world.idle_unmarked_for = if in_ready {
-                        0
-                    } else {
-                        world.idle_unmarked_for + 1
-                    };
                 }
                 world.unmarked_for = if unmarked { world.unmarked_for + 1 } else { 0 };
             }
@@ -226,7 +221,6 @@ impl World {
         if !world.unready() || world.mark.is_some() {
             world.unmarked_for = 0;
             world.never_marked_for = 0;
-            world.idle_unmarked_for = 0;
         }
         world
     }
@@ -269,10 +263,6 @@ impl World {
             );
         }
         assert!(
-            self.idle_unmarked_for < 3 || self.asked || self.ended,
-            "(e) nobody is in `ready`, and not asked after 2 s: {path:?}"
-        );
-        assert!(
             self.never_marked_for < 6 || self.ended,
             "(f) a `ready` that hangs has put off the end: {path:?}"
         );
@@ -314,10 +304,9 @@ fn no_order_of_events_ends_a_ready_module_or_leaves_an_unready_one() {
         ended: false,
         withdrew: false,
         withdrawn: false,
-        asked: false,
+        asked_at: None,
         marked_since: false,
         never_marked_for: 0,
-        idle_unmarked_for: 0,
         no_threads: false,
     };
     let mut seen = HashMap::new();
