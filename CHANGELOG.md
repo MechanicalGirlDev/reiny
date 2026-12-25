@@ -23,7 +23,10 @@
   started since ignores it, so that a request that was slow on its way does not stop
   the module that has replaced the one it was meant for.
 - While a module is being stopped, the owner does not ask over the bus whether the
-  others are ready; it still sees them end and sees the faults that their SDK marks.
+  others are ready; it still sees them end. A fault that their SDK marks shows at once,
+  and they are stopped for it once the bus is asked again. A mark that may be old, as
+  that of one context of several that was closed, is not counted. The marks are read
+  off the owner's loop.
 - **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
   look at the time of a request: with a bus that is slow towards it, the module that
   replaces another one can be stopped by the request for the old one, also where 0.12.0

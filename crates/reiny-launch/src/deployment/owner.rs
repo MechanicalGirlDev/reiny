@@ -80,6 +80,7 @@ struct Owner<'a> {
     waiters: Vec<Waiter>,
     launcher: ProcessLauncher,
     retiring: retiring::Retiring<'a>,
+    marks: marks::Marks,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
 }
@@ -166,6 +167,7 @@ impl<'a> Owner<'a> {
             waiters: Vec::new(),
             launcher,
             retiring: retiring::Retiring::new(observer),
+            marks: marks::Marks::new(readiness::withdrawn),
             applies: VecDeque::new(),
         };
         owner.install_desired_status();
@@ -932,6 +934,9 @@ impl Owner<'_> {
         if !self.watching() {
             return Ok(());
         }
+        let processes = self.children.values();
+        let reports = processes.filter_map(|it| Some(it.module_readiness().ok()?.0.to_owned()));
+        self.marks.look(reports);
         let names: Vec<_> = self.children.keys().cloned().collect();
         for name in names {
             // What is being stopped is no longer observed.
@@ -1073,16 +1078,8 @@ impl Owner<'_> {
             return self.failed(name, &format!("{why}process exited: {exit}"), restart);
         }
         let (path, started) = process.module_readiness()?;
-        // While something is being stopped the bus is not asked: the loop must not be waiting
-        // when a kill is due. What a module says without the bus is read all the same.
-        let asking = !self.retiring.busy();
-        let ready = if asking {
-            self.observer.ready(name)?
-        } else {
-            let phase = self.status.modules.get(name).map(|module| module.phase);
-            phase == Some(DeploymentPhase::Ready) && !readiness::withdrawn(path)
-        };
-        let withdrawn = !ready && readiness::withdrawn(path);
+        let path = &path.to_owned();
+        let (judged, ready, withdrawn) = self.readiness(name, path)?;
         let node = self
             .desired
             .nodes
@@ -1120,7 +1117,10 @@ impl Owner<'_> {
             }
             None => {}
         }
-        let Some(error) = self.readiness_failure(name, overdue && asking, withdrawn)? else {
+        // Without the bus a module may have become ready meanwhile, or a mark be of one
+        // context of several: nothing is stopped for either until the bus is asked again.
+        let failure = self.readiness_failure(name, overdue, withdrawn)?;
+        let Some(error) = failure.filter(|_| judged) else {
             return Ok(());
         };
         self.stop_failed(name, error)
@@ -1215,6 +1215,7 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
 mod applying;
 mod attempts;
 mod connections;
+mod marks;
 mod readiness;
 mod retiring;
 #[cfg(test)]

@@ -127,6 +127,8 @@ impl ProcessLauncher {
                     report_path,
                     started: Instant::now(),
                     withdrawn_since: None,
+                    unmarked: false,
+                    reported: false,
                 },
             )
             .with_context(|| format!("spawning module {}", node.namespace))?;
@@ -170,6 +172,10 @@ pub(super) enum ProcessObservation {
         started: Instant,
         /// Since when every observation has found that the process withdrew its readiness.
         withdrawn_since: Option<Instant>,
+        /// No mark was there when the bus last said ready.
+        unmarked: bool,
+        /// The bus said not ready beside a mark, and has not said ready since.
+        reported: bool,
     },
     Hosted,
 }
@@ -232,6 +238,40 @@ impl OwnedProcess {
                 withdrawn_since: Some(_),
                 ..
             }
+        )
+    }
+
+    /// Note what the bus says. `marked` is what a look for the mark, made before that, found;
+    /// `withdrawn` whether there is a mark beside a module that is not ready.
+    pub(super) fn note_answer(&mut self, ready: bool, marked: Option<bool>, withdrawn: bool) {
+        if let ProcessObservation::Module {
+            unmarked, reported, ..
+        } = &mut self.observation
+        {
+            if ready {
+                *unmarked = marked == Some(false);
+                *reported = false;
+            } else if withdrawn {
+                *reported = true;
+            }
+        }
+    }
+
+    /// Whether the bus has borne out that the process withdrew its readiness.
+    pub(super) fn has_reported(&self) -> bool {
+        matches!(
+            self.observation,
+            ProcessObservation::Module { reported: true, .. }
+        )
+    }
+
+    /// Whether a mark beside the report says nothing new: it may have been there while the
+    /// bus said ready, as one of a context that was closed while another is ready. `false`
+    /// only if a look found none before the bus last said ready.
+    pub(super) fn has_left_mark(&self) -> bool {
+        !matches!(
+            self.observation,
+            ProcessObservation::Module { unmarked: true, .. }
         )
     }
 

@@ -892,8 +892,10 @@ fn status_of(deployment: &Deployment, namespace: &str) -> DeploymentPhase {
 fn a_fault_a_module_marks_is_seen_while_the_bus_is_not_asked() -> Result<()> {
     let (mut deployment, observer) = running(&["camera"], &[])?;
     let marking = deployment.sibling("module");
+    look(&mut deployment)?;
     withdraw(&mut deployment, observer, &["camera"])?;
     report_fault(&mut deployment, observer, "module")?;
+    look(&mut deployment)?;
     assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Degraded);
     deployment.owner.stop_all()
 }
@@ -1025,4 +1027,129 @@ fn a_waiting_client_is_not_given_a_module_as_the_reason_of_a_stop() -> Result<()
     );
     assert_eq!(deployment.owner.status.error, None);
     Ok(())
+}
+
+/// One pass that starts a look for the marks and one that acts on what it found.
+fn look(deployment: &mut Deployment) -> Result<()> {
+    deployment.owner.observe()?;
+    deployment.owner.marks.settle();
+    deployment.owner.observe()
+}
+
+fn write_mark(deployment: &mut Deployment, name: &str) -> Result<()> {
+    let namespace = deployment.sibling(name);
+    let generation = deployment.owner.status.modules[&namespace].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    std::fs::write(directory.join("report.json.withdrawn"), "")?;
+    Ok(())
+}
+
+/// As of a context that was closed while another one of the process is ready.
+#[test]
+fn a_left_mark_says_nothing_while_another_module_is_stopped() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let marked = deployment.sibling("module");
+    write_mark(&mut deployment, "module")?;
+    look(&mut deployment)?;
+    withdraw(&mut deployment, observer, &["camera"])?;
+    look(&mut deployment)?;
+    deployment.age_of(&marked, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    let module = status(&deployment, "module");
+    assert_eq!(
+        (module.phase, &module.error),
+        (DeploymentPhase::Ready, &None)
+    );
+    deployment.owner.stop_all()
+}
+
+/// It may be of one context of several that was closed just now: only the bus can tell.
+#[test]
+fn a_mark_found_without_the_bus_stops_nothing_until_the_bus_is_asked() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let marking = deployment.sibling("module");
+    look(&mut deployment)?;
+    let requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    write_mark(&mut deployment, "module")?;
+    look(&mut deployment)?;
+    deployment.age_of(&marking, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(
+        status_of(&deployment, &marking),
+        DeploymentPhase::Degraded,
+        "stopped without the bus"
+    );
+    answer(&requests, "camera");
+    deployment.owner.finish_retiring()?;
+    deployment.owner.observe()?;
+    assert_eq!(status_of(&deployment, &marking), DeploymentPhase::Ready);
+    deployment.owner.stop_all()
+}
+
+/// A read that does not return for a long time.
+fn hanging(_: &std::path::Path) -> bool {
+    std::thread::sleep(Duration::from_secs(60));
+    true
+}
+
+#[test]
+fn a_disk_that_hangs_holds_neither_the_loop_nor_a_stop() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let healthy = deployment.sibling("module");
+    deployment.owner.marks = crate::deployment::owner::marks::Marks::new(hanging);
+    let begun = Instant::now();
+    withdraw(&mut deployment, observer, &["camera"])?;
+    for _ in 0..5 {
+        deployment.owner.observe()?;
+    }
+    assert_eq!(status_of(&deployment, &healthy), DeploymentPhase::Ready);
+    deployment.owner.stop_all()?;
+    assert!(
+        begun.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        begun.elapsed()
+    );
+    Ok(())
+}
+
+/// The driver is stopped for a report that cannot be read, and takes no notice until it is
+/// killed. The controller, ready beside the mark of a context it closed, is left alone.
+#[test]
+fn a_ready_module_with_a_left_mark_runs_on_while_a_frozen_one_is_stopped() -> Result<()> {
+    let (mut deployment, _observer) = running(&["driver"], &[])?;
+    let (controller, driver) = (deployment.sibling("module"), deployment.sibling("driver"));
+    write_mark(&mut deployment, "module")?;
+    look(&mut deployment)?;
+    let _requests = hold_requests(&mut deployment);
+    let generation = deployment.owner.status.modules[&driver].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    let pid = deployment.owner.status.modules[&driver]
+        .pid
+        .context("no driver")?;
+    let pid = libc::pid_t::try_from(pid)?;
+    // SAFETY: stops our own child, which the owner kills.
+    let stopped = unsafe { libc::kill(pid, libc::SIGSTOP) };
+    assert_eq!(stopped, 0);
+    std::fs::write(directory.join("report.json"), "damaged")?;
+    let begun = Instant::now();
+    loop {
+        deployment.owner.observe()?;
+        assert_eq!(
+            status_of(&deployment, &controller),
+            DeploymentPhase::Ready,
+            "after {:?}",
+            begun.elapsed()
+        );
+        if status_of(&deployment, &driver) == DeploymentPhase::Failed {
+            break;
+        }
+        ensure!(
+            begun.elapsed() < Duration::from_secs(20),
+            "the driver stays"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(begun.elapsed() >= STOP_GRACE, "{:?}", begun.elapsed());
+    deployment.owner.stop_all()
 }

@@ -1421,8 +1421,12 @@ plan needs. An answer that comes later is ignored.
   else the owner is doing. A module that does not end is killed 4 s after the request.
   Other modules, and all modules on Windows, are killed after them, as before.
 - While a module is being stopped, the owner does not ask over the bus whether the others are
-  ready, so that nothing holds it up when the kill is due. It still sees them end, and sees a
-  fault that their SDK marks; a loss of readiness alone shows after the stop.
+  ready, so that nothing holds it up when the kill is due. It still sees them end. A fault that
+  their SDK marks shows them `Degraded`, and a stop asks them first, but they are not stopped
+  as failed until the bus is asked again, as a mark alone does not tell a fault from one
+  context of several being closed. A loss of readiness without a mark shows after the stop.
+  Where the owner is in doubt whether a mark is new (the module has only just become ready, or
+  the disk does not answer), it does not count it.
 - `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
   8 s while failed modules are still being stopped, as those go first. If the bus has only
   just fallen silent, the readiness query under way can add up to 3 s to either, so up to
