@@ -206,3 +206,76 @@ async fn readiness_is_withdrawn_even_when_the_mark_cannot_be_written() {
         .await
         .expect("shutdown is still requested");
 }
+
+#[tokio::test]
+async fn ready_removes_what_said_why_an_earlier_readiness_was_withdrawn() {
+    let module = module(&[]).await;
+    let why = module
+        .directory
+        .0
+        .join("report.json.withdrawn.transport-closed");
+    std::fs::write(&why, "").expect("earlier reason");
+
+    module.cloudy.ready().expect("ready");
+
+    assert!(!why.exists());
+}
+
+/// Longer than the module is given before it ends itself.
+const PAST_THE_END: Duration = Duration::from_secs(5);
+
+fn ended(module: &Module) -> bool {
+    let mark = module.directory.0.join(MARK);
+    let ended = super::super::unmarked::ENDED.lock();
+    ended
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&mark)
+}
+
+#[tokio::test]
+async fn a_withdrawal_that_cannot_be_marked_ends_the_module_after_the_owners_grace() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    std::fs::create_dir(module.directory.0.join(MARK)).expect("obstacle");
+    let withdrawn = std::time::Instant::now();
+
+    drop(output);
+
+    while !ended(&module) {
+        assert!(withdrawn.elapsed() < PAST_THE_END + PATIENCE, "never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(withdrawn.elapsed() >= Duration::from_secs(4), "ended early");
+}
+
+#[tokio::test]
+async fn a_withdrawal_that_is_marked_is_left_to_the_owner() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+
+    drop(output);
+    tokio::time::sleep(PAST_THE_END).await;
+
+    assert!(!ended(&module));
+}
+
+#[tokio::test]
+async fn a_module_that_is_ready_again_in_time_is_not_ended() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    // Withdrawn by the drop of the last context handle alone, without a shutdown, is what a
+    // module that sets itself up again does; here the mark is all that is in the way.
+    let mark = module.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    module.cloudy.module.ports.lock().expect("ports").ready = None;
+    std::fs::remove_dir(&mark).expect("obstacle gone");
+
+    module.cloudy.ready().expect("ready again");
+    tokio::time::sleep(PAST_THE_END).await;
+
+    assert!(!ended(&module));
+    drop(output);
+}

@@ -1079,6 +1079,17 @@ itself within the 2 s a stop allows:
   returned, and `on_failure: suspend_deployment` acts. `restart` does not start it
   again.
 
+Where the SDK cannot leave the mark (the report directory has become read-only or
+was deleted, a quota, no free inode), the owner cannot tell this from a lost
+connection, so the SDK does it itself: unless the process has ended or called
+`ready()` again within 2 s, it requests shutdown, so that the cleanup runs, and
+ends the process 2 s later (`_exit`, status 1); `run_with` returns an error if
+the program returns in between. To the owner this is a process that exits, not one
+it stopped: `restart` applies as after any failed exit, and
+`on_failure: suspend_deployment` acts. A program with its own loop that returns 0
+once it is asked to still counts as `Completed`. A network that is lost, or a
+module that is merely not ready, never does this.
+
 This holds right after the start too, once the module has been ready; before that
 only the 30 s limit applies. **So release the motors first, before any cleanup
 that takes long:** a module that needs more than 2 s after a fault, or a task that
@@ -1093,25 +1104,27 @@ while the module was not shutting down. Such a module can no longer be reached,
 withdraws the readiness and writes why beside the report, and `run_with` returns
 an error, so `restart` acts as set. **A task that ends this way is `Failed`,
 whatever it exits with**: a program that runs its own loop, and a Python or C
-task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny`
-goes by the exit status, and so does this one when the reason cannot be written
-(a full disk, a mark only half written). The rule above applies: a cleanup that takes more than
+task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny` goes by the exit status, and so does this one where the SDK can
+create no file beside the report (a read-only or deleted directory, no free
+inode). The rule above applies: a cleanup that takes more than
 2 s ends the module `Failed` without a restart, and about 4 s after the fault it
 is killed. Release the motors first. A network that is only lost for a while does
 not do this: the module stays `Degraded`.
 
-The mark beside the report, `<report>.withdrawn`, may hold a word that says why;
-today only `transport-closed`. A reader ignores a word it does not know and takes
-the file as a plain withdrawal.
+Why is said by the name of a second, empty file,
+`<report>.withdrawn.transport-closed`, beside the mark `<report>.withdrawn`: a
+full disk often still takes a name when it takes no data, and a name is never half
+written. An owner that does not look for it sees the plain mark. Both are removed
+when the report is published again.
 
 Close a session you handed to reiny after `run_with` has returned. A program that
 opened the `ModuleContext` itself drops it before it closes the session.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
-with an SDK older than 0.12.0, for a process that publishes its report without the
-SDK, and when the SDK cannot write the mark, which the module logs: the report
-directory has become read-only or has been deleted. Build every module again with
-0.12.0. An older `reiny` ignores the mark. Component hosts report over their own
+with an SDK older than 0.12.0, and for a process that publishes its report without
+the SDK. A module built with 0.12.0 that cannot write the mark only logs it and
+goes on; a newer SDK ends the process, as above. Build every module again with the
+`reiny` that launches it. An older `reiny` ignores the mark. Component hosts report over their own
 protocol and are not concerned.
 
 While a module is `Degraded`, `apply` waits for `Ready` and fails at the ready

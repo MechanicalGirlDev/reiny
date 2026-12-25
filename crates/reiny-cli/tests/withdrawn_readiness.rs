@@ -136,9 +136,12 @@ fn own_session(mode: &str, root: &Path) {
         match mode {
             "own-panics" => panic_a_callback(&engine),
             "own-panics-unmarked" => {
-                // A directory where the mark goes: it cannot be written, as on a full disk.
+                // Directories where the mark and the file that says why go: neither can be
+                // created, as where no new file is taken.
                 let mut mark = std::env::var_os("REINY_MODULE_REPORT").expect("report");
                 mark.push(".withdrawn");
+                std::fs::create_dir(&mark).expect("directory");
+                mark.push(".transport-closed");
                 std::fs::create_dir(mark).expect("directory");
                 panic_a_callback(&engine);
             }
