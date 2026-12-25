@@ -1382,7 +1382,8 @@ plan needs. An answer that comes later is ignored.
   fault that their SDK marks; a loss of readiness alone shows after the stop.
 - `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
   8 s while failed modules are still being stopped, as those go first. If the bus has only
-  just fallen silent, the readiness query under way can add up to 3 s to the former.
+  just fallen silent, the readiness query under way can add up to 3 s to either, so up to
+  about 11 s: more than the 10 s a container is given by default.
 - A fault is seen through the mark that the module's SDK leaves beside its report, so it
   is still acted on. A module built with an SDK that leaves none is only `Degraded`.
 - During an `apply` that needs new sessions, `status` is not answered until they are
