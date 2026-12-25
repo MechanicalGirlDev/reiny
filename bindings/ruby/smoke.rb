@@ -17,6 +17,16 @@ raise "Missing or changed payload" unless message && message.payload == payload
 raise "Wrong source" unless message.source == "sender"
 raise "Wrong source port" unless message.source_port == "out"
 raise "Wrong schema" unless message.schema == 42
+# A buffer nobody reads keeps the newest 256 samples and counts what it gave up.
+before = subscriber.stats
+raise "Dropped too early" unless before.dropped == 0
+300.times { publisher.send(payload) }
+deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+while subscriber.stats.received < before.received + 300
+  raise "Samples did not arrive" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+end
+after = subscriber.stats
+raise "Dropped samples" unless after.received == before.received + 300 && after.dropped == 44
 receiver.shutdown
 raise "Receive continued after shutdown" unless subscriber.receive(1000).nil?
 puts "Ruby UniFFI smoke passed"

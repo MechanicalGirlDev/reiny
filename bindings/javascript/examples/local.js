@@ -39,6 +39,15 @@ try {
   isolated.ready();
   isolatedPublisher.send(Uint8Array.of(4));
   assert.deepEqual(domainFiltered.receive(1000)?.payload, Uint8Array.of(4));
+  // A buffer nobody reads keeps the newest 256 samples and counts what it gave up.
+  const before = domainFiltered.stats();
+  assert.equal(before.dropped, 0n);
+  for (let i = 0; i < 300; i += 1) isolatedPublisher.send(Uint8Array.of(5));
+  const deadline = Date.now() + 5000;
+  while (domainFiltered.stats().received < before.received + 300n) assert.ok(Date.now() < deadline);
+  assert.deepEqual(domainFiltered.stats(), { received: before.received + 300n, dropped: 44n });
+  domainFiltered.dispose();
+  assert.throws(() => domainFiltered.stats());
   assert.throws(() => sender.publisher("", "Binary", 42n));
   assert.throws(() => bus.connect("bad//id", "demo", fixture("sender")));
   assert.throws(() => publisher.send("not binary"));

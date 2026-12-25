@@ -48,10 +48,26 @@ Require(domainFiltered.Receive(1000)?.Payload.SequenceEqual(new byte[] { 4 }) ==
 Throws(() => sender.Publisher("", "Binary", 42));
 Throws(() => bus.Connect("bad//id", "csharp", Fixture("sender")));
 Throws(() => sender.Publisher("bad\0port", "Binary", 42));
+// A buffer nobody reads keeps the newest 256 samples and counts what it gave up.
+var before = domainFiltered.Stats();
+Require(before.Dropped == 0, "Nothing dropped yet");
+for (var i = 0; i < 300; i++) isolatedPublisher.Send([5]);
+var deadline = DateTime.UtcNow.AddSeconds(5);
+while (domainFiltered.Stats().Received < before.Received + 300)
+    Require(DateTime.UtcNow < deadline, "Samples did not arrive");
+Require(domainFiltered.Stats() == new SubscriberStats(before.Received + 300, 44), "Dropped samples");
+// Stats do not wait for a Receive in progress on the same subscription.
+while (filtered.Receive(100) is not null) { }
+var waiting = Task.Run(() => filtered.Receive(10_000));
+Thread.Sleep(200);
+var watch = System.Diagnostics.Stopwatch.StartNew();
+filtered.Stats();
+Require(watch.Elapsed < TimeSpan.FromSeconds(2) && !waiting.IsCompleted, "Stats waited for Receive");
 publisher.Dispose();
 try { publisher.Send(payload); throw new Exception("Disposed publisher accepted send"); }
 catch (ObjectDisposedException) { }
 Require(!receiver.IsShutdown(), "Shutdown before it was requested");
 receiver.Shutdown();
 Require(receiver.IsShutdown(), "Requested shutdown not reported");
+waiting.Wait();
 Console.WriteLine("C# local pub/sub smoke passed");

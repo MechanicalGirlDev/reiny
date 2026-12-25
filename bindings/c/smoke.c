@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define REQUIRE(expr) do { if (!(expr)) { \
     fprintf(stderr, "%s failed: %s\n", #expr, reiny_last_error()); exit(1); \
@@ -61,6 +62,20 @@ int main(int argc, char **argv) {
     OK(reiny_release(msg));
     OK(reiny_subscription_receive(sub, 1, &msg));
     REQUIRE(msg == 0);
+    /* A buffer nobody reads keeps the newest 256 samples and counts what it gave up. */
+    uint64_t received = 7, dropped = 7;
+    OK(reiny_subscription_stats(sub, &received, &dropped));
+    REQUIRE(received == 2 && dropped == 0);
+    for (int i = 0; i < 300; i++) OK(reiny_publisher_send(pub, binary, sizeof binary));
+    const time_t deadline = time(NULL) + 5;
+    do {
+        REQUIRE(time(NULL) <= deadline);
+        OK(reiny_subscription_stats(sub, &received, &dropped));
+    } while (received < 302);
+    REQUIRE(received == 302 && dropped == 44);
+    REQUIRE(reiny_subscription_stats(sub, NULL, &dropped) == -1);
+    REQUIRE(reiny_subscription_stats(b, &received, &dropped) == -1);
+    REQUIRE(received == 302 && dropped == 44);
     OK(reiny_release(source));
     OK(reiny_release(source_port));
     uint8_t stopping = 2;
@@ -79,6 +94,7 @@ int main(int argc, char **argv) {
     OK(reiny_session_is_shutdown(b, &stopping));
     REQUIRE(stopping == 0);
     OK(reiny_release(sub));
+    REQUIRE(reiny_subscription_stats(sub, &received, &dropped) == -1);
     OK(reiny_session_shutdown(a));
     OK(reiny_session_shutdown(b));
     OK(reiny_release(a));

@@ -1,4 +1,5 @@
 #include "reiny.hpp"
+#include <chrono>
 #include <iostream>
 #include <type_traits>
 
@@ -30,6 +31,16 @@ int main(int argc, char** argv) {
         if (!message || !message->payload().bytes().empty())
             throw std::runtime_error("empty message mismatch");
         if (sub.receive(1)) throw std::runtime_error("expected timeout");
+        // A buffer nobody reads keeps the newest 256 samples and counts what it gave up.
+        for (int i = 0; i < 300; ++i) pub.send(binary);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (sub.stats().received < 302) {
+            if (std::chrono::steady_clock::now() > deadline)
+                throw std::runtime_error("samples did not arrive");
+        }
+        const reiny::SubscriberStats stats = sub.stats();
+        if (stats.received != 302 || stats.dropped != 44)
+            throw std::runtime_error("dropped samples are not counted");
         if (sender.is_shutdown()) throw std::runtime_error("shutdown before it was requested");
         sender.shutdown();
         if (!sender.is_shutdown()) throw std::runtime_error("requested shutdown not reported");

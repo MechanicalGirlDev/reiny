@@ -20,6 +20,16 @@ precondition(message.payload == payload)
 precondition(message.source == "sender")
 precondition(message.sourcePort == "out")
 precondition(message.schema == 42)
+// A buffer nobody reads keeps the newest 256 samples and counts what it gave up.
+let before = subscriber.stats()
+precondition(before.dropped == 0)
+for _ in 0..<300 { try publisher.send(payload: payload) }
+let deadline = Date().addingTimeInterval(5)
+while subscriber.stats().received < before.received + 300 {
+    precondition(Date() < deadline, "Samples did not arrive")
+}
+let after = subscriber.stats()
+precondition(after.received == before.received + 300 && after.dropped == 44)
 receiver.shutdown()
 let afterShutdown = try subscriber.receive(timeoutMs: 1000)
 precondition(afterShutdown == nil)

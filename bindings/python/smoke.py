@@ -1,6 +1,8 @@
 """Exercise the generated UniFFI API with a real in-process reiny bus."""
 
 import json
+import threading
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -27,6 +29,28 @@ def main() -> None:
     assert message.source_port == "out"
     assert message.schema == 42
 
+    # A buffer nobody reads keeps the newest 256 samples and counts what it gave up.
+    before = subscription.stats()
+    assert before.dropped == 0
+    for _ in range(300):
+        publisher.send(payload)
+    deadline = time.monotonic() + 5
+    while subscription.stats().received < before.received + 300:
+        assert time.monotonic() < deadline, "samples did not arrive"
+        time.sleep(0.01)
+    after = subscription.stats()
+    assert (after.received - before.received, after.dropped) == (300, 300 - 256)
+    while subscription.receive(100) is not None:
+        pass
+    # Stats do not wait for a receive in progress.
+    waiting = threading.Thread(target=subscription.receive, args=(10_000,))
+    waiting.start()
+    time.sleep(0.2)
+    began = time.monotonic()
+    assert subscription.stats().dropped == 300 - 256
+    assert time.monotonic() - began < 2
+    assert waiting.is_alive()
+
     try:
         sender.publisher("out", "invalid/type", 42)
     except FfiError.Failure:
@@ -39,6 +63,8 @@ def main() -> None:
     assert receiver.is_shutdown()
     assert not sender.is_shutdown()
     assert subscription.receive(1000) is None
+    waiting.join()
+    assert subscription.stats().dropped == 300 - 256
 
     # A publisher that is merely let go takes its ready module with it, as the docs warn.
     careless = bus.connect("sender", "smoke-release", str(fixtures / "sender.json"))
