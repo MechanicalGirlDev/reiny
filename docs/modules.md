@@ -384,9 +384,18 @@ not add step execution to manifests or provide remote process supervision.
   `suspend_deployment` the driver goes on with its last command.
 - A suspension is not kept: the next `apply` starts everything, the driver
   included. Look at `reiny status` first.
-- Do not `apply` while the robot moves. A driver that is replaced is away for its
-  stop hook and a moment more (1.7 s measured with a hook of 1.5 s), and while
-  the host that commands it is replaced, it gets no command (0.2 s measured).
+- Before it stops anything for new hosts, the owner makes their directories and
+  log files, reads their `zenoh_config` and records the plan. If that fails or the
+  disk does not answer within 10 s, `apply` is refused and every host goes on.
+  What comes after the first stop still waits for the disk without a limit:
+  starting the new executable, reaping the old host and reading the stop note. A
+  disk that hangs there holds the owner, and `reiny stop` with it: `kill -9` of
+  the owner ends the hosts.
+- Do not `apply` while the robot moves. A driver that is replaced is away for the
+  stop of its old host (its stop hook, up to 2 s) and for the start and `prepare`
+  of all the new hosts; while the host that commands it is replaced, it gets no
+  command for as long. 1.7 s with a hook of 1.5 s and 0.2 s without commands were
+  measured with small components: these are the best case.
 - Give every host its own `bin_dir`. Hosts that share one are all restarted, the
   driver too, when a file of their bundle changes. Removing a host counts as
   well: its executable leaves the bundle unless another host runs it, and a

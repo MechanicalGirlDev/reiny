@@ -159,6 +159,15 @@ program among them now stops when the owner is gone, unless the wrapper runs
 `delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
 "When the owner is gone".
 
+### Fixed
+
+- What new component hosts need from the disk (directories, log files,
+  `zenoh_config`, the plan record) is made before anything is stopped, and not on
+  the owner's loop. A disk that fails or hangs there refuses the `apply`; before,
+  it could hang the owner after the old host had ended. The start of the
+  executable and the reaping of the old host can still hang it.
+- The notice of a full restart counts a stopped host that shares a `bin_dir`.
+
 ## 0.12.0 - 2026-12-25
 
 Transports are separate crates, modules stop when their owner is gone, and a number of
