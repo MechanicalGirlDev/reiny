@@ -15,7 +15,8 @@ use super::{
 /// How long after it was asked a module is killed when the request never returns.
 const UNANSWERED: Duration = Duration::from_secs(4);
 
-/// Sends one stop request and drops the sender once it is over, however it ended.
+/// Sends one stop request and drops the sender once it is over; before that it sends on it if
+/// there was no answer.
 pub(super) type Ask<'a> = Box<dyn Fn(String, Sender<()>) + 'a>;
 
 pub(super) struct Retiring<'a> {
@@ -85,7 +86,7 @@ impl<'a> Retiring<'a> {
 
 fn request(observer: &dyn ModuleObserver, name: &str, answered: Sender<()>) {
     match catch_unwind(AssertUnwindSafe(|| observer.request_stop(name))) {
-        Ok(Ok(())) => {}
+        Ok(Ok(())) => return,
         Ok(Err(error)) => {
             tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
         }
@@ -93,6 +94,8 @@ fn request(observer: &dyn ModuleObserver, name: &str, answered: Sender<()>) {
             tracing::error!(%name, "the stop request panicked; enforcing owned-process deadline");
         }
     }
+    // Nobody listens once the module is gone.
+    let _ = answered.send(());
     drop(answered);
 }
 
@@ -262,15 +265,17 @@ impl<'a> Owner<'a> {
 
     /// A module has the grace from the answer to its own request, whoever else is silent.
     fn hear_answers(&mut self, now: Instant) {
-        for leaving in self.retiring.modules.values_mut() {
-            let over = leaving
-                .answer
-                .as_ref()
-                .is_some_and(|answer| answer.try_recv() == Err(TryRecvError::Disconnected));
-            if over {
-                leaving.answer = None;
-                leaving.kill_at = leaving.kill_at.map(|at| at.min(now + STOP_GRACE));
+        for (name, leaving) in &mut self.retiring.modules {
+            match leaving.answer.as_ref().map(Receiver::try_recv) {
+                // Ask by the way that needs no bus: a module built on the SDK shuts down when
+                // its lease ends.
+                Some(Ok(())) => self.launcher.end_lease(name),
+                Some(Err(TryRecvError::Disconnected)) => {}
+                _ => continue,
             }
+            // A grace from here, never beyond the limit of the request.
+            leaving.kill_at = leaving.kill_at.map(|at| at.min(now + STOP_GRACE));
+            leaving.answer = None;
         }
     }
 
