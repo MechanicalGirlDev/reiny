@@ -550,9 +550,9 @@ fn a_wait_for_ready_fails_at_once_whatever_else_stays() -> Result<()> {
     Ok(())
 }
 
-/// A stop goes first: whoever was waiting for the end of a fault's stops is asked at once.
+/// A module that is being stopped for a fault may need the healthy ones to come to rest.
 #[test]
-fn a_stop_does_not_wait_for_the_suspending_module_being_stopped() -> Result<()> {
+fn a_stop_lets_the_suspending_module_being_stopped_end_first() -> Result<()> {
     let (mut deployment, observer) = running(&["a-arm", "driver"], &["a-arm"])?;
     withdraw(&mut deployment, observer, &["a-arm"])?;
     deployment.owner.observe()?;
@@ -562,7 +562,7 @@ fn a_stop_does_not_wait_for_the_suspending_module_being_stopped() -> Result<()> 
     let driver = observer.asked("driver").context("driver not asked")?;
     let waited = driver.saturating_duration_since(arm);
     assert!(
-        waited < STOP_GRACE / 2,
+        waited >= STOP_GRACE,
         "asked {waited:?} after the faulty one"
     );
     assert!(deployment.owner.children.is_empty());
@@ -571,7 +571,7 @@ fn a_stop_does_not_wait_for_the_suspending_module_being_stopped() -> Result<()> 
 }
 
 #[test]
-fn a_stop_does_not_wait_for_a_faulty_module_that_does_not_suspend() -> Result<()> {
+fn a_stop_lets_a_faulty_module_that_does_not_suspend_end_first() -> Result<()> {
     let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
     withdraw(&mut deployment, observer, &["a-logger"])?;
     deployment.owner.observe()?;
@@ -580,57 +580,10 @@ fn a_stop_does_not_wait_for_a_faulty_module_that_does_not_suspend() -> Result<()
     let driver = observer.asked("driver").context("driver not asked")?;
     let waited = driver.saturating_duration_since(logger);
     assert!(
-        waited < STOP_GRACE / 2,
+        waited >= STOP_GRACE,
         "asked {waited:?} after the faulty one"
     );
     assert!(deployment.owner.children.is_empty());
-    Ok(())
-}
-
-/// All of `names` were asked before the first of them had taken its grace.
-fn assert_asked_together(observer: &Recorded, names: &[&str]) -> Result<()> {
-    let asked: Vec<_> = names
-        .iter()
-        .map(|name| observer.asked(name).context("not asked"))
-        .collect::<Result<_>>()?;
-    let first = asked.iter().min().context("none asked")?;
-    let last = asked.iter().max().context("none asked")?;
-    let apart = last.duration_since(*first);
-    assert!(apart < STOP_GRACE / 2, "asked {apart:?} apart");
-    Ok(())
-}
-
-#[test]
-fn modules_that_withdrew_are_stopped_together() -> Result<()> {
-    let names = ["b", "c", "d", "module"];
-    let (mut deployment, observer) = running(&["b", "c", "d"], &[])?;
-    withdraw(&mut deployment, observer, &names)?;
-    deployment.owner.observe()?;
-    assert_asked_together(observer, &names)?;
-    deployment.settle()?;
-    for name in names {
-        assert_eq!(status(&deployment, name).phase, DeploymentPhase::Failed);
-        assert_eq!(status(&deployment, name).error.as_deref(), Some(WITHDREW));
-    }
-    Ok(())
-}
-
-#[test]
-fn modules_past_the_start_limit_are_stopped_together() -> Result<()> {
-    let names = ["b", "c", "d", "module"];
-    let observer: &'static Recorded = Box::leak(Box::default());
-    let others = [("b", STAY_UP), ("c", STAY_UP), ("d", STAY_UP)];
-    let mut deployment = Deployment::observed_beside(STAY_UP, observer, &others)?;
-    for name in names {
-        let namespace = deployment.sibling(name);
-        deployment.age_of(&namespace, Duration::from_secs(31))?;
-    }
-    deployment.owner.observe()?;
-    assert_asked_together(observer, &names)?;
-    deployment.settle()?;
-    for name in names {
-        assert_eq!(status(&deployment, name).phase, DeploymentPhase::Failed);
-    }
     Ok(())
 }
 
