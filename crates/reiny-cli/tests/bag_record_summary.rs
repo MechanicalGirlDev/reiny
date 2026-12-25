@@ -164,6 +164,12 @@ impl Launch {
             .args(["bag", "record", "--domain", "lab", "--zenoh-mode", "client"])
             .args(["--connect", &self.endpoint])
             .args(more)
+            // A test that fails before it reaps its recorder must not leave it running for good.
+            .args(if more.contains(&"--duration") {
+                &[][..]
+            } else {
+                &["--duration", "120"]
+            })
             .arg("--module-bindings")
             .arg(&self.bindings)
             .arg("--out")
