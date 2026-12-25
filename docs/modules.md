@@ -1112,8 +1112,8 @@ that logs, so a line in the cleanup, also one of zenoh, stands as long as the di
 does. Release the motors before you
 log and before you drop the context. If the disk that the log goes to hangs, a
 cleanup that logs first, and the drop of the context, stand still, and the SDK
-ends the process after about 4 s without the rest of the cleanup; on a full or
-read-only one, dropping the context can end the process before the cleanup. Do not
+ends the process after about 4 s without the rest of the cleanup. The module's own
+`println!` and `eprintln!` still panic when nothing can be written. Do not
 drop a port on the thread of the control loop: on a hanging disk that call takes up
 to 500 ms. A module that makes its context anew and calls `ready()` again is ended
 if the disk stands still for about 4 s meanwhile, **and no cleanup runs then**;
