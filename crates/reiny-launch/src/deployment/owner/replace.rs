@@ -1,9 +1,7 @@
 //! A changed `apply` of a component deployment that leaves some hosts running.
 
 use super::applying::{STOPPED, Since};
-use super::{
-    Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, digest, hosted, replace_json,
-};
+use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, digest, hosted};
 
 impl Owner<'_> {
     /// Replace the affected component hosts. `false` if no host can stay, which leaves the
@@ -32,7 +30,8 @@ impl Owner<'_> {
         }
         let digest = digest(&serde_json::to_vec(prepared)?);
         // Saved before anything stops, so that a failure here leaves every host running.
-        self.retire(&[], prepared)?;
+        self.retire(&[], prepared)
+            .inspect_err(|_| self.restore_record())?;
         self.status.error = None;
         self.status.phase = DeploymentPhase::Starting;
         let running = self.hosted.as_mut().context("missing hosted owner state")?;
@@ -54,15 +53,10 @@ impl Owner<'_> {
                 self.note()?;
             }
             // What stopped the replacement is the answer, not what fails in going back.
-            let record = self.cache.join("prepared.json");
-            if let Err(error) = self
-                .observer
-                .configure(&self.desired)
-                .and_then(|()| replace_json(&record, &self.desired))
-            {
-                let error = format!("{error:#}");
-                tracing::warn!(%error, "the plan on record is not the one that runs");
+            if let Err(error) = self.observer.configure(&self.desired) {
+                tracing::warn!(%error, "could not restore the observer of the running plan");
             }
+            self.restore_record();
             if stopped {
                 anyhow::bail!(STOPPED);
             }
@@ -106,6 +100,7 @@ impl Owner<'_> {
             &mut self.status,
             &self.remote,
             &mut self.launcher,
+            &mut self.staged,
         )?;
         self.observe()?;
         self.publish()?;

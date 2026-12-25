@@ -79,6 +79,8 @@ struct Owner<'a> {
     remote: BTreeMap<String, remote::SshTarget>,
     waiters: Vec<Waiter>,
     launcher: ProcessLauncher,
+    /// Hosts whose start needs nothing more from the disk, and whose plan is recorded.
+    staged: BTreeMap<String, hosted::Staged>,
     retiring: retiring::Retiring<'a>,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
@@ -165,6 +167,7 @@ impl<'a> Owner<'a> {
             remote,
             waiters: Vec::new(),
             launcher,
+            staged: BTreeMap::new(),
             retiring: retiring::Retiring::new(observer),
             applies: VecDeque::new(),
         };
@@ -642,6 +645,9 @@ impl Owner<'_> {
             .cloned()
             .collect();
         if let Err(error) = self.retire(&removed, &prepared) {
+            if !self.staged.is_empty() {
+                self.restore_record();
+            }
             self.resume_observing();
             return Err(error);
         }
@@ -670,6 +676,10 @@ impl Owner<'_> {
         // Stop with the old observer registry: removed namespaces and replaced
         // providers may no longer be reachable through the new configuration.
         self.observer.configure(prepared)?;
+        // A plan with staged hosts was recorded with what they need.
+        if !self.staged.is_empty() {
+            return Ok(());
+        }
         replace_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
             if let Err(error) = self.observer.configure(&self.desired) {
                 tracing::error!(%error, "could not restore the observer of the running plan");
@@ -856,6 +866,7 @@ impl Owner<'_> {
             &mut self.status,
             &self.remote,
             &mut self.launcher,
+            &mut self.staged,
         )
     }
 
@@ -1208,6 +1219,7 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
     Ok(Some(report))
 }
 
+mod ahead;
 mod applying;
 mod attempts;
 mod connections;

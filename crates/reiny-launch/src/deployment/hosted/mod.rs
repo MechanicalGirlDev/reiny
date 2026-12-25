@@ -21,6 +21,7 @@ mod events;
 mod replace;
 mod shutdown;
 mod spawn;
+pub(super) use spawn::{Staged, stage};
 mod status;
 mod tick;
 

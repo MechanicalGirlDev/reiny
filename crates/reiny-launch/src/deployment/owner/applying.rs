@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use super::super::{atomic_json, reply, validate_prepared};
+use super::ahead::{Staging, UNSTAGEABLE};
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, StopNotice, hosted};
 use crate::CancelToken;
 
@@ -40,6 +41,8 @@ enum Plan {
     Verifying(Receiver<Result<PreparedDeployment>>),
     /// Verified. The disk is asked whether it takes writes before anything relies on it.
     Probing(Box<PreparedDeployment>, Receiver<Result<()>>),
+    /// What its new hosts need from the disk is being made, before anything is stopped.
+    Staging(Box<PreparedDeployment>, Staging),
 }
 
 impl Apply {
@@ -61,9 +64,17 @@ impl Owner<'_> {
     }
 
     pub(super) fn refuse_applies(&mut self, reason: &str) {
-        for apply in self.applies.drain(..) {
-            apply.refuse(reason);
+        while let Some(apply) = self.applies.pop_front() {
+            self.refuse(apply, reason);
         }
+    }
+
+    fn refuse(&mut self, apply: Apply, reason: &str) {
+        if let Plan::Staging(_, staging) = &apply.plan {
+            staging.given_up.store(true, Ordering::Release);
+            self.restore_record();
+        }
+        apply.refuse(reason);
     }
 
     /// How the deployment as a whole has failed, or is about to: `Suspended` or `Failed`.
@@ -101,13 +112,13 @@ impl Owner<'_> {
             failed: apply.failed,
         };
         if let Some(reason) = self.overtaken(&since) {
-            return apply.refuse(reason);
+            return self.refuse(apply, reason);
         }
         // Adopting a plan writes files, which would hold the loop on a disk that does not
         // answer.
         if self.writer.behind() {
             if self.writer.stalled() {
-                return apply.refuse(UNWRITABLE);
+                return self.refuse(apply, UNWRITABLE);
             }
             self.applies.push_front(apply);
             return;
@@ -136,7 +147,21 @@ impl Owner<'_> {
                 }
             },
             Plan::Probing(prepared, answer) => match answer.try_recv() {
-                Ok(Ok(())) => *prepared,
+                Ok(Ok(())) => {
+                    let staged = self.hosts_to_stage(&prepared).and_then(|names| {
+                        (!names.is_empty())
+                            .then(|| self.stage_hosts(&prepared, names))
+                            .transpose()
+                    });
+                    match staged {
+                        Ok(Some(staging)) => {
+                            apply.plan = Plan::Staging(prepared, staging);
+                            return self.applies.push_front(apply);
+                        }
+                        Ok(None) => *prepared,
+                        Err(error) => return reply(apply.stream, Err(error)),
+                    }
+                }
                 Ok(Err(error)) => return reply(apply.stream, Err(error.context(UNSAVABLE))),
                 Err(missing) => {
                     // A newer state may have taken the place of the probe: ask again.
@@ -148,6 +173,24 @@ impl Owner<'_> {
                     return self.applies.push_front(apply);
                 }
             },
+            // The writer has caught up, so the answer is there.
+            Plan::Staging(prepared, staging) => match staging.answer.try_recv() {
+                Ok(Ok(staged)) => {
+                    self.staged = staged
+                        .into_iter()
+                        .map(|host| (host.name().to_owned(), host))
+                        .collect();
+                    *prepared
+                }
+                failed => {
+                    self.restore_record();
+                    let error = match failed {
+                        Ok(Err(error)) => error.context(UNSTAGEABLE),
+                        _ => anyhow::anyhow!(UNSTAGEABLE),
+                    };
+                    return reply(apply.stream, Err(error));
+                }
+            },
         };
         let interrupted = || stop.load(Ordering::Acquire) || apply.stops.arrived();
         let since = Since {
@@ -155,6 +198,7 @@ impl Owner<'_> {
             failed: apply.failed,
         };
         let result = self.adopt(prepared, &since).map(|()| self.status.clone());
+        self.staged.clear();
         reply(apply.stream, result);
     }
 
