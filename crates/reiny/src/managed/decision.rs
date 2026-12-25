@@ -31,6 +31,8 @@ pub(super) struct State {
     replaced_until: Option<Duration>,
     stage: Stage,
     last_try: Option<Duration>,
+    /// How many calls of `ready` have handed a report over and not returned.
+    in_ready: usize,
 }
 
 /// How far the module has gone towards its own end.
@@ -45,6 +47,8 @@ enum Stage {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Event {
+    /// A `ready` hands its first report over.
+    HandedOver,
     /// A `ready` has announced itself.
     Announced,
     /// A context that was ready has let go.
@@ -83,6 +87,7 @@ impl State {
             Event::Announced => {
                 *self = Self {
                     ready: self.ready + 1,
+                    in_ready: self.in_ready.saturating_sub(1),
                     standing: self.standing,
                     unanswered: self.unanswered,
                     ..Self::default()
@@ -111,7 +116,11 @@ impl State {
                     self.replaced_until = Some(now + REPORT);
                 }
             }
-            Event::GivenUp => self.replaced_until = self.replaced_until.map(|_| now),
+            Event::HandedOver => self.in_ready += 1,
+            Event::GivenUp => {
+                self.in_ready = self.in_ready.saturating_sub(1);
+                self.replaced_until = self.replaced_until.map(|_| now);
+            }
             Event::Written => {
                 self.unanswered = self.unanswered.saturating_sub(1);
                 self.standing = true;
@@ -155,7 +164,9 @@ impl State {
             return self.write();
         }
         if self.stage == Stage::Waiting {
-            if waited < ASK {
+            // While a `ready` is under way the request waits, as the disk may only be slow and
+            // asking would not give the program any time. The end does not wait.
+            if waited < ASK || (self.in_ready > 0 && waited < END) {
                 return Step::Nothing;
             }
             self.stage = Stage::Asked;

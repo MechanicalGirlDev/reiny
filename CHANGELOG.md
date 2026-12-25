@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A driver that recovers is not asked to stop on the way
+
+- While a context is in `ready()`, a module whose mark does not stand is no longer asked
+  to stop after 2 s; it is still ended after 4 s. The request gave the program no time,
+  and made `run_with` return an error after a disk that came back.
+- The thread that writes a report's files ends once it has nothing left to do.
+
 ### A disk that hangs no longer keeps a module from releasing what it holds
 
 - Releasing a port, dropping the context or losing an owned child wrote the mark of

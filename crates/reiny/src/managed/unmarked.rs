@@ -53,12 +53,12 @@ fn perform(mark: &Path, entry: &mut Entry, step: Step, marking: &mut Option<Mark
                 tell(&path, event);
                 drop(answer.send(written));
             });
-            match queued {
-                Ok(_) => *marking = Some(answered),
+            if queued.is_ok() {
+                *marking = Some(answered);
+            } else {
                 // Without the file thread no answer comes.
-                Err(_) => {
-                    entry.state.step(Event::NotWritten, STARTED.elapsed());
-                }
+                let next = entry.state.step(Event::NotWritten, STARTED.elapsed());
+                return perform(mark, entry, next, marking);
             }
         }
         Step::Remove => {
@@ -104,7 +104,12 @@ pub(super) fn tell_as(mark: &Path, event: Event, asked_by: Option<&Shutdown>) ->
         end
     });
     if end {
-        self::end(mark);
+        // Looked at once more, under the lock, right before it happens.
+        entry(mark, |entry| {
+            if entry.state.is_withdrawn() {
+                self::end(mark);
+            }
+        });
     }
     marking
 }
@@ -159,6 +164,7 @@ pub(super) struct Attempt(Option<PathBuf>);
 
 impl Attempt {
     pub(super) fn new(mark: &Path) -> Self {
+        tell(mark, Event::HandedOver);
         Self(Some(mark.to_owned()))
     }
 

@@ -1117,9 +1117,10 @@ ends the process after about 4 s without the rest of the cleanup. The module's o
 drop a port on the thread of the control loop: on a hanging disk that call takes up
 to 500 ms. A module that makes its context anew and calls `ready()` again is ended
 if the disk stands still for about 4 s meanwhile, **and no cleanup runs then**;
-until now it became ready once the disk was back. Release the motors before making a context anew. If the disk stands still for more than 2 s
-while a context is made anew, the **old** context is asked to stop; the new one is
-not, so a cleanup that waits on the new one does not run. A program that
+until now it became ready once the disk was back. Release the motors before making a context anew. Making a context anew also waits for
+the disk in `open()`. If the disk stands still while one is made anew, nothing is
+asked of the program before it is ended, after about 4 s: a program that looks only
+at the new context is ended **without any cleanup**. A program that
 ends by itself before the SDK ends it is restarted as `restart` says, also when the
 disk is back by then. A file system that hangs in uninterruptible sleep keeps the
 process until it answers. The start of a module and of an owned child still waits

@@ -52,6 +52,14 @@ struct World {
     withdrawn: bool,
     /// Whether the program has been asked to stop since then.
     asked: bool,
+    /// Whether a mark has stood since then.
+    marked_since: bool,
+    /// Seconds for which nobody has been ready and no mark has stood since the withdrawal, and
+    /// of those the last during which nobody was in `ready` either.
+    never_marked_for: u32,
+    idle_unmarked_for: u32,
+    /// No thread can be started to write a mark.
+    no_threads: bool,
 }
 
 /// How the disk answers the job at the head; no answer at all is a disk that hangs.
@@ -73,6 +81,8 @@ enum Move {
     /// A port or the context goes.
     Drop(usize),
     Second,
+    /// From now on no mark can even be asked for.
+    LoseThreads,
 }
 
 impl World {
@@ -98,6 +108,11 @@ impl World {
                 "(c) {step:?} without a withdrawal, as on a healthy first `ready` that hangs"
             );
             match step {
+                // As `unmarked::perform` does.
+                Step::Write if self.no_threads => {
+                    step = self.state.step(Event::NotWritten, now);
+                    continue;
+                }
                 Step::Write => self.queue.push(Job::Mark(false)),
                 Step::Remove => self.queue.push(Job::Remove),
                 Step::End => {
@@ -141,6 +156,9 @@ impl World {
         if self.seconds < HORIZON {
             moves.push(Move::Second);
         }
+        if !self.no_threads && self.seconds == 0 {
+            moves.push(Move::LoseThreads);
+        }
         moves
     }
 
@@ -151,12 +169,14 @@ impl World {
                 world.attempts[index] += 1;
                 world.contexts[index] = Context::Writing;
                 world.queue.push(Job::Report(index, world.attempts[index]));
+                world.tell(Event::HandedOver);
             }
             Move::Disk(answer) => world.disk(answer),
             Move::Announce(index) => {
                 world.contexts[index] = Context::Ready;
                 world.withdrawn = false;
                 world.asked = false;
+                world.marked_since = false;
                 world.mark = world.mark.map(|_| true);
                 for job in &mut world.queue {
                     if let Job::Mark(stale) = job {
@@ -180,6 +200,7 @@ impl World {
                     world.tell(Event::GivenUp);
                 }
             }
+            Move::LoseThreads => world.no_threads = true,
             Move::Second => {
                 world.seconds += 1;
                 // As in reality, time is looked at only while the state is not idle.
@@ -187,11 +208,25 @@ impl World {
                     world.tell(Event::Tick);
                 }
                 let unmarked = world.unready() && world.mark.is_none() && !world.ended;
+                if unmarked && !world.marked_since {
+                    world.never_marked_for += 1;
+                    let in_ready = world.contexts.iter().any(|it| *it != Context::Idle);
+                    world.idle_unmarked_for = if in_ready {
+                        0
+                    } else {
+                        world.idle_unmarked_for + 1
+                    };
+                }
                 world.unmarked_for = if unmarked { world.unmarked_for + 1 } else { 0 };
             }
         }
+        if world.mark.is_some() {
+            world.marked_since = true;
+        }
         if !world.unready() || world.mark.is_some() {
             world.unmarked_for = 0;
+            world.never_marked_for = 0;
+            world.idle_unmarked_for = 0;
         }
         world
     }
@@ -234,6 +269,14 @@ impl World {
             );
         }
         assert!(
+            self.idle_unmarked_for < 3 || self.asked || self.ended,
+            "(e) nobody is in `ready`, and not asked after 2 s: {path:?}"
+        );
+        assert!(
+            self.never_marked_for < 6 || self.ended,
+            "(f) a `ready` that hangs has put off the end: {path:?}"
+        );
+        assert!(
             self.unmarked_for <= LIMIT,
             "(b) nobody is ready, and neither marked nor ended: {path:?}"
         );
@@ -272,6 +315,10 @@ fn no_order_of_events_ends_a_ready_module_or_leaves_an_unready_one() {
         withdrew: false,
         withdrawn: false,
         asked: false,
+        marked_since: false,
+        never_marked_for: 0,
+        idle_unmarked_for: 0,
+        no_threads: false,
     };
     let mut seen = HashMap::new();
 
