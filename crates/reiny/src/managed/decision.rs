@@ -7,6 +7,8 @@ use std::time::Duration;
 const ASK: Duration = Duration::from_secs(2);
 /// How long after a withdrawal the module is ended, if its mark does not stand then either.
 const END: Duration = Duration::from_secs(4);
+/// How long the program has at least from the request to the end.
+const GRACE: Duration = Duration::from_secs(2);
 /// How long the owner takes at the most to stop a module that it finds marked: its grace, the
 /// grace of the stop, and a second.
 const OWNER_STOP: Duration = Duration::from_secs(5);
@@ -29,26 +31,14 @@ pub(super) struct State {
     failed: bool,
     /// Until when the report of a `ready` under way stands in for the mark it removed.
     replaced_until: Option<Duration>,
-    stage: Stage,
+    /// When the program was asked to stop.
+    asked: Option<Duration>,
+    ended: bool,
     last_try: Option<Duration>,
-    /// How many calls of `ready` have handed a report over and not returned.
-    in_ready: usize,
-}
-
-/// How far the module has gone towards its own end.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
-enum Stage {
-    #[default]
-    Waiting,
-    /// The program has been asked to stop.
-    Asked,
-    Ended,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Event {
-    /// A `ready` hands its first report over.
-    HandedOver,
     /// A `ready` has announced itself.
     Announced,
     /// A context that was ready has let go.
@@ -80,14 +70,46 @@ pub(super) enum Step {
 }
 
 impl State {
-    /// Take in `event`, and say what is to be done. Call with [`Event::Tick`] until there is
-    /// nothing left to do.
-    pub(super) fn step(&mut self, event: Event, now: Duration) -> Step {
+    /// Take in `event`, and have `carry_out` do everything that follows from it. It returns
+    /// `false` where it could not: a write that no thread can be started for.
+    pub(super) fn drive(
+        &mut self,
+        event: Event,
+        now: Duration,
+        mut carry_out: impl FnMut(Step) -> bool,
+    ) {
+        let mut step = self.step(event, now);
+        while step != Step::Nothing {
+            let next = if step == Step::Write && !carry_out(step) {
+                Event::NotWritten
+            } else {
+                if step != Step::Write {
+                    carry_out(step);
+                }
+                Event::Tick
+            };
+            step = self.step(next, now);
+        }
+    }
+
+    /// Looked at once more right before the process ends: not if a context has become ready
+    /// since that was decided.
+    pub(super) fn still_ends(&self) -> bool {
+        self.ended
+    }
+
+    /// How many writes of the mark it waits for.
+    #[cfg(test)]
+    pub(super) fn unanswered(&self) -> usize {
+        self.unanswered
+    }
+
+    /// Take in `event`, and say what is to be done next.
+    fn step(&mut self, event: Event, now: Duration) -> Step {
         match event {
             Event::Announced => {
                 *self = Self {
                     ready: self.ready + 1,
-                    in_ready: self.in_ready.saturating_sub(1),
                     standing: self.standing,
                     unanswered: self.unanswered,
                     ..Self::default()
@@ -116,11 +138,7 @@ impl State {
                     self.replaced_until = Some(now + REPORT);
                 }
             }
-            Event::HandedOver => self.in_ready += 1,
-            Event::GivenUp => {
-                self.in_ready = self.in_ready.saturating_sub(1);
-                self.replaced_until = self.replaced_until.map(|_| now);
-            }
+            Event::GivenUp => self.replaced_until = self.replaced_until.map(|_| now),
             Event::Written => {
                 self.unanswered = self.unanswered.saturating_sub(1);
                 self.standing = true;
@@ -137,7 +155,7 @@ impl State {
 
     fn decide(&mut self, now: Duration) -> Step {
         // While anyone is ready there is no `since`.
-        if self.stage == Stage::Ended {
+        if self.ended {
             return Step::Nothing;
         }
         if self.replaced_until.is_some_and(|until| now >= until) {
@@ -155,7 +173,7 @@ impl State {
         let waited = now.saturating_sub(since);
         if self.standing {
             // The owner's to act on; ended here only if the program had already been asked.
-            if self.stage == Stage::Asked && waited >= END + OWNER_STOP {
+            if self.had_its_grace(now) && waited >= END + OWNER_STOP {
                 return self.end();
             }
             return Step::Nothing;
@@ -163,16 +181,14 @@ impl State {
         if self.unanswered == 0 && !self.failed {
             return self.write();
         }
-        if self.stage == Stage::Waiting {
-            // While a `ready` is under way the request waits, as the disk may only be slow and
-            // asking would not give the program any time. The end does not wait.
-            if waited < ASK || (self.in_ready > 0 && waited < END) {
+        if self.asked.is_none() {
+            if waited < ASK {
                 return Step::Nothing;
             }
-            self.stage = Stage::Asked;
+            self.asked = Some(now);
             return Step::Ask;
         }
-        if waited < END {
+        if waited < END || !self.had_its_grace(now) {
             return Step::Nothing;
         }
         match self.last_try {
@@ -188,6 +204,12 @@ impl State {
         }
     }
 
+    /// The request comes late where a mark stood and went again, and the program has its time
+    /// from then all the same.
+    fn had_its_grace(&self, now: Duration) -> bool {
+        self.asked.is_some_and(|asked| now >= asked + GRACE)
+    }
+
     fn write(&mut self) -> Step {
         self.unanswered += 1;
         self.failed = false;
@@ -195,15 +217,15 @@ impl State {
     }
 
     fn end(&mut self) -> Step {
-        self.stage = Stage::Ended;
+        self.ended = true;
         Step::End
     }
 
     /// Whether time alone changes nothing any more.
     pub(super) fn idle(&self) -> bool {
-        self.stage == Stage::Ended
+        self.ended
             || self.since.is_none()
-            || (self.standing && self.stage == Stage::Waiting && self.replaced_until.is_none())
+            || (self.standing && self.asked.is_none() && self.replaced_until.is_none())
     }
 
     /// Whether nobody is ready after one has withdrawn.

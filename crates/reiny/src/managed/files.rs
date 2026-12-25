@@ -35,10 +35,9 @@ pub(super) fn start<T: Send + 'static>(
         Entry::Occupied(running) => running.into_mut(),
         Entry::Vacant(vacant) => {
             let (queue, jobs) = mpsc::channel::<Job>();
-            let served = mark.to_owned();
             std::thread::Builder::new()
                 .name("reiny-files".into())
-                .spawn(move || serve(&served, &jobs))?;
+                .spawn(move || jobs.into_iter().for_each(|job| job()))?;
             vacant.insert(queue)
         }
     };
@@ -46,24 +45,6 @@ pub(super) fn start<T: Send + 'static>(
         .send(Box::new(move || drop(done.send(job()))))
         .map_err(|_| io::Error::other("the file thread has ended"))?;
     Ok(result)
-}
-
-/// Run `jobs` one after the other, and end once there is none left.
-fn serve(mark: &Path, jobs: &Receiver<Job>) {
-    loop {
-        let job = if let Ok(job) = jobs.try_recv() {
-            job
-        } else {
-            // Jobs are sent under this lock: none can arrive between the look and the end.
-            let mut queues = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
-            let Ok(job) = jobs.try_recv() else {
-                queues.remove(mark);
-                return;
-            };
-            job
-        };
-        job();
-    }
 }
 
 /// Create a mark, keeping what may be in it.

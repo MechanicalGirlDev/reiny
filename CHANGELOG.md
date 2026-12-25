@@ -2,12 +2,12 @@
 
 ## Unreleased
 
-### A driver that recovers is not asked to stop on the way
+### The end of a module that cannot mark its withdrawal
 
-- While a context is in `ready()`, a module whose mark does not stand is no longer asked
-  to stop after 2 s; it is still ended after 4 s. The request gave the program no time,
-  and made `run_with` return an error after a disk that came back.
-- The thread that writes a report's files ends once it has nothing left to do.
+- Where no thread can be started to write a mark, what follows from that (asking the
+  program to stop, or the end) is no longer left out.
+- A context that becomes ready while the end is about to be carried out keeps the
+  process.
 
 ### A disk that hangs no longer keeps a module from releasing what it holds
 

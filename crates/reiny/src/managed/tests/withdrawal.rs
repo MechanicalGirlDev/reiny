@@ -881,3 +881,29 @@ async fn a_ready_that_waits_for_a_hanging_disk_does_not_put_off_the_request() {
         assert!(ended, "not ended at 4 s");
     });
 }
+
+/// Ending waits for a child that is being started. Meanwhile others release what they hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_that_hangs_holds_up_no_other_release() {
+    let hung = module(&["outgoing"]).await;
+    let other = module(&["outgoing"]).await;
+    let first = open(&hung.cloudy);
+    let second = open(&other.cloudy);
+    hung.cloudy.ready().expect("ready");
+    other.cloudy.ready().expect("ready");
+    let (held, holding) = std::sync::mpsc::channel::<()>();
+    let mark = hung.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    super::super::unmarked::HELD
+        .lock()
+        .expect("held")
+        .insert(mark, holding);
+    drop(first);
+    std::thread::sleep(PAST_THE_END);
+    assert!(ended(&hung), "not ended");
+
+    let released = drop_aside(second).recv_timeout(Duration::from_secs(2));
+    drop(held);
+
+    assert!(released.is_ok(), "the release waits for the end of another");
+}

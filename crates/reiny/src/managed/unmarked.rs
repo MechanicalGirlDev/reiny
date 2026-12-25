@@ -37,45 +37,36 @@ fn entry<T>(mark: &Path, of: impl FnOnce(&mut Entry) -> T) -> T {
     of(entries.entry(mark.to_owned()).or_default())
 }
 
-/// Do what `step` says. `true` if the process is to end, which the caller does without a lock.
-fn perform(mark: &Path, entry: &mut Entry, step: Step, marking: &mut Option<Marking>) -> bool {
-    match step {
-        Step::Write => {
-            let (answer, answered) = mpsc::sync_channel(1);
-            let path = mark.to_owned();
-            let queued = files::start(mark, move || {
-                let written = files::create(&path);
-                let event = if written.is_ok() {
-                    Event::Written
-                } else {
-                    Event::NotWritten
-                };
-                tell(&path, event);
-                drop(answer.send(written));
-            });
-            if queued.is_ok() {
-                *marking = Some(answered);
-            } else {
-                // Without the file thread no answer comes.
-                let next = entry.state.step(Event::NotWritten, STARTED.elapsed());
-                return perform(mark, entry, next, marking);
-            }
-        }
-        Step::Remove => {
-            let path = mark.to_owned();
-            // Not waited for: it runs after whatever was asked of the disk before it. An owner
-            // reads a mark only while the module's token is gone.
-            drop(files::start(mark, move || {
-                if std::fs::remove_file(&path).is_ok() {
-                    tell(&path, Event::Removed);
-                }
-            }));
-        }
-        Step::Ask => ask(&entry.withdrawn),
-        Step::End => return true,
-        Step::Nothing => {}
+/// Queue the writing of the mark; `false` if there is no thread to do it.
+fn write(mark: &Path, marking: &mut Option<Marking>) -> bool {
+    let (answer, answered) = mpsc::sync_channel(1);
+    let path = mark.to_owned();
+    let queued = files::start(mark, move || {
+        let written = files::create(&path);
+        let event = if written.is_ok() {
+            Event::Written
+        } else {
+            Event::NotWritten
+        };
+        tell(&path, event);
+        drop(answer.send(written));
+    });
+    let queued = queued.is_ok();
+    if queued {
+        *marking = Some(answered);
     }
-    false
+    queued
+}
+
+fn remove(mark: &Path) {
+    let path = mark.to_owned();
+    // Not waited for: it runs after whatever was asked of the disk before it. An owner reads
+    // a mark only while the module's token is gone.
+    drop(files::start(mark, move || {
+        if std::fs::remove_file(&path).is_ok() {
+            tell(&path, Event::Removed);
+        }
+    }));
 }
 
 /// Take in `event` and do what follows from it, then watch the time if that alone can change
@@ -84,7 +75,17 @@ pub(super) fn tell_as(mark: &Path, event: Event, asked_by: Option<&Shutdown>) ->
     let mut marking = None;
     let end = entry(mark, |entry| {
         let now = STARTED.elapsed();
-        let mut step = entry.state.step(event, now);
+        let (mut asks, mut ends) = (false, false);
+        entry.state.drive(event, now, |step| {
+            match step {
+                Step::Write => return write(mark, &mut marking),
+                Step::Remove => remove(mark),
+                Step::Ask => asks = true,
+                Step::End => ends = true,
+                Step::Nothing => {}
+            }
+            true
+        });
         if event == Event::Announced {
             entry.withdrawn.clear();
         }
@@ -93,23 +94,18 @@ pub(super) fn tell_as(mark: &Path, event: Event, asked_by: Option<&Shutdown>) ->
         {
             entry.withdrawn.push(shutdown.clone());
         }
-        let mut end = false;
-        while step != Step::Nothing {
-            end |= perform(mark, entry, step, &mut marking);
-            step = entry.state.step(Event::Tick, now);
+        if asks {
+            ask(&entry.withdrawn);
         }
         if !entry.watched && !entry.state.idle() {
             entry.watched = watch(mark);
         }
-        end
+        ends
     });
-    if end {
-        // Looked at once more, under the lock, right before it happens.
-        entry(mark, |entry| {
-            if entry.state.is_withdrawn() {
-                self::end(mark);
-            }
-        });
+    // Outside the lock: ending waits for a child that is being started, and every other
+    // withdrawal, the release of a port included, takes the lock.
+    if end && entry(mark, |entry| entry.state.still_ends()) {
+        self::end(mark);
     }
     marking
 }
@@ -164,7 +160,6 @@ pub(super) struct Attempt(Option<PathBuf>);
 
 impl Attempt {
     pub(super) fn new(mark: &Path) -> Self {
-        tell(mark, Event::HandedOver);
         Self(Some(mark.to_owned()))
     }
 
@@ -192,8 +187,20 @@ fn end(_mark: &Path) {
 #[cfg(test)]
 pub(super) static ENDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+/// An end that does not return until its sender goes, as one does that waits for a start.
+#[cfg(test)]
+pub(super) static HELD: Mutex<BTreeMap<PathBuf, Receiver<()>>> = Mutex::new(BTreeMap::new());
+
 #[cfg(test)]
 fn end(mark: &Path) {
     let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
     ended.push(mark.to_owned());
+    drop(ended);
+    let held = HELD
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(mark);
+    if let Some(held) = held {
+        let _ = held.recv_timeout(Duration::from_secs(20));
+    }
 }

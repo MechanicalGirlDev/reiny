@@ -1086,7 +1086,8 @@ itself within the 2 s a stop allows:
 Where the SDK cannot leave the mark (the report directory has become read-only or
 was deleted, a quota, no free inode), the owner cannot tell this from a lost
 connection, so the SDK does it itself once no context of the process is ready:
-unless the process has ended or one has called `ready()` again within 2 s, it
+unless the process has ended or a context is ready again within 2 s (a `ready()` that still
+waits for the disk does not count), it
 requests shutdown, so that the cleanup runs, and 2 s later kills the owned
 children and ends the process (`_exit`, status 1); `run_with` returns an error if
 the program returns in between. This holds for a closed transport as well, whose
@@ -1118,9 +1119,11 @@ drop a port on the thread of the control loop: on a hanging disk that call takes
 to 500 ms. A module that makes its context anew and calls `ready()` again is ended
 if the disk stands still for about 4 s meanwhile, **and no cleanup runs then**;
 until now it became ready once the disk was back. Release the motors before making a context anew. Making a context anew also waits for
-the disk in `open()`. If the disk stands still while one is made anew, nothing is
-asked of the program before it is ended, after about 4 s: a program that looks only
-at the new context is ended **without any cleanup**. A program that
+the disk in `open()`. If the disk stands still while one
+is made anew, the **old** context is asked to stop after about 2 s, also while the new one
+waits in `ready()`, and a disk that is back after that leaves a healthy module that was
+asked to stop. The new context is not asked: a program that looks only at it is ended
+after about 4 s **without any cleanup**. A program that
 ends by itself before the SDK ends it is restarted as `restart` says, also when the
 disk is back by then. A file system that hangs in uninterruptible sleep keeps the
 process until it answers. The start of a module and of an owned child still waits
@@ -1131,7 +1134,7 @@ only the 30 s limit applies. **So release the motors first, before any cleanup
 that takes long:** a module that needs more than 2 s after a fault, or a task that
 needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
-again has those 2 s to call `ready()` again.
+again has those 2 s to be ready again.
 
 The SDK also ends a module whose **transport has closed under it**: a callback of
 the engine panicked, or the program closed the session it had handed to reiny

@@ -45,6 +45,8 @@ struct World {
     seconds: u32,
     unmarked_for: u32,
     ended: bool,
+    /// The end has been decided and not yet carried out.
+    end_pending: bool,
     /// Whether a port or a context that was ready, or becoming so, has gone.
     withdrew: bool,
     /// Whether one has gone since anyone last became ready. The model's own record, so that
@@ -81,6 +83,8 @@ enum Move {
     Second,
     /// From now on no mark can even be asked for.
     LoseThreads,
+    /// The end that was decided is carried out.
+    Exit,
 }
 
 impl World {
@@ -99,37 +103,25 @@ impl World {
 
     fn tell(&mut self, event: Event) {
         let now = self.now();
-        let mut step = self.state.step(event, now);
-        while step != Step::Nothing {
+        let mut state = std::mem::take(&mut self.state);
+        state.drive(event, now, |step| {
             assert!(
                 self.withdrew,
                 "(c) {step:?} without a withdrawal, as on a healthy first `ready` that hangs"
             );
             match step {
-                // As `unmarked::perform` does.
-                Step::Write if self.no_threads => {
-                    step = self.state.step(Event::NotWritten, now);
-                    continue;
-                }
+                Step::Write if self.no_threads => return false,
                 Step::Write => self.queue.push(Job::Mark(false)),
                 Step::Remove => self.queue.push(Job::Remove),
-                Step::End => {
-                    assert!(!self.anyone_ready(), "(a) ended while a context is ready");
-                    assert!(
-                        self.asked_at.is_some_and(|at| self.seconds >= at + 2),
-                        "(d) ended at {}s, asked at {:?}",
-                        self.seconds,
-                        self.asked_at
-                    );
-                    self.ended = true;
-                }
                 Step::Ask => {
                     self.asked_at.get_or_insert(self.seconds);
                 }
+                Step::End => self.end_pending = true,
                 Step::Nothing => {}
             }
-            step = self.state.step(Event::Tick, now);
-        }
+            true
+        });
+        self.state = state;
     }
 
     fn moves(&self) -> Vec<Move> {
@@ -154,7 +146,11 @@ impl World {
             Some(_) => moves.extend([Answer::Done, Answer::Failed].map(Move::Disk)),
             None => {}
         }
-        if self.seconds < HORIZON {
+        if self.end_pending {
+            moves.push(Move::Exit);
+        }
+        // Carried out at once in reality: time does not pass first, other events may.
+        if self.seconds < HORIZON && !self.end_pending {
             moves.push(Move::Second);
         }
         if !self.no_threads && self.seconds == 0 {
@@ -170,7 +166,6 @@ impl World {
                 world.attempts[index] += 1;
                 world.contexts[index] = Context::Writing;
                 world.queue.push(Job::Report(index, world.attempts[index]));
-                world.tell(Event::HandedOver);
             }
             Move::Disk(answer) => world.disk(answer),
             Move::Announce(index) => {
@@ -202,6 +197,19 @@ impl World {
                 }
             }
             Move::LoseThreads => world.no_threads = true,
+            Move::Exit => {
+                world.end_pending = false;
+                if world.state.still_ends() {
+                    assert!(!world.anyone_ready(), "(a) ended while a context is ready");
+                    assert!(
+                        world.asked_at.is_some_and(|at| world.seconds >= at + 2),
+                        "(d) ended at {}s, asked at {:?}",
+                        world.seconds,
+                        world.asked_at
+                    );
+                    world.ended = true;
+                }
+            }
             Move::Second => {
                 world.seconds += 1;
                 // As in reality, time is looked at only while the state is not idle.
@@ -256,6 +264,12 @@ impl World {
     }
 
     fn check(&self, path: &[Move]) {
+        let writes = self.queue.iter().filter(|job| matches!(job, Job::Mark(_)));
+        assert_eq!(
+            self.state.unanswered(),
+            writes.count(),
+            "(g) the state waits for a write that is not on its way: {path:?}"
+        );
         if self.anyone_ready() && self.mark == Some(true) {
             assert!(
                 self.remove_failed || self.queue.contains(&Job::Remove),
@@ -302,6 +316,7 @@ fn no_order_of_events_ends_a_ready_module_or_leaves_an_unready_one() {
         seconds: 0,
         unmarked_for: 0,
         ended: false,
+        end_pending: false,
         withdrew: false,
         withdrawn: false,
         asked_at: None,
