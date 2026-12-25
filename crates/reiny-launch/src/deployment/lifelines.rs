@@ -129,6 +129,12 @@ impl Lifelines {
         self.state().watch = 0;
     }
 
+    /// What the watch does after 10 s, at once.
+    #[cfg(test)]
+    pub(super) fn let_go(&self) {
+        self.state().cut();
+    }
+
     /// An error once the hosts have been let go of.
     pub(super) fn check(&self) -> Result<()> {
         ensure!(!self.state().cut, LET_GO);
