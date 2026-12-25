@@ -492,6 +492,32 @@ fn only_the_stop_of_an_owner_leaves_less_time() {
     }
 }
 
+/// A file that is removed, or moved to another directory, is not called recorded under its name.
+#[cfg(unix)]
+#[test]
+fn a_file_that_is_gone_from_its_directory_is_said_so() {
+    for removed in [true, false] {
+        let launch = Launch::new();
+        let recorder = recording_three(&launch, Command::new(BIN), &[]);
+        let out = launch.path("run.mcap");
+        if removed {
+            std::fs::remove_file(&out).expect("remove");
+        } else {
+            std::fs::create_dir(launch.path("elsewhere")).expect("dir");
+            std::fs::rename(&out, launch.path("elsewhere").join("run.mcap")).expect("move");
+        }
+        signal(&recorder, "-INT");
+        let output = finish(recorder);
+        let line = last_line(&output);
+        assert!(
+            line.contains("run.mcap — moved or removed while recording")
+                && line.ends_with("(3 messages written to it)"),
+            "removed={removed}: {line}: {output:?}"
+        );
+        assert_eq!(output.status.code(), Some(1), "removed={removed}");
+    }
+}
+
 /// Two recorders with one `--out`: neither writes over the other, and each says where its file is.
 #[cfg(unix)]
 #[test]
@@ -581,7 +607,7 @@ fn a_file_that_could_not_be_written_is_called_incomplete() {
     assert_eq!(output.status.code(), Some(1));
 }
 
-/// A disk that can be made to hang: while the file `$HOLD` is there, a write to a `.mcap` waits.
+/// A disk that can be made to hang: while the file `$HOLD` is there, a write to a recording waits.
 #[cfg(target_os = "linux")]
 const HANGING_DISK: &str = r#"
 #define _GNU_SOURCE
@@ -596,8 +622,10 @@ ssize_t write(int fd, const void *buffer, size_t count) {
   const char *hold = getenv("HOLD");
   char link[64], path[4096];
   snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-  ssize_t n = hold ? readlink(link, path, sizeof path) : 0;
-  if (n > 5 && memcmp(path + n - 5, ".mcap", 5) == 0)
+  ssize_t n = hold ? readlink(link, path, sizeof path - 1) : 0;
+  path[n > 0 ? n : 0] = 0;
+  // A file another recorder moved aside keeps its old name here, followed by more.
+  if (strstr(path, ".mcap"))
     while (access(hold, F_OK) == 0) usleep(10000);
   return real(fd, buffer, count);
 }
@@ -750,4 +778,65 @@ fn a_disk_that_never_answers_does_not_keep_the_recorder() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert_eq!(status.code(), Some(1));
+}
+
+/// A recorder that gives up on its disk must not call the file of another one incomplete.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_recorder_that_gives_up_names_its_own_file() {
+    let launch = Launch::new();
+    let (shim, hold) = hanging_disk(&launch);
+    let env: [(&str, &Path); 2] = [("LD_PRELOAD", &shim), ("HOLD", &hold)];
+    let first = recording_three(&launch, Command::new(BIN), &env);
+    let second = launch.record(&launch.path("run.mcap"), &[], &[]);
+    wait_for(&launch.path("run.1.mcap"));
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::write(&hold, "").expect("hold");
+    signal(&first, "-INT");
+    let output = finish(first);
+    let line = last_line(&output);
+    let mine = launch.path("run.1.mcap");
+    assert!(
+        line.starts_with(&format!("{} — incomplete file", mine.display())),
+        "{line}: {output:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    signal(&second, "-INT");
+    assert!(finish(second).status.success());
+}
+
+/// `--ready-json` catches the same signals: a disk that hangs must not leave only `kill -9`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_ready_json_recorder_does_not_stay_on_a_hanging_disk() {
+    let launch = Launch::new();
+    let (shim, hold) = hanging_disk(&launch);
+    let mut recorder = Command::new(BIN)
+        .args(["bag", "record", "--domain", "lab", "--zenoh-mode", "client"])
+        .args(["--connect", &launch.endpoint, "--ready-json"])
+        .args(["--duration", "120", "--module-bindings"])
+        .arg(&launch.bindings)
+        .arg("--out")
+        .arg(launch.path("run.mcap"))
+        .env("LD_PRELOAD", &shim)
+        .env("HOLD", &hold)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn record");
+    let mut ready = String::new();
+    let mut stdout = BufReader::new(recorder.stdout.take().expect("stdout"));
+    stdout.read_line(&mut ready).expect("ready");
+    assert!(ready.contains("bag_ready"), "{ready}");
+    std::thread::sleep(Duration::from_millis(300));
+    launch.publish(3, 0);
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&hold, "").expect("hold");
+    signal(&recorder, "-TERM");
+    let output = finish(recorder);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("run.mcap — incomplete file"), "{said}");
+    let rest: Vec<_> = stdout.lines().map(|line| line.expect("line")).collect();
+    assert!(rest.is_empty(), "stdout carries events only: {rest:?}");
 }
