@@ -1073,6 +1073,10 @@ anything, as when the OOM killer takes it: the module stays `Degraded` for as lo
 as the wrapper runs, and `suspend_deployment` does not act. Let the wrapper `exec`
 the module, or end when the module does.
 
+A wrapper must not start the module in a process group of its own, as `setsid`
+does: the owner ends a module by its process group. Such a module lives on when
+its wrapper is ended, and a restart then runs it twice.
+
 The SDK also withdraws readiness itself, after a fault or at the end of a module:
 when the context or a port handle is dropped (the main function returns, fails or
 panics, or a task that holds a port panics), and when an owned child is lost or
@@ -1085,6 +1089,20 @@ itself within the 2 s a stop allows:
 - It does not: the owner stops it and it is `Failed`, whatever it would have
   returned, and `on_failure: suspend_deployment` acts. `restart` does not start it
   again.
+
+Where the SDK cannot leave the mark (the report directory has become read-only or
+was deleted, a quota, no free inode), the owner cannot tell this from a lost
+connection, so the SDK does it itself once no context of the process is ready:
+unless the process has ended or one has called `ready()` again within 2 s, it
+requests shutdown, so that the cleanup runs, and 2 s later kills the owned
+children and ends the process (`_exit`, status 1); `run_with` returns an error if
+the program returns in between. This holds for a closed transport as well, whose
+cleanup had no limit there before: it now has about 4 s. To the owner this is a process that ends by itself,
+not one it stopped: `restart` applies to it, while a module that the owner has to
+stop stays down. `on_failure: suspend_deployment` acts. Known limit: a task with
+its own loop, as in Python or C, that returns 0 once it is asked to counts as
+`Completed`, for example on a read-only disk. A network that is lost, or a module
+that is merely not ready, never does this.
 
 This holds right after the start too, once the module has been ready; before that
 only the 30 s limit applies. **So release the motors first, before any cleanup
@@ -1100,25 +1118,72 @@ while the module was not shutting down. Such a module can no longer be reached,
 withdraws the readiness and writes why beside the report, and `run_with` returns
 an error, so `restart` acts as set. **A task that ends this way is `Failed`,
 whatever it exits with**: a program that runs its own loop, and a Python or C
-task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny`
-goes by the exit status, and so does this one when the reason cannot be written
-(a full disk, a mark only half written). The rule above applies: a cleanup that takes more than
+task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny` goes by the exit status, and so does this one where the SDK can
+create no file beside the report (a read-only or deleted directory, no free
+inode). The rule above applies: a cleanup that takes more than
 2 s ends the module `Failed` without a restart, and about 4 s after the fault it
 is killed. Release the motors first. A network that is only lost for a while does
 not do this: the module stays `Degraded`.
 
-The mark beside the report, `<report>.withdrawn`, may hold a word that says why;
-today only `transport-closed`. A reader ignores a word it does not know and takes
-the file as a plain withdrawal.
+Why is said by the name of a second, empty file,
+`<report>.withdrawn.transport-closed`, beside the mark `<report>.withdrawn`: a
+full disk often still takes a name when it takes no data, and a name is never half
+written. An owner that does not look for it sees the plain mark. Both are removed
+when the report is published again.
 
 Close a session you handed to reiny after `run_with` has returned. A program that
 opened the `ModuleContext` itself drops it before it closes the session.
 
+The owner stops a failed module, whether it withdrew its readiness, ran into the
+30 s limit or sent a report the owner rejects, while it goes on watching the
+others and answering `reiny status`. Several are stopped side by side, each with
+its own deadline: **2 s from its answer to the stop request, and at most 4 s from
+the request.** A module that answers after 3 s has 1 s left, and one that does not
+answer is ended 4 s after the request. Meanwhile the module is `Stopping`, with
+the reason, and the deployment is `Degraded`. No module can count on more: when
+several fail together, one that needs longer to clean up is ended before it has
+finished, also where an owner that stopped them one after another happened to
+leave it more time.
+
+When one of them has `on_failure: suspend_deployment`, the healthy modules are
+asked after the faulty ones, so that a module which has to bring the robot to
+rest still has them:
+
+```
+faulty, suspend_deployment   asked at once, each with its own deadline
+faulty, other                asked at once, each with its own deadline
+healthy                      asked when every one of the first has ended, and
+                             every one of the second has ended or 2 s have passed
+                             since the suspension began
+```
+
+A module that has reported a fault itself and has not ended counts as faulty
+here. So a faulty controller keeps its driver for up to 2 s, and a faulty module
+that hangs delays the healthy ones by 2 s at most. The deployment is `Stopping`
+once the healthy modules are asked, and `Suspended` when nothing runs.
+
+`apply` does not wait for the stop to learn of it: a wait for readiness fails as
+soon as a module is stopped for a fault. `apply` itself then waits until the
+modules being stopped have ended before it decides what to leave behind.
+
+The healthy modules are all asked at the same moment: there is no order among
+them.
+
+Every other end of the deployment keeps the order for the modules that are
+already being stopped. After `reiny stop`, a signal, Ctrl+C, an `apply` that
+gives up, or a failure of the owner itself, the other modules are asked only when
+those have ended, so a faulty controller that the owner is already stopping keeps
+its driver. Such a stop takes up to 4 s longer than the stop of a healthy
+deployment. None of this waits for the disk.
+
+A module that has reported a fault itself is stopped by the owner only 2 s later;
+a stop within that time asks everyone at once.
+
 Without a mark a loss counts as a lost connection. This is so for a module built
-with an SDK older than 0.12.0, for a process that publishes its report without the
-SDK, and when the SDK cannot write the mark, which the module logs: the report
-directory has become read-only or has been deleted. Build every module again with
-0.12.0. An older `reiny` ignores the mark. Component hosts report over their own
+with an SDK older than 0.12.0, and for a process that publishes its report without
+the SDK. A module built with 0.12.0 that cannot write the mark only logs it and
+goes on; a newer SDK ends the process, as above. Build every module again with the
+`reiny` that launches it. An older `reiny` ignores the mark. Component hosts report over their own
 protocol and are not concerned.
 
 While a module is `Degraded`, `apply` waits for `Ready` and fails at the ready

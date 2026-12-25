@@ -376,6 +376,10 @@ where
         Ok(Ok(())) if shutdown.is_transport_closed() => Err(anyhow::anyhow!(
             "{TRANSPORT_CLOSED}: this module could no longer be reached or stopped"
         )),
+        // As the owner, which would have stopped it, counts this as a failure.
+        Ok(Ok(())) if shutdown.has_given_up() => Err(anyhow::anyhow!(
+            "readiness was withdrawn and could not be marked, so this module stopped itself"
+        )),
         outcome => outcome.unwrap_or_else(|panic| resume_unwind(panic)),
     }
 }

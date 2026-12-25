@@ -5,6 +5,9 @@ use std::time::SystemTime;
 
 use super::{Context, DeploymentPhase, Owner, Result, STOP_GRACE};
 
+/// Why a module that withdrew its readiness itself, and did not end, has failed.
+pub(super) const WITHDREW: &str = "application withdrew its readiness";
+
 /// Whether the SDK left its mark beside `report`: it withdrew the readiness itself, after a
 /// fault or at the end of the module. A lost connection or a stalled process leaves none, and
 /// neither does an SDK older than the mark.
@@ -12,10 +15,12 @@ pub(super) fn withdrawn(report: &Path) -> bool {
     mark(report).exists()
 }
 
-/// Whether the mark beside `report` says that the transport closed under the module. A mark that
-/// says nothing is a withdrawal like any other, and so is the mark of an older SDK.
+/// Whether the SDK said, by the name of a second file, that the transport closed under the
+/// module. Without it a mark is a withdrawal like any other, as the mark of an older SDK.
 pub(super) fn transport_closed(report: &Path) -> bool {
-    std::fs::read_to_string(mark(report)).is_ok_and(|said| said.starts_with("transport-closed"))
+    let mut closed = mark(report).into_os_string();
+    closed.push(".transport-closed");
+    Path::new(&closed).is_file()
 }
 
 fn mark(report: &Path) -> PathBuf {
@@ -68,7 +73,7 @@ impl Owner<'_> {
             // A fault or the end of the module, and it has not exited within the grace of a
             // stop. It has been `Ready`, so the start deadline says nothing about it.
             Some(DeploymentPhase::Degraded) if withdrawn_for.is_some_and(|it| it >= STOP_GRACE) => {
-                Some("application withdrew its readiness")
+                Some(WITHDREW)
             }
             _ => None,
         })

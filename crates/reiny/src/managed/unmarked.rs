@@ -1,0 +1,86 @@
+//! A withdrawal of readiness that could not be marked. The deployment owner cannot tell it from
+//! a lost connection and would leave a module that goes on running, so the module does itself
+//! what the owner does on seeing the mark: it asks itself to stop, and ends.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use crate::shutdown::Shutdown;
+
+/// How long the owner gives a module that withdrew its readiness to end or be ready again.
+const WITHDRAWN_GRACE: Duration = Duration::from_secs(2);
+
+/// The contexts of this process that are, or were, ready under one mark.
+#[derive(Default)]
+struct Readiness {
+    /// How many are ready: the owner sees the module ready while one of them is.
+    living: usize,
+    /// How often one has become ready: a module that was ready again in the grace is not
+    /// ended, also when it has withdrawn that readiness since.
+    published: u64,
+}
+
+static READINESS: Mutex<BTreeMap<PathBuf, Readiness>> = Mutex::new(BTreeMap::new());
+
+fn readiness<T>(mark: &Path, of: impl FnOnce(&mut Readiness) -> T) -> T {
+    let mut all = READINESS.lock().unwrap_or_else(PoisonError::into_inner);
+    of(all.entry(mark.to_owned()).or_default())
+}
+
+pub(super) fn published(mark: &Path) {
+    readiness(mark, |readiness| {
+        readiness.living += 1;
+        readiness.published += 1;
+    });
+}
+
+/// One context lets its readiness go. `Some` if none is left, to be handed to
+/// [`end_unless_ready_again`].
+pub(super) fn withdrawn(mark: &Path) -> Option<u64> {
+    readiness(mark, |readiness| {
+        readiness.living = readiness.living.saturating_sub(1);
+        (readiness.living == 0).then_some(readiness.published)
+    })
+}
+
+/// End this process unless it has ended, or published readiness again since `last`, in the time
+/// the owner would have given it. Cleanup runs, as `shutdown` is requested first.
+pub(super) fn end_unless_ready_again(mark: &Path, shutdown: &Shutdown, last: u64) {
+    let (mark, shutdown) = (mark.to_owned(), shutdown.clone());
+    let watching = std::thread::Builder::new()
+        .name("reiny-unmarked".into())
+        .spawn(move || {
+            std::thread::sleep(WITHDRAWN_GRACE);
+            if readiness(&mark, |readiness| readiness.published) != last {
+                return;
+            }
+            super::owned::stop_then_end(
+                "reiny-unmarked-stop",
+                move || shutdown.give_up(),
+                || (),
+                move || end(&mark),
+            );
+        });
+    if let Err(error) = watching {
+        tracing::error!(%error, "this module cannot end itself; stop it by hand");
+    }
+}
+
+/// With the owned children. Unlike the owner's stop of the process group, this leaves their
+/// children and ordinary subprocesses.
+#[cfg(not(test))]
+fn end(_mark: &Path) {
+    super::owned::exit_now(1);
+}
+
+/// Tests share one process, which must go on.
+#[cfg(test)]
+pub(super) static ENDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn end(mark: &Path) {
+    let mut ended = ENDED.lock().unwrap_or_else(PoisonError::into_inner);
+    ended.push(mark.to_owned());
+}
