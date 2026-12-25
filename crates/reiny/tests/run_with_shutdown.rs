@@ -66,6 +66,71 @@ async fn start_blocking_worker(cloudy: ModuleContext) -> Arc<ModuleContext> {
     cloudy
 }
 
+/// Where the cleanup of [`cleans_up_without_a_log`] says that it got through.
+const CLEANED: &str = "LIFECYCLE_CLEANED";
+
+/// A driver with SDK logging whose stdout and stderr take nothing, and that logs before it
+/// releases what it holds. Ends the process itself: the harness cannot report either.
+fn cleans_up_without_a_log(mode: &str) -> ! {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let lost: OwnedFd = if mode == "log-full" {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        full.expect("/dev/full").into()
+    } else {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        writer.into()
+    };
+    for stream in [1, 2] {
+        // SAFETY: both descriptors are open; the call touches no memory.
+        assert_eq!(unsafe { libc::dup2(lost.as_raw_fd(), stream) }, stream);
+    }
+    let cleaned = std::env::var_os(CLEANED).expect("marker");
+    let mut options = options("driver");
+    options.install_tracing = true;
+    let outcome = run_with(options, |cloudy| async move {
+        tracing::info!("releasing");
+        drop(cloudy);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tracing::info!("released");
+        std::fs::write(cleaned, "")?;
+        Ok(())
+    });
+    std::process::exit(i32::from(outcome.is_err()));
+}
+
+fn a_cleanup_gets_through(mode: &str) {
+    let marker = format!("reiny-{mode}-{}", std::process::id());
+    let marker = std::env::temp_dir().join(marker);
+    let _ = std::fs::remove_file(&marker);
+    let status = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "helper", "--nocapture"])
+        .env(MODE, mode)
+        .env(CLEANED, &marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("helper");
+    let cleaned = std::fs::remove_file(&marker).is_ok();
+    assert!(cleaned, "cut off before the cleanup: {status}");
+    assert!(status.success(), "{status}");
+}
+
+/// The disk under the log is full.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_log_disk_does_not_cut_the_cleanup_short() {
+    a_cleanup_gets_through("log-full");
+}
+
+/// Whoever read the log is gone.
+#[test]
+fn a_closed_log_pipe_does_not_cut_the_cleanup_short() {
+    a_cleanup_gets_through("log-closed");
+}
+
 /// The child-process side. A no-op when the suite runs normally.
 #[test]
 fn helper() {
@@ -73,6 +138,7 @@ fn helper() {
         return;
     };
     match mode.as_str() {
+        "log-full" | "log-closed" => cleans_up_without_a_log(&mode),
         "cooperative" => run_with(options("m"), |cloudy| async move {
             say("ready");
             cloudy.shutdown().await;

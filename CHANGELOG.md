@@ -21,6 +21,14 @@
   ended if the disk stands still for about 4 s meanwhile, and no cleanup runs
   then; until now it became ready once the disk was back.
 
+### A log that cannot be written no longer ends a module
+
+- With stdout and stderr on a full disk, or on a pipe that nobody reads any more, the
+  first line logged panicked (exit 101), so a driver that logs in its cleanup died
+  before releasing what it holds. Such lines are now lost and the program goes on. A
+  program that installs its own `tracing` subscriber
+  (`install_tracing: false`) needs `.log_internal_errors(false)` there.
+
 ### Failed modules are stopped side by side
 
 The deployment owner no longer stops modules that have failed one after another.
@@ -40,8 +48,9 @@ faulty one has ended or 2 s have passed: a faulty controller keeps its driver
 while it brings the robot to rest. A faulty module that hangs can delay the
 healthy ones by 2 s where they were asked at once before. The healthy modules
 are asked at the same moment. `reiny stop`, a signal and every other end of the
-deployment also wait for the faulty modules that are being stopped before they
-ask the others, so such a stop can take up to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
+deployment also wait for the faulty modules before they ask the others, those
+that have just reported a fault themselves included, so such a stop can take up
+to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
 while the deployment is being suspended can be refused; apply again.
 
 A `wait_ready` that fails for a module being stopped returns as the stop begins,
