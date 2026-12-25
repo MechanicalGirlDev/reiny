@@ -642,8 +642,9 @@ fn a_record_that_hangs_holds_back_no_stop() -> Result<()> {
     served.held = Some(hold(&served.staged()));
     let applied = served.apply_in_background(served.smaller())?;
     // Nothing is stopped for a plan that is not on the disk yet.
+    // A module takes 2 s to end.
     ensure!(
-        applied.recv_timeout(Duration::from_secs(1)).is_err(),
+        applied.recv_timeout(Duration::from_secs(4)).is_err(),
         "answered while the plan is being written"
     );
     ensure!(
