@@ -212,11 +212,22 @@ async fn a_mark_that_cannot_be_written_yet_does_not_hold_the_ports() {
         let _ = done.send(());
     });
     let released = released.recv_timeout(Duration::from_secs(2));
+    // A module whose mark hangs is ended like one whose mark fails.
+    let ending = std::time::Instant::now() + Duration::from_secs(6);
+    let ended = || {
+        let ended = super::super::unmarked::ENDED.lock().expect("ended");
+        ended.contains(&mark)
+    };
+    while !ended() && std::time::Instant::now() < ending {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ended = ended();
     // Lets the writer go on, so that no thread stays behind.
     let _reader = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&mark);
+    assert!(ended, "never ended");
     assert!(released.is_ok(), "the ports were not released");
     std::mem::forget(subscriber);
 }

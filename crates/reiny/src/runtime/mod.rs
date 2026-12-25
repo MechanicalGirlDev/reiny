@@ -365,7 +365,9 @@ where
             .await
             .is_err()
         {
-            tracing::warn!("owned children were not reaped in time");
+            crate::managed::log_aside(crate::managed::PATIENCE, || {
+                tracing::warn!("owned children were not reaped in time");
+            });
         }
     });
     // In this order: until the runtime is gone, blocking work may still be cleaning up, and the
