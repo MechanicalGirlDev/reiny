@@ -17,8 +17,9 @@
   nothing running; now the other hosts keep their processes. Changed `resources`
   alone restart nothing, and a removed host is stopped.
 - Every host is still restarted, and `apply` says why before anything stops, when
-  a namespace is added or moves, and when all hosts have changed because they
-  share a `bin_dir`. Give each host its own `bin_dir`.
+  a namespace is added or moves, and when no running host stays as it was while
+  two of them share a `bin_dir` or a host is removed. Give each host its own
+  `bin_dir`.
 - A host that hangs counts as running and is kept. It used to be restarted with
   the others: use `reiny stop`, then `apply`.
 - If the replacement fails and a host had or has `on_failure: suspend_deployment`

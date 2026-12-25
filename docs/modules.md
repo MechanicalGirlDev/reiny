@@ -301,10 +301,12 @@ session and their reports.
 - A namespace that is added or moves, and so an added host, restarts every host:
   a host is told the placement of all components only when it starts. `apply`
   says so before it stops anything.
-- Hosts that share a `bin_dir` share its frozen bundle: a change to any binary or
-  library in it changes every one of them. When that, or the removal of a host,
-  leaves no running host as it was, every host is restarted and `apply` says so
-  before it stops anything. A `bin_dir` for each host restarts only what changed.
+- Hosts that share a `bin_dir` share its frozen bundle. It holds the executables
+  that they run and the shared libraries that go with them, not every binary in
+  the directory, and a change to any of those files changes every one of these
+  hosts. When no running host stays as it was, and two of them share a `bin_dir`
+  or a host is removed, `apply` says so before it stops anything; `reiny plan`
+  does not. A `bin_dir` for each host restarts only what changed.
 - A removed host is stopped. A host that read from it is affected through its
   bindings; the others keep its entry in their placement.
 - The new hosts are admitted against the reports of the running ones. If one
@@ -371,14 +373,30 @@ not add step execution to manifests or provide remote process supervision.
 
 - Give the driver its own watchdog for commands. Nothing tells it that the host
   which sends them is gone or hangs, and it keeps the last command.
+- `reiny stop` is no emergency stop: the hardware needs one of its own.
+- Send no command in `prepare`. It reaches a driver that stays, even when the
+  `apply` is then refused.
 - Put `on_failure: suspend_deployment` on every host. Once the hosts are running,
   only the setting of the host that fails counts: one on the driver does not stop
-  it when the commanding host fails.
+  it when the commanding host fails. This holds right after an `apply` too. A new
+  host that fails in `run` just after it was admitted is judged by the new plan
+  alone: `apply` can still end with exit status 0, and without
+  `suspend_deployment` the driver goes on with its last command.
+- A suspension is not kept: the next `apply` starts everything, the driver
+  included. Look at `reiny status` first.
+- Do not `apply` while the robot moves. A driver that is replaced is away for its
+  stop hook and a moment more (1.7 s measured with a hook of 1.5 s), and while
+  the host that commands it is replaced, it gets no command (0.2 s measured).
 - Give every host its own `bin_dir`. Hosts that share one are all restarted, the
-  driver too, when one of their binaries changes.
-- Stop with `reiny stop`. Ctrl+C at an `apply` of a running deployment only stops
-  waiting: the hosts are still replaced and the new ones started, as for process
-  modules.
+  driver too, when a file of their bundle changes. Removing a host counts as
+  well: its executable leaves the bundle unless another host runs it, and a
+  driver that nobody changed is restarted.
+- Adding or moving a component restarts every host, the driver included. The
+  notice that `apply` prints is no question: the plan follows it at once, and
+  Ctrl+C does not stop the restart once the plan has reached the owner.
+- Stop with `reiny stop`. Ctrl+C at an `apply` of a running deployment, after the
+  plan has reached the owner, only stops waiting: the hosts are still replaced
+  and the new ones started, as for process modules.
 - A component has 2 s to clean up when its host is stopped. Then the host is
   killed, and the `apply` that asked for it still ends with exit status 0.
 - Exit status 0 of `apply` does not promise that the hosts go on running: look at
