@@ -627,3 +627,96 @@ pub(super) fn a_write_that_fails_for_a_moment_leaves_nothing_half_replaced() -> 
     println!("a write that fails for a moment leaves nothing half replaced: passed");
     Ok(())
 }
+
+/// Replace the producer, and `strike` while its old process is ending.
+fn replaced_while<T>(
+    live: &Live,
+    layout: &mut Layout,
+    strike: impl FnOnce() -> Result<T>,
+) -> Result<(BTreeMap<String, Process>, Result<String>)> {
+    layout.part("source").settings.stop_millis = 1500;
+    live.change(layout)?;
+    live.net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.part("source").settings.revision += 1;
+    live.deployment.prepare(live.net, layout)?;
+    let applied = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| live.deployment.apply());
+        wait("the old producer to be asked to stop", || {
+            Ok(live.net.events.stopped("source"))
+        })?;
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        strike()?;
+        apply.join().map_err(|_| anyhow::anyhow!("apply thread"))
+    })?;
+    Ok((before, applied))
+}
+
+/// A directory in the place of a file, which can then not be written.
+fn block(path: &std::path::Path) -> Result<()> {
+    std::fs::remove_file(path)?;
+    std::fs::create_dir(path)?;
+    Ok(())
+}
+
+/// Neither a stop nor a suspension is told as the error of the disk that does not take the
+/// running plan's record back.
+pub(super) fn an_abandoned_replacement_keeps_its_reason_on_a_broken_disk() -> Result<()> {
+    for (suspension, reason) in [
+        (false, "was stopped during this apply"),
+        (true, "while its hosts were being replaced"),
+    ] {
+        let net = Net::new()?;
+        let main = Deployment::new(&net, "main")?;
+        let live = Live {
+            net: &net,
+            deployment: &main,
+        };
+        let mut layout = Layout::new(&HOSTS, false);
+        if suspension {
+            layout.suspend = vec![STEADY];
+        }
+        let record = main.root().join(".reiny/prepared.json");
+        // A signal to the owner, not `reiny stop`, whose note `apply` reads by itself.
+        live.change(&layout)?;
+        let owner = main.status()?["owner_pid"].as_u64().context("owner")?;
+        let (_, applied) = replaced_while(&live, &mut layout, || {
+            block(&record)?;
+            if suspension {
+                net.events.exit("beat")?;
+            } else {
+                signal(owner, "-TERM")?;
+            }
+            Ok(())
+        })?;
+        refused(applied, reason)?;
+        live.all_stopped()?;
+    }
+    println!("an abandoned replacement keeps its reason on a broken disk: passed");
+    Ok(())
+}
+
+/// The disk takes neither the log of the new host nor the state: everything stops.
+pub(super) fn a_new_host_that_the_disk_keeps_from_starting_stops_everything() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.suspend = HOSTS.to_vec();
+    let cache = main.root().join(".reiny");
+    let (before, applied) = replaced_while(&live, &mut layout, || {
+        block(&cache.join("state.json"))?;
+        std::fs::rename(cache.join("generations"), cache.join("generations.aside"))?;
+        std::fs::write(cache.join("generations"), "")?;
+        Ok(())
+    })?;
+    refused(applied, "")?;
+    wait("every host to stop", || {
+        Ok(before.values().all(|process| !exists(process.0)))
+    })?;
+    println!("a new host that the disk keeps from starting stops everything: passed");
+    Ok(())
+}
