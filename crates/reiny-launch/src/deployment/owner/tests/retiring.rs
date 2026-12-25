@@ -93,6 +93,19 @@ fn running_with(
 
 /// The modules `names` withdraw their readiness and have had their grace to end.
 fn withdraw(deployment: &mut Deployment, observer: &Recorded, names: &[&str]) -> Result<()> {
+    withdraw_readiness(deployment, observer, names)?;
+    for name in names {
+        deployment.age_of(&deployment.sibling(name), STOP_GRACE)?;
+    }
+    Ok(())
+}
+
+/// The modules `names` withdraw their readiness themselves; the owner has just seen it.
+fn withdraw_readiness(
+    deployment: &mut Deployment,
+    observer: &Recorded,
+    names: &[&str],
+) -> Result<()> {
     for name in names {
         let namespace = deployment.sibling(name);
         let generation = deployment.owner.status.modules[&namespace].generation;
@@ -104,11 +117,7 @@ fn withdraw(deployment: &mut Deployment, observer: &Recorded, names: &[&str]) ->
             .unwrap_or_else(PoisonError::into_inner);
         unready.insert(namespace);
     }
-    deployment.owner.observe()?;
-    for name in names {
-        deployment.age_of(&deployment.sibling(name), STOP_GRACE)?;
-    }
-    Ok(())
+    deployment.owner.observe()
 }
 
 /// Run the owner until the deployment is suspended.
@@ -859,5 +868,134 @@ fn an_owner_that_fails_during_the_stop_of_a_fault_leaves_the_driver_to_the_end()
         waited >= STOP_GRACE,
         "asked {waited:?} after the controller"
     );
+    Ok(())
+}
+
+/// The owner stops a module that has reported a fault itself only after a grace. A stop
+/// within it must not take the others from that module.
+#[test]
+fn a_stop_lets_a_module_that_just_reported_its_fault_end_first() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    withdraw_readiness(&mut deployment, observer, &["a-logger"])?;
+    assert!(observer.asked("a-logger").is_none());
+    deployment.owner.stop_all()?;
+    let logger = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger);
+    assert!(
+        waited >= STOP_GRACE,
+        "asked {waited:?} after the faulty one"
+    );
+    assert_eq!(
+        status(&deployment, "a-logger").phase,
+        DeploymentPhase::Failed
+    );
+    assert_eq!(
+        status(&deployment, "a-logger").error.as_deref(),
+        Some(WITHDREW)
+    );
+    Ok(())
+}
+
+/// The pass that sees the last stopped module end says what is true after it. An `apply`
+/// reads this state, and leaves an owner without a single running module behind if it
+/// still says `Starting` or `Degraded`.
+#[test]
+fn the_pass_that_ends_the_last_module_does_not_say_that_it_still_starts() -> Result<()> {
+    for failed_before in [&[][..], &["other"][..]] {
+        let (mut deployment, _observer) = running_with(EXIT_WHEN_TOLD, failed_before, &[])?;
+        for name in failed_before {
+            stop_failed(&mut deployment, name)?;
+        }
+        deployment.settle()?;
+        stop_failed(&mut deployment, "module")?;
+        deployment.tell_to_exit(0)?;
+        let module = deployment.sibling("module");
+        let process = deployment.owner.children.get_mut(&module);
+        let process = process.context("module not running")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process.poll_leader()?.is_none() {
+            ensure!(Instant::now() < deadline, "the module did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        deployment.owner.observe()?;
+        assert!(deployment.owner.children.is_empty());
+        assert_eq!(
+            deployment.owner.status.phase,
+            DeploymentPhase::Failed,
+            "with {failed_before:?} failed before"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stop_lets_every_module_that_reported_a_fault_end_first() -> Result<()> {
+    let faulty = ["a-controller", "b-controller"];
+    let (mut deployment, observer) = running(&["a-controller", "b-controller", "driver"], &[])?;
+    withdraw_readiness(&mut deployment, observer, &faulty)?;
+    deployment.owner.stop_all()?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    for name in faulty {
+        let asked = observer.asked(name).context("faulty module not asked")?;
+        let waited = driver.saturating_duration_since(asked);
+        assert!(
+            waited >= STOP_GRACE,
+            "{name}: driver asked {waited:?} later"
+        );
+        assert_eq!(
+            status(&deployment, name).phase,
+            DeploymentPhase::Failed,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+/// Every module the owner runs is in its plan. Should that ever break, the stop still ends
+/// everything, and does not report success.
+#[test]
+fn a_stop_that_cannot_retire_a_reported_module_ends_everything_and_says_so() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    withdraw_readiness(&mut deployment, observer, &["a-logger"])?;
+    let logger = deployment.sibling("a-logger");
+    let nodes = &mut deployment.owner.desired.nodes;
+    nodes.retain(|node| node.namespace != logger);
+    let Err(error) = deployment.owner.stop_all() else {
+        anyhow::bail!("the stop reported success");
+    };
+    let error = format!("{error:#}");
+    assert!(error.contains("missing failed desired module"), "{error}");
+    assert!(deployment.owner.children.is_empty());
+    Ok(())
+}
+
+/// What a stop itself does to the deployment is no reason to give a waiting client, and
+/// neither is a loss it had.
+#[test]
+fn a_waiting_client_is_not_given_a_module_as_the_reason_of_a_stop() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "camera", "driver"], &["a-logger"])?;
+    let camera = deployment.sibling("camera");
+    observer
+        .unready
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(camera);
+    withdraw_readiness(&mut deployment, observer, &["a-logger"])?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(IO_TIMEOUT))?;
+    deployment.owner.waiters.push(Waiter {
+        stream: listener.accept()?.0,
+        action: Action::WaitReady { timeout_ms: 60_000 },
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    });
+    deployment.owner.stop_all()?;
+    let answer = answer_of(client)?;
+    assert!(
+        answer.contains("deployment Stopping: not ready"),
+        "{answer}"
+    );
+    assert_eq!(deployment.owner.status.error, None);
     Ok(())
 }
