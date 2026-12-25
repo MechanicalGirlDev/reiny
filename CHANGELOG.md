@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### A log that cannot be written no longer ends a module
+
+- With stdout and stderr on a full disk, or on a pipe that nobody reads any more, the
+  first line logged panicked (exit 101), so a driver that logs in its cleanup died
+  before releasing what it holds. Such lines are now lost and the program goes on. A
+  program that installs its own `tracing` subscriber
+  (`install_tracing: false`) needs `.log_internal_errors(false)` there.
+
 ### Failed modules are stopped side by side
 
 The deployment owner no longer stops modules that have failed one after another.
