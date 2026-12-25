@@ -1112,10 +1112,13 @@ that logs, so a line in the cleanup, also one of zenoh, stands as long as the di
 does. Release the motors before you
 log and before you drop the context. If the disk that the log goes to hangs, a
 cleanup that logs first, and the drop of the context, stand still, and the SDK
-ends the process after about 4 s without the rest of the cleanup; on a full one,
-dropping the context can end the process before the cleanup. A module that makes
-its context anew and calls `ready()` again ends if the disk stands still for more
-than 2 s meanwhile; until now it became ready once the disk was back. A program that
+ends the process after about 4 s without the rest of the cleanup; on a full or
+read-only one, dropping the context can end the process before the cleanup. Do not
+drop a port on the thread of the control loop: on a hanging disk that call takes up
+to 500 ms. A module that makes its context anew and calls `ready()` again is ended
+if the disk stands still for about 4 s meanwhile, **and no cleanup runs then**;
+until now it became ready once the disk was back. Release the motors before making
+a context anew. A program that
 ends by itself before the SDK ends it is restarted as `restart` says, also when the
 disk is back by then. A file system that hangs in uninterruptible sleep keeps the
 process until it answers. The start of a module and of an owned child still waits

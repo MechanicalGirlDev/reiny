@@ -17,9 +17,9 @@
   it.
 - The `tracing` subscriber that `run_with` installs still writes on the thread that
   logs.
-- **Changed:** a module that makes its context anew and calls `ready()` again ends
-  if the disk stands still for more than 2 s meanwhile; until now it became ready
-  once the disk was back.
+- **Changed:** a module that makes its context anew and calls `ready()` again is
+  ended if the disk stands still for about 4 s meanwhile, and no cleanup runs
+  then; until now it became ready once the disk was back.
 
 ### Failed modules are stopped side by side
 
