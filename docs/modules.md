@@ -387,10 +387,22 @@ not add step execution to manifests or provide remote process supervision.
 - Before it stops anything for new hosts, the owner makes their directories and
   log files, reads their `zenoh_config` and records the plan. If that fails or the
   disk does not answer within 10 s, `apply` is refused and every host goes on.
-  What comes after the first stop still waits for the disk without a limit:
-  starting the new executable, reaping the old host and reading the stop note. A
-  disk that hangs there holds the owner, and `reiny stop` with it: `kill -9` of
-  the owner ends the hosts.
+- A replacement that hangs after its first stop (starting the new executable,
+  reaping the old host, reading the stop note, a failing disk) is watched: when
+  the owner makes no progress for 10 s, it closes the control connections of all
+  component hosts, also of those without `suspend_deployment`. Each one then does
+  what it does when the owner is gone: its stop hook runs and it ends, within
+  about 4 s. Nothing more is started. The owner process itself goes on; once it
+  gets past the hang, the deployment is `Failed` with that reason and the next
+  `apply` starts it anew.
+  - `reiny stop` during the hang gets no answer and exits 1, saying that the
+    deployment may still be running, although its hosts stop within 14 s.
+  - If the hang never ends, end the owner with `kill -9`.
+  - A host that does not end when its control connection closes keeps running: the
+    owner cannot kill it until it gets past the hang. Hosts on SSH are never
+    replaced.
+  - A hang outside a replacement is not watched, the first start included.
+  - A paused owner (`SIGSTOP`, a suspended machine) is not taken for a hang.
 - Do not `apply` while the robot moves. A driver that is replaced is away for the
   stop of its old host (its stop hook, up to 2 s) and for the start and `prepare`
   of all the new hosts; while the host that commands it is replaced, it gets no

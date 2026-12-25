@@ -164,8 +164,10 @@ program among them now stops when the owner is gone, unless the wrapper runs
 - What new component hosts need from the disk (directories, log files,
   `zenoh_config`, the plan record) is made before anything is stopped, and not on
   the owner's loop. A disk that fails or hangs there refuses the `apply`; before,
-  it could hang the owner after the old host had ended. The start of the
-  executable and the reaping of the old host can still hang it.
+  it could hang the owner after the old host had ended.
+- An owner that hangs while it replaces component hosts, wherever that is, lets
+  go of all of them after 10 s without progress: each stops as if the owner were
+  gone, and nothing more is started.
 - The notice of a full restart counts a stopped host that shares a `bin_dir`.
 
 ## 0.12.0 - 2026-12-25
