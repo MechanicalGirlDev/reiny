@@ -3,14 +3,34 @@
 //! what the owner does on seeing the mark: it asks itself to stop, and ends.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::files;
 use crate::shutdown::Shutdown;
 
 /// How long the owner gives a module that withdrew its readiness to end or be ready again.
 const WITHDRAWN_GRACE: Duration = Duration::from_secs(2);
+/// How long the owner takes at the most to stop a module that it finds marked: its grace, the
+/// grace of the stop, and a second.
+const OWNER_STOP: Duration = Duration::from_secs(5);
+/// How long the last try to mark may hold up the end; a disk that is back needs far less.
+const LAST_TRY: Duration = Duration::from_millis(100);
+
+/// The result of marking, once the disk has answered.
+pub(super) type Marking = Receiver<io::Result<()>>;
+
+fn marked(marking: &Marking, within: Duration) -> bool {
+    matches!(marking.recv_timeout(within), Ok(Ok(())))
+}
+
+fn marks_now(mark: &Path) -> bool {
+    let path = mark.to_owned();
+    files::start(mark, move || files::create(&path)).is_ok_and(|marking| marked(&marking, LAST_TRY))
+}
 
 /// The contexts of this process that are, or were, ready under one mark.
 #[derive(Default)]
@@ -46,21 +66,42 @@ pub(super) fn withdrawn(mark: &Path) -> Option<u64> {
 }
 
 /// End this process unless it has ended, or published readiness again since `last`, in the time
-/// the owner would have given it. Cleanup runs, as `shutdown` is requested first.
-pub(super) fn end_unless_ready_again(mark: &Path, shutdown: &Shutdown, last: u64) {
+/// the owner would have given it. Cleanup runs, as `shutdown` is requested first. A mark that
+/// can be written after all leaves the module to the owner, whose stop it then is.
+pub(super) fn end_unless_ready_again(
+    mark: &Path,
+    shutdown: &Shutdown,
+    last: u64,
+    withdrawn: Instant,
+    marking: Option<Marking>,
+) {
     let (mark, shutdown) = (mark.to_owned(), shutdown.clone());
     let watching = std::thread::Builder::new()
         .name("reiny-unmarked".into())
         .spawn(move || {
-            std::thread::sleep(WITHDRAWN_GRACE);
-            if readiness(&mark, |readiness| readiness.published) != last {
+            std::thread::sleep(WITHDRAWN_GRACE.saturating_sub(withdrawn.elapsed()));
+            let ready_again = readiness(&mark, |readiness| readiness.published) != last;
+            // A disk that was only slow has the mark by now.
+            let late = |marking: &Option<Marking>| {
+                marking
+                    .as_ref()
+                    .is_some_and(|marking| marked(marking, Duration::ZERO))
+            };
+            if ready_again || late(&marking) {
                 return;
             }
             super::owned::stop_then_end(
                 "reiny-unmarked-stop",
                 move || shutdown.give_up(),
                 || (),
-                move || end(&mark),
+                move || {
+                    // Once more: the owner stops a module that it finds marked, and does not
+                    // restart it. Ended here if it has not by then.
+                    if late(&marking) || marks_now(&mark) {
+                        std::thread::sleep(OWNER_STOP);
+                    }
+                    end(&mark);
+                },
             );
         });
     if let Err(error) = watching {

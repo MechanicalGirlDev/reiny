@@ -450,3 +450,61 @@ async fn a_mark_that_can_be_written_at_the_end_leaves_the_module_to_the_owner() 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// The thread that writes the files of `module` is busy until the returned sender goes, or for
+/// 5 s.
+fn disk_hangs(module: &Module) -> std::sync::mpsc::Sender<()> {
+    let (answer, hung) = std::sync::mpsc::channel::<()>();
+    super::super::files::start(&module.directory.0.join(MARK), move || {
+        hung.recv_timeout(Duration::from_secs(5)).ok();
+    })
+    .expect("queued");
+    answer
+}
+
+#[tokio::test]
+async fn a_disk_that_hangs_in_ready_holds_neither_a_release_nor_a_stop() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    let _answer = disk_hangs(&module);
+    std::thread::scope(|scope| {
+        let ready = scope.spawn(|| module.cloudy.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        let released = std::time::Instant::now();
+        module.cloudy.shutdown.trigger();
+        drop(output);
+        assert!(
+            released.elapsed() < Duration::from_secs(1),
+            "the release waits"
+        );
+
+        assert!(!ready.join().expect("ready"), "announced");
+        assert!(released.elapsed() < Duration::from_secs(2), "ready() waits");
+    });
+}
+
+#[tokio::test]
+async fn a_port_released_while_the_report_is_written_is_not_announced() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    let answer = disk_hangs(&module);
+    std::thread::scope(|scope| {
+        let ready = scope.spawn(|| module.cloudy.ready().is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        drop(output);
+        // The disk answers.
+        drop(answer);
+
+        assert!(!ready.join().expect("ready"), "announced without its port");
+    });
+    assert!(
+        module
+            .cloudy
+            .module
+            .ports
+            .lock()
+            .expect("ports")
+            .ready
+            .is_none()
+    );
+}
