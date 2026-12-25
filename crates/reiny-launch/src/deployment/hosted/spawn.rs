@@ -29,11 +29,19 @@ impl Hosted {
         deployment: &mut DeploymentStatus,
         targets: &BTreeMap<String, SshTarget>,
         launcher: &mut ProcessLauncher,
+        staged: &mut BTreeMap<String, Staged>,
     ) -> Result<()> {
         for name in desired.component_hosts.keys() {
-            if let Err(error) =
-                self.spawn_one(desired, deployment, launcher, name, targets.get(name))
-            {
+            if self.sessions.contains_key(name) {
+                continue;
+            }
+            self.lifelines.check()?;
+            let started = match staged.remove(name) {
+                None => self.spawn_one(desired, deployment, launcher, name, targets.get(name)),
+                Some(staged) => self.start_staged(desired, deployment, launcher, staged),
+            };
+            self.lifelines.progress();
+            if let Err(error) = started {
                 self.fail(desired, deployment, name, &format!("{error:#}"))?;
                 break;
             }
@@ -53,13 +61,7 @@ impl Hosted {
             .component_hosts
             .get(name)
             .context("missing prepared host")?;
-        let mut assignments = desired
-            .components
-            .iter()
-            .filter(|component| component.host == name)
-            .map(assignment::instance)
-            .collect::<Result<Vec<_>>>()?;
-        assignments.sort_by(|left, right| left.bindings.namespace.cmp(&right.bindings.namespace));
+        let mut assignments = assignments(desired, name)?;
         let transport = assignment::transport(host, desired)?;
         let generation = launcher
             .next_generation()
@@ -70,12 +72,8 @@ impl Hosted {
             generation,
             &host.fingerprint,
         )?;
-        let mut secret = [0; 32];
-        getrandom::fill(&mut secret)
-            .map_err(|_| anyhow::anyhow!("host nonce entropy unavailable"))?;
-        let nonce = protocol::Nonce::new(secret);
-        let listener = TcpListener::bind(("127.0.0.1", 0))?;
-        listener.set_nonblocking(true)?;
+        let (nonce, listener) = endpoint()?;
+        self.lifelines.hold_listener(&listener);
         let bootstrap = bootstrap(
             listener.local_addr()?,
             target.map(|target| target.control_port),
@@ -103,14 +101,11 @@ impl Hosted {
         if let Some(record) = &remote {
             super::super::remote::reserve(&self.writer, &desired.root, record)?;
         }
-        // A host ends when its control connection does.
-        super::super::lease::withhold(&mut command);
-        command
-            .stdin(Stdio::from(reader))
-            .stderr(File::create(directory.join("stderr.log"))?);
+        complete(&mut command, reader, &directory)?;
         let process = launcher
             .spawn(command, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;
+        self.lifelines.check()?;
         let pid = process.id().context("spawned host has no PID")?;
         self.children.insert(name.to_owned(), process);
         let mut local_bootstrap = None;
@@ -120,26 +115,111 @@ impl Hosted {
             local_bootstrap = Some((writer, bootstrap));
             None
         };
-        self.sessions.insert(
-            name.to_owned(),
-            Session {
-                listener: Some(listener),
-                channel: None,
-                identity,
-                nonce: Some(nonce),
-                assignments,
-                transport,
-                phase: Phase::Authenticating,
-                reports: BTreeSet::new(),
-                startup_deadline: self.deadline,
-                stop_deadline: None,
-                stop_reason: None,
-                failure: None,
-                remote,
-                gate,
-                writer: Arc::clone(&self.writer),
-            },
+        let session = self.session(
+            listener,
+            identity,
+            nonce,
+            assignments,
+            transport,
+            remote,
+            gate,
         );
+        self.register(deployment, name, session, pid, generation)?;
+        if let Some((mut writer, bootstrap)) = local_bootstrap {
+            writer.write_all(&bootstrap)?;
+        }
+        Ok(())
+    }
+
+    /// Start a host on this machine that needs nothing more from the disk but its `exec`.
+    fn start_staged(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+        launcher: &mut ProcessLauncher,
+        staged: Staged,
+    ) -> Result<()> {
+        let Staged {
+            name,
+            generation,
+            assignments,
+            transport,
+            command,
+            mut pipe,
+        } = staged;
+        let host = desired
+            .component_hosts
+            .get(&name)
+            .context("missing prepared host")?;
+        let identity = self.identity(
+            &deployment.owner_generation,
+            &name,
+            generation,
+            &host.fingerprint,
+        )?;
+        let (nonce, listener) = endpoint()?;
+        self.lifelines.hold_listener(&listener);
+        let bootstrap = bootstrap(listener.local_addr()?, None, &identity, &nonce)?;
+        let process = launcher
+            .spawn(command, ProcessObservation::Hosted)
+            .with_context(|| format!("spawning component host {name}"))?;
+        self.lifelines.check()?;
+        let pid = process.id().context("spawned host has no PID")?;
+        self.children.insert(name.clone(), process);
+        let session = self.session(
+            listener,
+            identity,
+            nonce,
+            assignments,
+            transport,
+            None,
+            None,
+        );
+        self.register(deployment, &name, session, pid, generation)?;
+        pipe.write_all(&bootstrap)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn session(
+        &self,
+        listener: Arc<TcpListener>,
+        identity: SessionIdentity,
+        nonce: protocol::Nonce,
+        assignments: Vec<protocol::ComponentAssignment>,
+        transport: protocol::TransportSettings,
+        remote: Option<super::super::remote::RemoteOwnership>,
+        gate: Option<super::super::remote::Gate>,
+    ) -> Session {
+        Session {
+            listener: Some(listener),
+            channel: None,
+            identity,
+            nonce: Some(nonce),
+            assignments,
+            transport,
+            phase: Phase::Authenticating,
+            reports: BTreeSet::new(),
+            startup_deadline: self.deadline,
+            stop_deadline: None,
+            stop_reason: None,
+            stop_requested: false,
+            failure: None,
+            remote,
+            gate,
+            writer: Arc::clone(&self.writer),
+        }
+    }
+
+    fn register(
+        &mut self,
+        deployment: &mut DeploymentStatus,
+        name: &str,
+        session: Session,
+        pid: u32,
+        generation: u64,
+    ) -> Result<()> {
+        self.sessions.insert(name.to_owned(), session);
         let status = deployment
             .component_hosts
             .get_mut(name)
@@ -147,9 +227,6 @@ impl Hosted {
         status.pid = Some(pid);
         status.generation = generation;
         status.graph_generation = self.graph_generation;
-        if let Some((mut writer, bootstrap)) = local_bootstrap {
-            writer.write_all(&bootstrap)?;
-        }
         Ok(())
     }
 
@@ -174,6 +251,92 @@ impl Hosted {
             bundle_digest: protocol::PreparedDigest(fingerprint.to_owned()),
         })
     }
+}
+
+/// A host with all that its start needs from the disk, apart from the `exec`.
+pub(in crate::deployment) struct Staged {
+    name: String,
+    generation: u64,
+    assignments: Vec<protocol::ComponentAssignment>,
+    transport: protocol::TransportSettings,
+    command: Command,
+    pipe: std::io::PipeWriter,
+}
+
+impl Staged {
+    pub(in crate::deployment) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Do for host `name` on this machine what its start does on the disk.
+pub(in crate::deployment) fn stage(
+    desired: &PreparedDeployment,
+    name: String,
+    generation: u64,
+    directory: &Path,
+) -> Result<Staged> {
+    let host = desired
+        .component_hosts
+        .get(&name)
+        .context("missing prepared host")?;
+    let assignments = assignments(desired, &name)?;
+    let transport = assignment::transport(host, desired)?;
+    std::fs::create_dir_all(directory)?;
+    let mut command = local_command(host, directory)?;
+    let (reader, pipe) = std::io::pipe()?;
+    complete(&mut command, reader, directory)?;
+    Ok(Staged {
+        name,
+        generation,
+        assignments,
+        transport,
+        command,
+        pipe,
+    })
+}
+
+fn assignments(
+    desired: &PreparedDeployment,
+    name: &str,
+) -> Result<Vec<protocol::ComponentAssignment>> {
+    let mut assignments = desired
+        .components
+        .iter()
+        .filter(|component| component.host == name)
+        .map(assignment::instance)
+        .collect::<Result<Vec<_>>>()?;
+    assignments.sort_by(|left, right| left.bindings.namespace.cmp(&right.bindings.namespace));
+    Ok(assignments)
+}
+
+fn endpoint() -> Result<(protocol::Nonce, Arc<TcpListener>)> {
+    let mut secret = [0; 32];
+    getrandom::fill(&mut secret).map_err(|_| anyhow::anyhow!("host nonce entropy unavailable"))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    Ok((protocol::Nonce::new(secret), Arc::new(listener)))
+}
+
+fn local_command(host: &crate::PreparedComponentHost, directory: &Path) -> Result<Command> {
+    let mut command = Command::new(&host.executable);
+    command
+        .current_dir(&host.module_dir)
+        .env("REINY_BUNDLE_DIR", &host.bundle_dir)
+        .env_remove("REINY_CONFIG_DIR")
+        .env_remove("REINY_MODULE_REPORT")
+        .env_remove("REINY_SPAWNED")
+        .stdout(File::create(directory.join("stdout.log"))?);
+    Ok(command)
+}
+
+/// A host ends when its control connection does.
+fn complete(command: &mut Command, stdin: std::io::PipeReader, directory: &Path) -> Result<()> {
+    super::super::lease::withhold(command);
+    command
+        .stdin(Stdio::from(stdin))
+        .stderr(File::create(directory.join("stderr.log"))?);
+    Ok(())
 }
 
 struct Launch {
@@ -230,15 +393,7 @@ fn launch(
         command.stdout(write);
         command
     } else {
-        let mut command = Command::new(&host.executable);
-        command
-            .current_dir(&host.module_dir)
-            .env("REINY_BUNDLE_DIR", &host.bundle_dir)
-            .env_remove("REINY_CONFIG_DIR")
-            .env_remove("REINY_MODULE_REPORT")
-            .env_remove("REINY_SPAWNED")
-            .stdout(File::create(directory.join("stdout.log"))?);
-        command
+        local_command(host, directory)?
     };
     Ok(Launch {
         command,
