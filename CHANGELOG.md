@@ -12,8 +12,9 @@
   `<file> — complete file, M samples lost (N messages written)` (exit 1) or
   `<file> — incomplete file: <why>` (exit 1). Update scripts that read
   `<file> — N messages`.
-- When a deployment stops the recorder, it writes for at most 1 s and gives up on
-  the file 1.8 s after the stop, before the owner kills it.
+- When a deployment stops the recorder, it writes for at most 1 s and then
+  completes the file. 1.8 s after the stop it prints the `incomplete file` line if
+  the file is not complete yet, and goes on until the owner kills it.
 - In a deployment, an `--out` that is already there and not empty is renamed to
   `<name>.<n>.<extension>` instead of being written over, so `restart: on_failure`
   keeps what was recorded. Nothing deletes these files.

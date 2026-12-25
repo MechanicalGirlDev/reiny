@@ -169,6 +169,7 @@ fn record(args: &RecordArgs) -> Result<()> {
 
     tracing::info!(out = %out.display(), domain = %domain, "recording; Ctrl+C to stop");
     let shown = out.display().to_string();
+    let stopped_by_owner = Arc::clone(&module_stopping);
     let outcome = queue::run(
         runtime.handle(),
         inputs,
@@ -176,7 +177,9 @@ fn record(args: &RecordArgs) -> Result<()> {
         move || stop.load(Ordering::SeqCst) || deadline.is_some_and(|at| Instant::now() >= at),
         move || managed && module_stopping.load(Ordering::SeqCst),
         queue::LIMITS,
-        move |written| give_up(&shown, written),
+        late(shown, move || {
+            managed && stopped_by_owner.load(Ordering::SeqCst)
+        }),
     );
 
     let queue::Outcome { written, dropped } = match outcome {
@@ -208,25 +211,52 @@ fn say(line: &str) {
     let _ = writeln!(std::io::stdout(), "{line}");
 }
 
-/// Say that the file is incomplete and end the process: the thread that writes it does not
-/// return. The lines go from a thread of their own, as the output may be a file on the disk that
-/// hangs.
-fn give_up(out: &str, written: u64) -> ! {
+/// What becomes of a file that is not complete by its deadline. An owner kills 2 s after its
+/// stop: the line goes out before that, but the process stays, as a disk that answers meanwhile
+/// still gets a complete file.
+fn late(
+    out: String,
+    stopped_by_owner: impl FnOnce() -> bool + Send + 'static,
+) -> impl FnOnce(u64) + Send + 'static {
+    move |written| {
+        let stay = if stopped_by_owner() {
+            OUTLASTS_THE_KILL
+        } else {
+            Duration::ZERO
+        };
+        give_up(&out, written, stay)
+    }
+}
+
+/// Longer than an owner waits before it kills, and an end for a recorder nobody kills.
+const OUTLASTS_THE_KILL: Duration = Duration::from_secs(5);
+
+/// Say that the file is incomplete and end the process after `stay`: the thread that writes it
+/// does not return. If it does after all, the file is completed and the process ends before that.
+fn give_up(out: &str, written: u64, stay: Duration) -> ! {
     use std::io::Write;
     let line = format!(
         "{out} — incomplete file: the disk did not take the rest in time ({written} messages \
          written)"
     );
+    aside(move || say(&line));
+    std::thread::sleep(stay);
     let error = format!("incomplete file: {out}");
-    let (said, saying) = std::sync::mpsc::sync_channel::<()>(0);
-    std::thread::spawn(move || {
-        let _said = said;
-        say(&line);
+    aside(move || {
         let _ = writeln!(std::io::stderr(), "{error}");
     });
-    // Short: a deployment that is stopping kills soon after.
-    let _ = saying.recv_timeout(Duration::from_millis(100));
     std::process::exit(1)
+}
+
+/// Print from a thread of its own, as the output may be a file on the disk that hangs.
+fn aside(print: impl FnOnce() + Send + 'static) {
+    let (done, printing) = std::sync::mpsc::sync_channel::<()>(0);
+    std::thread::spawn(move || {
+        let _done = done;
+        print();
+    });
+    // Short: a deployment that is stopping kills soon after.
+    let _ = printing.recv_timeout(Duration::from_millis(100));
 }
 
 /// A deployment starts a module that failed again, with the same `--out`: what an earlier start
