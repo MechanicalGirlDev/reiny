@@ -79,6 +79,7 @@ fn a_module_that_cannot_mark_its_withdrawal_is_asked_to_stop_first() -> Result<(
 }
 
 /// Its one thread is busy, so nothing of the SDK stops the child for it.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_owned_child_goes_with_a_module_that_ends_itself() -> Result<()> {
     let (deployment, _module) = fails_once_withdrawn("blocked-host")?;
@@ -95,6 +96,7 @@ fn an_owned_child_goes_with_a_module_that_ends_itself() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
 }

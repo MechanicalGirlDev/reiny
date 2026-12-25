@@ -68,7 +68,8 @@ pub(super) fn end_unless_ready_again(mark: &Path, shutdown: &Shutdown, last: u64
     }
 }
 
-/// With the owned children, as when the owner stops the module's process group.
+/// With the owned children. Unlike the owner's stop of the process group, this leaves their
+/// children and ordinary subprocesses.
 #[cfg(not(test))]
 fn end(_mark: &Path) {
     super::owned::exit_now(1);
