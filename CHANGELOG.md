@@ -6,7 +6,7 @@
 
 - A bus call that does not return no longer blocks the owner. A readiness query is
   given up after 3 s (the module counts as not ready until the bus answers), a stop
-  request after 3 s, the opening of a session after 30 s. A stop cuts a hanging open
+  request after 2 s, the opening of a session after 30 s. A stop cuts a hanging open
   short after 1 s.
 - When a stop request gets no answer, the owner ends the lease of that one module. A
   module built on the SDK then shuts down with its own cleanup, so a bus that hangs

@@ -47,7 +47,9 @@ pub(crate) struct Limits {
     /// must not be taken for one. Below the 5 s after which `reiny status` says that the
     /// owner does not answer, which it cannot while it waits here.
     pub(crate) ready: Duration,
-    /// Above the request's own 2 s, and below the owner's patience with a module.
+    /// As long as the request itself waits for its answer. A module that has not answered by
+    /// then loses nothing: the owner ends its lease, and it has the grace of a stop from
+    /// there, so it is gone at most 4 s after the request.
     pub(crate) stop: Duration,
     /// For each session of a plan.
     pub(crate) open: Duration,
@@ -55,7 +57,7 @@ pub(crate) struct Limits {
 
 pub(crate) const LIMITS: Limits = Limits {
     ready: Duration::from_secs(3),
-    stop: Duration::from_secs(3),
+    stop: Duration::from_secs(2),
     open: Duration::from_secs(30),
 };
 
@@ -240,7 +242,8 @@ impl<B: Bus> ModuleObserver for Bounded<B> {
                     .entry(namespace.to_owned())
                     .or_default()
                     .push(thread);
-                bail!("the bus does not answer")
+                // The bus or the module: which of them is silent cannot be told here.
+                bail!("no answer within {:?}", self.limits.stop)
             }
             Err(RecvTimeoutError::Disconnected) => bail!("the stop request panicked"),
         }

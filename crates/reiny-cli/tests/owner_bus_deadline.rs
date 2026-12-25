@@ -389,11 +389,14 @@ fn a_stop_request_that_never_returns_ends_in_the_kill() -> Result<()> {
     let client = running.client.clone();
     let asked = Instant::now();
     within(Duration::from_secs(12), "stop", move || client.stop())??;
-    println!(
-        "TABLE request_stop-never-returns: stop {:.1?}",
-        asked.elapsed()
-    );
+    let took = asked.elapsed();
+    println!("TABLE request_stop-never-returns: stop {took:.1?}");
     ensure!(!alive(pid), "the module survived the stop");
+    // 2 s for the answer and 2 s of grace.
+    ensure!(
+        (Duration::from_millis(3800)..Duration::from_millis(4800)).contains(&took),
+        "killed after {took:?}"
+    );
     running.joined(Duration::from_secs(5))
 }
 
@@ -1000,6 +1003,32 @@ fn a_signal_to_the_owner_of_a_hanging_bus_still_lets_modules_clean_up() -> Resul
 #[test]
 fn a_suspension_with_a_hanging_bus_still_lets_modules_clean_up() -> Result<()> {
     cleans_up_without_an_answer(Way::Suspend)
+}
+
+/// A module that has not answered by then loses nothing: its lease ends and it cleans up.
+#[test]
+fn an_unanswered_request_ends_the_lease_after_2_s() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plan = cleaning(directory.path(), &THREE, false)?;
+    let root = plan.root.clone();
+    let running = Running::serving(directory, plan, Stub::new(YES, HANG))?;
+    all_ready(&running)?;
+    let at = root.clone();
+    let asked = Instant::now();
+    within(Duration::from_secs(60), "stop", move || {
+        reiny_launch::stop(&at)
+    })??;
+    let took = asked.elapsed();
+    ensure!(
+        THREE.iter().all(|name| root.join(name).exists()),
+        "not every module cleaned up"
+    );
+    // These modules end as soon as they have cleaned up.
+    ensure!(
+        (Duration::from_millis(1900)..Duration::from_millis(2800)).contains(&took),
+        "stopped after {took:?}"
+    );
+    Ok(())
 }
 
 /// A module that answered is ending on its own account: nothing else is done to it.

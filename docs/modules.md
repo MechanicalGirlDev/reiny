@@ -1292,7 +1292,7 @@ started, as under `nohup`, stays ignored by it and by its modules.
 ### When the bus does not answer the owner
 
 The owner asks for readiness and for a cooperative stop over the bus, and waits for each
-answer only so long: 3 s for readiness, 3 s for a stop, 30 s for each session that a
+answer only so long: 3 s for readiness, 2 s for a stop, 30 s for each session that a
 plan needs. An answer that comes later is ignored.
 
 - The first query without an answer holds the owner for those 3 s; `status` and a stop wait
@@ -1303,7 +1303,7 @@ plan needs. An answer that comes later is ignored.
   answered again; `status` shows only that readiness was lost.
 - When a stop request gets no answer, the owner ends that module's lease (see [When the
   owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
-  its own cleanup, within the usual two seconds. Other modules, and all modules on Windows,
+  its own cleanup, within the usual two seconds: it is gone at most 4 s after the request. Other modules, and all modules on Windows,
   are killed after them, as before.
 - A fault is seen through the mark that the module's SDK leaves beside its report, so it
   is still acted on. A module built with an SDK that leaves none is only `Degraded`.
