@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### `reiny-link`: sending no longer validates the peer's Hello each time
+
+- `Link` validated the whole port table of the peer's Hello again for every message
+  it sent, comparing every entry with every other one. On a 400 MHz STM32H743 one
+  send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
+  validated only when it arrives. The checks, the API and the wire format are
+  unchanged.
 ### A repeated `apply` of a component deployment keeps the hosts it does not change
 
 - A repeated `apply` replaces only the affected component hosts: those whose

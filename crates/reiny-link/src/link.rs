@@ -679,8 +679,10 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>, const N: usize, const FRAME: usize> Link<B, N
             .find(|t| t.hash == hash && t.flags & (flags::PUB | flags::SERVE) != 0)
     }
 
+    /// The peer's Hello. `peer_hello` only ever holds bytes that `validate_hello` let through, and
+    /// this runs for every message sent, so the table is not validated again.
     fn hello(&self) -> Option<wire::Hello<'_>> {
-        wire::hello_parse(&self.peer_hello[..self.peer_hello_len]).ok()
+        wire::hello_accepted(&self.peer_hello[..self.peer_hello_len])
     }
 
     fn remote_source(&self, hash: u32, flag: u8) -> Option<HelloEntry<'_>> {
