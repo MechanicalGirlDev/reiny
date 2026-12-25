@@ -1514,3 +1514,130 @@ fn what_a_second_hello_discards_is_logged() {
         "{log:?}"
     );
 }
+
+/// Validating a Hello compares every entry with every other one (about 1 ms on a 400 MHz MCU), so
+/// what runs for each message must read the accepted one back without validating it again.
+#[test]
+fn a_connected_link_does_not_validate_the_hello_again() {
+    let (mut a, mut b) = (link("a"), link("b"));
+    a.publishes::<Pos>("position").unwrap();
+    a.rpc_client::<Add>("addition").unwrap();
+    b.subscribes::<Pos>("position").unwrap();
+    b.rpc_server::<Add>("addition").unwrap();
+    let checks = || wire::FULL_HELLO_CHECKS.get();
+    let before = checks();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    assert!(checks() > before, "the counter does not count");
+    let before = checks();
+
+    let position = wire::endpoint_hash("a", "position");
+    assert!(a.peer_subscribes::<Pos>("position"));
+    assert!(a.peer_subscribes_hash(position));
+    assert_eq!(a.send("position", &Pos { x: 1 }), Ok(true));
+    assert_eq!(a.send_raw(position, &[]), Ok(true));
+    while pump(&mut a, &mut b) {}
+    let Some(Event::Data(f)) = b.next() else {
+        panic!("expected data")
+    };
+    assert_eq!(b.decode::<Pos>(&f), Some(Pos { x: 1 }));
+    #[cfg(feature = "std")]
+    assert!(b.frame_address(&f).is_some());
+    assert_eq!(
+        b.peer_schema(position, flags::PUB, Pos::TYPE_NAME),
+        Some(Pos::SCHEMA_FINGERPRINT)
+    );
+    assert!(matches!(b.next(), Some(Event::Data(_))));
+
+    let seq = a.request("addition", &Add { a: 1, b: 2 }).unwrap();
+    while pump(&mut a, &mut b) {}
+    let Some(Event::Request(r)) = b.next() else {
+        panic!("expected a request")
+    };
+    assert!(b.decode::<Add>(&r).is_some());
+    b.reply::<Add>("addition", r.seq, &Sum { s: 3 }).unwrap();
+    while pump(&mut a, &mut b) {}
+    let Some(Event::Reply(reply)) = a.next() else {
+        panic!("expected a reply")
+    };
+    assert_eq!(reply.seq, seq);
+    assert_eq!(a.decode_reply::<Add>(&reply), Some(Sum { s: 3 }));
+
+    assert_eq!(checks(), before);
+}
+
+/// The peer's table is read from the last accepted Hello: after a restart with other declarations
+/// nothing of the old one is left.
+#[test]
+fn a_new_hello_replaces_the_table_that_sending_reads() {
+    let mut a = link("a");
+    a.publishes::<Pos>("position").unwrap();
+    a.publishes::<Cmd>("command").unwrap();
+    let mut b = link("b");
+    b.subscribes::<Pos>("position").unwrap();
+    connect(&mut a, &mut b);
+    settle(&mut a, &mut b);
+    assert!(a.peer_subscribes::<Pos>("position"));
+    assert!(!a.peer_subscribes::<Cmd>("command"));
+
+    let mut b = link("b");
+    b.subscribes::<Cmd>("command").unwrap();
+    while pump(&mut a, &mut b) {}
+    assert_eq!(a.next(), Some(Event::Disconnected));
+    assert!(!a.peer_subscribes::<Pos>("position"));
+    assert_eq!(a.send("position", &Pos { x: 1 }), Ok(false));
+    // The new run says its Hello again, and this time it is accepted.
+    b.tick(1000);
+    b.tick(3000);
+    let mut connected = false;
+    loop {
+        let moved = pump(&mut a, &mut b);
+        while let Some(event) = a.next() {
+            connected |= matches!(event, Event::Connected(_));
+        }
+        while b.next().is_some() {}
+        if !moved {
+            break;
+        }
+    }
+    assert!(connected);
+    assert!(!a.peer_subscribes::<Pos>("position"));
+    assert!(a.peer_subscribes::<Cmd>("command"));
+    assert_eq!(a.send("command", &Cmd { v: 1 }), Ok(true));
+}
+
+/// Only the validation of the whole table finds this one: each field of the entry reads fine.
+#[test]
+fn a_hello_with_a_wrong_endpoint_hash_is_not_accepted() {
+    let mut a = link("a");
+    a.publishes::<Pos>("position").unwrap();
+    let mut peer = link("b");
+    peer.ensure_started();
+    peer.tx_len = 0;
+    let len = wire::hello_write(
+        &mut peer.scratch[HEADER..],
+        false,
+        false,
+        "b",
+        [HelloEntry {
+            hash: wire::endpoint_hash("b", "position") ^ 1,
+            flags: flags::SUB,
+            name: Pos::TYPE_NAME,
+            schema: Pos::SCHEMA_FINGERPRINT,
+            port: "position",
+            response: None,
+            sources: wire::Sources::Static(&[reiny_core::StaticEndpointAddress {
+                namespace: "a",
+                port: "position",
+            }]),
+        }]
+        .into_iter(),
+    )
+    .unwrap();
+    peer.emit(Kind::Hello, 0, 0, len).unwrap();
+    while pump(&mut a, &mut peer) {}
+    assert!(a.next().is_none());
+    assert!(!a.is_connected());
+    assert_eq!(a.stats().bad_frames, 1);
+    assert!(!a.peer_subscribes::<Pos>("position"));
+}
