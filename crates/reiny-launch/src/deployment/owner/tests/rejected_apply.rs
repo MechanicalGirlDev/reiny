@@ -1,9 +1,13 @@
 //! What the owner does with its processes when it rejects an apply.
 
 use super::failed_starts::{Deployment, EXIT_WHEN_TOLD, STAY_UP, assert_delay};
-use std::sync::{Mutex, PoisonError};
+use std::io::Read;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use super::*;
+use crate::deployment::IO_TIMEOUT;
 
 struct RejectsConfiguration;
 
@@ -37,48 +41,22 @@ fn a_rejected_apply_keeps_watching_the_modules_it_did_not_stop() -> Result<()> {
     deployment.owner.stop_all()
 }
 
-/// Remembers how many modules each configured plan had.
-#[derive(Default)]
-struct RecordsConfigurations(Mutex<Vec<usize>>);
-
-impl ModuleObserver for RecordsConfigurations {
-    fn configure(&self, prepared: &PreparedDeployment) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(prepared.nodes.len());
-        Ok(())
+/// Take `plan` through what the owner does with a client's request, and give the answer.
+fn requested(owner: &mut Owner<'_>, plan: PreparedDeployment) -> Result<String> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut client = TcpStream::connect(listener.local_addr()?)?;
+    client.set_read_timeout(Some(IO_TIMEOUT))?;
+    owner.queue_apply(listener.accept()?.0, Box::new(plan));
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + IO_TIMEOUT;
+    while !owner.applies.is_empty() {
+        ensure!(Instant::now() < deadline, "the apply is never answered");
+        owner.advance_apply(&stop);
+        std::thread::sleep(Duration::from_millis(1));
     }
-
-    fn ready(&self, _namespace: &str) -> Result<bool> {
-        Ok(false)
-    }
-
-    fn request_stop(&self, _namespace: &str) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// A failed apply leaves the running modules alone, so the plan is recorded first.
-#[test]
-fn a_plan_that_cannot_be_recorded_stops_nothing() -> Result<()> {
-    let mut deployment = Deployment::start_beside(STAY_UP, &[("removed", STAY_UP)])?;
-    let observer: &'static RecordsConfigurations = Box::leak(Box::default());
-    deployment.owner.observer = observer;
-    let saved = deployment.owner.cache.join("prepared.json");
-    std::fs::remove_file(&saved)?;
-    std::fs::create_dir(&saved)?;
-    let running: Vec<_> = deployment.owner.children.keys().cloned().collect();
-    let mut plan = deployment.owner.desired.clone();
-    plan.nodes.truncate(1);
-
-    assert!(deployment.owner.apply(plan).is_err());
-
-    assert!(deployment.owner.children.keys().eq(&running));
-    let configured = observer.0.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(configured.is_empty(), "{configured:?}");
-    drop(configured);
-    deployment.owner.stop_all()
+    let mut answer = Vec::new();
+    client.read_to_end(&mut answer)?;
+    Ok(String::from_utf8_lossy(&answer).into_owned())
 }
 
 #[test]
@@ -90,8 +68,10 @@ fn the_record_after_a_rejected_apply_is_the_running_plan() -> Result<()> {
     let mut plan = deployment.owner.desired.clone();
     plan.nodes.truncate(1);
 
-    assert!(deployment.owner.apply(plan).is_err());
+    let answer = requested(&mut deployment.owner, plan)?;
 
+    assert!(answer.contains("unreachable provider"), "{answer}");
+    ensure!(deployment.owner.writer.wait(IO_TIMEOUT), "not written");
     assert_eq!(std::fs::read(&saved)?, before);
     deployment.owner.stop_all()
 }

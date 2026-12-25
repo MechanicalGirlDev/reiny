@@ -1,7 +1,7 @@
 //! A disk that does not answer: the `fsync` of the state never returns. Modules are asked
 //! and killed all the same.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread::JoinHandle;
@@ -158,6 +158,23 @@ impl Served {
         assert_eq!(self.client.status()?.phase, DeploymentPhase::Ready);
         assert!(error.contains(reason), "{error}");
         Ok(())
+    }
+
+    /// The record of the plan that runs.
+    fn record(&self) -> PathBuf {
+        self.prepared.root.join(".reiny/prepared.json")
+    }
+
+    /// What to refuse or hold for the write of that record alone.
+    fn record_write(&self) -> PathBuf {
+        self.record().with_extension("write")
+    }
+
+    /// The plan without the two modules beside `module`.
+    fn smaller(&self) -> PreparedDeployment {
+        let mut plan = self.prepared.clone();
+        plan.nodes.truncate(1);
+        plan
     }
 
     fn die(&self) -> Result<()> {
@@ -582,5 +599,59 @@ fn an_interrupted_apply_whose_record_fails_tells_no_waiter_that_it_stopped() -> 
     assert!(adopted.is_err());
     assert_eq!(owner.status.phase, DeploymentPhase::Stopped);
     assert_eq!(owner.waiters.len(), 1, "told without a record");
+    Ok(())
+}
+
+/// The plan is recorded before anything is stopped for it: a disk that is full refuses the
+/// `apply` while every module still runs.
+#[test]
+fn an_apply_whose_plan_finds_the_disk_full_stops_nothing() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.refused = Some(refuse(&served.record_write()));
+    served.refuses(&served.smaller(), "nothing was changed")
+}
+
+#[test]
+fn an_apply_whose_record_cannot_be_written_stops_nothing() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    std::fs::remove_file(served.record())?;
+    std::fs::create_dir(served.record())?;
+    served.refuses(&served.smaller(), "nothing was changed")
+}
+
+#[test]
+fn a_record_that_hangs_holds_back_no_stop() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    let before = std::fs::read(served.record())?;
+    served.held = Some(hold(&served.record_write()));
+    let (client, plan) = (served.client.clone(), served.smaller());
+    let (sender, applied) = sync_channel(1);
+    std::thread::Builder::new().spawn(move || drop(sender.send(client.apply(&plan))))?;
+    // Nothing is stopped for a plan that is not on record yet.
+    ensure!(
+        applied.recv_timeout(Duration::from_secs(1)).is_err(),
+        "answered while the plan is being recorded"
+    );
+    ensure!(
+        served.pids.iter().all(|pid| alive(*pid)),
+        "a module was stopped"
+    );
+
+    let answer = served.stop_in_background()?;
+
+    // While the record still waits for the disk.
+    gone(&served.pids, USUAL)?;
+    served.held = None;
+    let refused = applied
+        .recv_timeout(PATIENCE)
+        .context("no answer to apply")?;
+    let error = format!("{:#}", refused.err().context("applied")?);
+    assert!(error.contains("nothing was started"), "{error}");
+    answer
+        .recv_timeout(PATIENCE)
+        .context("no answer to stop")??;
+    served.ended.recv_timeout(USUAL).context("the owner")?;
+    // The plan that was never taken over is not what is on record.
+    assert_eq!(std::fs::read(served.record())?, before);
     Ok(())
 }
