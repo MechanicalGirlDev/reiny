@@ -14,6 +14,8 @@ mod remote;
 mod semantics;
 #[path = "component_process/unrecorded.rs"]
 mod unrecorded;
+#[path = "component_process/unrecorded_stop.rs"]
+mod unrecorded_stop;
 
 use anyhow::{Context, Result, ensure};
 use fixture::{DEADLINE, Events, Fixture, Hosts, describe, success};
@@ -292,6 +294,7 @@ async fn hosted_cli_placement_delivery_rejection_and_process_cleanup() -> Result
     semantics::admission(&hosts, &endpoint).await?;
     owner_control::startup_stdin_eof(&hosts, &endpoint).await?;
     owner_control::owner_process_eof(&hosts, &endpoint).await?;
+    unrecorded_stop::foreground(&hosts, &endpoint).await?;
     network.close().await.map_err(anyhow::Error::msg)?;
     Ok(())
 }

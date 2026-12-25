@@ -3,6 +3,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use zenoh::handlers::FifoChannelHandler;
@@ -12,6 +13,7 @@ use zenoh::sample::{Sample as ZSample, SampleKind};
 use zenoh::{Session, Wait};
 
 use crate::ZenohOptions;
+use crate::end::End;
 use reiny_core::{CongestionControl, Priority, Qos};
 use reiny_engine::{
     BoxFuture, Callback, Caps, Engine, Guard, Presence, QueryCallback, QueryParams, RawPublisher,
@@ -21,26 +23,35 @@ use reiny_engine::{Key, MainEngine, Result, Sample};
 
 /// A zenoh session as an [`Engine`].
 pub struct Zenoh {
-    session: Session,
+    session: Arc<Session>,
+    end: End,
 }
 
 impl Zenoh {
     /// Open a session from a configuration.
     pub async fn open(config: zenoh::Config) -> Result<Self> {
         let session = zenoh::open(config).await.map_err(anyhow::Error::msg)?;
-        Ok(Self { session })
+        Ok(Self::from_session(session))
     }
 
     /// Wrap a session that is already open.
+    ///
+    /// A callback of this engine that panics closes the session, for whoever else holds it too.
     #[must_use]
     pub fn from_session(session: Session) -> Self {
-        Self { session }
+        let session = Arc::new(session);
+        let end = End::new(&session);
+        Self { session, end }
     }
 
     /// The session inside. The escape hatch to zenoh features reiny does not wrap.
     #[must_use]
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub(crate) fn end(&self) -> End {
+        self.end.clone()
     }
 }
 
@@ -55,6 +66,7 @@ impl Engine for Zenoh {
 
     fn publisher(&self, key: &Key, qos: &Qos) -> Result<Box<dyn RawPublisher>> {
         key.validate()?;
+        self.end.check()?;
         // zenoh's `#[internal_trait]` also grows the QoS setters as inherent methods, so they are
         // callable without importing `QoSBuilderTrait` (= without opening the `internal` feature).
         let mut publisher = self
@@ -66,27 +78,37 @@ impl Engine for Zenoh {
             publisher = publisher.congestion_control(congestion);
         }
         let publisher = publisher.wait().map_err(anyhow::Error::msg)?;
-        Ok(Box::new(ZenohPublisher { publisher }))
+        Ok(Box::new(ZenohPublisher {
+            end: self.end(),
+            publisher,
+        }))
     }
 
     fn subscribe(&self, key: &Key, on_sample: Callback<Sample>) -> Result<Guard> {
         key.validate()?;
         let pattern = key.clone();
+        let end = self.end();
+        let held = end.delivering(on_sample);
         let subscriber = self
             .session
             .declare_subscriber(key.to_string())
             .callback(move |sample: ZSample| {
-                if sample.kind() != SampleKind::Put {
-                    return;
-                }
-                if let Some(sample) = convert(&sample)
-                    && pattern.matches(&sample.key)
-                {
-                    on_sample(sample);
-                }
+                // Whole, so that its fields are dropped in their order.
+                let held = &held;
+                end.run(|| {
+                    if sample.kind() != SampleKind::Put {
+                        return;
+                    }
+                    if let Some(sample) = convert(&sample)
+                        && pattern.matches(&sample.key)
+                    {
+                        (held.on_event)(sample);
+                    }
+                });
             })
             .wait()
             .map_err(anyhow::Error::msg)?;
+        self.end.check()?;
         Ok(Box::new(subscriber))
     }
 
@@ -98,6 +120,7 @@ impl Engine for Zenoh {
             .declare_token(key.to_string())
             .wait()
             .map_err(anyhow::Error::msg)?;
+        self.end.check()?;
         Ok(Box::new(token))
     }
 
@@ -128,52 +151,71 @@ impl Engine for Zenoh {
     fn watch_alive(&self, key: &Key, on_event: Callback<Presence>) -> Result<Guard> {
         key.validate()?;
         let pattern = key.clone();
+        let end = self.end();
+        let held = end.delivering(on_event);
         let subscriber = self
             .session
             .liveliness()
             .declare_subscriber(key.to_string())
             .history(true)
             .callback(move |sample: ZSample| {
-                let Some(key) = Key::parse(sample.key_expr().as_str()) else {
-                    return;
-                };
-                if !pattern.matches(&key) {
-                    return;
-                }
-                on_event(match sample.kind() {
-                    SampleKind::Put => Presence::Joined(key),
-                    SampleKind::Delete => Presence::Left(key),
+                let held = &held;
+                end.run(|| {
+                    let Some(key) = Key::parse(sample.key_expr().as_str()) else {
+                        return;
+                    };
+                    if !pattern.matches(&key) {
+                        return;
+                    }
+                    (held.on_event)(match sample.kind() {
+                        SampleKind::Put => Presence::Joined(key),
+                        SampleKind::Delete => Presence::Left(key),
+                    });
                 });
             })
             .wait()
             .map_err(anyhow::Error::msg)?;
+        // The history is replayed on this thread.
+        self.end.check()?;
         Ok(Box::new(subscriber))
     }
 
     fn respond(&self, key: &Key, on_query: QueryCallback) -> Result<Guard> {
         key.validate()?;
         let responder = key.clone();
+        let end = self.end();
+        let held = end.hold(on_query);
         let queryable = self
             .session
             .declare_queryable(key.to_string())
             .callback(move |query: Query| {
-                let Some(key) = Key::parse(query.key_expr().as_str()) else {
-                    return;
-                };
-                if !key.matches(&responder) {
-                    return; // **/* may also intersect an ordinary segment inside a chunk.
-                }
-                let payload = query.payload().map(|p| p.to_bytes().into_owned());
-                let attachment = query.attachment().map(|a| a.to_bytes().into_owned());
-                on_query(Box::new(ZenohQuery {
-                    query,
-                    key,
-                    payload,
-                    attachment,
-                }));
+                end.run(|| {
+                    let callback = held
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let Some(on_query) = callback else {
+                        return; // The session is ending.
+                    };
+                    let Some(key) = Key::parse(query.key_expr().as_str()) else {
+                        return;
+                    };
+                    if !key.matches(&responder) {
+                        return; // **/* may also intersect an ordinary segment inside a chunk.
+                    }
+                    let payload = query.payload().map(|p| p.to_bytes().into_owned());
+                    let attachment = query.attachment().map(|a| a.to_bytes().into_owned());
+                    on_query(Box::new(ZenohQuery {
+                        query,
+                        key,
+                        payload,
+                        attachment,
+                    }));
+                });
             })
             .wait()
             .map_err(anyhow::Error::msg)?;
+        self.end.check()?;
         Ok(Box::new(queryable))
     }
 
@@ -207,6 +249,8 @@ impl Engine for Zenoh {
             }
             replies.push_back(get.wait().map_err(anyhow::Error::msg)?);
         }
+        // A responder of this session runs on this thread.
+        self.end.check()?;
         Ok(Box::new(ZenohReplies {
             replies,
             pattern: key.clone(),
@@ -219,17 +263,21 @@ impl Engine for Zenoh {
 }
 
 struct ZenohPublisher {
+    end: End,
     publisher: zenoh::pubsub::Publisher<'static>,
 }
 
 impl RawPublisher for ZenohPublisher {
     fn put(&self, payload: Vec<u8>, attachment: Option<Vec<u8>>) -> Result<()> {
+        self.end.check()?;
         // The attachment setter likewise uses the inherent `#[internal_trait]` method (no trait import).
         let mut put = self.publisher.put(payload);
         if let Some(attachment) = attachment {
             put = put.attachment(attachment);
         }
-        put.wait().map_err(anyhow::Error::msg)
+        put.wait().map_err(anyhow::Error::msg)?;
+        // A subscriber of this session runs on this thread.
+        self.end.check()
     }
 }
 

@@ -13,6 +13,7 @@ mod ownerlog;
 mod preparecmd;
 mod project;
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -354,6 +355,12 @@ fn positional_module(argv: &[String]) -> Option<PathBuf> {
         return argv.get(2).map(PathBuf::from);
     }
     (!first.starts_with('-') && !COMMANDS.contains(&first.as_str())).then(|| PathBuf::from(first))
+}
+
+/// A line for standard error that may be lost. `eprintln!` panics when it cannot be
+/// written, and nothing on the way to a stop may fail for that.
+pub(crate) fn warn(line: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 fn init_tracing(level: &str) {

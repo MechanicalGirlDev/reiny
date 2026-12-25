@@ -250,9 +250,16 @@ mod tests {
         log.write_all(b"three\n")?;
         log.wait(SOON);
 
+        // The thread may report what was lost before it comes to `three`.
+        let text = sink.text();
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.sort_unstable();
         assert_eq!(
-            sink.text(),
-            "three\nWARN reiny: 2 log lines were lost: the log did not take them\n"
+            lines,
+            [
+                "WARN reiny: 2 log lines were lost: the log did not take them",
+                "three"
+            ]
         );
         Ok(())
     }

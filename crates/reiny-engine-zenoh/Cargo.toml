@@ -17,6 +17,7 @@ reiny-core = { path = "../reiny-core", version = "0.12.0", features = ["bindings
 zenoh = { workspace = true }
 anyhow = { workspace = true }
 serde_json = "1"
+tracing = { workspace = true }
 
 [dev-dependencies]
 # The tests listen on port 0 and ask where (`SessionInfo::locators`, an unstable API). Without this
@@ -29,6 +30,7 @@ tokio = { workspace = true, features = ["test-util"] }
 flume = "0.12"
 toml = { workspace = true }
 serde = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[test]]
 name = "owned_shutdown"

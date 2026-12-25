@@ -993,7 +993,7 @@ text in `Event::Error` and compares
 | `reiny apply [path] [--detach]` | Prepare artifacts (declared builds, staged files), start or reconcile managed processes, wait for explicit readiness and compare reported port schemas. |
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
 | `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
-| `reiny status [path] [--json]` | Read state from the live owner. Retained state may show `owner_alive: false`. |
+| `reiny status [path] [--json]` | Read state from the live owner. After 5 s without an answer it says so on stderr, and after 30 s it shows the last record and says what that is worth. Retained state may show `owner_alive: false`. It exits 1 when an owner runs, or may run, and did not answer. |
 | `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
@@ -1085,6 +1085,27 @@ that takes long:** a module that needs more than 2 s after a fault, or a task th
 needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
 again has those 2 s to call `ready()` again.
+
+The SDK also ends a module whose **transport has closed under it**: a callback of
+the engine panicked, or the program closed the session it had handed to reiny
+while the module was not shutting down. Such a module can no longer be reached,
+`reiny stop` included. It requests shutdown, logs `the transport closed: ...`,
+withdraws the readiness and writes why beside the report, and `run_with` returns
+an error, so `restart` acts as set. **A task that ends this way is `Failed`,
+whatever it exits with**: a program that runs its own loop, and a Python or C
+task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny`
+goes by the exit status, and so does this one when the reason cannot be written
+(a full disk, a mark only half written). The rule above applies: a cleanup that takes more than
+2 s ends the module `Failed` without a restart, and about 4 s after the fault it
+is killed. Release the motors first. A network that is only lost for a while does
+not do this: the module stays `Degraded`.
+
+The mark beside the report, `<report>.withdrawn`, may hold a word that says why;
+today only `transport-closed`. A reader ignores a word it does not know and takes
+the file as a plain withdrawal.
+
+Close a session you handed to reiny after `run_with` has returned. A program that
+opened the `ModuleContext` itself drops it before it closes the session.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, for a process that publishes its report without the
@@ -1193,10 +1214,15 @@ or does not answer holds back neither a stop nor failure handling.
   Lines that do not fit in its queue while the disk does not answer, or that cannot
   be written, are dropped, and the log says how many once it takes lines again. At
   its end the owner waits up to 1 s for the log.
+- Every other state may be reported before it is recorded: the owner gives the disk
+  100 ms. After an owner that was killed, `reiny status` can show an earlier state
+  than it showed before.
 - That the deployment has stopped is reported only once it is recorded. The owner
   waits up to 10 s. After that, or after a write that fails, `reiny stop` exits
   with 1 and says `stopped, but the state could not be saved`: the modules have
-  ended, and `.reiny/state.json` still shows an earlier state.
+  ended, and `.reiny/state.json` still shows an earlier state. `reiny status` is
+  the exception: after an `apply` that a stop interrupted, it can show `stopped`
+  while the record is still on its way, or has failed.
 - While something is unwritten, no module is restarted and an `apply` waits. After
   10 s without progress it is refused.
 - An `apply` writes the state once more before it changes anything. If that fails,

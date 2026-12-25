@@ -19,6 +19,8 @@ struct Queue {
     next: BTreeMap<PathBuf, Job>,
     handed: u64,
     written: u64,
+    /// `written` as of the last writes that all succeeded.
+    succeeded: u64,
     /// While something is unwritten: since when the disk has finished nothing.
     stalled_since: Option<Instant>,
     /// Why a write failed, until someone asks.
@@ -70,8 +72,9 @@ impl Shared {
             queue = self.queue();
             queue.written = handed;
             queue.stalled_since = (handed < queue.handed).then(Instant::now);
-            if let Some(error) = failed {
-                queue.error = Some(error);
+            match failed {
+                Some(error) => queue.error = Some(error),
+                None => queue.succeeded = handed,
             }
             self.changed.notify_all();
         }
@@ -116,6 +119,13 @@ impl StateWriter {
     pub(super) fn behind(&self) -> bool {
         let queue = self.0.queue();
         queue.written < queue.handed
+    }
+
+    /// Whether everything handed over is in its file: nothing waits and nothing failed. A
+    /// failure still counts after [`Self::failure`] has told it.
+    pub(super) fn saved(&self) -> bool {
+        let queue = self.0.queue();
+        queue.succeeded >= queue.handed && queue.error.is_none()
     }
 
     /// Whether the disk has finished nothing for so long that it is not waited for.

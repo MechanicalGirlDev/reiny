@@ -163,3 +163,85 @@ fn an_owner_ends_although_its_last_line_cannot_be_written() -> Result<()> {
     }
     Ok(())
 }
+
+/// `stop` warns about a manifest it cannot read and about a lock it cannot check, and both
+/// times it goes on to stop, also when the warning cannot be written.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs /dev/full")]
+fn a_warning_that_cannot_be_written_does_not_keep_stop_from_stopping() -> Result<()> {
+    for (manifest, unreadable_lock) in [("damaged.yaml", false), ("main.yaml", true)] {
+        let deployment = Deployment::start(&["healthy"], "report")?;
+        let root = deployment.root.path();
+        std::fs::write(root.join("damaged.yaml"), "deployment: [")?;
+        if unreadable_lock {
+            let lock = root.join(".reiny/owner.lock");
+            std::fs::set_permissions(lock, std::fs::Permissions::from_mode(0o000))?;
+        }
+        let healthy = deployment.pid("healthy")?;
+        let full = std::fs::File::options().write(true).open("/dev/full")?;
+
+        let stopped = Command::new(BIN)
+            .arg("stop")
+            .arg(root.join(manifest))
+            .stdout(Stdio::null())
+            .stderr(full)
+            .status()?;
+
+        assert!(stopped.success(), "{manifest}: {stopped}");
+        assert!(!alive(healthy)?, "{manifest}: the module is still running");
+    }
+    Ok(())
+}
+
+/// Whether a thread of `pid` waits for room in a pipe that it writes to.
+fn waits_to_write(pid: u32) -> bool {
+    let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return false;
+    };
+    threads.flatten().any(|thread| {
+        std::fs::read_to_string(thread.path().join("wchan"))
+            .is_ok_and(|place| place.contains("pipe_write"))
+    })
+}
+
+/// An owner waits for its log before it ends: its thread would else still have the line.
+/// The log is a pipe that is full until the owner's thread waits for room in it, so that
+/// this depends neither on a disk nor on which thread comes first.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs dd and /proc")]
+fn the_last_line_of_an_owner_is_in_its_log_when_it_has_ended() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let log = Log::pipe(root.path())?;
+    Log::hang(root.path())?;
+    let path = root.path().join(".reiny/owner.log");
+    let mut reader = std::fs::File::open(&path)?;
+    let plan = root.path().join("plan.json");
+    std::fs::write(&plan, "not a plan")?;
+    let mut owner = Command::new(BIN)
+        .arg("__supervise")
+        .arg(&plan)
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::options().write(true).open(&path)?)
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while owner.try_wait()?.is_none() && !waits_to_write(owner.id()) {
+        ensure!(
+            Instant::now() < deadline,
+            "the owner neither writes nor ends"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // An owner that does not wait for its log is gone by now, and its line with it.
+    std::thread::sleep(Duration::from_millis(200));
+
+    drop(log);
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut text)?;
+    let ended = owner.wait()?;
+
+    let text = String::from_utf8_lossy(&text);
+    let text = text.trim_matches('\0');
+    assert_eq!(ended.code(), Some(1), "{text}");
+    assert!(text.contains("reading prepared deployment"), "{text:?}");
+    Ok(())
+}
