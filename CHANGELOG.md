@@ -11,6 +11,8 @@
 - When a stop request gets no answer, the owner ends the lease of that one module. A
   module built on the SDK then shuts down with its own cleanup, so a bus that hangs
   does not cost it. Each module now has a lease pipe of its own.
+- With such a bus `reiny stop` takes up to about 4 s, and up to about 8 s while failed
+  modules are still being stopped.
 - The owner no longer closes its bus sessions when it ends, so a peer that does not
   answer cannot delay its exit.
 - A module's answer to a stop request now reaches the owner at once, also while

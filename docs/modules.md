@@ -1368,8 +1368,11 @@ plan needs. An answer that comes later is ignored.
   answered again; `status` shows only that readiness was lost.
 - When a stop request gets no answer, the owner ends that module's lease (see [When the
   owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
-  its own cleanup, within the usual two seconds: it is gone at most 4 s after the request. Other modules, and all modules on Windows,
-  are killed after them, as before.
+  its own cleanup, within the usual two seconds: it is gone at most 4 s after the request.
+  Other modules, and all modules on Windows, are killed after them, as before.
+- `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
+  8 s while failed modules are still being stopped, as those go first. If the bus has only
+  just fallen silent, the readiness query under way can add up to 3 s to the former.
 - A fault is seen through the mark that the module's SDK leaves beside its report, so it
   is still acted on. A module built with an SDK that leaves none is only `Degraded`.
 - During an `apply` that needs new sessions, `status` is not answered until they are
