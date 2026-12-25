@@ -1168,7 +1168,9 @@ these are stopped at once, without their 2 s. After `reiny stop`, a signal,
 Ctrl+C, an `apply` that gives up, or a failure of the owner itself, the other
 modules are asked only when those have ended, so a faulty controller keeps its
 driver. A module that reported its fault ends as `Failed`, also if it would have
-exited successfully by itself. Such a stop takes up to 4 s longer than the stop
+exited successfully by itself. A module that goes on working after `run_with` has
+returned by itself counts as one of these: a stop that comes then records it as
+`Failed`, and can take up to 2 s longer. Such a stop takes up to 4 s longer than the stop
 of a healthy deployment. None of this waits for the disk.
 
 This holds for the reports that the owner has seen. While it replaces modules for
