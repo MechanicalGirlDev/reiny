@@ -1109,7 +1109,8 @@ stops it and does not restart it; the SDK ends it 5 s later if the owner has not
 Limits. The program's own file operations and log lines are its own, and so is the
 `tracing` subscriber that `run_with` installs: it writes to stdout on the thread
 that logs, so a line in the cleanup, also one of zenoh, stands as long as the disk
-does. Release what must be released before anything is logged. A program that
+does. A cleanup that logs can
+wait for a hanging disk, so release the motors first and log afterwards. A program that
 ends by itself before the SDK ends it is restarted as `restart` says, also when the
 disk is back by then. A file system that hangs in uninterruptible sleep keeps the
 process until it answers. The start of a module and of an owned child still waits
