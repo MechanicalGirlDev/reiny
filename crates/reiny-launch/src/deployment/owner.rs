@@ -15,8 +15,8 @@ use super::{
     ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
     STOP_GRACE, SshTarget, StopNotice, TICK, UNSAVED, Waiter, atomic_json, authenticated, digest,
-    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote,
-    replace_json, reply, validate_prepared,
+    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
+    validate_prepared,
 };
 use crate::CancelToken;
 
@@ -581,40 +581,6 @@ impl Owner<'_> {
                 self.remote.is_empty(),
                 "remote apply requires stopping and exact-generation reconciliation"
             );
-        }
-        // Written before anything is stopped: an apply whose plan cannot be recorded is
-        // rejected while the running deployment is untouched.
-        let record = self.cache.join("prepared.json");
-        replace_json(&record, &prepared)?;
-        if let Err(error) = self.make_way(&prepared) {
-            if let Err(restore) = replace_json(&record, &self.desired) {
-                let restore = format!("{restore:#}");
-                tracing::error!(error = %restore, "could not restore the record of the running plan");
-            }
-            return Err(error);
-        }
-        // Stopping what the plan replaces takes a while, in which a stop may arrive.
-        if interrupted() {
-            self.stop_all()?;
-            self.status.phase = DeploymentPhase::Stopped;
-            self.publish()?;
-            anyhow::bail!(applying::STOPPED);
-        }
-        self.desired = prepared;
-        self.install_desired_status();
-        self.keep_proven_modules();
-        self.retries.clear();
-        self.attempts.clear();
-        self.status.error = None;
-        self.status.phase = DeploymentPhase::Starting;
-        self.reconcile()?;
-        self.observe()?;
-        self.publish()
-    }
-
-    /// Stop what `prepared` replaces and hand observation over to it.
-    fn make_way(&mut self, prepared: &PreparedDeployment) -> Result<()> {
-        if self.hosted.is_some() || !prepared.components.is_empty() {
             self.stop_all()?;
             super::remote::refuse_unresolved(&self.desired.root)?;
             self.hosted = None;
@@ -635,8 +601,27 @@ impl Owner<'_> {
             })
             .cloned()
             .collect();
-        self.retire(&removed, prepared)
-            .inspect_err(|_| self.resume_observing())
+        if let Err(error) = self.retire(&removed, &prepared) {
+            self.resume_observing();
+            return Err(error);
+        }
+        // Stopping what the plan replaces takes a while, in which a stop may arrive.
+        if interrupted() {
+            self.stop_all()?;
+            self.status.phase = DeploymentPhase::Stopped;
+            self.publish()?;
+            anyhow::bail!(applying::STOPPED);
+        }
+        self.desired = prepared;
+        self.install_desired_status();
+        self.keep_proven_modules();
+        self.retries.clear();
+        self.attempts.clear();
+        self.status.error = None;
+        self.status.phase = DeploymentPhase::Starting;
+        self.reconcile()?;
+        self.observe()?;
+        self.publish()
     }
 
     /// Stop the `removed` processes and hand observation over to `prepared`.
