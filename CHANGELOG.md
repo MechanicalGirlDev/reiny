@@ -14,6 +14,14 @@ use them from `run`. A `stop` hook of a component that never ran cannot send
 either. Ports, subscriptions, request queues, presence and `ready` are
 unchanged.
 
+### iceoryx2: an engine that is dropped takes its thread and its files with it
+
+- Dropping an `Iceoryx2` engine did not wait for its thread, so a process that
+  ended right after left files in shared memory, even when it ended normally.
+  `Drop` now waits for the thread, for at most 500 ms: a callback that never
+  returns cannot hold it up longer, and a callback that drops the engine itself
+  does not wait. Nothing more is delivered once the engine is being dropped.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its

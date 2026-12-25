@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use iceoryx2::active_request::ActiveRequest;
@@ -73,6 +74,9 @@ const INITIAL_SLICE: usize = 1024;
 const REQUESTS: usize = 4;
 /// How often presence (`Service::list`) is read = the upper bound on `watch_alive`'s lag.
 const POLL: Duration = Duration::from_millis(200);
+/// How long `Drop` waits for the engine thread. A round of it is over within [`POLL`] unless a
+/// callback holds it, and a module has 2 s to stop, so this leaves the rest of them alone.
+const STOP_PATIENCE: Duration = Duration::from_millis(500);
 /// The poll interval while waiting for a query's reply. `// ponytail: 1 ms poll; wait on a qev listener if a µs call is ever needed`
 const REPLY_POLL: Duration = Duration::from_millis(1);
 /// Longer query timeouts are cut to this (30 years), which an `Instant` can still hold.
@@ -218,6 +222,8 @@ pub struct Iceoryx2 {
     /// Wake the engine thread (after a registration or a removal).
     wake: Arc<Notifier<S>>,
     stop: Arc<AtomicBool>,
+    /// The engine thread, until `Drop` takes it.
+    thread: Option<JoinHandle<()>>,
     /// The per-type request-response client (so a port is not created per query).
     clients: Mutex<HashMap<String, Arc<ClientSlot>>>,
     /// A callback panicked: the engine thread is gone and the engine with it.
@@ -314,7 +320,7 @@ impl Iceoryx2 {
             stop: Arc::clone(&stop),
             wake_listener,
         };
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("reiny-engine-iceoryx2".into())
             .spawn(move || {
                 if catch_unwind(AssertUnwindSafe(move || thread.run())).is_err() {
@@ -328,6 +334,7 @@ impl Iceoryx2 {
             state,
             wake,
             stop,
+            thread: Some(handle),
             dead,
             tokens,
             clients: Mutex::new(HashMap::new()),
@@ -459,10 +466,34 @@ fn end(dead: &AtomicBool, state: &Mutex<State>, tokens: &Tokens) {
     tracing::error!("iceoryx2: a callback panicked; closing the engine");
 }
 
+/// Waits for the engine thread, so that what the engine holds in shared memory is gone when the
+/// process ends right after. It gives up after 500 ms: a callback of the program may hold the
+/// thread for ever. Dropped by one of its own callbacks, it does not wait.
 impl Drop for Iceoryx2 {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.wake.notify();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if thread.thread().id() == std::thread::current().id() {
+            return;
+        }
+        let began = Instant::now();
+        while !thread.is_finished() {
+            if began.elapsed() >= STOP_PATIENCE {
+                // Aside: a log that hangs must not hold up what waited long enough already.
+                let _ = std::thread::Builder::new().spawn(|| {
+                    tracing::warn!(
+                        "iceoryx2: a callback still holds the engine thread; leaving it behind"
+                    );
+                });
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // It has ended; a panic in it was reported when it happened.
+        let _ = thread.join();
     }
 }
 
@@ -732,10 +763,10 @@ impl Thread {
                 let _ = listener.try_wait(|_| {});
                 match drain {
                     Drain::Sub(subscriber, pattern, on_sample) => {
-                        drain_subscriber(subscriber, pattern, on_sample);
+                        drain_subscriber(&self.stop, subscriber, pattern, on_sample);
                     }
                     Drain::Srv(server, key, on_query) => {
-                        drain_server(server, key, on_query);
+                        drain_server(&self.stop, server, key, on_query);
                     }
                 }
             }
@@ -779,8 +810,13 @@ impl Thread {
     }
 }
 
-fn drain_subscriber(subscriber: &Sub, pattern: &Key, on_sample: &Callback<Sample>) {
-    loop {
+fn drain_subscriber(
+    stop: &AtomicBool,
+    subscriber: &Sub,
+    pattern: &Key,
+    on_sample: &Callback<Sample>,
+) {
+    while !stop.load(Ordering::Relaxed) {
         let sample = match subscriber.receive() {
             Ok(Some(sample)) => sample,
             Ok(None) => return,
@@ -803,8 +839,8 @@ fn drain_subscriber(subscriber: &Sub, pattern: &Key, on_sample: &Callback<Sample
     }
 }
 
-fn drain_server(server: &Srv, key: &Key, on_query: &QueryCallback) {
-    loop {
+fn drain_server(stop: &AtomicBool, server: &Srv, key: &Key, on_query: &QueryCallback) {
+    while !stop.load(Ordering::Relaxed) {
         let request = match server.receive() {
             Ok(Some(request)) => request,
             Ok(None) => return,
