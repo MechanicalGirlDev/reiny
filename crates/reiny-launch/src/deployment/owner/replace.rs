@@ -53,8 +53,16 @@ impl Owner<'_> {
                 self.status.phase = DeploymentPhase::Stopped;
                 self.note()?;
             }
-            self.observer.configure(&self.desired)?;
-            replace_json(&self.cache.join("prepared.json"), &self.desired)?;
+            // What stopped the replacement is the answer, not what fails in going back.
+            let record = self.cache.join("prepared.json");
+            if let Err(error) = self
+                .observer
+                .configure(&self.desired)
+                .and_then(|()| replace_json(&record, &self.desired))
+            {
+                let error = format!("{error:#}");
+                tracing::warn!(%error, "the plan on record is not the one that runs");
+            }
             if stopped {
                 anyhow::bail!(STOPPED);
             }
