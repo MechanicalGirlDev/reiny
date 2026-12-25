@@ -1,5 +1,6 @@
 //! Preparation progress and latched, thread-safe cancellation.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
@@ -314,7 +315,8 @@ impl<'a> Events<'a> {
         if let Some(observer) = self.observer {
             observer.event(&event);
         } else if let PrepareEvent::Diagnostic { text, .. } = event {
-            eprintln!("{text}");
+            // Lost if it cannot be written: preparing goes on all the same.
+            let _ = writeln!(std::io::stderr(), "{text}");
         }
     }
 }

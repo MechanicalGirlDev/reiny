@@ -29,7 +29,7 @@ pub(crate) fn start() -> io::Result<OwnerLog> {
 pub(crate) fn say(line: &str) {
     match OWNER.get() {
         Some(log) => log.clone().line(format!("{line}\n").into_bytes()),
-        None => eprintln!("{line}"),
+        None => err!("{line}"),
     }
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn finish() {
 }
 
 /// Standard error by a descriptor of its own: a write that hangs holds no lock that an
-/// `eprintln!` elsewhere would take.
+/// `err!` elsewhere would take.
 fn standard_error() -> io::Result<File> {
     #[cfg(unix)]
     let owned = std::os::fd::AsFd::as_fd(&io::stderr()).try_clone_to_owned()?;

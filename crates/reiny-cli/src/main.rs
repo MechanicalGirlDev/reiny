@@ -1,5 +1,10 @@
 //! Module deployment, typed bus inspection and build-time schema tools.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+#[macro_use]
+mod output;
+
 mod applycmd;
 mod bridgecmd;
 mod bundle;
@@ -13,7 +18,6 @@ mod ownerlog;
 mod preparecmd;
 mod project;
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -319,9 +323,9 @@ fn capabilities(json: bool) -> Result<()> {
         controlled_apply: true,
     };
     if json {
-        println!("{}", serde_json::to_string(&capabilities)?);
+        out!("{}", serde_json::to_string(&capabilities)?);
     } else {
-        println!("{}", serde_json::to_string_pretty(&capabilities)?);
+        out!("{}", serde_json::to_string_pretty(&capabilities)?);
     }
     Ok(())
 }
@@ -357,12 +361,6 @@ fn positional_module(argv: &[String]) -> Option<PathBuf> {
     (!first.starts_with('-') && !COMMANDS.contains(&first.as_str())).then(|| PathBuf::from(first))
 }
 
-/// A line for standard error that may be lost. `eprintln!` panics when it cannot be
-/// written, and nothing on the way to a stop may fail for that.
-pub(crate) fn warn(line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
 fn init_tracing(level: &str) {
     init_tracing_into(level, std::io::stderr);
 }
@@ -375,12 +373,12 @@ where
     if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(level)
         .with_writer(writer)
-        // A line that cannot be written is lost. `tracing` would say so with `eprintln!`,
+        // A line that cannot be written is lost. `tracing` would say so with `err!`,
         // which panics when standard error is what takes no writes.
         .log_internal_errors(false)
         .try_init()
     {
-        eprintln!("tracing already initialized: {error}");
+        err!("tracing already initialized: {error}");
     }
 }
 

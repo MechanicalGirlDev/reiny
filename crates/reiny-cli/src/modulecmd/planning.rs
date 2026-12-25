@@ -20,14 +20,14 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
             changes: &changes,
         })?;
     } else {
-        println!("deployment {} (domain {})", plan.deployment, plan.domain);
+        out!("deployment {} (domain {})", plan.deployment, plan.domain);
         for (namespace, binary, builds, bindings) in plan.native_processes() {
             let preparation = if builds {
                 "check declared build"
             } else {
                 "verify installed binary"
             };
-            println!("  {namespace}: {binary} — {preparation}");
+            out!("  {namespace}: {binary} — {preparation}");
             for (port, input) in &bindings.inputs {
                 let routes = plan
                     .routes_to(namespace, port)
@@ -44,30 +44,31 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
                         }
                     })
                     .collect::<Vec<_>>();
-                println!(
+                out!(
                     "    in.{port}: {} <- {}",
                     input.contract.type_name,
                     routes.join(", ")
                 );
             }
             for (port, output) in &bindings.outputs {
-                println!(
+                out!(
                     "    out.{port}: {} {:?}",
-                    output.contract.type_name, output.contract.kind
+                    output.contract.type_name,
+                    output.contract.kind
                 );
             }
         }
         for (address, source) in plan.resource_origins() {
-            println!("  artifact {address} ← {}", source.display());
+            out!("  artifact {address} ← {}", source.display());
         }
         for (name, binary) in plan.host_executables() {
-            println!("  host {name}: {binary}");
+            out!("  host {name}: {binary}");
         }
         for (namespace, factory, revision, host) in plan.component_placements() {
-            println!("  {namespace}: {factory}@{revision} on {host}");
+            out!("  {namespace}: {factory}@{revision} on {host}");
         }
         for change in &changes {
-            println!("  {}: {}", change.action, change.namespace);
+            out!("  {}: {}", change.action, change.namespace);
         }
         print_flow(&plan);
     }
@@ -192,7 +193,7 @@ fn print_flow(plan: &DeploymentPlan) {
         .collect();
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     for line in crate::flowart::render(&names, &edges, color) {
-        println!("{line}");
+        out!("{line}");
     }
 }
 

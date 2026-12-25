@@ -64,6 +64,7 @@
 //!
 //! The design and the reasoning behind the wire format are in `docs/design/0.5.0.md` §3.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 #![cfg_attr(not(feature = "std"), no_std)]
 
 mod link;

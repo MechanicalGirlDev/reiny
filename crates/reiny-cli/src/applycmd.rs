@@ -260,9 +260,9 @@ fn send_plan(
                     biased;
                     reply = &mut receiver => reply,
                     () = control.cancelled() => {
-                        crate::warn(format_args!(
+                        err!(
                             "apply was cancelled; waiting for the owner to answer"
-                        ));
+                        );
                         receiver.await
                     }
                 }
@@ -354,7 +354,7 @@ fn observe_ready(
         })
     })?;
     if !protocol.enabled() {
-        println!("{}", serde_json::to_string_pretty(&ready)?);
+        out!("{}", serde_json::to_string_pretty(&ready)?);
     }
     Ok((ready, terminal))
 }
@@ -404,7 +404,7 @@ fn follow(
         }
     }
     if !protocol.enabled() {
-        println!("{}", serde_json::to_string_pretty(&state)?);
+        out!("{}", serde_json::to_string_pretty(&state)?);
     }
     Ok(state)
 }
@@ -474,7 +474,7 @@ fn interruptible<T: Send + 'static>(
             biased;
             () = control.cancelled() => {
                 if let Err(error) = on_cancel() {
-                    crate::warn(format_args!("cancelling owner request: {error:#}"));
+                    err!("cancelling owner request: {error:#}");
                 }
                 control.check().and_then(|()| anyhow::bail!("cancelled owner request"))
             },
@@ -651,7 +651,7 @@ impl Owner {
                 } else {
                     String::new()
                 };
-                eprintln!(
+                err!(
                     "waiting for the deployment owner to stop its modules. \
                      Ctrl+C does not shorten this.{kill}"
                 );
@@ -740,13 +740,13 @@ impl Drop for Owner {
         if !self.reaped
             && let Err(error) = self.reap(limit)
         {
-            eprintln!("owner cleanup: {error:#}");
+            err!("owner cleanup: {error:#}");
         }
         if !self.prepared_path.as_os_str().is_empty()
             && self.prepared_path.exists()
             && let Err(error) = std::fs::remove_file(&self.prepared_path)
         {
-            eprintln!("bootstrap file cleanup: {error}");
+            err!("bootstrap file cleanup: {error}");
         }
     }
 }

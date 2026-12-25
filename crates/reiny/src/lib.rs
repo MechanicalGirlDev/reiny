@@ -41,6 +41,8 @@
 //! tested with no network at all: `RuntimeOptions::new(id, Arc::new(Local::new()))`.
 //!
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

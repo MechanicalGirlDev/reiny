@@ -1293,7 +1293,7 @@ fn info(args: &InfoArgs) -> Result<()> {
     let start = stats.message_start_time;
     let end = stats.message_end_time;
     let span_s = (end.saturating_sub(start)) as f64 / 1e9;
-    println!(
+    out!(
         "{}  {:.1} s  ({} → {})  {} messages",
         args.file.display(),
         span_s,
@@ -1311,7 +1311,7 @@ fn info(args: &InfoArgs) -> Result<()> {
     domains.sort_unstable();
     domains.dedup();
     if !domains.is_empty() {
-        println!("domain: {}", domains.join(", "));
+        out!("domain: {}", domains.join(", "));
     }
 
     // One row per channel: source / type / count / mean Hz / latched / schema + fingerprint.
@@ -1355,9 +1355,12 @@ fn info(args: &InfoArgs) -> Result<()> {
             .fingerprint
             .as_deref()
             .map_or(String::new(), |f| format!("  {f}"));
-        println!(
+        out!(
             "  {:<w_src$}  {:<w_ty$}  {:>7}  {:>6.1} Hz  {latched}  schema {schema}{fp}",
-            r.source, r.ty, r.count, r.hz,
+            r.source,
+            r.ty,
+            r.count,
+            r.hz,
         );
     }
     Ok(())
