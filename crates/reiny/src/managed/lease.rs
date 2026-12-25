@@ -49,6 +49,13 @@ impl Lease {
             && poll.revents & libc::POLLHUP != 0
     }
 
+    /// Whether every context of this process has been asked to stop already.
+    fn stopping(&self) -> bool {
+        let shutdowns = self.shutdowns.lock();
+        let shutdowns = shutdowns.unwrap_or_else(PoisonError::into_inner);
+        !shutdowns.is_empty() && shutdowns.iter().all(Shutdown::is_triggered)
+    }
+
     fn shut_down(&self) {
         let shutdowns = std::mem::take(
             &mut *self
@@ -230,13 +237,24 @@ fn watch_to_the_end(lease: &Arc<Lease>) {
         return;
     }
     let cooperative = Arc::clone(lease);
+    // The owner also closes the lease of a module whose answer to `@stop` is late.
+    let stopping = lease.stopping();
     // Beside this thread, which keeps the time: neither a stop hook nor a full log pipe may
     // hold back the forced exit.
     let spawned = std::thread::Builder::new()
         .name("reiny-owner-gone".into())
         .spawn(move || {
             cooperative.shut_down();
-            warn("the deployment owner is gone, or could not ask this module to stop; stopping");
+            if stopping {
+                tracing::info!(
+                    "the lease of the deployment owner ended while this module was stopping; \
+                     the process ends in 2 s at the latest"
+                );
+            } else {
+                warn(
+                    "the deployment owner is gone, or could not ask this module to stop; stopping",
+                );
+            }
         });
     if spawned.is_err() {
         lease.shut_down();
