@@ -10,11 +10,9 @@
 //! from the bus (a viewer, a recorder) rather than naming them in code. They stop short of decoding.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use prost::Message;
@@ -259,6 +257,7 @@ impl<T: Message + Default + MessageType> Subscriber<T> {
             latched,
             latest,
             schema,
+            None,
         )?;
         let caps = engine.caps();
 
@@ -556,6 +555,8 @@ pub struct RawSubscriber {
 
 impl RawSubscriber {
     /// The named input supplies its presence key and mandatory fingerprint; test probes omit both.
+    /// With `each`, the samples go there as they arrive and none is kept for [`recv`](Self::recv).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn declare(
         engine: &Arc<dyn Engine>,
         shutdown: Shutdown,
@@ -564,9 +565,15 @@ impl RawSubscriber {
         latched: bool,
         latest: Option<usize>,
         input: Option<(&Key, u64)>,
+        each: Option<Each>,
     ) -> Result<Self> {
         let expected = input.map(|(_, schema)| schema);
-        let core = Core::declare(engine, shutdown, ty, sources, latched, latest, expected)?;
+        let each = each.map(|each| -> Callback<Delivery> {
+            Box::new(move |sample| each(envelope(expected, sample)))
+        });
+        let core = Core::declare(
+            engine, shutdown, ty, sources, latched, latest, expected, each,
+        )?;
         let (presence, expected_schema) = match input {
             Some((key, schema)) => (
                 Some(engine.declare_alive(&key.with_chunk(SUB_CHUNK))?),
@@ -590,41 +597,16 @@ impl RawSubscriber {
     }
 
     /// Receive the next sample. `None` once the channel is closed or shutdown was requested.
+    ///
+    /// A subscriber that hands its samples on gives none here. It returns at shutdown, and has
+    /// to be polled for the retained values of a latched input, which are handed on from here.
     pub async fn recv(&mut self) -> Option<RawEnvelope> {
         loop {
             let sample = self.core.recv(|_| true).await?;
-            if let Some(envelope) = self.envelope(sample) {
+            if let Some(envelope) = envelope(self.expected_schema, sample) {
                 return Some(envelope);
             }
         }
-    }
-
-    /// The next sample that is here already, without waiting for one. Unlike
-    /// [`recv`](Self::recv) it gives them also once shutdown was requested: for a program that
-    /// has to keep what had arrived, as `reiny bag record` does.
-    #[doc(hidden)]
-    pub fn try_recv(&mut self) -> Option<RawEnvelope> {
-        loop {
-            let sample = self.core.try_recv(|_| true)?;
-            if let Some(envelope) = self.envelope(sample) {
-                return Some(envelope);
-            }
-        }
-    }
-
-    /// `None` for a sample of another schema than this input's.
-    fn envelope(&self, sample: Delivery) -> Option<RawEnvelope> {
-        let schema = attachment_fingerprint(sample.attachment.as_deref());
-        if self.expected_schema.is_some() && schema != self.expected_schema {
-            return None;
-        }
-        Some(RawEnvelope {
-            schema,
-            source_port: sample.key.port()?.to_owned(),
-            source: sample.key.source.unwrap_or_default(),
-            payload: sample.payload.into_bytes(),
-            timestamp: sample.timestamp,
-        })
     }
 
     /// What the receive buffer has done so far ([`Subscriber::stats`]).
@@ -728,10 +710,76 @@ fn decodes_owned<T: Message + Default>(sample: &Delivery) -> bool {
     T::decode(sample.payload.bytes()).is_ok()
 }
 
+/// What a [`RawSubscriber`] that hands its samples on is given to call: once per sample, with
+/// `None` for one of another schema than the input's.
+pub(crate) type Each = Box<dyn Fn(Option<RawEnvelope>) + Send + Sync>;
+
+/// `None` for a sample of another schema than `expected`.
+fn envelope(expected: Option<u64>, sample: Delivery) -> Option<RawEnvelope> {
+    let schema = attachment_fingerprint(sample.attachment.as_deref());
+    if expected.is_some() && schema != expected {
+        return None;
+    }
+    Some(RawEnvelope {
+        schema,
+        source_port: sample.key.port()?.to_owned(),
+        source: sample.key.source.unwrap_or_default(),
+        payload: sample.payload.into_bytes(),
+        timestamp: sample.timestamp,
+    })
+}
+
+/// The function that samples go to in place of the receive buffer.
+struct Handed {
+    each: Callback<Delivery>,
+    /// Latched: the routes a live value was handed on for. Their retained value is older.
+    live: Mutex<HashSet<Key>>,
+}
+
+impl Handed {
+    /// The engine's callback: every live sample of the subscribed routes goes on as it arrives.
+    fn callback(
+        self: &Arc<Self>,
+        counters: &Arc<Counters>,
+        keys: &[Key],
+        latched: bool,
+        expected: Option<u64>,
+    ) -> Arc<dyn Fn(Delivery) + Send + Sync> {
+        let (handed, counters) = (Arc::clone(self), Arc::clone(counters));
+        let keys = keys.to_vec();
+        Arc::new(move |s: Delivery| {
+            counters.note_received();
+            if s.key.chunk.is_some() || !keys.iter().any(|key| key.matches(&s.key)) {
+                return;
+            }
+            if latched && accepts(expected, &s) {
+                lock(&handed.live).insert(s.key.clone());
+            }
+            (handed.each)(s);
+        })
+    }
+
+    /// The publisher of `key` has left. Whether a live value of it was handed on.
+    fn left(&self, key: &Key) -> bool {
+        lock(&self.live).remove(key)
+    }
+
+    /// Hand a retained value on, unless a live one of its route was.
+    fn retained(&self, sample: Delivery) {
+        // Held while it is handed on, so that no live value gets in front of it.
+        let live = lock(&self.live);
+        if !live.contains(&sample.key) {
+            (self.each)(sample);
+        }
+    }
+}
+
 /// What a typed and a raw subscriber share: the subscription, its receive buffer, and latched's
 /// "presence first, then get" with latest-wins. It hands out samples; decoding is the layer above.
 struct Core {
     chan: Chan,
+    /// Where samples go instead of `chan`.
+    handed: Option<Arc<Handed>>,
     /// The subscription handle (merely held; dropping it undeclares).
     _guard: Vec<Guard>,
     /// The receive buffer's counters, shared with the engine's callback.
@@ -764,6 +812,7 @@ struct Core {
 
 impl Core {
     /// Subscribe to resolved output keys behind a Fifo or a `latest` ring.
+    #[allow(clippy::too_many_arguments)]
     fn declare(
         engine: &Arc<dyn Engine>,
         shutdown: Shutdown,
@@ -772,6 +821,7 @@ impl Core {
         latched: bool,
         latest: Option<usize>,
         expected: Option<u64>,
+        each: Option<Callback<Delivery>>,
     ) -> Result<Self> {
         let caps = engine.caps();
         if keys.iter().any(|key| key.source.is_none()) && !caps.wildcard_source {
@@ -836,7 +886,16 @@ impl Core {
                 }),
             )
         };
-        let on_sample: Arc<dyn Fn(Delivery) + Send + Sync> = Arc::from(on_sample);
+        let handed = each.map(|each| {
+            Arc::new(Handed {
+                each,
+                live: Mutex::default(),
+            })
+        });
+        let on_sample: Arc<dyn Fn(Delivery) + Send + Sync> = match &handed {
+            None => Arc::from(on_sample),
+            Some(handed) => handed.callback(&counters, &keys, latched, expected),
+        };
         let mut guards = Vec::new();
         for key in &keys {
             let callback = Arc::clone(&on_sample);
@@ -855,6 +914,7 @@ impl Core {
         tracing::debug!(?keys, latched, latest = ?latest, "subscriber declared");
         Ok(Self {
             chan,
+            handed,
             _guard: guards,
             counters,
             engine: Arc::clone(engine),
@@ -885,24 +945,9 @@ impl Core {
     /// Cancel-safe: a sample is taken off a channel or out of `held` only by the branch that
     /// returns or stores it, with no await in between.
     async fn recv(&mut self, decodes: Decodes) -> Option<Delivery> {
-        self.take_next(decodes, true).await
-    }
-
-    /// What [`recv`](Self::recv) would hand out without waiting, whether shutdown was requested
-    /// or not.
-    fn try_recv(&mut self, decodes: Decodes) -> Option<Delivery> {
-        // Polled once and dropped, which being cancel-safe allows. Unconstrained: a spent
-        // cooperative budget must not look like an empty buffer.
-        let next = tokio::task::unconstrained(self.take_next(decodes, false));
-        match std::pin::pin!(next).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(sample) => sample,
-            Poll::Pending => None,
-        }
-    }
-
-    async fn take_next(&mut self, decodes: Decodes, until_shutdown: bool) -> Option<Delivery> {
         let Self {
             chan,
+            handed,
             engine,
             latched,
             latched_done,
@@ -921,7 +966,7 @@ impl Core {
             let ready = releasable(queued.as_ref(), held);
             tokio::select! {
                 biased;
-                () = shutdown.wait(), if until_shutdown => return None,
+                () = shutdown.wait() => return None,
                 // The cue that a publisher appeared. Ask that id for its most recent value, once.
                 event = recv_presence(presence.as_mut()), if !*presence_done => {
                     match event {
@@ -940,7 +985,8 @@ impl Core {
                         }
                         Some(engine::Presence::Left(k)) => {
                             queried.remove(&k);
-                            depart(latched, &k, seen.remove(&k));
+                            let gone = handed.as_ref().is_some_and(|handed| handed.left(&k));
+                            depart(latched, &k, seen.remove(&k) | gone);
                             *latched_done = latched.is_empty();
                             if let Some(queued) = queued {
                                 lock(queued).mark_departed(&k);
@@ -971,10 +1017,13 @@ impl Core {
                     let usable = accepts(*expected, &sample) && decodes(&sample);
                     let departed = latched.front().map_or(0, |query| query.departed);
                     if let Some(sample) = admit(sample, departed, usable, queued.as_ref(), held) {
-                        return Some(sample);
+                        let Some(handed) = handed else { return Some(sample) };
+                        if usable {
+                            handed.retained(sample);
+                        }
                     }
                 }
-                received = chan.recv(queued.as_ref(), *expected) => {
+                received = chan.recv(queued.as_ref(), *expected), if handed.is_none() => {
                     let (sample, taken) = received?; // channel closed
                     if sample.key.chunk.is_some()
                         || !keys.iter().any(|key| key.matches(&sample.key)) {
@@ -1160,43 +1209,101 @@ mod tests {
         }
     }
 
-    /// `recv` gives nothing more once shutdown is requested; `try_recv` still hands out what had
-    /// arrived, from either kind of buffer, and never waits.
+    /// A retained value comes to a handing subscriber while `recv` is polled, and never after a
+    /// live value that is newer.
     #[tokio::test]
-    async fn what_had_arrived_can_be_taken_after_a_shutdown() {
-        for latest in [None, Some(4)] {
+    async fn a_retained_value_is_not_handed_on_after_a_newer_live_one() {
+        tokio::time::timeout(Duration::from_secs(5), async {
             let bus = Arc::new(crate::engine::Local::new());
             let receiver = crate::engine::conformance::cloudy(bus.clone(), "receiver").await;
             let key = Key::output(receiver.domain(), "sender", "state", State::TYPE_NAME);
-            let mut subscriber = RawSubscriber::declare(
+            let (queries, mut pending) = mpsc::channel(2);
+            let _responder = bus
+                .respond(
+                    &key,
+                    Box::new(move |query| {
+                        queries.try_send(query).expect("room for retained query");
+                    }),
+                )
+                .expect("responder");
+            let publisher = bus.publisher(&key, &Qos::DEFAULT).expect("publisher");
+            let token = bus.declare_alive(&key).expect("publisher presence");
+            let (hand, mut handed) = mpsc::unbounded_channel();
+            let mut subscriber = Core::declare(
                 &receiver.engine,
                 receiver.shutdown_handle(),
                 State::TYPE_NAME,
                 vec![key.clone()],
-                false,
-                latest,
+                true,
                 None,
+                None,
+                Some(Box::new(move |sample: Delivery| {
+                    let _ = hand.send(sample.payload.bytes().to_vec());
+                })),
             )
-            .expect("subscriber");
-            assert!(subscriber.try_recv().is_none(), "nothing has arrived");
-            let publisher = bus.publisher(&key, &Qos::DEFAULT).expect("publisher");
-            publisher.put(vec![1], None).expect("put");
-            publisher.put(vec![2], None).expect("put");
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while subscriber.stats().received < 2 {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .expect("arrival");
-            receiver.shutdown_now();
-            assert!(subscriber.recv().await.is_none());
-            for wanted in [1, 2] {
-                let sample = subscriber.try_recv().expect("waiting sample");
-                assert_eq!(sample.payload, [wanted]);
+            .expect("latched subscriber");
+
+            let retained = tokio::select! {
+                biased;
+                sample = subscriber.recv(|_| true) => panic!("unexpected sample: {sample:?}"),
+                query = pending.recv() => query.expect("initial retained query"),
+            };
+            publisher.put(vec![2], None).expect("live sample");
+            assert_eq!(handed.recv().await, Some(vec![2]));
+            retained.reply(&key, vec![1], None).expect("delayed reply");
+            let polled = subscriber.recv(|_| true);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), polled)
+                    .await
+                    .is_err(),
+                "a handing subscriber gives nothing out itself"
+            );
+            assert!(handed.try_recv().is_err(), "older than what was handed on");
+
+            drop(token);
+            let rejoined = bus.declare_alive(&key).expect("publisher rejoins");
+            let retained = tokio::select! {
+                biased;
+                sample = subscriber.recv(|_| true) => panic!("unexpected sample: {sample:?}"),
+                query = pending.recv() => query.expect("retained query after rejoin"),
+            };
+            retained.reply(&key, vec![3], None).expect("reply");
+            tokio::select! {
+                biased;
+                sample = subscriber.recv(|_| true) => panic!("unexpected sample: {sample:?}"),
+                got = handed.recv() => assert_eq!(got, Some(vec![3]), "the retained value"),
             }
-            assert!(subscriber.try_recv().is_none());
-        }
+            publisher.put(vec![4], None).expect("live sample");
+            assert_eq!(handed.recv().await, Some(vec![4]));
+
+            // A query still open when the publisher leaves is older than what was handed on.
+            drop(rejoined);
+            let third = bus.declare_alive(&key).expect("publisher returns");
+            let retained = tokio::select! {
+                biased;
+                sample = subscriber.recv(|_| true) => panic!("unexpected sample: {sample:?}"),
+                query = pending.recv() => query.expect("retained query on return"),
+            };
+            publisher.put(vec![5], None).expect("live sample");
+            assert_eq!(handed.recv().await, Some(vec![5]));
+            drop(third);
+            let polled = subscriber.recv(|_| true);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), polled)
+                    .await
+                    .is_err()
+            );
+            retained.reply(&key, vec![0], None).expect("late reply");
+            let polled = subscriber.recv(|_| true);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(200), polled)
+                    .await
+                    .is_err()
+            );
+            assert!(handed.try_recv().is_err(), "the reply of who has left");
+        })
+        .await
+        .expect("handed values");
     }
 
     #[tokio::test]
@@ -1222,6 +1329,7 @@ mod tests {
                 State::TYPE_NAME,
                 vec![key.clone()],
                 true,
+                None,
                 None,
                 None,
             )
