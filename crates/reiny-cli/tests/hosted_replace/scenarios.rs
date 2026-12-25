@@ -376,3 +376,51 @@ pub(super) fn a_stop_while_hosts_are_being_replaced_starts_nothing() -> Result<(
     println!("a stop while hosts are being replaced starts nothing: passed");
     Ok(())
 }
+
+/// Replace a host that fails to prepare, with a plan that no longer says to suspend.
+fn fails_and_suspends(live: &Live, layout: &mut Layout) -> Result<()> {
+    layout.suspend.clear();
+    layout.part("source").settings.fail_prepare = true;
+    refused(live.change(layout), "producer")?;
+    live.all_stopped()?;
+    let status = live.deployment.status()?;
+    ensure!(status["phase"] == "suspended", "not suspended: {status}");
+    Ok(())
+}
+
+/// The policy of the plan that is replaced counts too: taking it away with the change that
+/// fails does not leave the other hosts running.
+pub(super) fn a_policy_that_the_failing_plan_takes_away_still_stops_everything() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.suspend = vec![STEADY];
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    fails_and_suspends(&live, &mut layout)?;
+    println!("a failed replacement still counts the policy that the plan takes away: passed");
+    Ok(())
+}
+
+/// The host that had the policy is removed by the plan that fails.
+pub(super) fn a_removed_suspending_host_still_counts_for_a_failed_replacement() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.parts.push(sink());
+    layout.suspend = vec![SINK];
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    layout.parts.pop();
+    fails_and_suspends(&live, &mut layout)?;
+    println!("a failed replacement still counts the policy of a removed host: passed");
+    Ok(())
+}

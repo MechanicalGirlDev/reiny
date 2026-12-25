@@ -29,5 +29,7 @@ fn main() -> anyhow::Result<()> {
     scenarios::only_the_affected_hosts_are_replaced()?;
     scenarios::what_reaches_every_host()?;
     scenarios::a_failed_replacement_next_to_a_suspending_host_stops_everything()?;
-    scenarios::a_stop_while_hosts_are_being_replaced_starts_nothing()
+    scenarios::a_stop_while_hosts_are_being_replaced_starts_nothing()?;
+    scenarios::a_policy_that_the_failing_plan_takes_away_still_stops_everything()?;
+    scenarios::a_removed_suspending_host_still_counts_for_a_failed_replacement()
 }
