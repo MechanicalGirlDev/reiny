@@ -33,6 +33,12 @@
 - What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
   more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 
+### The Kotlin binding compiles
+
+- The generated Kotlin did not compile: the field of its error was called
+  `message`, which `Throwable` already has. In Kotlin it is now
+  `FfiException.Failure.reason`; the other languages keep their names.
+
 ### A disk that hangs no longer keeps a module from releasing what it holds
 
 - Releasing a port, dropping the context or losing an owned child wrote the mark of
