@@ -65,14 +65,16 @@ impl OwnerLease {
         let Some(end) = end.as_ref() else {
             return false;
         };
+        // Linux reports a closed reader whatever is asked for. XNU reports only what was asked
+        // for, hence `POLLOUT`, and may say `POLLHUP`; macOS is not tried.
         let mut poll = libc::pollfd {
             fd: end.as_raw_fd(),
-            events: 0,
+            events: libc::POLLOUT,
             revents: 0,
         };
         // SAFETY: one live `pollfd` and no waiting.
         unsafe { libc::poll(&raw mut poll, 1, 0) };
-        poll.revents & libc::POLLERR == 0
+        poll.revents & (libc::POLLERR | libc::POLLHUP) == 0
     }
 }
 
