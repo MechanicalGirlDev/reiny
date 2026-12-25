@@ -7,8 +7,9 @@
 - The process is ended no sooner than 2 s after the program was asked to stop. Where a
   mark stood and was removed late, the request came at 4 s or later and the end 0.1 s
   after it.
-- A context that becomes ready while the end is about to be carried out keeps the
-  process.
+- A context that becomes ready after the end has been decided, and before the SDK
+  begins to exit, keeps the process. One that becomes ready while the exit waits for an
+  owned child that is being started is still ended with it.
 
 ### A disk that hangs no longer keeps a module from releasing what it holds
 

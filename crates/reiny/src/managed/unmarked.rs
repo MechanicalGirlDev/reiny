@@ -105,6 +105,10 @@ pub(super) fn tell_as(mark: &Path, event: Event, asked_by: Option<&Shutdown>) ->
     });
     // Outside the lock, as ending waits for a child that is being started and every other
     // withdrawal takes the lock. Not if a context has become ready meanwhile.
+    #[cfg(test)]
+    if end {
+        ready_before_the_end(mark);
+    }
     if end && entry(mark, |entry| entry.state.still_ends()) {
         self::end(mark);
     }
@@ -187,6 +191,23 @@ fn end(_mark: &Path) {
 /// Tests share one process, which must go on.
 #[cfg(test)]
 pub(super) static ENDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The marks for which a context becomes ready between the decision to end and the end.
+#[cfg(test)]
+pub(super) static READY_BEFORE_END: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn ready_before_the_end(mark: &Path) {
+    let mut marks = READY_BEFORE_END
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let found = marks.iter().position(|it| it == mark);
+    let found = found.map(|at| marks.swap_remove(at));
+    drop(marks);
+    if found.is_some() {
+        tell(mark, Event::Announced);
+    }
+}
 
 /// An end that does not return until its sender goes, as one does that waits for a start.
 #[cfg(test)]

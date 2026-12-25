@@ -1129,6 +1129,17 @@ disk is back by then. A file system that hangs in uninterruptible sleep keeps th
 process until it answers. The start of a module and of an owned child still waits
 for the disk.
 
+How long it takes, measured with real processes, from the withdrawal:
+
+- The mark cannot be written: the process is ended after about 4.1 s.
+- A mark that was written is removed again more than 2 s later (a removal that had been
+  waiting for the disk): the process is ended about 2.1 s after the mark has gone, and not
+  before 4.1 s.
+- The mark is written only after the program was asked to stop: the owner stops the
+  process, or the SDK ends it after about 9 s in all.
+- A program that calls `ready()` again and again, and fails each time less than 2 s later,
+  has no upper limit.
+
 This holds right after the start too, once the module has been ready; before that
 only the 30 s limit applies. **So release the motors first, before any cleanup
 that takes long:** a module that needs more than 2 s after a fault, or a task that

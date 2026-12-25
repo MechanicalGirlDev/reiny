@@ -950,3 +950,27 @@ async fn a_release_does_not_wait_for_a_thread_to_be_started() {
     assert!(released.is_ok(), "the release waits for a thread");
     assert!(module.directory.0.join(MARK).exists(), "not marked");
 }
+
+/// Decided to end, and a context is ready before it is carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_ready_before_the_end_is_carried_out_keeps_the_process() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    let mark = module.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    super::super::unmarked::READY_BEFORE_END
+        .lock()
+        .expect("marks")
+        .push(mark.clone());
+
+    drop(output);
+    std::thread::sleep(PAST_THE_END);
+
+    let waiting = super::super::unmarked::READY_BEFORE_END
+        .lock()
+        .expect("marks")
+        .contains(&mark);
+    assert!(!waiting, "the end was never decided");
+    assert!(!ended(&module), "ended although a context is ready");
+}
