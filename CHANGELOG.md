@@ -18,6 +18,9 @@
   has stopped. Without `--json` it is printed as before.
 - `bag record --ready-json` records while nobody reads its `bag_ready`; it waited
   before the first message.
+- This lifts two of the known limits of 0.12.1: `apply` / `run` on a full pipe, and
+  `bag record --ready-json` on a full pipe.
+
 ### A component that was told to stop is no longer read as one that exited by itself
 
 - In a component host, a stop that arrived while `run` was being polled could make a
