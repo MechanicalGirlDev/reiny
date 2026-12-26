@@ -113,7 +113,9 @@ impl Owner<'_> {
     /// Wait until the hosts `starting` may be started, watching those that stay; the
     /// answer says why they may not. A stop ends the wait and is left to the caller.
     fn wait_at_the_gate(&mut self, starting: &[String], since: &Since) -> Result<Option<String>> {
-        while !(since.interrupted)() {
+        // A host that stays may end the deployment, after which nothing is started.
+        while !(since.interrupted)() && !self.hosted.as_ref().is_some_and(hosted::Hosted::abandoned)
+        {
             match self.gate.ask(starting, false) {
                 Answer::Free(locks) => {
                     self.launcher.locks = locks;

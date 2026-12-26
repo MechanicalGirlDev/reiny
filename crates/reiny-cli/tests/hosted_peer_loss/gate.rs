@@ -118,7 +118,41 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
     ensure!(took < Duration::from_secs(6), "stop took {took:?}");
     ensure!(hosts_running(&root) == 0, "a host was left");
     drop(held);
+
+    // A host that stays ends the deployment during the wait: nothing is waited for then.
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.suspend = vec![STEADY];
+    for part in &mut layout.parts {
+        part.settings.stop_millis = 100;
+    }
+    main.prepare(&net, &layout)?;
     main.apply()?;
+    signal(pid(&main, PRODUCER)?.context("producer")?, "-KILL")?;
+    wait("the owner to see the crash", || {
+        Ok(pid(&main, PRODUCER)?.is_none())
+    })?;
+    let held = hold(&root, PRODUCER)?;
+    // Asked before: the owner answers nothing while it replaces hosts.
+    let steady = pid(&main, STEADY)?.context("steady")?;
+    let took = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| {
+            let asked = Instant::now();
+            (main.apply().is_err(), asked.elapsed())
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        signal(steady, "-KILL")?;
+        let (refused, took) = apply
+            .join()
+            .map_err(|_| anyhow::anyhow!("apply panicked"))?;
+        ensure!(refused, "the apply succeeded");
+        Ok::<_, anyhow::Error>(took)
+    })?;
+    println!("OBS a kept host failed during the wait: apply ended after {took:?}");
+    ensure!(took < Duration::from_secs(6), "waited {took:?}");
+    wait("the suspension", || {
+        Ok(main.status()?["phase"] == "suspended")
+    })?;
+    drop(held);
     main.stop()?;
     Ok(())
 }
