@@ -148,6 +148,25 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    /// Whoever sees the flag raised can look up what raised it.
+    #[test]
+    fn the_hosted_event_is_published_before_the_flag_is_raised() {
+        struct Seen(Shutdown, Arc<AtomicBool>);
+        impl StopHook for Seen {
+            fn mark_stop(&self) {
+                self.1.store(self.0.is_triggered(), Ordering::SeqCst);
+            }
+        }
+        let shutdown = Shutdown::hosted();
+        let raised_first = Arc::new(AtomicBool::new(false));
+        shutdown.attach_step_gate(Arc::new(Seen(shutdown.clone(), Arc::clone(&raised_first))));
+
+        shutdown.trigger();
+
+        assert!(!raised_first.load(Ordering::SeqCst), "the flag came first");
+        assert!(shutdown.is_triggered());
+    }
+
     #[test]
     fn starts_untriggered_then_triggers() {
         let s = Shutdown::new();
