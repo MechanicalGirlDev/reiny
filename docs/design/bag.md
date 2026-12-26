@@ -168,7 +168,8 @@ Looking inside with Foxglove needs §5.
 ### 3.1 Reading
 
 Read the whole thing with `std::fs::read` and `MessageStream::new(&bytes)` (`mcap/src/lib.rs:228`).
-Recording writes in reception order, so they come out in ascending log_time.
+The log times are not necessarily ascending: each input stamps what it receives before it is queued, and the
+wall clock can be set back. `play` keeps the order of the file (§3.4).
 
 <!-- ponytail: read it all. If a bag exceeding RAM appears, move to LinearReader of mcap::sans_io -->
 
@@ -198,10 +199,19 @@ Just throwing `session.put` at the keys is, seen from reiny's subscribers, **dif
 
 ### 3.4 Timing
 
-`t0 = Instant::now()`, and each message's deadline is the **absolute time** `t0 + (log_time − first) / rate`.
-`sleep_until` and `put`. It is not an accumulation of relative sleeps, so it does not drift. `--start`
-skips what is below `first + start`, `--duration` counts from there, and `--loop` retakes `t0` and
-returns to the head.
+`t0 = Instant::now()`, and each message's deadline is the **absolute time** `t0 + at / rate`.
+`sleep_until` and `put`. It is not an accumulation of relative sleeps, so it does not drift. `--loop` retakes `t0`
+and returns to the head.
+
+`at` is the time of the replay at rate 1. It is `log_time − first log_time` while the log times ascend.
+
+- A message up to 100 ms older than the newest one before it is out of order: it is sent at once.
+- One that is older by more says that the recorder's clock was set back. It is sent at once too, the pauses after it
+  are those of the recording again, and one warning for each setting back names its time.
+- A message far ahead is waited for, as any pause of a recording is; Ctrl+C ends the wait. To get past it, use
+  `--start` (below) or a higher `--rate`.
+- `--start` and `--duration` count seconds of this replay at rate 1, not differences of log times.
+- `--rate` has to be a positive number.
 
 The upper bound of jitter is determined by the OS timer granularity (Windows is 15.6 ms by default, 1 ms if something has called
 `timeBeginPeriod(1)`). It is enough for viewing a 100 Hz `RobotState` in a GUI. **It is not used from the outset for
