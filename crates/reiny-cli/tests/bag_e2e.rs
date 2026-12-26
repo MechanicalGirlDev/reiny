@@ -304,7 +304,7 @@ fn record_info_play_round_trip_and_live_guard() {
             .expect("spawn play"),
     );
     let until = std::time::Instant::now() + Duration::from_secs(20);
-    let played = loop {
+    let ended = loop {
         if let Some(status) = play.0.try_wait().expect("play status") {
             break status;
         }
@@ -315,7 +315,7 @@ fn record_info_play_round_trip_and_live_guard() {
         std::thread::sleep(Duration::from_millis(20));
     };
     std::fs::remove_file(&disordered).expect("remove the disordered bag");
-    assert!(played.success(), "play of a disordered bag: {played}");
+    assert!(ended.success(), "play of a disordered bag: {ended}");
 
     // Looped, so that the player is still up while its messages arrive.
     let player = Player(

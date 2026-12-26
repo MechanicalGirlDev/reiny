@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### `bag play` no longer fails on a message older than the first
+
+- A bag need not be in time order: several inputs are stamped before they are
+  queued, and the wall clock of the recorder can be set back. A message older than
+  the first one panicked a debug build of `bag play` and made a release build wait
+  practically for ever. It is now sent at once, in the order of the file; so after
+  a clock that was set back by more than the recording had run, the rest follows
+  without pauses.
+- `--duration` no longer ends the replay at the first message beyond it, so one
+  stamp far ahead does not cut off what follows.
+
 ### The CLI no longer panics when what it prints cannot be written
 
 - With standard output or standard error closed (`reiny run | head -1`) or on a

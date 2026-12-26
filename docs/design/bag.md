@@ -168,7 +168,9 @@ Looking inside with Foxglove needs §5.
 ### 3.1 Reading
 
 Read the whole thing with `std::fs::read` and `MessageStream::new(&bytes)` (`mcap/src/lib.rs:228`).
-Recording writes in reception order, so they come out in ascending log_time.
+The log times are not necessarily ascending: each input stamps what it receives before it is queued, and the
+wall clock can be set back. `play` keeps the order of the file and sends a message older than the first one it
+plays at once.
 
 <!-- ponytail: read it all. If a bag exceeding RAM appears, move to LinearReader of mcap::sans_io -->
 

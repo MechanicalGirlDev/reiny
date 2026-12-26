@@ -1029,7 +1029,9 @@ fn play(args: &PlayArgs) -> Result<()> {
                 continue;
             };
             // Sleep to an absolute deadline (so it does not drift the way accumulated relative sleeps do).
-            let target = t0 + Duration::from_nanos(((log_time - first) as f64 / args.rate) as u64);
+            // A bag need not be in time order: what is older than the first is due at once.
+            let offset = log_time.saturating_sub(first);
+            let target = t0 + Duration::from_nanos((offset as f64 / args.rate) as u64);
             while !stop.load(Ordering::SeqCst) && Instant::now() < target {
                 std::thread::sleep(
                     target
@@ -1260,8 +1262,9 @@ fn replay_order(
         }
         if let Some(d) = duration {
             let from = start.unwrap_or(0.0);
+            // Not the end of the bag: a later message can be older.
             if offset_ns > ((from + d) * 1e9) as u64 {
-                break;
+                continue;
             }
         }
         out.push((msg.log_time, msg.channel.id, msg.data.into_owned()));
