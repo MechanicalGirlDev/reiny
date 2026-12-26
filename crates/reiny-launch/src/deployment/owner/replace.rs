@@ -1,6 +1,7 @@
 //! A changed `apply` of a component deployment that leaves some hosts running.
 
 use super::applying::{STOPPED, Since};
+use super::plan_record::StagedPlan;
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, digest, hosted};
 
 impl Owner<'_> {
@@ -9,6 +10,7 @@ impl Owner<'_> {
     pub(super) fn replace_hosts(
         &mut self,
         prepared: &PreparedDeployment,
+        staged: &StagedPlan,
         since: &Since,
     ) -> Result<bool> {
         // A host that has just exited must not count as running.
@@ -29,13 +31,9 @@ impl Owner<'_> {
             return Ok(false);
         }
         let digest = digest(&serde_json::to_vec(prepared)?);
-        // Saved before anything stops, so that a failure here leaves every host running.
-        self.retire(&[], prepared)
-            .inspect_err(|_| self.restore_record())?;
+        self.retire(&[], prepared)?;
         // From the first stop on. A hang before it leaves every host running.
-        self.lifelines
-            .watch()
-            .inspect_err(|_| self.restore_record())?;
+        self.lifelines.watch()?;
         self.status.error = None;
         self.status.phase = DeploymentPhase::Starting;
         let running = self.hosted.as_mut().context("missing hosted owner state")?;
@@ -60,7 +58,6 @@ impl Owner<'_> {
             if let Err(error) = self.observer.configure(&self.desired) {
                 tracing::warn!(%error, "could not restore the observer of the running plan");
             }
-            self.restore_record();
             if stopped {
                 anyhow::bail!(STOPPED);
             }
@@ -70,6 +67,7 @@ impl Owner<'_> {
                 self.status.error.as_deref().unwrap_or("unknown failure")
             );
         }
+        self.record_later(staged);
         let hosts = self.status.component_hosts.clone();
         let components = self.status.components.clone();
         self.desired = prepared.clone();

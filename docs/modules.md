@@ -374,8 +374,8 @@ not add step execution to manifests or provide remote process supervision.
 - Give the driver its own watchdog for commands. Nothing tells it that the host
   which sends them is gone or hangs, and it keeps the last command.
 - `reiny stop` is no emergency stop: the hardware needs one of its own. All
-  hosts are asked at once: a driver lets go within 0.1 s, while a controller in
-  another host is still parking.
+  hosts are asked at once: a driver lets go as soon as its own stop hook is
+  through, also while a controller in another host is still parking.
 - Send no command in `prepare`. It reaches a driver that stays, even when the
   `apply` is then refused.
 - Put `on_failure: suspend_deployment` on every host. Once the hosts are running,
@@ -386,9 +386,11 @@ not add step execution to manifests or provide remote process supervision.
   `suspend_deployment` the driver goes on with its last command.
 - A suspension is not kept: the next `apply` starts everything, the driver
   included. Look at `reiny status` first.
-- Before it stops anything for new hosts, the owner makes their directories and
-  log files, reads their `zenoh_config` and records the plan. If that fails or the
-  disk does not answer within 10 s, `apply` is refused and every host goes on.
+- Before it stops anything, the owner makes the directories and log files of the
+  new hosts, reads their `zenoh_config` and writes the new plan beside the
+  record, all away from its loop. If that fails or the disk does not answer
+  within 10 s, `apply` is refused, every host goes on and `reiny stop` is
+  answered. So it is for an `apply` that only removes hosts.
 - A replacement that hangs after its first stop (starting the new executable,
   reaping the old host, reading the stop note, a failing disk) is watched: when
   the owner makes no progress for 10 s, it closes the control connections of all
@@ -397,9 +399,10 @@ not add step execution to manifests or provide remote process supervision.
   about 4 s. Nothing more is started. The owner process itself goes on; once it
   gets past the hang, the deployment is `Failed` with that reason and the next
   `apply` starts it anew.
-  - If the disk hangs while a commanding host is replaced, the driver that stays
-    holds its last command for about 13 s. It needs a watchdog of its own on the
-    age of its commands.
+  - If the disk hangs while a commanding host is replaced, the stop hook of the
+    driver that stays begins 10.4 to 11.6 s after the hang, and the driver holds
+    its last command for that and the length of the hook. It needs a watchdog of
+    its own on the age of its commands.
   - `reiny stop` during the hang gets no answer and exits 1, saying that the
     deployment may still be running, although its hosts stop within 14 s.
   - If the hang never ends, end every `reiny apply` that is still waiting, then
@@ -1518,6 +1521,33 @@ or does not answer holds back neither a stop nor failure handling.
 - An `apply` writes the state once more before it changes anything. If that fails,
   the `apply` is refused with `the state cannot be saved, so nothing was changed`
   and the deployment goes on as before.
+- It then writes the new plan in full to `.reiny/prepared.json.next`, also before
+  it stops anything. If that fails, it is refused with `nothing was changed: the
+  new plan cannot be recorded`. Once what the plan replaces has stopped, the file
+  is renamed to `prepared.json`, which nothing reads: it is a record.
+  - With component hosts the rename is not waited for. The new hosts start at
+    once; if it fails, the owner logs `the plan on record is not the one that
+    runs` in `.reiny/owner.log`, and `apply` does not say so. The same is so for
+    an `apply` of process modules that stops nothing: it succeeds, with that line
+    in the log.
+  - `apply` gives everything up only when it has stopped something itself. With
+    process modules, if it has: a rename that fails or is not answered within
+    10 s stops everything, and `apply` says why. So does a new module that cannot
+    be started while the state cannot be written either. Otherwise what runs goes
+    on. A state that cannot be written still ends the owner once it changes.
+  - A start that fails is left to the restart policy: `apply` waits for
+    readiness, and succeeds when a restart heals it.
+  - A staging that fails may leave a half-written `prepared.json.next`; nothing
+    reads it. While the owner waits for a rename, it notices no process that
+    ends, lets no deadline run out and answers no `status`, for up to 10 s. The
+    wait for the state after a failed start is another of up to 10 s: about 20 s
+    together.
+  - Process modules that share a `bin_dir` share its frozen bundle too. Adding or
+    removing a module whose executable the others do not run, or changing one of
+    those files, restarts all of them: they count as stopped, and a rename that
+    fails then stops everything. Give each module its own `bin_dir`.
+  - After a `reiny stop` on a disk that never answers, `reiny status` may show
+    the state from before, such as `starting`.
 - Where the owner runs inside a longer-lived process and ends while the disk still
   holds a write, the deployment's lock is kept until that write has returned: it
   would otherwise land on the state of a new owner.
@@ -1525,8 +1555,8 @@ or does not answer holds back neither a stop nor failure handling.
   taken over). The one exception is the reservation of a remote host, which must be
   on disk before SSH is run: the owner waits up to 10 s for it and otherwise does
   not start the host. A `reiny stop` that arrives meanwhile waits that long too.
-- Not covered: the bindings and the plan are still written, without the sync, on
-  the owner's loop. A file system on which such a `write`, or creating a directory
+- Not covered: the bindings are still written, without the sync, on the owner's
+  loop. A file system on which such a `write`, or creating a directory
   or a module's log file, blocks still holds a start or an `apply`.
 
 ### Cancelling `apply`

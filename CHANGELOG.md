@@ -41,6 +41,8 @@ Details are below. **If a machine moves under reiny, read this list before you u
 - `reiny stop` **fails** when everything has ended but the record could not be written, and so
   does a foreground `run` or `apply` of components. An `apply` on a disk that takes no writes
   is refused.
+- An `apply` of process modules that has stopped some of them **stops everything** when it then
+  cannot record its plan, or cannot start a new module while the state cannot be written.
 - A repeated `apply` of a component deployment **keeps the hosts it does not change**, a hung
   one too: `reiny stop`, then `apply`, restarts it. Waiting for readiness fails at once when
   such a deployment is degraded after admission.
@@ -275,6 +277,28 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   `stopped, but the state could not be saved: ...`, as for any record that fails after
   the modules have ended.
 
+#### An `apply` whose plan cannot be recorded leaves the deployment running
+
+- The owner writes the new plan in full beside `.reiny/prepared.json` before it
+  stops anything, and only renames it afterwards. When the plan could not be
+  written, `apply` failed after the modules or hosts to be replaced had been
+  stopped, and they stayed stopped. It is now refused before anything stops.
+- For process modules of which the `apply` has stopped some: if the rename fails,
+  or a disk does not answer it within 10 s, everything is stopped with its cleanup
+  and `apply` says why. So it is when a new module cannot be started and the state
+  cannot be written. An `apply` that has stopped nothing waits for no rename and
+  never stops the deployment itself.
+- A write of the state that fails once during an `apply` and then goes through
+  stops nothing; the `apply` still names it.
+- Component hosts do not wait for the rename: a failure is logged, and the hosts
+  are replaced all the same.
+- Neither the write nor the rename runs on the owner's loop: a disk that does not
+  answer them holds back no `reiny stop`.
+- So it is for component hosts, also for an `apply` that only removes some: that
+  one still wrote the plan on the loop, so that a hanging disk held `reiny stop`.
+- An `apply` of another root, deployment or domain is refused before anything is
+  written, and an `apply` that ends without adopting its plan leaves the record.
+
 #### A log that cannot be written no longer ends a module
 
 - With stdout and stderr on a full disk, or on a pipe that nobody reads any more, the
@@ -355,7 +379,7 @@ program among them now stops when the owner is gone, unless the wrapper runs
 #### A replacement and the disk, and an owner that hangs in it
 
 - What new component hosts need from the disk (directories, log files,
-  `zenoh_config`, the plan record) is made before anything is stopped, and not on
+  `zenoh_config`) is made before anything is stopped, and not on
   the owner's loop. A disk that fails or hangs there refuses the `apply`; before,
   it could hang the owner after the old host had ended.
 - An owner that hangs in a replacement of component hosts after its first stop,
@@ -431,6 +455,9 @@ program among them now stops when the owner is gone, unless the wrapper runs
   more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 - The `tracing` subscriber that `run_with` installs still writes on the thread that
   logs.
+- While the owner waits for the new plan to be renamed, or for the state after a failed
+  start, it notices no process that ends, lets no deadline run out and answers no `status`:
+  up to 10 s each, about 20 s together.
 
 ## 0.12.0 - 2026-12-25
 

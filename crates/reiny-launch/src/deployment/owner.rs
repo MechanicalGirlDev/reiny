@@ -16,8 +16,8 @@ use super::{
     ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
     PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
     STOP_GRACE, SshTarget, StopNotice, TICK, UNSAVED, Waiter, atomic_json, authenticated, digest,
-    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote,
-    replace_json, reply, validate_prepared,
+    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
+    validate_prepared,
 };
 use crate::CancelToken;
 
@@ -619,22 +619,41 @@ impl Owner<'_> {
     fn apply(&mut self, mut prepared: PreparedDeployment) -> Result<()> {
         prepared.root = std::fs::canonicalize(&prepared.root)?;
         validate_prepared(&prepared, &CancelToken::default())?;
+        let staged = self.stage_plan(&prepared).recv()??;
         let since = applying::Since {
             interrupted: &|| false,
             failed: self.failure().is_some(),
         };
-        self.adopt(prepared, &since)
+        self.adopt(prepared, &staged, &since)
     }
 
-    /// Adopt a verified plan. `since` says what has happened meanwhile.
-    fn adopt(&mut self, prepared: PreparedDeployment, since: &applying::Since) -> Result<()> {
+    /// An owner serves one deployment of one root.
+    fn same_deployment(&self, prepared: &PreparedDeployment) -> Result<()> {
         ensure!(
             prepared.root == self.desired.root
                 && prepared.deployment == self.desired.deployment
                 && prepared.domain == self.desired.domain,
             "apply cannot change owner root, deployment, or domain"
         );
+        Ok(())
+    }
+
+    /// Adopt a verified plan that `staged` holds. `since` says what has happened meanwhile.
+    fn adopt(
+        &mut self,
+        prepared: PreparedDeployment,
+        staged: &plan_record::StagedPlan,
+        since: &applying::Since,
+    ) -> Result<()> {
+        self.same_deployment(&prepared)?;
+        // What had failed before is no failure of this `apply`.
+        self.writer
+            .failure()
+            .context("an earlier write of the state failed, so nothing was changed; apply again")?;
+        let down = self.failed_now();
         self.finish_retiring()?;
+        // `give_up` is for an `apply` that has stopped something, and for no other.
+        let mut stopped = false;
         if self.hosted.is_some() || !prepared.components.is_empty() {
             if self.identical_hosted(&prepared)? {
                 return Ok(());
@@ -645,13 +664,18 @@ impl Owner<'_> {
             );
             if self.hosted.is_some()
                 && !prepared.components.is_empty()
-                && self.replace_hosts(&prepared, since)?
+                && self.replace_hosts(&prepared, staged, since)?
             {
                 return Ok(());
             }
             if self.hosted.is_some() {
                 self.lifelines.watch()?;
             }
+            stopped = !self.children.is_empty()
+                || self
+                    .hosted
+                    .as_ref()
+                    .is_some_and(hosted::Hosted::has_children);
             self.stop_all()?;
             super::remote::refuse_unresolved(&self.desired.root)?;
             self.hosted = None;
@@ -672,19 +696,27 @@ impl Owner<'_> {
             })
             .cloned()
             .collect();
+        stopped |= !removed.is_empty();
         if let Err(error) = self.retire(&removed, &prepared) {
-            if !self.staged.is_empty() {
-                self.restore_record();
-            }
             self.resume_observing();
             return Err(error);
         }
         // Stopping what the plan replaces takes a while, in which a stop may arrive.
+        // The record is waited for only where a failure may stop everything: with process
+        // modules of which some have been stopped.
+        let recorded = if (since.interrupted)() {
+            Ok(())
+        } else if stopped && prepared.components.is_empty() {
+            self.commit_plan(staged, since.interrupted)
+        } else {
+            self.record_later(staged);
+            Ok(())
+        };
         if (since.interrupted)() {
-            self.stop_all()?;
-            self.status.phase = DeploymentPhase::Stopped;
-            self.publish()?;
-            anyhow::bail!(applying::STOPPED);
+            return self.stopped_over_an_apply();
+        }
+        if let Err(error) = recorded {
+            return self.give_up(error);
         }
         self.desired = prepared;
         self.install_desired_status();
@@ -693,9 +725,74 @@ impl Owner<'_> {
         self.attempts.clear();
         self.status.error = None;
         self.status.phase = DeploymentPhase::Starting;
+        let kept: BTreeSet<_> = self.children.keys().cloned().collect();
         self.reconcile()?;
         self.observe()?;
-        self.publish()
+        // A start that failed is left to the restart policy, and whoever waits for readiness
+        // is told of it. Only a disk that then takes neither the files of a start nor the
+        // state leaves a plan half taken over, for which something has been stopped.
+        let in_vain = |name: &String| !kept.contains(name) && !down.contains(name);
+        if !(stopped && self.failed_now().iter().any(in_vain)) {
+            return self.publish();
+        }
+        // What a write of this `apply` has already said goes into the answer and decides
+        // nothing: the disk may be well again.
+        let earlier = self.writer.failure();
+        match self.write_present_state(since.interrupted)? {
+            None => return self.stopped_over_an_apply(),
+            Some(Err(error)) => {
+                return self.give_up(
+                    error.context("the new plan cannot be started and the state cannot be saved"),
+                );
+            }
+            Some(Ok(())) => {}
+        }
+        let published = self.publish();
+        earlier.and(published)
+    }
+
+    /// A stop arrived while an `apply` was taking its plan over.
+    fn stopped_over_an_apply(&mut self) -> Result<()> {
+        self.stop_all()?;
+        self.status.phase = DeploymentPhase::Stopped;
+        self.publish()?;
+        anyhow::bail!(applying::STOPPED);
+    }
+
+    /// Write the present state, changed or not, and wait for that write and no other, as
+    /// `commit_plan` does: `None` when a stop is asked for meanwhile, and otherwise what
+    /// became of it.
+    fn write_present_state(
+        &mut self,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Option<Result<()>>> {
+        self.status.revision = self
+            .status
+            .revision
+            .checked_add(1)
+            .context("state revision exhausted")?;
+        let state = self.status.clone();
+        self.published = Some(state.clone());
+        let (sender, answer) = std::sync::mpsc::sync_channel(1);
+        self.writer
+            .write(self.cache.join("state.json"), move |path| {
+                let written = atomic_json(path, &state);
+                let failed = written.as_ref().err().map(|error| format!("{error:#}"));
+                drop(sender.send(failed));
+                written
+            });
+        let deadline = Instant::now() + super::state_writer::SAVE_LIMIT;
+        Ok(loop {
+            // The wait is bounded here: it is no hang of the loop.
+            self.lifelines.progress();
+            match answer.recv_timeout(TICK) {
+                Ok(None) => break Some(Ok(())),
+                Ok(Some(error)) => break Some(Err(anyhow::anyhow!(error))),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if interrupted() => break None,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(_) => break Some(Err(anyhow::anyhow!("the disk does not answer"))),
+            }
+        })
     }
 
     /// Stop the `removed` processes and hand observation over to `prepared`.
@@ -703,16 +800,32 @@ impl Owner<'_> {
         self.stop_names(removed)?;
         // Stop with the old observer registry: removed namespaces and replaced
         // providers may no longer be reachable through the new configuration.
-        self.observer.configure(prepared)?;
-        // A plan with staged hosts was recorded with what they need.
-        if !self.staged.is_empty() {
-            return Ok(());
-        }
-        replace_json(&self.cache.join("prepared.json"), prepared).inspect_err(|_| {
-            if let Err(error) = self.observer.configure(&self.desired) {
-                tracing::error!(%error, "could not restore the observer of the running plan");
-            }
-        })
+        self.observer.configure(prepared)
+    }
+
+    /// The plan could be neither kept nor taken over as a whole: stop everything.
+    fn give_up(&mut self, reason: anyhow::Error) -> Result<()> {
+        self.stop_all()?;
+        self.status.phase = DeploymentPhase::Failed;
+        self.status.error = Some(format!("{reason:#}"));
+        self.note()?;
+        Err(reason)
+    }
+
+    /// What has no process because of a failure.
+    fn failed_now(&self) -> BTreeSet<String> {
+        let modules = self.status.modules.iter();
+        let hosts = self.status.component_hosts.iter();
+        modules
+            .filter(|(_, module)| module.phase == DeploymentPhase::Failed)
+            .map(|(name, _)| name)
+            .chain(
+                hosts
+                    .filter(|(_, host)| host.error.is_some())
+                    .map(|(name, _)| name),
+            )
+            .cloned()
+            .collect()
     }
 
     /// `stop_names` leaves the phase at `Stopping`, in which `observe` does nothing.
@@ -1278,6 +1391,7 @@ mod applying;
 mod asking;
 mod attempts;
 mod connections;
+mod plan_record;
 mod readiness;
 mod replace;
 mod retiring;

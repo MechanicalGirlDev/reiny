@@ -198,7 +198,7 @@ impl Deployment {
     }
 }
 
-pub(super) fn one_module(
+pub(in crate::deployment::owner) fn one_module(
     root: &Path,
     script: &str,
     configure: impl FnOnce(&mut RunSpec),

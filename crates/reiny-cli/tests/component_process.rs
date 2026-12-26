@@ -12,6 +12,8 @@ mod qos;
 mod remote;
 #[path = "component_process/semantics.rs"]
 mod semantics;
+#[path = "component_process/unrecorded.rs"]
+mod unrecorded;
 #[path = "component_process/unrecorded_stop.rs"]
 mod unrecorded_stop;
 
@@ -287,6 +289,7 @@ async fn hosted_cli_placement_delivery_rejection_and_process_cleanup() -> Result
     local::delivery_and_rejection(&hosts, &endpoint).await?;
     qos::output_policies(&hosts, &endpoint).await?;
     abnormal_exit(&hosts, &endpoint).await?;
+    unrecorded::plan(&hosts, &endpoint).await?;
     rejection(&hosts, &endpoint).await?;
     semantics::admission(&hosts, &endpoint).await?;
     owner_control::startup_stdin_eof(&hosts, &endpoint).await?;
