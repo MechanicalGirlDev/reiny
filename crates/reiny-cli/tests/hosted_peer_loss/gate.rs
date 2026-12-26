@@ -160,6 +160,10 @@ fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) 
         Ok(main.status()?["phase"] == "suspended")
     })?;
     drop(held);
+    // The wait that ended early has left nothing behind that takes the lock now: an
+    // owner that lives on would hold it itself.
+    std::thread::sleep(Duration::from_secs(1));
+    drop(hold(root, PRODUCER)?);
     main.stop()?;
     Ok(())
 }

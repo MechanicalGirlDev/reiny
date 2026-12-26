@@ -129,6 +129,8 @@ impl Owner<'_> {
             self.note()?;
             std::thread::park_timeout(TICK);
         }
+        // Nobody takes the answer any more, and one that stays untaken keeps its locks.
+        self.gate.clear();
         Ok(Ok(Locks::default()))
     }
 

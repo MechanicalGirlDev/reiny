@@ -983,10 +983,11 @@ impl Owner<'_> {
     }
 
     fn stop_all(&mut self) -> Result<()> {
+        // First: a check that nobody asks about any more would keep its locks.
+        self.drop_held();
         if self.hosted.is_some() {
             return self.stop_hosted();
         }
-        self.drop_held();
         // What is being stopped for a fault ends first; a failure there keeps nobody running.
         let finished = self.retire_before_stop();
         self.retries.clear();
