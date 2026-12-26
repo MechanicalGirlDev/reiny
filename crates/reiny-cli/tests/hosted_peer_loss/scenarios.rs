@@ -41,7 +41,7 @@ fn all_flows(net: &Net) -> Result<()> {
         .chain(&[TO_SOURCE])
         .copied()
         .collect();
-    net.events.grows(&flows, 5)
+    net.events.grows(&flows, 5).inspect_err(|_| net.dump())
 }
 
 /// The two kept hosts, `consumer` first.
