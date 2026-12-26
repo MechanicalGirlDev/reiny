@@ -1725,6 +1725,9 @@ keep the driver and the code that parks the robot in one module, which parks fir
 then releases. Or let the driver itself bring the robot to its safe pose within its
 2 s; that also works when the owner dies. After a stop request `Subscriber::recv`
 returns `None`, so a cleanup cannot read the joint state from a subscription.
+A known limit (0.12.1 too): where the bus does not answer and a stop comes within a
+moment of a fault, the owner has not learned of the fault yet and asks all modules at
+once, so the driver can end before the faulty controller has parked.
 
 reiny 0.12.1 and earlier do not handle SIGTERM in `run` and `apply`, and in a
 container the modules are killed without cleanup. There, set `STOPSIGNAL SIGINT`;
