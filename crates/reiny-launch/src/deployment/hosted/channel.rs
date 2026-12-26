@@ -15,6 +15,19 @@ use reiny_core::host_protocol::{
 use super::super::IO_TIMEOUT;
 use super::codec;
 
+/// How long the message can be that a connection authenticates with. A host's registrations are
+/// far below it; a stranger must not make the owner hold 8 MiB.
+const UNPROVEN_BYTES: usize = 1 << 20;
+
+/// Whether `presented` is the nonce of the session, in a time that does not tell how much of
+/// it was right.
+pub(super) fn nonce_matches(expected: &Nonce, presented: &Nonce) -> bool {
+    let pairs = expected.as_bytes().iter().zip(presented.as_bytes());
+    pairs.fold(0_u8, |difference, (left, right)| {
+        difference | (left ^ right)
+    }) == 0
+}
+
 struct Pending {
     bytes: Vec<u8>,
     written: usize,
@@ -103,7 +116,7 @@ impl Channel {
     }
 
     pub(super) fn next(&mut self) -> Result<Option<HostMessage>> {
-        let Some(envelope) = self.frame()? else {
+        let Some(envelope) = self.frame(usize::MAX)? else {
             return Ok(None);
         };
         self.believe(envelope).map(Some)
@@ -112,20 +125,16 @@ impl Channel {
     /// The first message of a connection that nothing is known of yet, if it authenticates
     /// with `nonce`. Anything else is an error. Nothing else of it has been checked.
     pub(super) fn proof(&mut self, nonce: &Nonce) -> Result<Option<Envelope<HostMessage>>> {
-        let Some(envelope) = self.frame()? else {
+        let Some(envelope) = self.frame(UNPROVEN_BYTES)? else {
             return Ok(None);
         };
         let HostMessage::Authenticate(proof) = &envelope.body else {
             bail!("first host message must authenticate");
         };
-        let difference = nonce
-            .as_bytes()
-            .iter()
-            .zip(proof.nonce.as_bytes())
-            .fold(0_u8, |difference, (left, right)| {
-                difference | (left ^ right)
-            });
-        ensure!(difference == 0, "host authentication rejected");
+        ensure!(
+            nonce_matches(nonce, &proof.nonce),
+            "host authentication rejected"
+        );
         Ok(Some(envelope))
     }
 
@@ -136,7 +145,8 @@ impl Channel {
         Ok(envelope.body)
     }
 
-    fn frame(&mut self) -> Result<Option<Envelope<HostMessage>>> {
+    /// The next message, which may announce `limit` bytes at most, within the protocol's own.
+    fn frame(&mut self, limit: usize) -> Result<Option<Envelope<HostMessage>>> {
         let mut budget = 64 * 1024;
         while budget > 0 {
             let reading_header = self.header_used < self.header.len();
@@ -167,7 +177,12 @@ impl Channel {
             if reading_header {
                 self.header_used += count;
                 if self.header_used == self.header.len() {
-                    self.payload.resize(payload_length(self.header)?, 0);
+                    let length = payload_length(self.header)?;
+                    ensure!(
+                        length <= limit,
+                        "a host message of {length} bytes before authentication; at most {limit}"
+                    );
+                    self.payload.resize(length, 0);
                 }
             } else {
                 self.payload_used += count;

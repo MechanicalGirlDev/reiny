@@ -44,13 +44,24 @@ impl Door {
         }
     }
 
+    /// What was turned away, as a sentence to add to the failure of a start: it need not be
+    /// why the start failed.
     pub(super) fn turned_away(&self) -> Option<String> {
-        if self.crowded_out == 0 {
-            return self.turned_away.clone();
+        let count = self.crowded_out;
+        if count > 0 {
+            let (noun, was) = if count == 1 {
+                ("connection", "was")
+            } else {
+                ("connections", "were")
+            };
+            return Some(format!(
+                "also, {count} {noun} that had not authenticated {was} dropped to make room for \
+                 newer ones"
+            ));
         }
+        let why = self.turned_away.as_ref()?;
         Some(format!(
-            "{} connections that had not authenticated were dropped to make room for newer ones",
-            self.crowded_out
+            "also, a connection was turned away before it authenticated: {why}"
         ))
     }
 
@@ -247,12 +258,16 @@ mod tests {
         Ok(())
     }
 
-    /// Why the door turned the connection away that sent `bytes`, if it did.
-    fn told(door: &mut Door, identity: &SessionIdentity, bytes: &[u8]) -> Result<Option<String>> {
+    /// A connection that has sent `bytes`, and why the door turned one away, if it did.
+    fn told(
+        door: &mut Door,
+        identity: &SessionIdentity,
+        bytes: &[u8],
+    ) -> Result<(TcpStream, Option<String>)> {
         let mut peer = TcpStream::connect(door.listener.local_addr()?)?;
         peer.write_all(bytes)?;
         assert!(!admitted(door, identity, SEEN)?);
-        Ok(door.turned_away())
+        Ok((peer, door.turned_away()))
     }
 
     /// The length is all it takes: nothing of such a message is read or held.
@@ -260,9 +275,11 @@ mod tests {
     fn a_stranger_is_turned_away_as_it_announces_more_than_a_proof_can_be() -> Result<()> {
         let (mut door, _, identity, _) = door()?;
         let within = frame_header(&vec![b' '; 1 << 20])?;
-        assert_eq!(told(&mut door, &identity, &within)?, None);
+        let (_held, why) = told(&mut door, &identity, &within)?;
+        assert_eq!(why, None);
         let beyond = frame_header(&vec![b' '; (1 << 20) + 1])?;
-        let why = told(&mut door, &identity, &beyond)?.unwrap_or_default();
+        let (_stranger, why) = told(&mut door, &identity, &beyond)?;
+        let why = why.unwrap_or_default();
         assert!(
             why.contains("1048577 bytes before authentication"),
             "{why:?}"
@@ -285,7 +302,8 @@ mod tests {
     #[test]
     fn what_was_turned_away_is_told_as_a_further_fact_in_one_sentence() -> Result<()> {
         let (mut door, address, identity, _) = door()?;
-        let why = told(&mut door, &identity, &[0xff; 8])?.unwrap_or_default();
+        let (_stranger, why) = told(&mut door, &identity, &[0xff; 8])?;
+        let why = why.unwrap_or_default();
         let also = "also, a connection was turned away before it authenticated: ";
         assert!(why.starts_with(also), "{why:?}");
         let _host = TcpStream::connect(address)?;

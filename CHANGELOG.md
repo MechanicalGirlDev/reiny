@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A connection that has not authenticated to the owner is held to 1 MiB
+
+- A connection to a component host session that announces a first message of more
+  than 1 MiB is turned away before anything of it is held (the protocol allows 8 MiB
+  once the host is in). A start that fails names what was turned away as a further
+  fact, not as its cause.
+
 ### A stray connection no longer fails the start of a component host
 
 - The owner took the first connection on the host's loopback port for the host. A

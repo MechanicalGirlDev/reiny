@@ -95,7 +95,7 @@ impl Hosted {
             .and_then(|session| session.door.as_ref()?.turned_away());
         match turned_away {
             Some(why) => {
-                let error = format!("{error}; a connection was dropped: {why}");
+                let error = format!("{error}; {why}");
                 record(deployment, name, &error)?;
             }
             None => record(deployment, name, error)?,

@@ -142,14 +142,10 @@ impl Session {
             "duplicate host authentication"
         );
         let nonce = self.nonce.take().context("consumed host nonce")?;
-        let difference = nonce
-            .as_bytes()
-            .iter()
-            .zip(proof.nonce.as_bytes())
-            .fold(0_u8, |difference, (left, right)| {
-                difference | (left ^ right)
-            });
-        ensure!(difference == 0, "host authentication rejected");
+        ensure!(
+            super::channel::nonce_matches(&nonce, &proof.nonce),
+            "host authentication rejected"
+        );
         ensure!(
             proof.compatibility == Compatibility::current(3),
             "host compatibility mismatch"
