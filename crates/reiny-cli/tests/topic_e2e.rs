@@ -7,6 +7,9 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[cfg(unix)]
+mod full_pipe;
+
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -499,7 +502,7 @@ fn topic_node_service_against_live_launch() {
             buffer,
             reiny::bindings::Replay::Live,
             |mut it: Command| {
-                let (_reader, writer) = full_pipe();
+                let (_reader, writer) = full_pipe::full_pipe().unwrap();
                 let mut child = it
                     .stdout(writer)
                     .stderr(Stdio::null())
@@ -645,24 +648,4 @@ fn topic_node_service_against_live_launch() {
         !reiny(&["topic", "pub", "Nope", "{}"]).status.success(),
         "an undescribed type must fail rather than guess"
     );
-}
-
-/// A pipe filled to the last byte, which stays so while the reader is held.
-#[cfg(unix)]
-fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
-    use std::io::Write as _;
-    use std::os::fd::AsRawFd as _;
-
-    let (reader, mut writer) = std::io::pipe().expect("pipe");
-    let fd = writer.as_raw_fd();
-    // SAFETY: `fd` is the open write end that `writer` holds.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: as above.
-    let set = |flags: libc::c_int| assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
-    set(flags | libc::O_NONBLOCK);
-    for chunk in [4096, 1] {
-        while writer.write(&vec![b'x'; chunk]).is_ok() {}
-    }
-    set(flags & !libc::O_NONBLOCK);
-    (reader, writer)
 }

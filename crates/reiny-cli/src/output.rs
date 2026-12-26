@@ -134,8 +134,12 @@ fn finish_all(queues: &[&Queue], deadline: Instant, for_the_last: Duration) {
     for queue in queues {
         drop(queue.wait_until_written(queue.state(), early));
     }
-    for queue in queues {
-        queue.keep_the_last();
+    let lost: u64 = queues.iter().map(|queue| queue.keep_the_last()).sum();
+    // Before the last error, on standard error, which is the last of the queues.
+    if lost > 0
+        && let Some(errors) = queues.last()
+    {
+        errors.tell_first(lost);
     }
     for queue in queues {
         drop(queue.wait_until_written(queue.state(), deadline));
@@ -203,6 +207,11 @@ fn write_to(stream: Stream, bytes: &[u8]) -> io::Result<()> {
         }
         Stream::Err => io::stderr().write_all(bytes),
     }
+}
+
+fn lines(bytes: &[u8]) -> u64 {
+    let ends = bytes.split_inclusive(|byte| *byte == b'\n').count();
+    u64::try_from(ends.max(1)).unwrap_or(u64::MAX)
 }
 
 fn lost_note(lost: u64) -> String {
@@ -297,7 +306,8 @@ impl Queue {
         if let Some(sink) = self.direct.get() {
             // As a line of the queue, this one may be lost, and is counted then.
             let failed = write_through(sink, stream, &bytes).is_err();
-            let missing = std::mem::take(&mut self.state().lost) + u64::from(failed);
+            let failed = if failed { lines(&bytes) } else { 0 };
+            let missing = std::mem::take(&mut self.state().lost) + failed;
             let note = || lost_note(missing);
             if missing > 0 && write_through(sink, Stream::Err, note().as_bytes()).is_err() {
                 self.state().lost += missing;
@@ -307,7 +317,7 @@ impl Queue {
         let mut state = self.state();
         // One line longer than the capacity still goes out when nothing else waits.
         if !last && state.bytes > 0 && state.bytes + bytes.len() > self.capacity {
-            state.lost += 1;
+            state.lost += lines(&bytes);
             return;
         }
         let done = None;
@@ -365,12 +375,35 @@ impl Queue {
         }
     }
 
-    /// Drop what has not gone out, but for the last error.
-    fn keep_the_last(&self) {
+    /// Drop what has not gone out, but for the last error. Returns how many lines that loses,
+    /// with those that are lost and not yet told.
+    fn keep_the_last(&self) -> u64 {
         let mut state = self.state();
-        if state.writing || !state.waiting.is_empty() {
-            state.waiting.retain(|entry| entry.last);
+        if !state.writing && state.waiting.is_empty() {
+            return 0;
         }
+        let mut lost = std::mem::take(&mut state.lost);
+        state.waiting.retain(|entry| {
+            if !entry.last {
+                lost += lines(&entry.bytes);
+            }
+            entry.last
+        });
+        lost
+    }
+
+    /// Put the note of `lost` lines ahead of what waits.
+    fn tell_first(&self, lost: u64) {
+        let note = Entry {
+            stream: Stream::Err,
+            bytes: lost_note(lost).into_bytes(),
+            done: None,
+            last: true,
+        };
+        let mut state = self.state();
+        state.bytes += note.bytes.len();
+        state.waiting.push_front(note);
+        self.changed.notify_all();
     }
 
     fn wait_until_written<'a>(
@@ -422,7 +455,8 @@ impl Queue {
             match entry.done {
                 // Nobody is left to tell when the wait was given up.
                 Some(done) => drop(done.send(result)),
-                None => state.lost += u64::from(result.is_err()),
+                None if result.is_err() => state.lost += lines(&entry.bytes),
+                None => {}
             }
         }
     }
@@ -578,7 +612,10 @@ mod tests {
         assert!(waited >= PATIENCE, "{waited:?}");
         drop(release);
         drain(&queue);
-        assert_eq!(sink.text(), "held\nwhy\n");
+        assert_eq!(
+            sink.text(),
+            "held\nWARN reiny: 1 log lines were lost: the log did not take them\nwhy\n"
+        );
         Ok(())
     }
 
@@ -644,6 +681,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn what_the_end_drops_is_told_before_the_last_error() -> Result<()> {
+        let sink = Sink::default();
+        let (taken, release) = sink.hold();
+        let queue = sink.queue(64);
+        put(&queue, "held");
+        taken.recv_timeout(SOON)?;
+        put(&queue, "one");
+        put(&queue, "two\nthree");
+        queue.hand_over(Stream::Err, b"why\n".to_vec(), true);
+
+        let began = Instant::now();
+        let ending = Arc::clone(&queue);
+        let ended = std::thread::spawn(move || finish_all(&[&ending], began + SOON, ALMOST));
+        // What is left once the end has cut it down.
+        while queue.state().waiting.iter().any(|entry| !entry.last) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        drop(release);
+        ended
+            .join()
+            .map_err(|_| anyhow::anyhow!("the end panicked"))?;
+
+        assert_eq!(
+            sink.text(),
+            "held\nWARN reiny: 3 log lines were lost: the log did not take them\nwhy\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_queue_still_takes_the_last_error() -> Result<()> {
+        let sink = Sink::default();
+        let (taken, release) = sink.hold();
+        let queue = sink.queue(4);
+        put(&queue, "held");
+        taken.recv_timeout(SOON)?;
+        put(&queue, "fills it");
+
+        queue.hand_over(Stream::Err, b"why\n".to_vec(), true);
+        drop(release);
+        drain(&queue);
+
+        assert!(sink.text().contains("why\n"), "{}", sink.text());
+        Ok(())
+    }
+
     /// An output that hangs must not use up the time in which the other one is cut down to the
     /// error.
     #[test]
@@ -664,7 +749,7 @@ mod tests {
         let ended = std::thread::spawn(move || {
             finish_all(&[&ending[0], &ending[1]], began + SOON, ALMOST);
         });
-        while errors.state().waiting.len() > 1 {
+        while errors.state().waiting.iter().any(|entry| !entry.last) {
             std::thread::sleep(Duration::from_millis(10));
         }
         let cut = began.elapsed();
