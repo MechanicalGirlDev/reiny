@@ -32,7 +32,10 @@
 - **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
   look at the time of a request: with a bus that is slow towards it, the module that
   replaces another one can be stopped by the request for the old one, also where 0.12.0
-  did not do that. On Windows every request is obeyed, as before.
+  did not do that: with a delay of 4 s the new CLI with an old module does worse than the old
+  CLI with it. On Windows every request is obeyed, as before.
+- What stays: a module that has closed one of its contexts keeps the mark of a withdrawal,
+  so a link to it that is cut for 2 s or more still stops it, as before.
 - What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
   more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 
