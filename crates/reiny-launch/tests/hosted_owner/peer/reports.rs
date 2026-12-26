@@ -31,6 +31,9 @@ pub(super) fn send(
                 | Fault::Commit
                 | Fault::UnrequestedCancel
                 | Fault::BlockPrepare
+                | Fault::BinaryStranger
+                | Fault::SilentStranger
+                | Fault::Strangers
                 | Fault::Healthy => assignment.bindings.namespace,
             },
             endpoint_namespace: assignment.bindings.endpoint_namespace.clone(),
