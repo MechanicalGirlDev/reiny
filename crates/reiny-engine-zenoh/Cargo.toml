@@ -12,8 +12,8 @@ keywords = ["reiny", "zenoh", "pubsub", "distributed"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
-reiny-engine = { path = "../reiny-engine", version = "0.12.0" }
-reiny-core = { path = "../reiny-core", version = "0.12.0", features = ["bindings"] }
+reiny-engine = { path = "../reiny-engine", version = "0.12.1" }
+reiny-core = { path = "../reiny-core", version = "0.12.1", features = ["bindings"] }
 zenoh = { workspace = true }
 anyhow = { workspace = true }
 serde_json = "1"
@@ -23,8 +23,8 @@ tracing = { workspace = true }
 # The tests listen on port 0 and ask where (`SessionInfo::locators`, an unstable API). Without this
 # they compile only in a workspace build, where another package enables the feature.
 zenoh = { workspace = true, features = ["unstable"] }
-reiny = { path = "../reiny", version = "0.12.0", features = ["conformance"] }
-reiny-engine = { path = "../reiny-engine", version = "0.12.0", features = ["conformance"] }
+reiny = { path = "../reiny", version = "0.12.1", features = ["conformance"] }
+reiny-engine = { path = "../reiny-engine", version = "0.12.1", features = ["conformance"] }
 prost = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 flume = "0.12"
