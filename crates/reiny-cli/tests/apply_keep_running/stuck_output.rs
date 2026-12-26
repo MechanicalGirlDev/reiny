@@ -1,0 +1,182 @@
+//! An output that is there and takes nothing: a full pipe that nobody reads. It must not keep a
+//! signal from working, nor a command that only reports from ending.
+
+use std::io::{PipeReader, PipeWriter, Write as _};
+use std::os::fd::AsRawFd as _;
+use std::process::{Command, ExitStatus, Stdio};
+
+use super::closed_output::Sink;
+use super::*;
+
+/// How long a command has to end in.
+const SOON: Duration = Duration::from_secs(15);
+
+/// A pipe filled to the last byte. It stays so for as long as the reader is held.
+fn full_pipe() -> Result<(PipeReader, PipeWriter)> {
+    let (reader, mut writer) = std::io::pipe()?;
+    let fd = writer.as_raw_fd();
+    let nonblocking = |on: bool| {
+        // SAFETY: `fd` is the open write end that `writer` holds.
+        let done = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            let other = flags & !libc::O_NONBLOCK;
+            libc::fcntl(
+                fd,
+                libc::F_SETFL,
+                if on { flags | libc::O_NONBLOCK } else { other },
+            )
+        };
+        ensure!(done == 0, "fcntl: {}", std::io::Error::last_os_error());
+        Ok(())
+    };
+    nonblocking(true)?;
+    for chunk in [4096, 1] {
+        while writer.write(&vec![b'x'; chunk]).is_ok() {}
+    }
+    nonblocking(false)?;
+    Ok((reader, writer))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stuck {
+    Out,
+    Err,
+    Both,
+}
+
+/// `command` with the outputs that `stuck` names going nowhere, and the readers to hold.
+fn stick(mut command: Command, stuck: Stuck) -> Result<(Running, Vec<PipeReader>)> {
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut readers = Vec::new();
+    if stuck != Stuck::Err {
+        let (reader, writer) = full_pipe()?;
+        command.stdout(writer);
+        readers.push(reader);
+    }
+    if stuck != Stuck::Out {
+        let (reader, writer) = full_pipe()?;
+        command.stderr(writer);
+        readers.push(reader);
+    }
+    Ok((Running(command.spawn()?), readers))
+}
+
+fn ended(child: &mut Running, what: &str) -> Result<ExitStatus> {
+    let began = Instant::now();
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            return Ok(status);
+        }
+        ensure!(began.elapsed() < SOON, "{what} has not ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn signal(child: &Running, name: &str) -> Result<()> {
+    let sent = Command::new("kill")
+        .args([name, &child.0.id().to_string()])
+        .status()?;
+    ensure!(sent.success(), "kill {name}");
+    Ok(())
+}
+
+/// A foreground `run` becomes ready although nobody reads it, and a signal ends it.
+fn a_run_answers_a_signal(joined: bool, stuck: Stuck, events: bool, name: &str) -> Result<()> {
+    let case = format!("run joined={joined} {stuck:?} events={events} {name}");
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    if joined {
+        let apply = deployment.command(&["apply", "--detach", "--ready-timeout", READY]);
+        let applied = Sink::Gone.code(apply)?;
+        ensure!(applied == Some(0), "{case}: apply {applied:?}");
+    }
+    let mut arguments = vec!["run", "--ready-timeout", READY];
+    if events {
+        arguments.extend(["--events", "jsonl"]);
+    }
+    let (mut run, _readers) = stick(deployment.command(&arguments), stuck)?;
+    wait_until(&format!("{case}: the deployment"), || {
+        Ok(deployment
+            .status()
+            .is_ok_and(|status| status.phase == DeploymentPhase::Ready))
+    })?;
+    std::thread::sleep(Duration::from_secs(1));
+    ensure!(run.0.try_wait()?.is_none(), "{case}: ended by itself");
+    signal(&run, name)?;
+    ended(&mut run, &case)?;
+    Ok(())
+}
+
+#[test]
+fn a_first_run_that_is_not_read_answers_ctrl_c_and_a_termination() -> Result<()> {
+    for stuck in [Stuck::Out, Stuck::Err, Stuck::Both] {
+        a_run_answers_a_signal(false, stuck, false, "-INT")?;
+    }
+    a_run_answers_a_signal(false, Stuck::Both, false, "-TERM")
+}
+
+#[test]
+fn a_joined_run_that_is_not_read_answers_ctrl_c_and_a_termination() -> Result<()> {
+    for name in ["-INT", "-TERM"] {
+        a_run_answers_a_signal(true, Stuck::Both, false, name)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_event_stream_that_is_not_read_answers_ctrl_c_and_a_termination() -> Result<()> {
+    for name in ["-INT", "-TERM"] {
+        a_run_answers_a_signal(false, Stuck::Out, true, name)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn apply_and_stop_end_although_nobody_reads_them() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let apply = deployment.command(&["apply", "--detach", "--ready-timeout", READY]);
+    let (mut apply, _readers) = stick(apply, Stuck::Both)?;
+    assert_eq!(ended(&mut apply, "apply --detach")?.code(), Some(0));
+    let pid = deployment.pid(&deployment.status()?, "healthy")?;
+    let (mut stop, _readers) = stick(deployment.command(&["stop"]), Stuck::Both)?;
+    assert_eq!(ended(&mut stop, "stop")?.code(), Some(0));
+    wait_gone(pid)
+}
+
+/// A result waits for its reader, as long as no signal comes.
+#[test]
+fn a_status_that_is_not_read_waits_and_a_signal_ends_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let apply = deployment.command(&["apply", "--detach", "--ready-timeout", READY]);
+    ensure!(Sink::Gone.code(apply)? == Some(0), "apply");
+    for name in ["-INT", "-TERM"] {
+        let (mut status, _readers) = stick(deployment.command(&["status"]), Stuck::Out)?;
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(status.0.try_wait()?.is_none(), "status did not wait");
+        signal(&status, name)?;
+        ended(&mut status, name)?;
+    }
+    Ok(())
+}
+
+/// Both streams into one pipe that is read: nothing is lost and the order stays.
+#[test]
+fn what_is_read_comes_whole_and_in_order() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let (mut reader, writer) = std::io::pipe()?;
+    let mut apply = deployment.command(&["apply", "--detach", "--ready-timeout", READY]);
+    apply.stdout(writer.try_clone()?).stderr(writer);
+    let mut child = Running(apply.spawn()?);
+    drop(apply);
+    let mut said = String::new();
+    std::io::Read::read_to_string(&mut reader, &mut said)?;
+    assert_eq!(ended(&mut child, "apply")?.code(), Some(0), "{said}");
+    let log = said.find("preparation log:").context("no log line")?;
+    let record = said.find("\n{\n").context("no record")?;
+    assert!(log < record, "{said}");
+    assert!(said.ends_with("}\n"), "cut: {said}");
+    Ok(())
+}

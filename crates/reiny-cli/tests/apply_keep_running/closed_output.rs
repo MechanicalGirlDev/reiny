@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-enum Sink {
+pub(super) enum Sink {
     /// A pipe nobody reads any more, as after `| head -1`.
     Gone,
     /// Every write fails with "no space left on device".
@@ -33,7 +33,7 @@ impl Sink {
         Ok(command)
     }
 
-    fn code(self, command: Command) -> Result<Option<i32>> {
+    pub(super) fn code(self, command: Command) -> Result<Option<i32>> {
         Ok(self.take(command)?.status()?.code())
     }
 }
