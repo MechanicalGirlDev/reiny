@@ -107,3 +107,51 @@ fn what_is_held_back_is_not_started_after_a_suspension() -> Result<()> {
     assert!(owner.held.is_empty());
     Ok(())
 }
+
+/// Without an `apply` that waits for the answer, the owner stays and starts nothing by
+/// itself; a `stop` ends nothing and another look, as an `apply` makes, starts.
+#[test]
+fn an_owner_that_refused_everything_stays_until_it_is_asked_again() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let prepared = one_module(root.path(), RUNS, |_| {})?;
+    let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
+    let directory = owner.cache.join("alive");
+    std::fs::create_dir_all(&directory)?;
+    let held = std::fs::File::create(directory.join("left-0.lock"))?;
+    // SAFETY: `flock` on an open descriptor.
+    let locked = unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) };
+    ensure!(locked == 0, "flock");
+    owner.gate.limit = Duration::from_millis(300);
+
+    owner.status.phase = DeploymentPhase::Starting;
+    owner.reconcile()?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while owner.status.phase != DeploymentPhase::Failed {
+        ensure!(
+            Instant::now() < deadline,
+            "not refused: {:#?}",
+            owner.status
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        owner.observe()?;
+    }
+    let error = owner.status.error.clone().context("error")?;
+    assert!(error.starts_with("nothing was started: "), "{error}");
+    assert!(error.contains("left"), "{error}");
+
+    drop(held);
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(10));
+        owner.observe()?;
+    }
+    assert!(owner.children.is_empty(), "started by itself");
+    assert_eq!(owner.status.phase, DeploymentPhase::Failed);
+
+    // What an `apply` does with a plan it takes over.
+    owner.status.phase = DeploymentPhase::Starting;
+    owner.status.error = None;
+    owner.reconcile()?;
+    assert_eq!(owner.children.len(), 1);
+    owner.stop_all()?;
+    Ok(())
+}

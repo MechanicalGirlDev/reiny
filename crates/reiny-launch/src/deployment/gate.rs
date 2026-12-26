@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 
 use super::Command;
 
-#[cfg(unix)]
-mod unix;
+#[cfg_attr(unix, path = "gate/unix.rs")]
+#[cfg_attr(not(unix), path = "gate/other.rs")]
+mod platform;
 
 /// How long what is left of the generation before may take to end: the owner's lease
 /// needs up to about 4 s.
@@ -59,7 +60,7 @@ impl Locks {
     pub(super) fn hand_to(&self, name: &str, command: &mut Command) {
         #[cfg(unix)]
         if let Some(files) = self.held.get(name) {
-            unix::hand_to(files, command);
+            platform::hand_to(files, command);
         }
         #[cfg(not(unix))]
         let _ = (name, command);
@@ -88,6 +89,12 @@ pub(super) struct Gate {
     pub(super) limit: Duration,
     /// The checks under way, by what was asked.
     asked: BTreeMap<(Vec<String>, bool), Asked>,
+    /// A new check was not answered in time, and none has been since: the loop does not
+    /// wait for another, or a disk that hangs would hold it once for each module.
+    silent: bool,
+    /// The checks started from now on never answer.
+    #[cfg(test)]
+    hang: bool,
 }
 
 impl Gate {
@@ -96,6 +103,9 @@ impl Gate {
             directories,
             limit: LIMIT,
             asked: BTreeMap::new(),
+            silent: false,
+            #[cfg(test)]
+            hang: false,
         }
     }
 
@@ -112,7 +122,9 @@ impl Gate {
                 Ok(asked) => self.asked.insert(key.clone(), asked),
                 Err(error) => return Answer::Refused(cannot_tell(&error)),
             };
-            wait = FIRST;
+            if !self.silent {
+                wait = FIRST;
+            }
         }
         let Some(asked) = self.asked.get(&key) else {
             return Answer::Wait;
@@ -120,9 +132,13 @@ impl Gate {
         let report = match asked.answer.recv_timeout(wait) {
             Ok(Report::Held) => asked.answer.try_recv(),
             Ok(done) => Ok(done),
-            Err(RecvTimeoutError::Timeout) => Err(TryRecvError::Empty),
+            Err(RecvTimeoutError::Timeout) => {
+                self.silent |= !wait.is_zero();
+                Err(TryRecvError::Empty)
+            }
             Err(RecvTimeoutError::Disconnected) => Err(TryRecvError::Disconnected),
         };
+        self.silent &= report.is_err();
         let answer = match report {
             Ok(Report::Done(Ok(locks))) => Answer::Free(locks),
             Ok(Report::Done(Err(why))) => Answer::Refused(why),
@@ -151,19 +167,19 @@ impl Gate {
         let cancelled = Arc::clone(&cancel);
         let directories = self.directories.clone();
         let limit = self.limit;
+        #[cfg(test)]
+        let hang = self.hang;
         std::thread::Builder::new()
             .name("reiny-gate".into())
             .spawn(move || {
                 let end = Instant::now() + limit;
                 let mut told = false;
+                #[cfg(test)]
+                while hang && !cancelled.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 while !cancelled.load(Ordering::Acquire) {
-                    #[cfg(unix)]
-                    let looked = unix::look(&directories, &names, everything);
-                    #[cfg(not(unix))]
-                    let looked: Result<Locks, unix_free::Blocker> = {
-                        let _ = (&directories, &names, everything);
-                        Ok(Locks::default())
-                    };
+                    let looked = platform::look(&directories, &names, everything);
                     let done = match looked {
                         Ok(locks) => Ok(locks),
                         Err(blocker) if Instant::now() >= end => Err(blocker.describe()),
@@ -187,18 +203,6 @@ impl Gate {
             until: Instant::now() + self.limit + SILENCE,
             cancel,
         })
-    }
-}
-
-#[cfg(not(unix))]
-mod unix_free {
-    pub(super) struct Blocker;
-
-    impl Blocker {
-        #[expect(clippy::unused_self, reason = "there is never a blocker here")]
-        pub(super) fn describe(&self) -> String {
-            String::new()
-        }
     }
 }
 

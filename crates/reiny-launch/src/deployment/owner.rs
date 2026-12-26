@@ -897,6 +897,12 @@ impl Owner<'_> {
     fn refuse_all(&mut self, why: &str) {
         let error = format!("nothing was started: {why}");
         tracing::error!("{error}");
+        // Nothing of the plan is on its way any more.
+        for (name, module) in &mut self.status.modules {
+            if !self.children.contains_key(name) {
+                module.phase = DeploymentPhase::Stopped;
+            }
+        }
         self.status.phase = DeploymentPhase::Failed;
         self.status.error = Some(error);
     }

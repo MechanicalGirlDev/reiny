@@ -382,6 +382,23 @@ fn refused_while_something_stays(mode: &'static str) -> Result<()> {
     assert_eq!(deployment.starts().len(), 1, "{said}");
     assert!(runs(left), "what is left was killed");
 
+    // The `apply` that started the owner stops it: the record says why.
+    assert!(deployment.status().is_err(), "an owner stays");
+    let status = deployment
+        .command(&["status"])
+        .stdout(Stdio::piped())
+        .output()?;
+    let shown = String::from_utf8_lossy(&status.stdout);
+    assert!(shown.contains("nothing was started"), "{shown}");
+    assert!(shown.contains("\"owner_alive\": false"), "{shown}");
+    assert!(!shown.contains("\"starting\""), "{shown}");
+    // As for any deployment without an owner.
+    let stop = deployment.command(&["stop"]).output()?;
+    let refusal = String::from_utf8_lossy(&stop.stderr);
+    assert!(!stop.status.success(), "{refusal}");
+    assert!(refusal.contains("no live owner"), "{refusal}");
+    assert!(runs(left), "`stop` ended what is left");
+
     ensure!(
         Command::new("kill")
             .args(["-KILL", &left.to_string()])

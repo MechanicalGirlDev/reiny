@@ -10,6 +10,7 @@ use super::{Command, Locks, cannot_tell};
 
 /// The first line of a lock file, before the boot, the pid namespace and the `stat` of the
 /// process that was started.
+#[cfg(target_os = "linux")]
 const FORM: &str = "reiny-gate 1";
 /// The lowest number a lock is handed on with, out of the way of the numbers that programs
 /// and shells pick for themselves; the next ones where the limit of open files is lower.

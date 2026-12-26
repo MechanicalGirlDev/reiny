@@ -154,5 +154,48 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
     })?;
     drop(held);
     main.stop()?;
+    a_living_owner_that_refuses_everything(&net, &main, &root)
+}
+
+/// Every host changes, so all are stopped and started anew, and one lock is held: the
+/// `apply` that is told so stops the owner, and only another `apply` starts anything.
+fn a_living_owner_that_refuses_everything(net: &Net, main: &Deployment, root: &Path) -> Result<()> {
+    let layout = Layout::new(&HOSTS, false);
+    for round in ["apply", "stop"] {
+        main.prepare(net, &layout)?;
+        main.apply()?;
+        signal(pid(main, PRODUCER)?.context("producer")?, "-KILL")?;
+        wait("the owner to see the crash", || {
+            Ok(pid(main, PRODUCER)?.is_none())
+        })?;
+        let held = hold(root, PRODUCER)?;
+        net.rebuild()?;
+        main.prepare(net, &layout)?;
+        let refused = main.apply().err().context("apply beside a held lock")?;
+        println!("OBS all refused: {refused:#}");
+        let status = main.status()?;
+        println!(
+            "OBS status phase={} owner_alive={} error={}",
+            status["phase"], status["owner_alive"], status["error"]
+        );
+        ensure!(status["phase"] == "stopped" && status["owner_alive"] == false);
+        ensure!(hosts_running(root) == 0, "a host runs");
+        // Refused again while the lock is held.
+        ensure!(main.apply().is_err(), "a second apply beside the lock");
+        if round == "stop" {
+            // Nothing is left to stop.
+            ensure!(main.stop().is_err(), "a stop without an owner");
+        }
+        drop(held);
+        std::thread::sleep(Duration::from_secs(3));
+        ensure!(hosts_running(root) == 0, "started by itself");
+        main.apply()?;
+        ensure!(main.status()?["phase"] == "ready");
+        println!(
+            "OBS apply once free ({round}): ready, {} hosts",
+            hosts_running(root)
+        );
+        main.stop()?;
+    }
     Ok(())
 }

@@ -261,3 +261,20 @@ fn a_group_whose_number_was_given_to_another_process_is_not_waited_for() {
     newcomer.wait().expect("newcomer");
     drop(free(&mut gate, "drive"));
 }
+
+#[test]
+fn a_disk_that_does_not_answer_holds_the_loop_up_once_however_many_ask() {
+    let root = tempfile::tempdir().expect("root");
+    let mut gate = gate(root.path());
+    gate.hang = true;
+
+    let asked = Instant::now();
+    for module in 0..24 {
+        assert!(matches!(
+            gate.ask(&[format!("module{module}")], false),
+            Answer::Wait
+        ));
+    }
+
+    assert!(asked.elapsed() < FIRST * 3, "{:?}", asked.elapsed());
+}
