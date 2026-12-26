@@ -156,7 +156,7 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn stop(path: &Path) -> Result<()> {
+pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
     // Decided before anything is noted or sent, so that a refused stop cancels no `apply`.
     // Only the record of a running owner is compared, and in doubt it stops: what a crash
@@ -174,8 +174,13 @@ pub(crate) fn stop(path: &Path) -> Result<()> {
         }
     }
     let state = reiny_launch::stop(&root)?;
-    // The stop is done: what cannot be written is dropped. It is JSON with `--json` or without.
-    out!("{}", serde_json::to_string_pretty(&state)?);
+    // It is JSON with `--json` or without. Asked for with `--json` it is the result, which a
+    // script reads whole or is told; without, the stop is what was asked for, and it is done.
+    if json {
+        print_json(&state)?;
+    } else {
+        out!("{}", serde_json::to_string_pretty(&state)?);
+    }
     Ok(())
 }
 

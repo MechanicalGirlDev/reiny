@@ -1136,7 +1136,9 @@ An output that is there and takes nothing (a full pipe that nobody reads, a disk
 that does not answer) holds no signal and no stop. Log lines and what `apply`, `run`
 and `stop` print are never waited for: beyond 4 MiB waiting they are dropped, a later
 line says how many, and the command waits at most 500 ms for them as it ends. Results,
-`--events` and `--ready-json` wait for their reader; after Ctrl+C (and whatever else
+`--events` and `--ready-json` wait for their reader (`bag record` goes on recording
+meanwhile); the record of `stop --json` is such a result too, so it exits with 1 if it
+cannot be written, although the deployment has stopped; after Ctrl+C (and whatever else
 asks the command to stop) for 500 ms more, and then what is not taken is lost, so the
 event stream can have a gap in `seq`.
 

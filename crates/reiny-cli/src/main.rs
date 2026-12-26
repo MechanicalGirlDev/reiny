@@ -264,10 +264,9 @@ fn dispatch(command: Command) -> Result<()> {
             applycmd::apply_args(args)
         }
         Command::Status { path, json } => modulecmd::status(&path, json),
-        // The record is printed as JSON with `--json` or without.
-        Command::Stop { path, json: _ } => {
+        Command::Stop { path, json } => {
             init_tracing("info");
-            modulecmd::stop(&path)
+            modulecmd::stop(&path, json)
         }
         Command::Supervise { prepared } => {
             output::owner_log();

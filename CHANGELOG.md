@@ -13,6 +13,11 @@
   many were dropped. The error that a command ends with comes before the rest.
 - **Changed:** results, `--events` and `--ready-json` still wait for their reader,
   but only for 500 ms once the command was asked to stop.
+- **Changed:** the record of `reiny stop --json` is a result: it waits for its
+  reader, and `stop` exits with 1 if it cannot be written, although the deployment
+  has stopped. Without `--json` it is printed as before.
+- `bag record --ready-json` records while nobody reads its `bag_ready`; it waited
+  before the first message.
 
 ### A connection that has not authenticated to the owner is held to 1 MiB
 

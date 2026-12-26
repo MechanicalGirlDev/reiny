@@ -444,10 +444,14 @@ enum RecordEvent<'a> {
 }
 
 fn record_event(event: &RecordEvent<'_>) -> Result<()> {
+    crate::output::deliver(event_line(event)?)?;
+    Ok(())
+}
+
+fn event_line(event: &RecordEvent<'_>) -> Result<Vec<u8>> {
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
-    crate::output::deliver(line)?;
-    Ok(())
+    Ok(line)
 }
 
 enum PendingRecord {
@@ -474,6 +478,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let untold = stop.clone();
     let runtime = tokio::runtime::Runtime::new()?;
     let interrupt = stop.clone();
     stop_on_signals(&runtime, move || {
@@ -498,15 +503,23 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     };
     let mut registered = register_record(engine, bindings, contracts, domain, stop)?;
     anyhow::ensure!(!*stopping.borrow(), "bag registration cancelled");
-    record_event(&RecordEvent::BagReady {
+    let ready = event_line(&RecordEvent::BagReady {
         v: 1,
         domain: &registered.domain,
         inputs: registered.bindings.inputs.len(),
         sources: registered.contracts.len(),
     })?;
+    // Waited for beside the recording, which a reader that is slow must not hold.
+    let told = std::thread::spawn(move || {
+        crate::output::deliver(ready).inspect_err(|_| {
+            untold.send_replace(true);
+        })
+    });
     let result = runtime.block_on(registered.record_pending(args, &mut state, &mut stopping));
     // Even a rejected sample leaves an inspectable finalized file, but never a success sentinel.
     state.writer.finish().map_err(anyhow::Error::msg)?;
+    told.join()
+        .map_err(|_| anyhow::anyhow!("writing `bag_ready` panicked"))??;
     let count = result?;
     record_event(&RecordEvent::BagFinished {
         v: 1,
