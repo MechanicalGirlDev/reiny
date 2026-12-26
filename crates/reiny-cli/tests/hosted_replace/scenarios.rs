@@ -513,12 +513,10 @@ pub(super) fn a_plan_that_cannot_be_recorded_stops_no_host() -> Result<()> {
     live.change(&layout)?;
     net.events.grows(&ALL, 3)?;
     let before = live.processes()?;
-    let record = main.root().join(".reiny/prepared.json");
-    std::fs::remove_file(&record)?;
-    std::fs::create_dir(&record)?;
+    std::fs::create_dir(main.root().join(".reiny/prepared.json.next"))?;
     layout.part("source").settings.revision += 1;
 
-    refused(live.change(&layout), "prepared.json")?;
+    refused(live.change(&layout), "the new plan cannot be recorded")?;
 
     live.replaced(&before, &[])?;
     net.events.grows(&ALL, 3)?;
@@ -853,7 +851,7 @@ pub(super) fn a_disk_that_hangs_on_a_new_host_stops_nothing() -> Result<()> {
 /// Holds the owner at a place while the file of that place exists: `$STUCK` for `waitpid`,
 /// as the reaping of a process that does not end would; `$STUCK.spawn` for every start of a
 /// process but the first, whose PID goes to `$STUCK.first`; `$STUCK.record` for a write of
-/// the plan outside the thread that writes the state.
+/// the plan, on whatever thread; `$STUCK.rename` for the rename of the staged plan.
 const STUCK: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -862,7 +860,6 @@ const STUCK: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -921,6 +918,13 @@ int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t 
   return result;
 }
 
+int rename(const char *from, const char *to) {
+  REAL(rename);
+  size_t n = strlen(from);
+  if (n > 5 && !strcmp(from + n - 5, ".next")) hold(".rename");
+  return real(from, to);
+}
+
 pid_t waitpid(pid_t pid, int *status, int options) {
   REAL(waitpid);
   hold("");
@@ -929,10 +933,7 @@ pid_t waitpid(pid_t pid, int *status, int options) {
 
 ssize_t write(int fd, const void *buffer, size_t n) {
   REAL(write);
-  char thread[16] = "";
-  prctl(PR_GET_NAME, thread);
-  if (n == 10 && strcmp(thread, "reiny-state") && !memcmp(buffer, "bundle_dir", 10))
-    hold(".record");
+  if (n >= 10 && memmem(buffer, n, "bundle_dir", 10)) hold(".record");
   return real(fd, buffer, n);
 }
 "#;
@@ -1065,9 +1066,49 @@ pub(super) fn a_loop_stuck_while_every_host_restarts_lets_go_of_the_new_ones() -
     Ok(())
 }
 
-/// Removing a host stops nothing until the plan is recorded: a disk that hangs there leaves
-/// every host running.
+/// Removing a host writes its plan away from the loop: while the disk hangs there, `apply` is
+/// refused with every host running. Before that, a replacement
+/// that went through leaves the loop unwatched.
 pub(super) fn a_record_that_hangs_on_a_removal_stops_nothing() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let (shim, held) = stuck(&main)?;
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.parts.push(sink());
+    main.prepare(&net, &layout)?;
+    main.apply_under(&[("LD_PRELOAD", &shim), ("STUCK", &held)])?;
+    net.events.grows(&ALL, 3)?;
+    layout.part("source").settings.revision += 1;
+    live.change(&layout)?;
+    let after = live.processes()?;
+    std::fs::write(&held, "")?;
+    std::thread::sleep(std::time::Duration::from_secs(13));
+    std::fs::remove_file(&held)?;
+    live.replaced(&after, &[])?;
+
+    let before = live.processes()?;
+    layout.parts.pop();
+    main.prepare(&net, &layout)?;
+    let record = place(&held, ".record");
+    std::fs::write(&record, "")?;
+    refused(main.apply(), "the disk does not answer")?;
+    ensure_that(
+        before.values().all(|process| running(process.0)),
+        "a host ended although nothing was to be stopped yet",
+    )?;
+    std::fs::remove_file(&record)?;
+    live.replaced(&before, &[])?;
+    drop(main.stop());
+    println!("a record that hangs on a removal stops nothing: passed");
+    Ok(())
+}
+
+/// `reiny stop` is answered and carried out while the write of that plan hangs.
+pub(super) fn a_stop_is_answered_while_the_record_of_a_removal_hangs() -> Result<()> {
     let net = Net::new()?;
     let main = Deployment::new(&net, "main")?;
     let live = Live {
@@ -1086,31 +1127,45 @@ pub(super) fn a_record_that_hangs_on_a_removal_stops_nothing() -> Result<()> {
     let record = place(&held, ".record");
     std::fs::write(&record, "")?;
 
-    let applied = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let apply = scope.spawn(|| main.apply());
-        std::thread::sleep(std::time::Duration::from_secs(16));
-        let hung = ensure_that(!apply.is_finished(), "the record did not hang").and_then(|()| {
-            ensure_that(
-                before.values().all(|process| running(process.0)),
-                "a host ended before anything was stopped",
-            )
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let asked = std::time::Instant::now();
+        let (stopped, hooked) = std::thread::scope(|scope| {
+            let stop = scope.spawn(|| main.stop());
+            let hooked = wait("every stop hook to begin", || {
+                Ok(["source", "receiver", "worker", "beat"]
+                    .iter()
+                    .all(|component| net.events.stopped(component)))
+            })
+            .map(|()| asked.elapsed());
+            (stop.join(), hooked)
+        });
+        let stopped = stopped.map_err(|_| anyhow::anyhow!("stop thread"))?;
+        let took = asked.elapsed();
+        eprintln!(
+            "stop hooks had begun after {hooked:?}, `reiny stop` was answered after {took:?}"
+        );
+        let answered = ensure_that(
+            took.as_secs() < 25,
+            "the stop was not answered while the disk hung",
+        )
+        .and_then(|()| match stopped {
+            Ok(_) => Ok(()),
+            Err(error) if format!("{error:#}").contains("stopped, but") => Ok(()),
+            Err(error) => Err(error),
+        })
+        .and_then(|()| {
+            wait("every host to end", || {
+                Ok(before.values().all(|process| !running(process.0)))
+            })
         });
         drop(std::fs::remove_file(&record));
         let applied = apply.join().map_err(|_| anyhow::anyhow!("apply thread"))?;
-        hung.map(|()| applied)
+        answered?;
+        ensure_that(applied.is_err(), "apply was accepted over a stop")
     })?;
-
-    applied?;
-    let mut kept = before.clone();
-    kept.remove(SINK);
-    live.replaced(&kept, &[])?;
-    // The replacement is over, and the loop no longer watched.
-    std::fs::write(&held, "")?;
-    std::thread::sleep(std::time::Duration::from_secs(13));
-    std::fs::remove_file(&held)?;
-    live.replaced(&kept, &[])?;
-    drop(main.stop());
-    println!("a record that hangs on a removal stops nothing: passed");
+    println!("a stop is answered while the record of a removal hangs: passed");
     Ok(())
 }
 
@@ -1141,5 +1196,80 @@ pub(super) fn an_old_host_that_fails_its_stop_suspends_nothing() -> Result<()> {
     net.events.grows(&ALL, 3)?;
     drop(main.stop());
     println!("an old host that fails its stop suspends nothing: passed");
+    Ok(())
+}
+
+/// In a replacement of hosts the rename of the record is not waited for: whether it fails or
+/// hangs, the hosts that stay run on and the new ones start at once, with and without
+/// `suspend_deployment`, also where every host restarts.
+pub(super) fn a_record_that_cannot_be_renamed_holds_no_host_back() -> Result<()> {
+    // Whether the rename hangs (or fails), whether the hosts suspend, whether all restart.
+    for case in [
+        (false, false, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        replace_without_a_record(case)
+            .with_context(|| format!("(hangs, suspend, all) {case:?}"))?;
+    }
+    println!("a record that cannot be renamed holds no host back: passed");
+    Ok(())
+}
+
+fn replace_without_a_record((hangs, suspend, all): (bool, bool, bool)) -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let (shim, held) = stuck(&main)?;
+    let mut layout = Layout::new(&HOSTS, false);
+    if suspend {
+        layout.suspend = HOSTS.to_vec();
+    }
+    main.prepare(&net, &layout)?;
+    main.apply_under(&[("LD_PRELOAD", &shim), ("STUCK", &held)])?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    let record = main.root().join(".reiny/prepared.json");
+    let old = std::fs::read(&record)?;
+    let rename = place(&held, ".rename");
+    if hangs {
+        std::fs::write(&rename, "")?;
+    } else {
+        std::fs::remove_file(&record)?;
+        std::fs::create_dir(&record)?;
+    }
+    if all {
+        layout.parts.push(sink());
+    } else {
+        layout.part("source").settings.revision += 1;
+    }
+    main.prepare(&net, &layout)?;
+
+    let asked = std::time::Instant::now();
+    let applied = main.apply();
+    let took = asked.elapsed();
+    let outcome = applied.and_then(|_| {
+        ensure!(took.as_secs() < 10, "the new host waited: {took:?}");
+        let replaced: &[&str] = if all { &HOSTS } else { &["producer"] };
+        live.replaced(&before, replaced)?;
+        net.events.grows(&ALL, 3)
+    });
+    if hangs {
+        ensure!(std::fs::read(&record)? == old, "the rename did not hang");
+        std::fs::remove_file(&rename)?;
+        outcome?;
+        wait("the record to be renamed", || {
+            Ok(std::fs::read(&record)? != old)
+        })?;
+    } else {
+        outcome?;
+    }
+    drop(main.stop());
     Ok(())
 }

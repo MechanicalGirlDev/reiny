@@ -126,6 +126,9 @@ pub(super) fn spare(
     let note = if cancelled {
         let plan = match plan {
             Plan::NotSent => "the new plan was not applied".to_owned(),
+            Plan::Unconfirmed(error) if error.contains("nothing was changed") => {
+                format!("the owner refused the new plan ({error})")
+            }
             Plan::Unconfirmed(error) => format!(
                 "the owner did not confirm the new plan ({error}), so it may be partly applied"
             ),
@@ -314,6 +317,14 @@ mod tests {
             assert!(note.contains("the new plan was not applied"), "{note}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_refusal_that_changed_nothing_is_not_called_partly_applied() {
+        let plan = Plan::Unconfirmed("the disk does not answer; nothing was changed".into());
+        let note = cancelled_note(Err(anyhow::anyhow!("gone")), &plan).unwrap_or_default();
+        assert!(!note.contains("partly applied"), "{note}");
+        assert!(note.contains("nothing was changed"), "{note}");
     }
 
     #[test]

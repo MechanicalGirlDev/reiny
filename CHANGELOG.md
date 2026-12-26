@@ -198,6 +198,29 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
   validated only when it arrives. The checks, the API and the wire format are
   unchanged.
+
+### An `apply` whose plan cannot be recorded leaves the deployment running
+
+- The owner writes the new plan in full beside `.reiny/prepared.json` before it
+  stops anything, and only renames it afterwards. When the plan could not be
+  written, `apply` failed after the modules or hosts to be replaced had been
+  stopped, and they stayed stopped. It is now refused before anything stops.
+- For process modules of which the `apply` has stopped some: if the rename fails,
+  or a disk does not answer it within 10 s, everything is stopped with its cleanup
+  and `apply` says why. So it is when a new module cannot be started and the state
+  cannot be written. An `apply` that has stopped nothing waits for no rename and
+  never stops the deployment itself.
+- A write of the state that fails once during an `apply` and then goes through
+  stops nothing; the `apply` still names it.
+- Component hosts do not wait for the rename: a failure is logged, and the hosts
+  are replaced all the same.
+- Neither the write nor the rename runs on the owner's loop: a disk that does not
+  answer them holds back no `reiny stop`.
+- So it is for component hosts, also for an `apply` that only removes some: that
+  one still wrote the plan on the loop, so that a hanging disk held `reiny stop`.
+- An `apply` of another root, deployment or domain is refused before anything is
+  written, and an `apply` that ends without adopting its plan leaves the record.
+
 ### A repeated `apply` of a component deployment keeps the hosts it does not change
 
 - A repeated `apply` replaces only the affected component hosts: those whose
