@@ -656,29 +656,41 @@ mod tests {
         Ok(())
     }
 
+    /// Queue `plan` as verified and drive it to its answer.
+    fn applied(owner: &mut Owner<'_>, plan: PreparedDeployment) -> Result<String> {
+        let (mut client, verification) = verifying(owner, CancelToken::default())?;
+        verification.send(Ok(plan))?;
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while !owner.applies.is_empty() {
+            anyhow::ensure!(Instant::now() < deadline, "the apply is never answered");
+            owner.advance_apply(&AtomicBool::new(false));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        answer(&mut client)
+    }
+
     /// A write that had failed before this `apply` is no failure of it: the `apply` is
-    /// refused before anything is stopped.
+    /// refused with what failed, before anything is stopped, and the next one goes through.
     #[test]
-    fn an_old_write_error_refuses_the_apply() -> Result<()> {
+    fn an_old_write_error_refuses_one_apply() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let plan = hosted_plan(root.path())?;
-        let mut owner = recorded(&plan)?;
+        let mut owner = recorded(&empty(root.path())?)?;
         let next = owner.desired.clone();
-        let staged = owner.stage_plan(&next).recv()??;
         owner.writer.write(owner.cache.join("old"), |_| {
             Err(anyhow::anyhow!("disk full"))
         });
         drain(&owner)?;
-        let since = Since {
-            interrupted: &|| false,
-            failed: false,
-        };
 
-        let adopted = owner.adopt(next, &staged, &since);
+        let refused = applied(&mut owner, next.clone())?;
 
-        let error = format!("{:#}", adopted.err().context("adopted")?);
-        assert!(error.contains("nothing was changed"), "{error}");
-        assert!(!owner.launcher.directory(1).exists(), "a host was started");
+        assert!(
+            refused.contains("an earlier write of the state failed, so nothing was changed"),
+            "{refused}"
+        );
+        assert!(refused.contains("apply again: disk full"), "{refused}");
+        let second = applied(&mut owner, next)?;
+        assert!(!second.contains("disk full"), "{second}");
+        assert!(second.contains("owner_generation"), "{second}");
         Ok(())
     }
 

@@ -636,7 +636,7 @@ impl Owner<'_> {
         // What had failed before is no failure of this `apply`.
         self.writer
             .failure()
-            .context("the state cannot be saved, so nothing was changed")?;
+            .context("an earlier write of the state failed, so nothing was changed; apply again")?;
         let down = self.failed_now();
         self.finish_retiring()?;
         // `give_up` is for an `apply` that has stopped something, and for no other.
@@ -714,63 +714,27 @@ impl Owner<'_> {
         let kept: BTreeSet<_> = self.children.keys().cloned().collect();
         self.reconcile()?;
         self.observe()?;
-        let missed = self.not_started(&kept);
-        if missed.is_empty() {
+        // A start that failed is left to the restart policy, and whoever waits for readiness
+        // is told of it. Only a disk that then takes neither the files of a start nor the
+        // state leaves a plan half taken over, for which something has been stopped.
+        let in_vain = |name: &String| !kept.contains(name) && !down.contains(name);
+        if !(stopped && self.failed_now().iter().any(in_vain)) {
             return self.publish();
         }
         // What a write of this `apply` has already said goes into the answer and decides
         // nothing: the disk may be well again.
         let earlier = self.writer.failure();
-        // A disk that takes neither the files of a start nor the state leaves the plan half
-        // taken over.
-        if stopped && missed.iter().any(|(name, _)| !down.contains(name)) {
-            match self.write_present_state(since.interrupted)? {
-                None => return self.stopped_over_an_apply(),
-                Some(Err(error)) => {
-                    return self.give_up(
-                        error.context(
-                            "the new plan cannot be started and the state cannot be saved",
-                        ),
-                    );
-                }
-                Some(Ok(())) => {}
+        match self.write_present_state(since.interrupted)? {
+            None => return self.stopped_over_an_apply(),
+            Some(Err(error)) => {
+                return self.give_up(
+                    error.context("the new plan cannot be started and the state cannot be saved"),
+                );
             }
+            Some(Ok(())) => {}
         }
-        self.answer_unstarted(&missed, earlier)
-    }
-
-    /// What this `apply` was to start and has no process because of a failure, with why.
-    fn not_started(&self, kept: &BTreeSet<String>) -> Vec<(String, String)> {
-        let modules = self.status.modules.iter();
-        let hosts = self.status.component_hosts.iter();
-        modules
-            .filter(|(_, module)| module.phase == DeploymentPhase::Failed)
-            .map(|(name, module)| (name, &module.error))
-            .chain(
-                hosts
-                    .filter(|(_, host)| host.error.is_some())
-                    .map(|(name, host)| (name, &host.error)),
-            )
-            .filter(|(name, _)| !kept.contains(*name))
-            .map(|(name, error)| (name.clone(), error.clone().unwrap_or_default()))
-            .collect()
-    }
-
-    /// The answer to an `apply` of which a start has failed: never success.
-    fn answer_unstarted(&mut self, missed: &[(String, String)], earlier: Result<()>) -> Result<()> {
         let published = self.publish();
-        let missed: Vec<_> = missed
-            .iter()
-            .map(|(name, error)| format!("{name}: {error}"))
-            .collect();
-        let told = format!(
-            "the new plan was taken over, but these did not start: {}",
-            missed.join("; ")
-        );
-        match earlier.and(published) {
-            Ok(()) => Err(anyhow::anyhow!(told)),
-            Err(error) => Err(error.context(told)),
-        }
+        earlier.and(published)
     }
 
     /// A stop arrived while an `apply` was taking its plan over.

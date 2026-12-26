@@ -1521,8 +1521,8 @@ or does not answer holds back neither a stop nor failure handling.
     10 s stops everything, and `apply` says why. So does a new module that cannot
     be started while the state cannot be written either. Otherwise what runs goes
     on. A state that cannot be written still ends the owner once it changes.
-  - An `apply` that could not start something it was to start fails and names it,
-    also where what runs goes on.
+  - A start that fails is left to the restart policy: `apply` waits for
+    readiness, and succeeds when a restart heals it.
   - A staging that fails may leave a half-written `prepared.json.next`; nothing
     reads it. While the owner waits for a rename, it notices no process that
     ends, lets no deadline run out and answers no `status`, for up to 10 s.

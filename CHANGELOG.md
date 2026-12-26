@@ -123,9 +123,8 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   and `apply` says why. So it is when a new module cannot be started and the state
   cannot be written. An `apply` that has stopped nothing waits for no rename and
   never stops the deployment itself.
-- An `apply` of which a start fails answers with an error that names what did not
-  start, instead of success. A write that failed before and then went through
-  stops nothing.
+- A write of the state that fails once during an `apply` and then goes through
+  stops nothing; the `apply` still names it.
 - Component hosts do not wait for the rename: a failure is logged, and the hosts
   are replaced all the same.
 - Neither the write nor the rename runs on the owner's loop: a disk that does not

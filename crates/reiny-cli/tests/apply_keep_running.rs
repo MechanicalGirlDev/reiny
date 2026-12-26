@@ -32,6 +32,8 @@ enum Behaviour {
     Healthy,
     /// Exits before reporting.
     Broken,
+    /// Exits before reporting the first time it is started, and is `Healthy` afterwards.
+    BrokenOnce,
     /// Exits before reporting and suspends the deployment.
     BrokenAndSuspending,
     /// Keeps running without ever reporting.
@@ -97,6 +99,8 @@ struct Deployment {
     endpoint: String,
     session: zenoh::Session,
     ready: Vec<zenoh::liveliness::LivelinessToken>,
+    /// What an owner that `apply` starts inherits.
+    preload: Option<PathBuf>,
 }
 
 impl Drop for Deployment {
@@ -149,6 +153,7 @@ impl Deployment {
             endpoint,
             session,
             ready: Vec::new(),
+            preload: None,
         })
     }
 
@@ -179,6 +184,11 @@ impl Deployment {
                 ),
                 Behaviour::Broken | Behaviour::BrokenAndSuspending => "exit 7".into(),
                 Behaviour::Silent => "exec sleep 600".into(),
+                Behaviour::BrokenOnce => {
+                    let tried = self.root.path().join(format!("{module}.tried"));
+                    let tried = tried.display();
+                    format!("if [ -e '{tried}' ]; then {deliver}; else : > '{tried}'; exit 7; fi")
+                }
             };
             // `exec` keeps the PID, so the file names the module process.
             let pid_file = self.pid_file(module);
@@ -186,6 +196,9 @@ impl Deployment {
             let mut run = json!({
                 "provider": "local", "bin": "module", "args": ["-c", script], "restart": "manual",
             });
+            if matches!(behaviour, Behaviour::BrokenOnce) {
+                run["restart"] = "on_failure".into();
+            }
             if matches!(behaviour, Behaviour::BrokenAndSuspending) {
                 run["on_failure"] = "suspend_deployment".into();
             }
@@ -253,9 +266,11 @@ impl Deployment {
     }
 
     fn apply(&self, ready_timeout: &str) -> Result<Output> {
-        Ok(self
-            .command(&["apply", "--detach", "--ready-timeout", ready_timeout])
-            .output()?)
+        let mut command = self.command(&["apply", "--detach", "--ready-timeout", ready_timeout]);
+        if let Some(preload) = &self.preload {
+            command.env("LD_PRELOAD", preload);
+        }
+        Ok(command.output()?)
     }
 
     /// Apply one healthy module and return its PID.
@@ -342,6 +357,57 @@ fn assert_left_running(deployment: &Deployment, failed: &Output, healthy: u32) -
     );
     assert!(alive(healthy)?);
     Ok(())
+}
+
+/// Has the first look of the owner at a new process come after it has had time to end, so
+/// that a module which ends at once is found by the `apply` that starts it.
+const LATE: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+pid_t waitpid(pid_t pid, int *status, int options) {
+  static pid_t (*real)(pid_t, int *, int);
+  static pid_t seen[64];
+  static int count;
+  if (!real) real = dlsym(RTLD_NEXT, "waitpid");
+  if ((options & WNOHANG) && pid > 0) {
+    int i = 0;
+    while (i < count && seen[i] != pid) i++;
+    if (i == count && count < 64) {
+      seen[count++] = pid;
+      usleep(1500 * 1000);
+    }
+  }
+  return real(pid, status, options);
+}
+"#;
+
+/// A start that fails once and that a restart heals is no failure of the `apply`.
+#[test]
+fn a_start_that_a_restart_heals_ends_with_success() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let source = deployment.root.path().join("late.c");
+    let shim = deployment.root.path().join("late.so");
+    std::fs::write(&source, LATE)?;
+    let built = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .args([&shim, &source])
+        .arg("-ldl")
+        .status()?;
+    ensure!(built.success(), "cc");
+    deployment.preload = Some(shim);
+    let healthy = deployment.start_healthy()?;
+    deployment.describe(&[
+        ("healthy", Behaviour::Healthy),
+        ("flaky", Behaviour::BrokenOnce),
+    ])?;
+
+    let applied = deployment.apply(READY)?;
+
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    deployment.stop_leaves_nothing(healthy)
 }
 
 #[test]

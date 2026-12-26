@@ -19,6 +19,9 @@ use crate::{FailurePolicy, RunSpec};
 /// What the stop of a module that does not listen takes: its grace, and some slack.
 const USUAL: Duration = Duration::from_secs(5);
 const PATIENCE: Duration = Duration::from_secs(20);
+/// For an owner to get ready, which on a loaded machine takes its time: it syncs files, and
+/// does not answer while it does.
+const START: Duration = Duration::from_mins(2);
 
 /// Every module stays ready, except that `module` loses it when the test says so.
 #[derive(Default)]
@@ -99,7 +102,7 @@ impl Served {
                 result
             })
         };
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + START;
         let (client, pids) = loop {
             ensure!(
                 Instant::now() < deadline,
@@ -109,7 +112,9 @@ impl Served {
             let Some(client) = DeploymentClient::find(&prepared.root)? else {
                 continue;
             };
-            let status = client.status()?;
+            let Ok(status) = client.status() else {
+                continue;
+            };
             let recorded = last_status(&prepared.root)?;
             if recorded.is_none_or(|it| it.phase != DeploymentPhase::Ready) {
                 continue;
@@ -764,12 +769,9 @@ fn a_start_that_fails_on_a_disk_that_takes_the_state_stops_nothing_else() -> Res
     let plan = replacing(&served)?;
     refuse_starts(&served)?;
 
-    let answer = served.client.apply(&plan);
+    let status = served.client.apply(&plan)?;
 
-    let error = format!("{:#}", answer.err().context("answered with success")?);
-    assert!(error.contains("did not start"), "{error}");
     let new = format!("{}/three", served.prepared.deployment);
-    let status = served.client.status()?;
     assert_eq!(status.modules[&new].phase, DeploymentPhase::Failed);
     ensure!(alive(served.pids[0]), "the module that stays was stopped");
     Ok(())
@@ -836,10 +838,6 @@ fn driver_survives(change: Change, hangs: bool, start_fails: bool, unwritable: b
     // A state that changes and cannot be written ends the owner, as it does without an
     // `apply`. The same plan changes nothing; with another one, only what `apply` itself
     // does is looked at.
-    ensure!(
-        !start_fails || change == Change::Same || answer.is_err(),
-        "answered with success"
-    );
     if unwritable && change != Change::Same {
         let said = answer.map_or_else(|error| format!("{error:#}"), |_| String::new());
         ensure!(!said.contains("cannot be"), "apply gave up: {said}");
@@ -940,9 +938,8 @@ fn a_module_that_had_failed_before_stops_nothing() -> Result<()> {
     let driver = alive(served.pids[0]);
     drop(refused);
     ensure!(driver, "the driver was stopped");
-    let error = format!("{:#}", answer.err().context("answered with success")?);
-    ensure!(!error.contains("cannot be started"), "{error}");
-    ensure!(error.contains("did not start"), "{error}");
+    let said = answer.map_or_else(|error| format!("{error:#}"), |_| String::new());
+    ensure!(!said.contains("cannot be started"), "{said}");
     Ok(())
 }
 
@@ -966,9 +963,14 @@ fn a_write_that_failed_once_stops_nothing() -> Result<()> {
 
     std::thread::sleep(Duration::from_secs(1));
     ensure!(alive(served.pids[0]), "the module that stays was stopped");
-    let error = format!("{:#}", answer.err().context("answered with success")?);
-    assert!(error.contains("did not start"), "{error}");
+    let error = format!(
+        "{:#}",
+        answer.err().context("the failed write was not told")?
+    );
     assert!(error.contains("no storage space"), "{error}");
+    // The plan was taken over, so it is the one on record.
+    let recorded: PreparedDeployment = serde_json::from_slice(&std::fs::read(served.record())?)?;
+    assert_eq!(recorded.nodes.len(), 2, "not the running plan");
     Ok(())
 }
 
