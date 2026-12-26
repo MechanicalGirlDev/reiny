@@ -145,3 +145,28 @@ pub(super) async fn finish_interruption(
     }
     stop_reason(commands).await
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used)] // tests may fail by panicking
+mod tests {
+    use super::*;
+    use crate::step::ClockPhase;
+
+    /// The event only marks the gate; who watches its clock learns of the stop from `stop`.
+    #[test]
+    fn a_stop_request_found_after_run_stops_the_step_gate() {
+        let (gate, clock) = Gate::watched().expect("gate");
+        let (_order, commands) = watch::channel(Command::Run);
+        let (_event, hosted) = watch::channel(Some(HostedEvent::StopRequested));
+        let monitor = Monitor {
+            commands,
+            hosted,
+            step_gate: Some(gate),
+        };
+        assert_ne!(clock.borrow().phase, ClockPhase::Stopped);
+
+        assert!(monitor.asked_to_stop().is_some());
+
+        assert_eq!(clock.borrow().phase, ClockPhase::Stopped);
+    }
+}

@@ -152,19 +152,19 @@ mod tests {
     /// Whoever sees the flag raised can look up what raised it.
     #[test]
     fn the_hosted_event_is_published_before_the_flag_is_raised() {
-        struct Seen(Shutdown, Arc<AtomicBool>);
+        struct Seen(Shutdown, Arc<OnceLock<bool>>);
         impl StopHook for Seen {
             fn mark_stop(&self) {
-                self.1.store(self.0.is_triggered(), Ordering::SeqCst);
+                let _ = self.1.set(self.0.is_triggered());
             }
         }
         let shutdown = Shutdown::hosted();
-        let raised_first = Arc::new(AtomicBool::new(false));
+        let raised_first = Arc::new(OnceLock::new());
         shutdown.attach_step_gate(Arc::new(Seen(shutdown.clone(), Arc::clone(&raised_first))));
 
         shutdown.trigger();
 
-        assert!(!raised_first.load(Ordering::SeqCst), "the flag came first");
+        assert_eq!(raised_first.get(), Some(&false), "the flag came first");
         assert!(shutdown.is_triggered());
     }
 
