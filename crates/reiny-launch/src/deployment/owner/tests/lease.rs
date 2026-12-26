@@ -120,6 +120,30 @@ fn restarts_do_not_pile_up_leases() -> Result<()> {
     owner.stop_all()
 }
 
+/// Nor for each name that a module has ever had.
+#[test]
+fn modules_that_are_gone_leave_no_leases() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let prepared = one_module(root.path(), "while :; do sleep 0.01; done", |_| {})?;
+    let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
+    let mut node = owner.desired.nodes[0].clone();
+    for count in 0..20 {
+        node.namespace = format!("plan-{count}");
+        let (_, mut process) =
+            owner
+                .launcher
+                .launch_module(&node, &owner.desired.domain, "owner")?;
+        process.terminate()?;
+    }
+    // One of them may still be going.
+    ensure!(
+        owner.launcher.leases_held() < 4,
+        "{} leases of modules that are gone",
+        owner.launcher.leases_held()
+    );
+    Ok(())
+}
+
 #[test]
 fn a_request_without_an_answer_ends_the_lease_itself() -> Result<()> {
     struct Silent;
