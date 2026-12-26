@@ -13,7 +13,8 @@
   does not cost it. Each module now has a lease pipe of its own.
 - With such a bus `reiny stop` takes up to about 4 s, and up to about 8 s while failed
   modules are still being stopped. A stop does not wait for a readiness answer that is
-  under way: it costs a round of the owner 250 ms at most, whatever the number of modules.
+  under way: a round of the owner then waits about 250 ms for a silent bus, and under 0.5 s
+  at worst, whatever the number of modules.
 - The owner no longer closes its bus sessions when it ends, so a peer that does not
   answer cannot delay its exit.
 - A module's answer to a stop request now reaches the owner at once, also while
