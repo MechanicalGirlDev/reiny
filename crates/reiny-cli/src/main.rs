@@ -269,7 +269,7 @@ fn dispatch(command: Command) -> Result<()> {
             modulecmd::stop(&path, json)
         }
         Command::Supervise { prepared } => {
-            output::owner_log();
+            output::owner_log().context("starting the log thread")?;
             init_tracing("info");
             modulecmd::supervise(&prepared)
         }

@@ -101,9 +101,21 @@ pub(crate) fn interrupt() {
 }
 
 /// This process is a deployment owner, whose log is all that is left of it: wait longer for it.
-pub(crate) fn owner_log() {
+///
+/// The threads that write it start here, and an owner without them does not start: it would
+/// write on its loop, where a disk that does not answer holds every stop and fault handling.
+pub(crate) fn owner_log() -> io::Result<()> {
     OWNER.store(true, Ordering::SeqCst);
     AT_THE_END.store(1000, Ordering::SeqCst);
+    have_threads(&[queue(Stream::Out), queue(Stream::Err)])
+}
+
+/// Whether each of `queues` has the thread that writes it.
+fn have_threads(queues: &[&Queue]) -> io::Result<()> {
+    match queues.iter().find_map(|queue| queue.refused.get()) {
+        Some(why) => Err(io::Error::new(why.kind(), why.to_string())),
+        None => Ok(()),
+    }
 }
 
 /// Wait for the lines handed over, but not for an output that does not take them.
@@ -193,6 +205,10 @@ fn write_to(stream: Stream, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+fn lost_note(lost: u64) -> String {
+    format!("WARN reiny: {lost} log lines were lost: the log did not take them\n")
+}
+
 fn write_through(sink: &Mutex<Writes>, to: Stream, bytes: &[u8]) -> io::Result<()> {
     (sink.lock().unwrap_or_else(PoisonError::into_inner))(to, bytes)
 }
@@ -221,6 +237,8 @@ type Writes = Box<dyn FnMut(Stream, &[u8]) -> io::Result<()> + Send>;
 struct Queue {
     /// Set where the thread of this queue did not start: whoever has a line writes it.
     direct: OnceLock<Arc<Mutex<Writes>>>,
+    /// Why it did not.
+    refused: OnceLock<io::Error>,
     state: Mutex<State>,
     changed: Condvar,
     capacity: usize,
@@ -246,6 +264,7 @@ impl Queue {
     ) -> Arc<Self> {
         let queue = Arc::new(Self {
             direct: OnceLock::new(),
+            refused: OnceLock::new(),
             state: Mutex::default(),
             changed: Condvar::new(),
             capacity,
@@ -256,9 +275,10 @@ impl Queue {
         let started = spawn(Box::new(move || {
             writer.write_all(|to, bytes| write_through(&threads, to, bytes));
         }));
-        if started.is_err() {
+        if let Err(why) = started {
             // As before there was a thread: an output that takes nothing then holds the caller.
             drop(queue.direct.set(sink));
+            drop(queue.refused.set(why));
         }
         queue
     }
@@ -275,8 +295,13 @@ impl Queue {
 
     fn hand_over(&self, stream: Stream, bytes: Vec<u8>, last: bool) {
         if let Some(sink) = self.direct.get() {
-            // As a line of the queue, this one may be lost.
-            drop(write_through(sink, stream, &bytes));
+            // As a line of the queue, this one may be lost, and is counted then.
+            let failed = write_through(sink, stream, &bytes).is_err();
+            let missing = std::mem::take(&mut self.state().lost) + u64::from(failed);
+            let note = || lost_note(missing);
+            if missing > 0 && write_through(sink, Stream::Err, note().as_bytes()).is_err() {
+                self.state().lost += missing;
+            }
             return;
         }
         let mut state = self.state();
@@ -372,9 +397,7 @@ impl Queue {
                     told = true;
                     state.writing = true;
                     drop(state);
-                    let note = format!(
-                        "WARN reiny: {lost} log lines were lost: the log did not take them\n"
-                    );
+                    let note = lost_note(lost);
                     let failed = sink(Stream::Err, note.as_bytes()).is_err();
                     state = self.state();
                     state.lost += if failed { lost } else { 0 };
@@ -577,6 +600,48 @@ mod tests {
         assert!(delivered);
         assert_eq!(sink.text(), "line\nresult\n");
         Ok(())
+    }
+
+    /// The queue of a process whose system gives no thread for it.
+    fn refused(sink: &Sink) -> Arc<Queue> {
+        let taken = sink.clone();
+        Queue::start_on(
+            64,
+            move |_, bytes| taken.write(bytes),
+            |_| Err(ErrorKind::WouldBlock.into()),
+        )
+    }
+
+    #[test]
+    fn one_queue_without_its_thread_is_told_and_takes_its_lines_all_the_same() {
+        let (out, err) = (Sink::default(), Sink::default());
+        let (started, without) = (out.queue(64), refused(&err));
+
+        assert!(have_threads(&[&started, &started]).is_ok());
+        assert!(have_threads(&[&started, &without]).is_err());
+        assert!(have_threads(&[&without, &started]).is_err());
+
+        put(&started, "one");
+        put(&without, "two");
+        drain(&started);
+        assert_eq!((out.text(), err.text()), ("one\n".into(), "two\n".into()));
+    }
+
+    #[test]
+    fn a_line_that_a_caller_cannot_write_is_counted_until_it_can_be_told() {
+        let sink = Sink::default();
+        let queue = refused(&sink);
+        sink.full.store(true, Ordering::SeqCst);
+        put(&queue, "one");
+        put(&queue, "two");
+        sink.full.store(false, Ordering::SeqCst);
+
+        put(&queue, "three");
+
+        assert_eq!(
+            sink.text(),
+            "three\nWARN reiny: 2 log lines were lost: the log did not take them\n"
+        );
     }
 
     /// An output that hangs must not use up the time in which the other one is cut down to the
