@@ -995,6 +995,37 @@ fn a_start_that_fails_on_a_disk_that_does_not_answer_stops_everything() -> Resul
     ended
 }
 
+/// A module that stays and ends while the `apply` takes its plan over is no start of this
+/// `apply` that failed, also while the disk does not answer.
+#[test]
+fn a_module_that_stays_and_ends_meanwhile_stops_nothing() -> Result<()> {
+    let mut served = Served::start(|run| run.restart = RestartPolicy::Manual)?;
+    let mut plan = served.prepared.clone();
+    plan.nodes.pop();
+    served.held = Some(hold(&served.rename()));
+    let applied = served.apply_in_background(plan)?;
+    gone(&served.pids[2..], USUAL)?;
+    ensure!(
+        std::process::Command::new("kill")
+            .args(["-9", &served.pids[1].to_string()])
+            .status()?
+            .success(),
+        "kill"
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    let state = hold(&served.prepared.root.join(".reiny/state.json"));
+    served.held = None;
+
+    let answer = applied.recv_timeout(PATIENCE).context("apply");
+    std::thread::sleep(Duration::from_secs(1));
+    let driver = alive(served.pids[0]);
+    drop(state);
+
+    ensure!(driver, "the driver was stopped");
+    answer??;
+    Ok(())
+}
+
 #[test]
 fn what_a_crash_left_beside_the_record_is_no_plan() -> Result<()> {
     let served = Served::start(|_| {})?;

@@ -1516,7 +1516,9 @@ or does not answer holds back neither a stop nor failure handling.
   is renamed to `prepared.json`, which nothing reads: it is a record.
   - With component hosts the rename is not waited for. The new hosts start at
     once; if it fails, the owner logs `the plan on record is not the one that
-    runs` in `.reiny/owner.log`, and `apply` does not say so.
+    runs` in `.reiny/owner.log`, and `apply` does not say so. The same is so for
+    an `apply` of process modules that stops nothing: it succeeds, with that line
+    in the log.
   - `apply` gives everything up only when it has stopped something itself. With
     process modules, if it has: a rename that fails or is not answered within
     10 s stops everything, and `apply` says why. So does a new module that cannot
@@ -1526,7 +1528,13 @@ or does not answer holds back neither a stop nor failure handling.
     readiness, and succeeds when a restart heals it.
   - A staging that fails may leave a half-written `prepared.json.next`; nothing
     reads it. While the owner waits for a rename, it notices no process that
-    ends, lets no deadline run out and answers no `status`, for up to 10 s.
+    ends, lets no deadline run out and answers no `status`, for up to 10 s. The
+    wait for the state after a failed start is another of up to 10 s: about 20 s
+    together.
+  - Process modules that share a `bin_dir` share its frozen bundle too. Adding or
+    removing a module whose executable the others do not run, or changing one of
+    those files, restarts all of them: they count as stopped, and a rename that
+    fails then stops everything. Give each module its own `bin_dir`.
   - After a `reiny stop` on a disk that never answers, `reiny status` may show
     the state from before, such as `starting`.
 - Where the owner runs inside a longer-lived process and ends while the disk still

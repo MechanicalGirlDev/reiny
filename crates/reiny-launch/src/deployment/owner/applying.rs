@@ -265,6 +265,7 @@ fn verify(
 #[cfg(test)]
 mod tests {
     use crate::deployment::io::held;
+    use crate::deployment::owner::tests::failed_starts::one_module;
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::net::TcpListener;
@@ -729,6 +730,38 @@ mod tests {
                 .as_ref()
                 .is_some_and(hosted::Hosted::has_children)
         );
+        Ok(())
+    }
+
+    /// Processes that are stopped for a plan of hosts count as stopped: with no host that
+    /// starts and a state that cannot be written, everything is given up.
+    #[cfg(unix)]
+    #[test]
+    fn processes_stopped_for_a_plan_of_hosts_count_as_stopped() -> Result<()> {
+        let (root, hosts) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let plan = one_module(root.path(), "exec sleep 60", |_| {})?;
+        let mut owner = Owner::new(plan.clone(), &NoProcesses, BTreeMap::new())?;
+        owner.reconcile()?;
+        assert!(!owner.children.is_empty());
+        let mut next = hosted_plan(hosts.path())?;
+        next.root.clone_from(&plan.root);
+        next.deployment.clone_from(&plan.deployment);
+        next.domain.clone_from(&plan.domain);
+        let staged = owner.stage_plan(&next).recv()??;
+        // A file where a host would make its directory: none of them starts.
+        for generation in 2..8 {
+            std::fs::write(owner.launcher.directory(generation), "")?;
+        }
+        let _refused = held::refuse(&owner.cache.join("state.json"));
+        let since = Since {
+            interrupted: &|| false,
+            failed: false,
+        };
+
+        let adopted = owner.adopt(next, &staged, &since);
+
+        let error = format!("{:#}", adopted.err().context("adopted")?);
+        assert!(error.contains("the state cannot be saved"), "{error}");
         Ok(())
     }
 

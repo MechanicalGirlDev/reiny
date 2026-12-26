@@ -658,10 +658,11 @@ impl Owner<'_> {
             if self.hosted.is_some() {
                 self.lifelines.watch()?;
             }
-            stopped = self
-                .hosted
-                .as_ref()
-                .is_some_and(hosted::Hosted::has_children);
+            stopped = !self.children.is_empty()
+                || self
+                    .hosted
+                    .as_ref()
+                    .is_some_and(hosted::Hosted::has_children);
             self.stop_all()?;
             super::remote::refuse_unresolved(&self.desired.root)?;
             self.hosted = None;
