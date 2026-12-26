@@ -88,8 +88,9 @@ impl Shutdown {
 
     /// Request shutdown (idempotent).
     pub(crate) fn trigger(&self) {
-        self.inner.flag.store(true, Ordering::SeqCst);
+        // Before the flag: who sees the flag can then look up what raised it.
         self.hosted_event(HostedEvent::StopRequested);
+        self.inner.flag.store(true, Ordering::SeqCst);
         self.inner.notify.notify_waiters();
     }
 

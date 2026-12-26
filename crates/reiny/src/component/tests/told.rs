@@ -7,8 +7,8 @@ use std::time::Instant;
 use super::*;
 use crate::bindings::{EndpointContract, OutputBinding};
 use crate::encoded::EncodedType;
-use crate::engine::{Key, QueryParams};
 use crate::engine::STOP_CHUNK;
+use crate::engine::{Key, QueryParams};
 use crate::{DeclaredPublisher, MessageType};
 
 #[derive(Clone, Copy, Debug)]

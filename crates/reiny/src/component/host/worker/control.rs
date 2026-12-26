@@ -42,6 +42,27 @@ impl Monitor {
         result
     }
 
+    /// The stop that was asked for, to be looked up once `run` has returned: order and flag
+    /// come from other threads, and both can arrive while `run` is being polled, after
+    /// [`during`](Self::during) has looked. The order is sent, and the event published, before
+    /// the flag is raised, so a `run` that returned because of the flag is found here. A lost
+    /// endpoint is not looked up: `run` releases its own ports by returning.
+    pub(super) fn asked_to_stop(&self) -> Option<Interrupted> {
+        let asked = match *self.commands.borrow() {
+            Command::Stop(reason) => Interrupted::Stop(reason),
+            Command::Prepare | Command::Run
+                if *self.hosted.borrow() == Some(HostedEvent::StopRequested) =>
+            {
+                Interrupted::Hosted(HostedEvent::StopRequested)
+            }
+            Command::Prepare | Command::Run => return None,
+        };
+        if let Some(gate) = &self.step_gate {
+            gate.stop();
+        }
+        Some(asked)
+    }
+
     pub(super) async fn activation(&mut self) -> Result<(), Interrupted> {
         tokio::select! {
             biased;
