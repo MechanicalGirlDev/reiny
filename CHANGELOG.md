@@ -40,6 +40,16 @@
 - What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
   more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 
+### The bindings tell how many samples a subscription dropped
+
+- A subscription of the Python, Kotlin, Swift and Ruby bindings, of C++, C#,
+  JavaScript and TypeScript has `stats()` (`Stats()` in C#); in C it is
+  `reiny_subscription_stats`. `received` is every live sample that reached the
+  subscription's receive buffer, those dropped later included, and `dropped` is
+  the received samples that a full buffer threw away before they could be read.
+  Nothing is printed by itself.
+- Rebuild the native library and regenerate the UniFFI bindings together.
+
 ### The CLI no longer panics when what it prints cannot be written
 
 - With standard output or standard error closed (`reiny run | head -1`) or on a

@@ -165,11 +165,11 @@ before Run, and explicitly waits/reaps each owned child.
 
 ```sh
 PYTHONPATH=bindings/python \
-REINY_COMPONENT_LIBRARY=/absolute/path/to/frozen/libreiny_ffi.so \
+REINY_COMPONENT_LIBRARY=/absolute/path/to/libreiny_ffi.so \
 python3 -m unittest discover -s bindings/python -p test_component_process.py -v
 ```
 
-These tests require the hash-pinned frozen native library and matching header.
+Build the library from the same checkout; each child must map that very file.
 They verify each live child's mapped library through `/proc/<pid>/maps` and
 retain per-child stdout, stderr, events, outcomes and reap evidence in test
 output. Two distinct actual Python host processes exchange binary/empty streams
@@ -190,3 +190,10 @@ Exact fixed-fixture report/edge assertions do not replace Rust `validate_graph`
 for arbitrary application graphs. Direct child reaping is verified; descendant
 process-tree containment, production owner reconciliation and mixed-language
 protobuf codec interoperability are not claimed.
+
+## Subscription statistics
+
+In `stats()`, `received` is every live sample that reached the subscription's receive buffer, those
+dropped later included, and `dropped` is the received samples that a full buffer threw
+away before they could be read; a retained value of `replay: last` is in neither.
+In one result `dropped` is never larger than `received`.
