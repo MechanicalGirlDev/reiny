@@ -11,9 +11,11 @@
 
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
-#[cfg(target_os = "linux")]
 #[path = "hosted_peer_loss/fixture.rs"]
 mod fixture;
+#[cfg(target_os = "linux")]
+#[path = "hosted_peer_loss/gate.rs"]
+mod gate;
 #[cfg(target_os = "linux")]
 #[path = "hosted_peer_loss/peer.rs"]
 mod peer;
@@ -34,6 +36,7 @@ fn main() -> anyhow::Result<()> {
     {
         return peer::run();
     }
+    gate::a_killed_owner_and_a_held_lock()?;
     scenarios::one_owner_loses_a_host()?;
     scenarios::either_side_starts_and_stops_first()
 }

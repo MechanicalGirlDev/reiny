@@ -102,6 +102,7 @@ impl Hosted {
             super::super::remote::reserve(&self.writer, &desired.root, record)?;
         }
         complete(&mut command, reader, &directory)?;
+        launcher.locks.hand_to(name, &mut command);
         let process = launcher
             .spawn(command, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;
@@ -144,7 +145,7 @@ impl Hosted {
             generation,
             assignments,
             transport,
-            command,
+            mut command,
             mut pipe,
         } = staged;
         let host = desired
@@ -160,6 +161,7 @@ impl Hosted {
         let (nonce, listener) = endpoint()?;
         self.lifelines.hold_listener(&listener);
         let bootstrap = bootstrap(listener.local_addr()?, None, &identity, &nonce)?;
+        launcher.locks.hand_to(&name, &mut command);
         let process = launcher
             .spawn(command, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;

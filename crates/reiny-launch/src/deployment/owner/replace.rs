@@ -1,5 +1,6 @@
 //! A changed `apply` of a component deployment that leaves some hosts running.
 
+use super::super::gate::{Answer, Locks};
 use super::applying::{STOPPED, Since};
 use super::plan_record::StagedPlan;
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, digest, hosted};
@@ -45,6 +46,10 @@ impl Owner<'_> {
             self.note()?;
             std::thread::park_timeout(TICK);
         }
+        // What the old hosts started may still be there.
+        let mut starting = self.local_hosts(prepared);
+        starting.retain(|name| !keep.contains(name));
+        let refused = self.wait_at_the_gate(&starting, since)?;
         // Retiring takes a while, in which a stop may arrive or a kept host may end the
         // deployment.
         let stopped = (since.interrupted)();
@@ -90,22 +95,62 @@ impl Owner<'_> {
             .graph_generation
             .checked_add(1)
             .context("graph generation exhausted")?;
+        self.hosted
+            .as_mut()
+            .context("missing hosted owner state")?
+            .adopt(
+                &self.desired,
+                &mut self.status,
+                self.graph_generation,
+                digest,
+            );
+        self.spawn_replacements(starting.first(), refused)?;
+        self.observe()?;
+        self.publish()?;
+        Ok(true)
+    }
+
+    /// Wait until the hosts `starting` may be started, watching those that stay; the
+    /// answer says why they may not. A stop ends the wait and is left to the caller.
+    fn wait_at_the_gate(&mut self, starting: &[String], since: &Since) -> Result<Option<String>> {
+        while !(since.interrupted)() {
+            match self.gate.ask(starting, false) {
+                Answer::Free(locks) => {
+                    self.launcher.locks = locks;
+                    break;
+                }
+                Answer::Refused(why) => return Ok(Some(format!("not started: {why}"))),
+                Answer::Wait => {}
+            }
+            self.observe_hosted()?;
+            self.note()?;
+            std::thread::park_timeout(TICK);
+        }
+        Ok(None)
+    }
+
+    /// Start the hosts that are new in the adopted plan, or record on `first` of them why
+    /// they are not.
+    fn spawn_replacements(
+        &mut self,
+        first: Option<&String>,
+        refused: Option<String>,
+    ) -> Result<()> {
         let running = self.hosted.as_mut().context("missing hosted owner state")?;
-        running.adopt(
-            &self.desired,
-            &mut self.status,
-            self.graph_generation,
-            digest,
-        );
-        running.spawn(
+        if let (Some(why), Some(name)) = (refused, first) {
+            tracing::error!(host = %name, "{why}");
+            self.staged.clear();
+            return running.fail(&self.desired, &mut self.status, name, &why);
+        }
+        let spawned = running.spawn(
             &self.desired,
             &mut self.status,
             &self.remote,
             &mut self.launcher,
             &mut self.staged,
-        )?;
-        self.observe()?;
-        self.publish()?;
-        Ok(true)
+        );
+        // From here on only the hosts hold their locks.
+        self.launcher.locks = Locks::default();
+        spawned
     }
 }

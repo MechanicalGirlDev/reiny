@@ -11,7 +11,8 @@ use super::*;
 /// A module that leaves behind one reader of its lease, in a session of its own, which creates
 /// `gone-<pid>` when the pipe ends.
 const WATCHED: &str = "fd=${REINY_OWNER_LEASE%%:*}; \
-     setsid -f sh -c \"cat /proc/self/fd/$fd >/dev/null && : >gone-$$\" </dev/null >/dev/null 2>&1; \
+     setsid -f bash -c 'for f in /proc/$$/fd/*; do case $(readlink $f) in \
+     *.lock) n=${f##*/}; exec {n}>&-;; esac; done; exec sh -c \"$0\"' \"cat /proc/self/fd/$fd >/dev/null && : >gone-$$\" </dev/null >/dev/null 2>&1; \
      : >up-$$; \
      while [ ! -e exit-code ]; do sleep 0.01; done; read code < exit-code; rm exit-code; exit $code";
 

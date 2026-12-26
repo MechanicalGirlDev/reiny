@@ -124,6 +124,7 @@ struct Waiter {
 
 mod client;
 mod contracts;
+mod gate;
 mod hosted;
 mod io;
 mod lease;

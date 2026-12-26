@@ -1,0 +1,124 @@
+//! Nothing is started beside what is left of the hosts before.
+
+use std::os::fd::AsRawFd as _;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+
+use super::fixture::{CONSUMER, Deployment, HOSTS, Layout, Net, PRODUCER, STEADY, signal, wait};
+
+/// How many host processes of `deployment` run.
+fn hosts_running(deployment: &Path) -> usize {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|process| {
+            std::fs::read_link(process.path().join("exe")).is_ok_and(|exe| {
+                exe.starts_with(deployment)
+                    && exe.file_name().is_some_and(|name| name == "peer-host")
+            })
+        })
+        .count()
+}
+
+fn pid(deployment: &Deployment, host: &str) -> Result<Option<u64>> {
+    Ok(deployment.status()?["component_hosts"][host]["pid"].as_u64())
+}
+
+/// Take the lock of `host`, as a program that it left behind would hold it.
+fn hold(root: &Path, host: &str) -> Result<std::fs::File> {
+    let file = std::fs::read_dir(root.join(".reiny/alive"))?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&format!("{host}-")))
+        })
+        .context("no lock file")?;
+    let file = std::fs::File::options().read(true).write(true).open(file)?;
+    wait("the lock to be free", || {
+        // SAFETY: `flock` on an open descriptor.
+        Ok(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0)
+    })?;
+    Ok(file)
+}
+
+pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
+    let runs = std::env::var("REINY_GATE_RUNS").map_or(Ok(1), |runs| runs.parse::<u32>())?;
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "gate")?;
+    // Parts that take their time to stop, as a driver that parks: the old hosts still have
+    // their ports when the next owner starts.
+    let mut layout = Layout::new(&HOSTS, false);
+    for part in &mut layout.parts {
+        part.settings.stop_millis = 1500;
+    }
+    main.prepare(&net, &layout)?;
+    main.apply()?;
+    let root = main.root().canonicalize()?;
+    for run in 1..=runs {
+        let owner = main.status()?["owner_pid"].as_u64().context("owner")?;
+        signal(owner, "-KILL")?;
+        let done = AtomicBool::new(false);
+        let started = Instant::now();
+        let (applied, most) = std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                let mut most = 0;
+                while !done.load(Ordering::Acquire) {
+                    most = most.max(hosts_running(&root));
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                most
+            });
+            let applied = main.apply();
+            done.store(true, Ordering::Release);
+            (applied, watch.join().unwrap_or(usize::MAX))
+        });
+        println!(
+            "OBS hosts run {run}: apply ok={} after {:?}, at most {most} host processes",
+            applied.is_ok(),
+            started.elapsed()
+        );
+        applied?;
+        ensure!(most <= HOSTS.len(), "{most} host processes at once");
+    }
+
+    // A replacement: one host is gone, and something still holds its lock.
+    let kept = [pid(&main, CONSUMER)?, pid(&main, STEADY)?];
+    signal(pid(&main, PRODUCER)?.context("producer")?, "-KILL")?;
+    wait("the owner to see the crash", || {
+        Ok(pid(&main, PRODUCER)?.is_none())
+    })?;
+    let held = hold(&root, PRODUCER)?;
+    let asked = Instant::now();
+    let refused = main.apply().err().context("apply beside a held lock")?;
+    println!("OBS refused after {:?}: {refused:#}", asked.elapsed());
+    ensure!(refused.to_string().contains("not started"), "{refused:#}");
+    ensure!(pid(&main, PRODUCER)?.is_none(), "the host was started");
+    ensure!(
+        [pid(&main, CONSUMER)?, pid(&main, STEADY)?] == kept,
+        "a host that stays was touched"
+    );
+
+    // A stop during the wait.
+    let (stopped, took) = std::thread::scope(|scope| {
+        let apply = scope.spawn(|| main.apply());
+        std::thread::sleep(Duration::from_secs(2));
+        let asked = Instant::now();
+        let stopped = main.stop();
+        let took = asked.elapsed();
+        drop(apply.join());
+        (stopped, took)
+    });
+    println!("OBS stop during the wait took {took:?}");
+    ensure!(stopped?["phase"] == "stopped");
+    ensure!(took < Duration::from_secs(6), "stop took {took:?}");
+    ensure!(hosts_running(&root) == 0, "a host was left");
+    drop(held);
+    main.apply()?;
+    main.stop()?;
+    Ok(())
+}

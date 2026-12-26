@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Nothing is started beside what is left of the process before
+
+On Unix the deployment owner starts a module or a component host only when nothing of
+the earlier process of that name is left. It waits up to 8 seconds, then does not
+start and names the process. It sends no signal. Before this an `apply` right after a
+`kill -9` of the owner ran two drivers at once, and with component hosts on fixed
+ports it failed and left everything stopped. See `docs/modules.md`, "Nothing is
+started beside what is left".
+
+**What works today and will be refused:**
+
+- a restart or a replacement of a module that leaves a program running which kept its
+  descriptors or (Linux) its process group: a helper that a wrapper puts into the
+  background, a daemon started from a module;
+- `apply` after a killed owner while such a program still runs;
+- a start while the disk that holds the lock files does not answer.
+
+End the named process and run `reiny apply` again; `reiny stop` does not end it.
+
+A program that closed the descriptor and left the process group is still not seen.
+Processes that an earlier reiny started are not seen either, so the first start after
+the update is unprotected.
+
 ## 0.12.1 - 2026-12-26
 
 The deployment owner and the modules keep working, and stop, where a bus, a disk or a log

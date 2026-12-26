@@ -25,7 +25,9 @@ impl Owner<'_> {
             .filter(|(name, module)| {
                 module.phase == DeploymentPhase::Completed
                     || (self.proven_fingerprints.get(*name) == Some(&module.desired_fingerprint)
-                        && (self.children.contains_key(*name) || self.retries.contains_key(*name)))
+                        && (self.children.contains_key(*name)
+                            || self.retries.contains_key(*name)
+                            || self.held.contains_key(*name)))
             })
             .map(|(name, _)| name.clone())
             .collect();
