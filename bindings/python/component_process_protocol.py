@@ -6,7 +6,7 @@ import struct
 
 BUDGET = 20
 HERE = Path(__file__).resolve().parent
-COMPATIBILITY = {"reiny_release": "0.12.0", "bindings_version": 3,
+COMPATIBILITY = {"reiny_release": "0.12.1", "bindings_version": 3,
                  "report_version": 3, "fingerprint_version": 2, "named_key_epoch": 3}
 FACTORY = {"factory": "foreign", "revision": "1"}
 
