@@ -29,7 +29,7 @@ pub(crate) fn start() -> io::Result<OwnerLog> {
 pub(crate) fn say(line: &str) {
     match OWNER.get() {
         Some(log) => log.clone().line(format!("{line}\n").into_bytes()),
-        None => eprintln!("{line}"),
+        None => err!("{line}"),
     }
 }
 

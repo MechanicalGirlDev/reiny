@@ -12,7 +12,7 @@ pub(crate) fn new(path: &Path, publish: Option<&str>, name: Option<&str>) -> Res
     check_names(path, publish, name)?;
     std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
     scaffold(path, publish, name)?;
-    println!("created module at {}", path.display());
+    out!("created module at {}", path.display());
     Ok(())
 }
 
@@ -24,7 +24,7 @@ pub(crate) fn init(path: Option<&Path>, publish: Option<&str>, name: Option<&str
     check_names(&dir, publish, name)?;
     std::fs::create_dir_all(&dir)?;
     scaffold(&dir, publish, name)?;
-    println!("initialized module in {}", dir.display());
+    out!("initialized module in {}", dir.display());
     Ok(())
 }
 
@@ -129,9 +129,9 @@ fn add_in(dir: &Path, dep_path: &Path) -> Result<()> {
     let name = dependency_key(&doc, dir, &project.name, &path)?;
     if insert_dependency(&mut doc, &name, &version, &path)? {
         std::fs::write(&manifest, serde_yaml::to_string(&doc)?)?;
-        println!("added schema dependency '{name}' (YAML formatting normalized)");
+        out!("added schema dependency '{name}' (YAML formatting normalized)");
     } else {
-        println!("schema dependency '{name}' already declared");
+        out!("schema dependency '{name}' already declared");
     }
     Ok(())
 }
@@ -245,9 +245,7 @@ fn write_cargo_toml(dir: &Path, proj: &str) -> Result<bool> {
     }
     let rendered = toml::to_string_pretty(&doc)?;
     if existing {
-        println!(
-            "merging missing Cargo.toml entries; existing values retained, formatting normalized"
-        );
+        out!("merging missing Cargo.toml entries; existing values retained, formatting normalized");
     }
     std::fs::write(&path, rendered).with_context(|| format!("writing {}", path.display()))?;
     Ok(dependencies != dependency_tables(&doc))

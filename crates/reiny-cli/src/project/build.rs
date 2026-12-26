@@ -26,7 +26,7 @@ pub(crate) fn build(release: bool, events: Option<Events>, extra: &[String]) -> 
         &protocol,
     )?;
     if !protocol.enabled() {
-        println!(
+        out!(
             "prepared deployment '{}' ({} executable modules, {} component hosts, {} components, {} resources)",
             prepared.deployment,
             prepared.nodes.len(),

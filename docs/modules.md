@@ -1123,6 +1123,15 @@ text in `Event::Error` and compares
 
 ## CLI lifecycle
 
+If standard output cannot be written, a reader that has gone (`| head`) leaves the
+exit code as it is, while any other write error makes a command whose output is its
+result (`status`, `plan`, `check`, `list`, `info`, `call`, `echo` and the like) exit
+with 1 and the reason on standard error, unless its code is not 0 anyway; `apply`,
+`run` and `stop` drop what they cannot write. The event stream of `--events` is read
+by a program and is not dropped: when that reader goes away, a first `apply` stops
+the whole deployment at its next event, with its cleanup. While nobody reads the
+output (a full pipe), Ctrl+C has no effect: use `reiny stop`.
+
 | Command | Effect |
 | --- | --- |
 | `reiny capabilities --json` | Report the exact CLI version and supported preparation, prepared-file, apply, builder and controlled-apply protocols. |
@@ -1224,7 +1233,8 @@ itself within the 2 s a stop allows:
 Where the SDK cannot leave the mark (the report directory has become read-only or
 was deleted, a quota, no free inode), the owner cannot tell this from a lost
 connection, so the SDK does it itself once no context of the process is ready:
-unless the process has ended or one has called `ready()` again within 2 s, it
+unless the process has ended or a context is ready again within 2 s (a `ready()` that still
+waits for the disk does not count), it
 requests shutdown, so that the cleanup runs, and 2 s later kills the owned
 children and ends the process (`_exit`, status 1); `run_with` returns an error if
 the program returns in between. This holds for a closed transport as well, whose
@@ -1255,19 +1265,35 @@ ends the process after about 4 s without the rest of the cleanup. The module's o
 drop a port on the thread of the control loop: on a hanging disk that call takes up
 to 500 ms. A module that makes its context anew and calls `ready()` again is ended
 if the disk stands still for about 4 s meanwhile, **and no cleanup runs then**;
-until now it became ready once the disk was back. Release the motors before making
-a context anew. A program that
+until now it became ready once the disk was back. Release the motors before making a context anew. Making a context anew also waits for
+the disk in `open()`. If the disk stands still while one
+is made anew, the **old** context is asked to stop after about 2 s, also while the new one
+waits in `ready()`, and a disk that is back after that leaves a healthy module that was
+asked to stop. The new context is not asked: a program that looks only at it is ended
+after about 4 s **without any cleanup**. A program that
 ends by itself before the SDK ends it is restarted as `restart` says, also when the
 disk is back by then. A file system that hangs in uninterruptible sleep keeps the
 process until it answers. The start of a module and of an owned child still waits
 for the disk.
+
+How long it takes, measured with real processes, from the withdrawal:
+
+- The mark cannot be written: the process is ended after about 4.1 s.
+- A mark that was written is removed again more than 2 s later (a removal that had been
+  waiting for the disk): the process is ended 2 s after that removal has returned, however
+  late that is, and not before 4.1 s. A disk that was back 3, 5 and 8.5 s after the
+  withdrawal ended it at 5.1, 7.1 and 10.6 s; before, that took 4.1, 5.1 and 8.6 s.
+- The mark is written only after the program was asked to stop: the owner stops the
+  process, or the SDK ends it after about 9 s in all.
+- A program that calls `ready()` again and again, and fails each time less than 2 s later,
+  has no upper limit.
 
 This holds right after the start too, once the module has been ready; before that
 only the 30 s limit applies. **So release the motors first, before any cleanup
 that takes long:** a module that needs more than 2 s after a fault, or a task that
 needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
-again has those 2 s to call `ready()` again.
+again has those 2 s to be ready again.
 
 The SDK also ends a module whose **transport has closed under it**: a callback of
 the engine panicked, or the program closed the session it had handed to reiny

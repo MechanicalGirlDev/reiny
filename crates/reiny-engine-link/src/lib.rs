@@ -26,6 +26,8 @@
 //! `Caps.attachment = false`: fingerprints travel in Hello, not arbitrary per-frame attachments.
 //! Outgoing data and requests must supply a matching fingerprint before reaching the link.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -13,6 +13,7 @@
 //! `prost` is pulled in `no_std` mode, so **alloc is required** (`Vec` / `String` fields).
 // ponytail: alloc is required. Cut the trait when moving to micropb + heapless for alloc-free.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 #![no_std]
 
 #[cfg(feature = "bindings")]

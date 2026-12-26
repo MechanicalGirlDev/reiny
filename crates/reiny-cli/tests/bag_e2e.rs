@@ -233,6 +233,23 @@ fn record_info_play_round_trip_and_live_guard() {
         "info lacks the Probe fingerprint: {info_out}"
     );
 
+    // A table that was not written is not a success; a reader that has gone changes nothing.
+    let print_to = |stdout: std::process::Stdio| {
+        let mut command = Command::new(BIN);
+        command.args(["bag", "info"]).arg(&bag).stdout(stdout);
+        command.output().expect("info")
+    };
+    let unread = print_to(std::io::pipe().expect("pipe").1.into());
+    assert_eq!(unread.status.code(), Some(0), "info into a closed pipe");
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        let output = print_to(full.expect("/dev/full").into());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(said.contains("writing to standard output"), "{said}");
+    }
+
     // --- play: into another domain, with the source rewritten to bag, and picked up on the test side ---
     let mut playing_bindings = bindings;
     playing_bindings.inputs.clear();
