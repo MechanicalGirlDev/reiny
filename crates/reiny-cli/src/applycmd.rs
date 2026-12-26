@@ -83,7 +83,12 @@ fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
         .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
     // Read once: a pipe gives its bytes only once.
     let file = args.prepared.map(|path| {
-        std::fs::read(&path).with_context(|| format!("reading prepared file {}", path.display()))
+        control
+            .unless_cancelled(move || {
+                std::fs::read(&path)
+                    .with_context(|| format!("reading prepared file {}", path.display()))
+            })
+            .and_then(|read| read)
     });
     let root = match &file {
         Some(Ok(bytes)) => stopped::root(None, Some(bytes)),

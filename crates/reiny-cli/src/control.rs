@@ -120,6 +120,25 @@ impl Control {
             .ended_by
     }
 
+    /// What `read` returns, or the cancellation if that comes first. A prepared file may be a
+    /// pipe whose writer has nothing to give, and a signal that is handled ends no read.
+    pub(crate) fn unless_cancelled<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("reiny-read".into())
+            .spawn(move || drop(done.send(read())))?;
+        loop {
+            match result.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(value) => return Ok(value),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.check()?,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     fn cancel_by(&self, signal: Signal, error: Option<String>) {
         // First: `active` holds the lock below while it waits for an output.
         crate::output::interrupt();
