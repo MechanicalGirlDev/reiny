@@ -43,7 +43,8 @@ pub(super) fn ignore(thread: std::thread::Builder, query: Box<dyn RawQuery>, key
         }
     });
     if let Err(error) = answer {
-        tracing::warn!(%error, "stop acknowledgement failed");
+        // Not here: this is the engine's thread, and the log may block.
+        crate::deferred_log::write(move || tracing::warn!(%error, "stop acknowledgement failed"));
     }
 }
 
@@ -127,16 +128,14 @@ mod tests {
         }
     }
 
-    #[test]
+    /// Run `test`, named `name`, in a process of its own whose log takes nothing.
     #[expect(clippy::expect_used, reason = "the set-up of the test")]
-    fn an_old_request_is_answered_while_the_log_hangs() {
-        const NAME: &str =
-            "managed::stop_request::tests::an_old_request_is_answered_while_the_log_hangs";
+    fn with_a_stuck_log(name: &str, test: impl FnOnce()) {
         const CHILD: &str = "REINY_TEST_STUCK_LOG";
         // The log is the process's own, so this runs in one of its own.
         if std::env::var_os(CHILD).is_none() {
             let child = std::process::Command::new(std::env::current_exe().expect("this test"))
-                .args([NAME, "--exact"])
+                .args([name, "--exact"])
                 .env(CHILD, "1")
                 .output()
                 .expect("run");
@@ -149,12 +148,44 @@ mod tests {
         }
         let log = tracing_subscriber::fmt().with_writer(|| Stuck).finish();
         tracing::subscriber::set_global_default(log).expect("no log yet");
+        test();
+    }
+
+    /// Ignore a request with `thread`; what it sends is the answer.
+    fn ignored(thread: std::thread::Builder) -> std::sync::mpsc::Receiver<()> {
         let (answered, answer) = std::sync::mpsc::channel();
         let key = Key::module("domain", Some("module"), "@stop");
         let query = Box::new(Answered(key.clone(), answered));
-        ignore(std::thread::Builder::new(), query, key);
+        ignore(thread, query, key);
         answer
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("no answer while the log hangs");
+    }
+
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "the set-up of the test")]
+    fn an_old_request_is_answered_while_the_log_hangs() {
+        let name = "managed::stop_request::tests::an_old_request_is_answered_while_the_log_hangs";
+        with_a_stuck_log(name, || {
+            ignored(std::thread::Builder::new())
+                .recv_timeout(PATIENCE)
+                .expect("no answer while the log hangs");
+        });
+    }
+
+    #[test]
+    #[expect(clippy::expect_used, reason = "the set-up of the test")]
+    fn a_thread_that_cannot_be_started_does_not_log_on_the_engines_thread() {
+        let name = "managed::stop_request::tests::\
+                    a_thread_that_cannot_be_started_does_not_log_on_the_engines_thread";
+        with_a_stuck_log(name, || {
+            let (returned, back) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                // No system has a stack this large to give.
+                let _answer = ignored(std::thread::Builder::new().stack_size(usize::MAX / 4));
+                let _ = returned.send(());
+            });
+            back.recv_timeout(PATIENCE).expect("held by the log");
+        });
     }
 }
