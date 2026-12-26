@@ -536,3 +536,24 @@ fn an_interrupt_ends_an_apply_that_waits_at_the_gate() -> Result<()> {
     assert!(deployment.status().is_err(), "an owner stays");
     Ok(())
 }
+
+#[test]
+fn what_is_left_after_a_stop_refuses_the_next_apply_as_a_whole() -> Result<()> {
+    let deployment = Deployment::new("keeps", "report")?;
+    deployment.applied()?;
+    let left = deployment.left()?;
+    ensure!(
+        deployment.command(&["stop"]).output()?.status.success(),
+        "stop"
+    );
+
+    let output = deployment.apply()?;
+    let said = String::from_utf8_lossy(&output.stderr);
+
+    assert!(!output.status.success(), "{said}");
+    assert!(said.contains("nothing was started: "), "{said}");
+    assert!(said.contains(&format!("pid {left} ")), "{said}");
+    assert!(runs(left), "what is left was killed");
+    assert_eq!(deployment.starts().len(), 1);
+    Ok(())
+}

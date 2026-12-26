@@ -13,11 +13,15 @@ started beside what is left".
 
 **What works today and will be refused:**
 
-- a restart or a replacement of a module that leaves a program running which kept its
-  descriptors or (Linux) its process group: a helper that a wrapper puts into the
-  background, a daemon started from a module;
-- `apply` after a killed owner while such a program still runs;
-- a start while the disk that holds the lock files does not answer.
+- `apply` while a program that a module or a task left running still holds its
+  descriptors or (Linux) its process group, **also after a normal `reiny stop`**: every
+  new owner looks at everything and starts nothing at all, not only not that module. A
+  daemon that a task or a module starts is such a program: start it outside of the
+  deployment, as a service of its own;
+- a restart or a replacement of a module beside such a program, a helper that a wrapper
+  puts into the background for example;
+- a start while a lock file cannot be opened (a disk that does not answer, too low a
+  `ulimit -n`).
 
 End the named process and run `reiny apply` again; `reiny stop` does not end it.
 
