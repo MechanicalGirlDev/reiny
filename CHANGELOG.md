@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### A component that was told to stop is no longer read as one that exited by itself
+
+- In a component host, a stop that arrived while `run` was being polled could make a
+  `run` that saw it and returned be reported as `UnexpectedExit` ("run returned before
+  shutdown"): the host ended as `failed` with exit status 1. It now stops as told.
+
 ### A deployment owner is no longer held up by the bus
 
 - A bus call that does not return no longer blocks the owner. A readiness query is
@@ -163,7 +169,9 @@ while it brings the robot to rest. A faulty module that hangs can delay the
 healthy ones by 2 s where they were asked at once before. The healthy modules
 are asked at the same moment. `reiny stop`, a signal and every other end of the
 deployment also wait for the faulty modules before they ask the others, those
-that have just reported a fault themselves included, so such a stop can take up
+that have just reported a fault themselves included (the stop asks about the
+modules once more as it begins, for at most 100 ms together; what only this look
+finds is asked first but not recorded as `Failed`), so such a stop can take up
 to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
 while the deployment is being suspended can be refused; apply again.
 

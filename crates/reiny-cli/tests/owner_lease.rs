@@ -34,7 +34,9 @@ mod unix {
         let options = RuntimeOptions::from_args("module", ZenohOptions::default());
         run_with(options, |cloudy| async move {
             cloudy.ready()?;
-            std::fs::write("module.pid", std::process::id().to_string())?;
+            // By rename: the test reads it as soon as it is there.
+            std::fs::write("module.pid.new", std::process::id().to_string())?;
+            std::fs::rename("module.pid.new", "module.pid")?;
             cloudy.shutdown().await;
             std::fs::write("stopped", "")?;
             Ok(())

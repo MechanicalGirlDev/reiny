@@ -223,6 +223,46 @@ impl Net {
     }
 }
 
+impl Net {
+    /// What a failed flow check leaves to judge by: every counter of the latest reports and
+    /// every log of every deployment, which go with this `Net`.
+    pub(crate) fn dump(&self) {
+        let latest = self
+            .events
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (namespace, report) in latest.iter() {
+            println!(
+                "DUMP {namespace} pid={} counters={}",
+                report.value["pid"], report.value["counters"]
+            );
+        }
+        dump_logs(self.scratch.path());
+    }
+}
+
+/// Print the end of every log below `directory`.
+fn dump_logs(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            dump_logs(&path);
+        } else if path.extension().is_some_and(|it| it == "log")
+            && let Ok(log) = std::fs::read(&path)
+            && !log.is_empty()
+        {
+            let log = String::from_utf8_lossy(&log);
+            let lines: Vec<_> = log.lines().collect();
+            let last = lines[lines.len().saturating_sub(400)..].join("\n");
+            println!("DUMP {}\n{last}", path.display());
+        }
+    }
+}
+
 pub(crate) fn ports(send: &[&str], recv: &[&str], call: &[&str], serve: &[&str]) -> Settings {
     let owned = |ports: &[&str]| ports.iter().map(|port| (*port).to_owned()).collect();
     Settings {
