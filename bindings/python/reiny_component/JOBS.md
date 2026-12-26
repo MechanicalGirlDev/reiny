@@ -180,13 +180,12 @@ started). The native CDLL remains loaded for process lifetime.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=bindings/python \
-REINY_JOB_LIBRARY=/absolute/path/to/frozen-owned-job/libreiny_ffi.so \
-REINY_COMPONENT_SERVICE_LIBRARY=/absolute/path/to/original-service/libreiny_ffi.so \
-REINY_COMPONENT_STEP_LIBRARY=/absolute/path/to/original-notified-step/libreiny_ffi.so \
+REINY_JOB_LIBRARY=/absolute/path/to/libreiny_ffi.so \
 python3 -m unittest discover -s bindings/python -p test_component_job.py -v
 ```
 
-The suite requires exact frozen artifact/header hashes. It uses real native
+Build the library from the same checkout. `test_old_library.py` covers a library
+without the job symbols with a small C stand-in. The suite uses real native
 work and event-gated callbacks/destructors, never mocked scheduling or sleeps.
 It covers success and capacity remaining pending through both gates; immutable
 progress/terminal snapshots and mutable C-source copying; cancellation

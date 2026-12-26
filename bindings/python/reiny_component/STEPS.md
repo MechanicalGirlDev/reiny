@@ -203,12 +203,12 @@ unchanged:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=bindings/python \
-REINY_STEP_LIBRARY=/absolute/path/to/frozen-notified-step/libreiny_ffi.so \
-REINY_COMPONENT_SERVICE_LIBRARY=/absolute/path/to/original-service/libreiny_ffi.so \
+REINY_STEP_LIBRARY=/absolute/path/to/libreiny_ffi.so \
 python3 -m unittest discover -s bindings/python -p test_component_step.py -v
 ```
 
-Artifact/header hashes are mandatory assertions. Tests execute real native
+Build the library from the same checkout. `test_old_library.py` covers a library
+without the step symbols with a small C stand-in. Tests execute real native
 Local scheduling: three ticks with external/same/previous-tick routes, exact
 clock advancement from 20,000,000,000 seconds, schema/value/import errors,
 native Busy/invalid admission, repeated immutable results, callback exceptions,

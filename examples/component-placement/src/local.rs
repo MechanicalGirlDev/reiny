@@ -129,6 +129,7 @@ impl Component for Endpoint {
                 .as_mut()
                 .ok_or_else(|| std::io::Error::other("missing input"))?;
             let envelope = tokio::select! {
+                biased;
                 () = ctx.shutdown() => return Ok(()),
                 value = input.recv_shared_envelope() => value
                     .ok_or_else(|| std::io::Error::other("input closed before shared delivery"))?,

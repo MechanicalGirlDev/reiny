@@ -134,6 +134,8 @@ impl ProcessLauncher {
             self.earlier.push(replaced);
         }
         self.earlier.retain(OwnerLease::is_read);
+        // A module that is gone from the plan leaves its lease here, which nothing reads.
+        self.leases.retain(|_, lease| lease.is_read());
         Ok((generation, process))
     }
 
@@ -146,6 +148,11 @@ impl ProcessLauncher {
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn earlier_leases(&self) -> usize {
         self.earlier.len()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn leases_held(&self) -> usize {
+        self.leases.len() + self.earlier.len()
     }
 
     pub(super) fn spawn(

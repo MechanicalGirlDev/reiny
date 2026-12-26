@@ -171,6 +171,7 @@ impl Component for Endpoint {
                 .as_mut()
                 .ok_or_else(|| std::io::Error::other("missing prepared input"))?;
             let envelope = tokio::select! {
+                biased;
                 () = ctx.shutdown() => return Ok(()),
                 value = input.recv_envelope() => value.ok_or_else(|| {
                     std::io::Error::other("named input closed before delivery")
@@ -187,6 +188,7 @@ impl Component for Endpoint {
             }))
             .await?;
             tokio::select! {
+                biased;
                 () = ctx.shutdown() => Ok(()),
                 result = self.commands() => result,
             }

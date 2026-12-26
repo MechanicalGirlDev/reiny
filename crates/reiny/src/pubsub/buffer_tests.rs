@@ -323,3 +323,67 @@ async fn an_unread_raw_input_reports_its_port_and_its_losses() {
         .expect("input")
     });
 }
+
+/// A `latest(1)` input fed by the test itself.
+fn latest_one(inline: &Arc<Inline>) -> (RawSubscriber, Key) {
+    let engine: Arc<dyn Engine> = inline.clone();
+    let mine = Key::input("d", "b", "speed", "Seq");
+    let source = Key::output("d", "a", "out", "Seq");
+    let input = Some((&mine, Seq::SCHEMA_FINGERPRINT));
+    let keys = vec![source.clone()];
+    let subscriber = RawSubscriber::declare(
+        &engine,
+        Shutdown::new(),
+        "Seq",
+        keys,
+        false,
+        Some(1),
+        input,
+        None,
+    )
+    .expect("input");
+    (subscriber, source)
+}
+
+fn inline() -> Arc<Inline> {
+    Arc::new(Inline {
+        bus: Local::new(),
+        callback: Mutex::default(),
+    })
+}
+
+/// Several writers drop samples between the two reads of a snapshot. Whoever computes
+/// `received - dropped` without a sign must not get a huge number.
+#[tokio::test]
+async fn a_snapshot_never_has_more_dropped_than_received() {
+    let inline = inline();
+    let (subscriber, source) = latest_one(&inline);
+    inline.deliver(&source, 0);
+    let (writers, key) = (Arc::clone(&inline), source.clone());
+    let meanwhile = move || {
+        std::thread::scope(|scope| {
+            for value in 1..4 {
+                let (writers, key) = (&writers, &key);
+                scope.spawn(move || writers.deliver(key, value));
+            }
+        });
+    };
+    *super::lock(&subscriber.core.counters.between_reads) = Some(Box::new(meanwhile));
+    let stats = subscriber.stats();
+    assert!(stats.dropped <= stats.received, "{stats:?}");
+    let settled = subscriber.stats();
+    assert_eq!((settled.received, settled.dropped), (4, 3));
+}
+
+/// The writing side of the same promise: a sample is counted before anyone can drop it.
+#[tokio::test]
+async fn a_sample_is_counted_before_it_can_be_dropped() {
+    let inline = inline();
+    let (subscriber, source) = latest_one(&inline);
+    let (read, seen) = (subscriber.stats_reader(), Arc::new(Mutex::new(None)));
+    let sink = Arc::clone(&seen);
+    let look = move || *super::lock(&sink) = Some(read().received);
+    *super::lock(&subscriber.core.ring.pushed) = Some(Box::new(look));
+    inline.deliver(&source, 0);
+    assert_eq!(*super::lock(&seen), Some(1));
+}
