@@ -8,11 +8,25 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
 use reiny_core::host_protocol::{
-    Envelope, HostMessage, OwnerMessage, ProtocolVersion, Sequence, SessionIdentity, payload_length,
+    Envelope, HostMessage, Nonce, OwnerMessage, ProtocolVersion, Sequence, SessionIdentity,
+    payload_length,
 };
 
 use super::super::IO_TIMEOUT;
 use super::codec;
+
+/// How long the message can be that a connection authenticates with. A host's registrations are
+/// far below it; a stranger must not make the owner hold 8 MiB.
+const UNPROVEN_BYTES: usize = 1 << 20;
+
+/// Whether `presented` is the nonce of the session, in a time that does not tell how much of
+/// it was right.
+pub(super) fn nonce_matches(expected: &Nonce, presented: &Nonce) -> bool {
+    let pairs = expected.as_bytes().iter().zip(presented.as_bytes());
+    pairs.fold(0_u8, |difference, (left, right)| {
+        difference | (left ^ right)
+    }) == 0
+}
 
 struct Pending {
     bytes: Vec<u8>,
@@ -102,11 +116,37 @@ impl Channel {
     }
 
     pub(super) fn next(&mut self) -> Result<Option<HostMessage>> {
+        let Some(envelope) = self.frame(usize::MAX)? else {
+            return Ok(None);
+        };
+        self.believe(envelope).map(Some)
+    }
+
+    /// The first message of a connection that nothing is known of yet, if it authenticates
+    /// with `nonce`. Anything else is an error. Nothing else of it has been checked.
+    pub(super) fn proof(&mut self, nonce: &Nonce) -> Result<Option<Envelope<HostMessage>>> {
+        let Some(envelope) = self.frame(UNPROVEN_BYTES)? else {
+            return Ok(None);
+        };
+        let HostMessage::Authenticate(proof) = &envelope.body else {
+            bail!("first host message must authenticate");
+        };
         ensure!(
-            self.read_deadline
-                .is_none_or(|deadline| Instant::now() < deadline),
-            "host partial frame timed out"
+            nonce_matches(nonce, &proof.nonce),
+            "host authentication rejected"
         );
+        Ok(Some(envelope))
+    }
+
+    /// The message of `envelope`, if it is of this session and in order.
+    pub(super) fn believe(&mut self, envelope: Envelope<HostMessage>) -> Result<HostMessage> {
+        envelope.check(&self.identity, self.previous)?;
+        self.previous = Some(envelope.sequence);
+        Ok(envelope.body)
+    }
+
+    /// The next message, which may announce `limit` bytes at most, within the protocol's own.
+    fn frame(&mut self, limit: usize) -> Result<Option<Envelope<HostMessage>>> {
         let mut budget = 64 * 1024;
         while budget > 0 {
             let reading_header = self.header_used < self.header.len();
@@ -119,7 +159,16 @@ impl Channel {
             let count = match (&*self.socket).read(buffer) {
                 Ok(0) => bail!("host control disconnected"),
                 Ok(count) => count,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                // Judged only when nothing is left to read: what arrived while the owner was
+                // stopped is not late.
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    ensure!(
+                        self.read_deadline
+                            .is_none_or(|deadline| Instant::now() < deadline),
+                        "host partial frame timed out"
+                    );
+                    return Ok(None);
+                }
                 Err(error) => return Err(error.into()),
             };
             budget -= count;
@@ -128,19 +177,22 @@ impl Channel {
             if reading_header {
                 self.header_used += count;
                 if self.header_used == self.header.len() {
-                    self.payload.resize(payload_length(self.header)?, 0);
+                    let length = payload_length(self.header)?;
+                    ensure!(
+                        length <= limit,
+                        "a host message of {length} bytes before authentication; at most {limit}"
+                    );
+                    self.payload.resize(length, 0);
                 }
             } else {
                 self.payload_used += count;
                 if self.payload_used == self.payload.len() {
-                    let envelope: Envelope<HostMessage> = codec::decode(&self.payload)?;
-                    envelope.check(&self.identity, self.previous)?;
-                    self.previous = Some(envelope.sequence);
+                    let envelope = codec::decode(&self.payload)?;
                     self.header_used = 0;
                     self.payload.clear();
                     self.payload_used = 0;
                     self.read_deadline = None;
-                    return Ok(Some(envelope.body));
+                    return Ok(Some(envelope));
                 }
             }
         }
@@ -186,6 +238,29 @@ mod tests {
         let envelope: Envelope<OwnerMessage> = codec::decode(&bytes)?;
         envelope.check(&identity, None)?;
         assert_eq!(envelope.body, OwnerMessage::Commit {});
+        Ok(())
+    }
+
+    /// The limit is for a connection that nothing is known of, not for the host.
+    #[test]
+    fn a_host_that_is_in_may_send_more_than_a_proof() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut host = TcpStream::connect(listener.local_addr()?)?;
+        let identity = SessionIdentity {
+            owner_generation: OwnerGeneration(1),
+            graph_generation: GraphGeneration(1),
+            host_id: HostId("channel-test".into()),
+            host_generation: HostGeneration(1),
+            graph_digest: PreparedDigest("a".repeat(64)),
+            bundle_digest: PreparedDigest("b".repeat(64)),
+        };
+        let mut channel = Channel::new(listener.accept()?.0, identity)?;
+        host.write_all(&reiny_core::host_protocol::frame_header(&vec![
+            b' ';
+            2 << 20
+        ])?)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(channel.next()?.is_none());
         Ok(())
     }
 }
