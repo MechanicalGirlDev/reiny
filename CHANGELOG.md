@@ -33,13 +33,164 @@
 - This lifts two of the known limits of 0.12.1: `apply` / `run` on a full pipe, and
   `bag record --ready-json` on a full pipe.
 
-### A component that was told to stop is no longer read as one that exited by itself
+## 0.12.1 - 2026-12-26
 
-- In a component host, a stop that arrived while `run` was being polled could make a
-  `run` that saw it and returned be reported as `UnexpectedExit` ("run returned before
-  shutdown"): the host ended as `failed` with exit status 1. It now stops as told.
+The deployment owner and the modules keep working, and stop, where a bus, a disk or a log
+does not. A few things behave otherwise than in 0.12.0.
 
-### A deployment owner is no longer held up by the bus
+### Before you update
+
+1. **Bring the robot to a safe state and stop every deployment:** `reiny stop <directory>`,
+   with the old or the new CLI. A deployment that 0.12.0 started keeps its 0.12.0 owner until
+   then: `apply` and `stop` behave as in 0.12.0 (in a component deployment a change restarts
+   every host), nothing tells you so, and none of the fixes in the owner is in effect. Then
+   `apply` again.
+2. **Update the CLI and the modules together, and build every module again,** the library of
+   the Python and C bindings included; regenerate the UniFFI bindings with it. With an older
+   launcher or an older module:
+   - a module built with reiny 0.12.0 does not look at the time of a stop request: with a bus
+     that is slow towards it, the module that replaces another one can be stopped by the
+     request for the old one, also where 0.12.0 did not do that (with a delay of 4 s the new
+     CLI with an old module does worse than the old CLI with it). On Windows every request is
+     obeyed, as before;
+   - a launcher older than this release goes by the exit status of a module whose transport
+     closed, so a task that lost its transport can count as completed.
+3. **Look for inputs whose every sample matters** ("a full `fifo` input drops its oldest
+   sample").
+4. **Look at scripts** that read the last line of `reiny bag record` or the exit status of
+   `reiny status`, `stop`, `run` or `apply`.
+
+### What changes behaviour
+
+Details are below. **If a machine moves under reiny, read this list before you update.**
+
+**Can break a program, a script or a habit:**
+
+- A full `fifo` input **drops its oldest sample**, a `command` too; nothing waits any more.
+- A module **ends when its transport closes under it**; a task that ends so is `Failed`. An
+  engine of your own has to drop its responders first.
+- `reiny status` **exits 1** when an owner runs, or may run, and does not answer, and
+  `owner_alive` means that its process runs.
+- `reiny bag record` **exits 1** when it could not keep everything, prints another last line,
+  renames an existing `--out` instead of writing over it, and can hold up to 256 MiB.
+- `reiny stop` **fails** when everything has ended but the record could not be written, and so
+  does a foreground `run` or `apply` of components. An `apply` on a disk that takes no writes
+  is refused.
+- An `apply` of process modules that has stopped some of them **stops everything** when it then
+  cannot record its plan, or cannot start a new module while the state cannot be written.
+- A repeated `apply` of a component deployment **keeps the hosts it does not change**, a hung
+  one too: `reiny stop`, then `apply`, restarts it. Waiting for readiness fails at once when
+  such a deployment is degraded after admission.
+- Failed modules are stopped side by side: each has **at most 4 s from the stop request**, the
+  healthy ones are asked after them, and a stop can take up to 4 s longer. An `apply` during
+  a suspension can be refused.
+- A module that cannot mark its withdrawal **ends itself** with status 1.
+- A program that closes only the high descriptor numbers (`close_range(16, ..)`) is no longer
+  stopped when its owner is gone; an SDK program under a Node wrapper now is.
+
+**Changed:**
+
+- A module that makes its context anew while the disk stands still for about 4 s is ended
+  **without cleanup**; until now it became ready once the disk was back.
+- `bag play`: a message older by more than 100 ms starts the clock anew, with the pauses of the
+  recording; `--start` and `--duration` count seconds of the replay; `--rate nan` and `inf` are
+  refused.
+- `ModuleObserver::ready`: an `Err` of kind `TimedOut` says that no answer came; until now it
+  ended the owner.
+
+### Breaking changes
+
+#### A full `fifo` input drops its oldest sample
+
+Up to 0.12.0 a subscriber with the default `fifo` buffer that held 256 unread
+samples made the engine's receive thread wait. That held back the publisher of a
+`command` stream, and everything else the module received, the request of
+`reiny stop` among it, so a module could be killed without its cleanup.
+
+Now nothing waits: the oldest sample is thrown away, for every `qos`, `command`
+included. A **fast** reader loses samples too when more than 256 arrive before it
+gets to them: in one measurement, of 20 000 samples sent at full speed it lost
+between 21 and 2320, where it lost none before; at 1 kHz it lost none.
+`SubscriberStats::dropped` counts them and `blocked` is always 0.
+
+The same buffer stands behind `reiny bridge`, the side of `reiny-ros2` that sends
+to ROS, and the inputs of components: where they used to make the sender wait,
+they now lose samples. `reiny topic echo` reads through it too, so with `--count`
+it may not reach its number when samples arrive faster than it prints them.
+`reiny topic hz` and `bw` may show too little for the same reason.
+
+When you update, look for inputs whose every sample matters. A command that is
+sent once belongs in an RPC whose reply is checked; a stream that must be complete
+needs a reader that keeps up. For a command of which only the newest value counts,
+set `buffer: { latest: 1 }` in the manifest of the module that receives it
+(see [docs/modules.md](docs/modules.md)).
+
+#### A module ends when its transport closes under it
+
+A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
+`Local` and a link. Before, delivery stopped while publishing still returned
+`Ok`, peers kept seeing the module and it stayed `ready`.
+
+A module of a deployment whose transport closes, that way or because the program
+closes the session it handed in while the module is not shutting down, can no longer be
+reached by `reiny stop`. It now requests shutdown, logs `the transport closed:
+...`, withdraws its readiness, and `run_with` returns an error, so `restart` acts
+as set. A task that ends this way is `Failed` whatever it exits with: the reason is
+the name of an empty file beside the report, which a full disk often still takes.
+Only where no file can be created there (a read-only or deleted directory, no free
+inode) is a task that exits 0 `Completed`. A launcher older than this release
+goes by the exit status. A cleanup of more than 2 s ends
+the module `Failed` without a restart. A component host fails with
+`ReadinessLost`. A network that is only lost for a while does not do any of this.
+Close a session of your own after `run_with` has returned, or drop the
+`ModuleContext` first. A link now also closes, and a zenoh session gives a
+publishing thread back, when the log about the panic cannot be written.
+
+**Authors of an engine:** when your engine closes, drop the callbacks of the
+responders first, before any other callback, and hold the callback of `respond`
+for as long as its guard. The SDK takes its drop for the loss of the transport,
+so an engine that returns `Ok` and drops it ends every module at its start.
+
+#### `reiny status` exits 1 when the owner does not answer
+
+- An owner that lived but did not answer made `reiny status` wait 30 s in silence and
+  print the last record with `owner_alive: false` and exit 0. It now says on stderr
+  after 5 s that it is still waiting, and after 30 s, as before, shows the last
+  record and says what it is worth.
+- It exits 1 when an owner runs, or may run, and did not answer. The record is still
+  printed on stdout. A deployment whose owner has ended still gives 0.
+- `owner_alive` now means that the process of the owner runs, not that it answered.
+
+#### `bag record` keeps what arrived, and exits 1 when it could not
+
+- A disk that fell behind for longer than the input buffers covered lost samples
+  without a word, and the exit status was 0. The recorder now takes every sample
+  as it arrives (the `buffer:` of an input does not apply), holds up to 256 MiB of
+  them for all inputs together, writes them after Ctrl+C, `--duration` or a stop,
+  and counts what reached it and is not in the file. The log time of a sample is
+  when it arrived, not when it was written.
+- The last line is `<file> — N messages, 0 dropped` (exit 0), or with exit 1
+  `<file> — complete file, M samples lost (N messages written)`,
+  `<file> — complete file, but the transport closed: what was sent after that is
+  missing (N messages written)`, `<file> — moved or removed while recording: …` or
+  `<file> — incomplete file: <why>`. Update scripts that read
+  `<file> — N messages`.
+- When a deployment stops the recorder, it writes for at most 1 s and then
+  completes the file. 1.8 s after the stop it prints the `incomplete file` line if
+  the file is not complete yet, and goes on until the owner kills it.
+- An `--out` that is already there is renamed to `<name>.<n>.<extension>` instead
+  of being written over, also when started by hand. Nothing deletes these files.
+  Leave a recorder at `restart: manual`: with `on_failure` one that ends by itself,
+  with `--duration` or on a full disk, is started again and again.
+- SIGTERM and SIGHUP end a recording as Ctrl+C does. Before, they left a file that
+  could not be read. A SIGHUP that is ignored (`nohup`) stays ignored.
+- A recorder whose transport closes under it says so and exits 1.
+- `--ready-json` records as before, without the queue, the count and the last
+  line. It too keeps an existing `--out` and ends on SIGTERM and SIGHUP.
+
+### Stopping and failures
+
+#### A deployment owner is no longer held up by the bus
 
 - A bus call that does not return no longer blocks the owner. A readiness query is
   given up after 3 s (the module counts as not ready until the bus answers), a stop
@@ -67,120 +218,8 @@
   not been found ready by its start deadline has not started.
 - **Changed:** an `Err` of `ModuleObserver::ready` that is a `std::io::Error` of kind
   `TimedOut` now says that no answer came; until now it ended the owner.
-- **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
-  look at the time of a request: with a bus that is slow towards it, the module that
-  replaces another one can be stopped by the request for the old one, also where 0.12.0
-  did not do that: with a delay of 4 s the new CLI with an old module does worse than the old
-  CLI with it. On Windows every request is obeyed, as before.
-- What stays: a module that has closed one of its contexts keeps the mark of a withdrawal,
-  so a link to it that is cut for 2 s or more still stops it, as before.
-- What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
-  more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 
-### A connection that has not authenticated to the owner is held to 1 MiB
-
-- A connection to a component host session that announces a first message of more
-  than 1 MiB is turned away before anything of it is held (the protocol allows 8 MiB
-  once the host is in). A start that fails names what was turned away as a further
-  fact, not as its cause.
-
-### A stray connection no longer fails the start of a component host
-
-- The owner took the first connection on the host's loopback port for the host. A
-  port that had been used before can still be dialled by whoever had it, such as a
-  Zenoh peer that retries a router which is gone, and then the host, also one that
-  replaces a running driver host, did not start. The owner now takes the connection
-  that authenticates with the session's nonce and drops any other. Hosts that are
-  built already work unchanged.
-
-### `bag play` no longer fails on a message older than the first
-
-- A bag need not be in time order: several inputs are stamped before they are
-  queued, and the wall clock of the recorder can be set back. A message older than
-  the first one panicked a debug build of `bag play` and made a release build wait
-  practically for ever. One up to 100 ms older than what was played before it is
-  now sent at once.
-- **Changed:** one that is older by more means a clock that was set back. The
-  replay goes on from there with the pauses of the recording, and warns once for
-  each time it was set back;
-  until now what lay between the two times was sent in one burst.
-- **Changed:** `--start` and `--duration` count seconds of the replay, which in a
-  bag in time order is the same as before.
-- `--rate nan` and `--rate inf` are refused; they sent everything without pauses.
-
-### The bindings tell how many samples a subscription dropped
-
-- A subscription of the Python, Kotlin, Swift and Ruby bindings, of C++, C#,
-  JavaScript and TypeScript has `stats()` (`Stats()` in C#); in C it is
-  `reiny_subscription_stats`. `received` is every live sample that reached the
-  subscription's receive buffer, those dropped later included, and `dropped` is
-  the received samples that a full buffer threw away before they could be read.
-  Nothing is printed by itself.
-- Rebuild the native library and regenerate the UniFFI bindings together.
-
-### The CLI no longer panics when what it prints cannot be written
-
-- With standard output or standard error closed (`reiny run | head -1`) or on a
-  full disk, `apply`, `run`, `stop`, `status` and other commands panicked and ended
-  with code 101, also after they had done their work. Such lines are now lost:
-  what happens to the deployment and the exit code are those of the command
-  itself, and a foreground `run` goes on until it is stopped.
-- A command whose output is its result (`status`, `plan`, `check`,
-  `capabilities`, the `list` and `info` commands, `service call`, `bag info`)
-  keeps its code when the reader has gone, and exits with 1 and the reason if the
-  output cannot be written for another reason, so that a cut file is not taken
-  for a success. `apply`, `run` and `stop` drop what they cannot write.
-- `reiny topic echo`, `hz` and `bw` end quietly with code 0 once nobody reads
-  their output, and fail with code 1 if it cannot be written for another reason.
-- The event streams that another program reads (`--events`, `--ready-json`) fail
-  as before when they cannot be written: when the reader of `--events` goes away,
-  a first `apply` stops the whole deployment at its next event, with its cleanup.
-
-### The end of a module that cannot mark its withdrawal
-
-- The process is ended no sooner than 2 s after the program was asked to stop. Where a
-  mark stood and was removed late, the request came at 4 s or later and the end 0.1 s
-  after it; that end now comes up to about 2 s later. Releasing a port of a ready module
-  requests shutdown at once, so most programs can begin their cleanup then: the 2 s help
-  only a program that begins it at the later request.
-- A context that becomes ready after the end has been decided, and before the SDK
-  begins to exit, keeps the process. One that becomes ready while the exit waits for an
-  owned child that is being started is still ended with it.
-
-### The Kotlin binding compiles
-
-- The generated Kotlin did not compile: the field of its error was called
-  `message`, which `Throwable` already has. In Kotlin it is now
-  `FfiException.Failure.reason`; the other languages keep their names.
-
-### A disk that hangs no longer keeps a module from releasing what it holds
-
-- Releasing a port, dropping the context or losing an owned child wrote the mark of
-  the withdrawal on the program's own thread. On a disk that hangs that did not
-  return: a driver could not release its motors, `status` stayed `ready`, and
-  `reiny stop` killed it without its cleanup. The files and log lines of the SDK on
-  these ways are now written on threads of their own and waited for 500 ms at most,
-  100 ms once shutdown is requested.
-- `ready()` writes the report without holding the port lock, and gives up 500 ms
-  after shutdown is requested.
-- Before the SDK ends a module that could not mark its withdrawal, it tries the
-  mark once more. If that works, the owner stops the module and does not restart
-  it.
-- The `tracing` subscriber that `run_with` installs still writes on the thread that
-  logs.
-- **Changed:** a module that makes its context anew and calls `ready()` again is
-  ended if the disk stands still for about 4 s meanwhile, and no cleanup runs
-  then; until now it became ready once the disk was back.
-
-### A log that cannot be written no longer ends a module
-
-- With stdout and stderr on a full disk, or on a pipe that nobody reads any more, the
-  first line logged panicked (exit 101), so a driver that logs in its cleanup died
-  before releasing what it holds. Such lines are now lost and the program goes on. A
-  program that installs its own `tracing` subscriber
-  (`install_tracing: false`) needs `.log_internal_errors(false)` there.
-
-### Failed modules are stopped side by side
+#### Failed modules are stopped side by side
 
 The deployment owner no longer stops modules that have failed one after another.
 It asks each at once and gives each its own deadline, goes on watching the
@@ -210,7 +249,7 @@ A `wait_ready` that fails for a module being stopped returns as the stop begins,
 as before, but `status` now answers meanwhile: read right after, it can still show
 `Stopping`.
 
-### A module that cannot mark its withdrawal ends itself
+#### A module that cannot mark its withdrawal ends itself
 
 - The owner stops a module that withdrew its readiness and goes on running. It
   learns of that from a file the module leaves beside its report; where that file
@@ -218,19 +257,62 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   the module stayed `Degraded` for good. The SDK now does what the owner would
   have done: once no context of the process is ready, after 2 s it requests
   shutdown, and 2 s later it ends the process, and its owned children, with
-  status 1. A closed transport with a mark that cannot be written had no limit for
-  the cleanup; it now has about 4 s. `restart` applies to such an exit, unlike to a stop by the owner.
+  status 1. After a closed transport with such a mark, the cleanup has about 4 s.
+  `restart` applies to such an exit, unlike to a stop by the owner.
   A lost network never does this.
+- The process is ended no sooner than 2 s after the program was asked to stop. Releasing a
+  port of a ready module requests shutdown at once, so most programs can begin their cleanup
+  then: the 2 s help only a program that begins it at the later request.
+- A context that becomes ready after the end has been decided, and before the SDK
+  begins to exit, keeps the process. One that becomes ready while the exit waits for an
+  owned child that is being started is still ended with it.
+- Before the SDK ends a module that could not mark its withdrawal, it tries the
+  mark once more. If that works, the owner stops the module and does not restart
+  it.
 
-### `reiny-link`: sending no longer validates the peer's Hello each time
+#### A disk that hangs no longer keeps a module from releasing what it holds
 
-- `Link` validated the whole port table of the peer's Hello again for every message
-  it sent, comparing every entry with every other one. On a 400 MHz STM32H743 one
-  send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
-  validated only when it arrives. The checks, the API and the wire format are
-  unchanged.
+- Releasing a port, dropping the context or losing an owned child wrote the mark of
+  the withdrawal on the program's own thread. On a disk that hangs that did not
+  return: a driver could not release its motors, `status` stayed `ready`, and
+  `reiny stop` killed it without its cleanup. The files and log lines of the SDK on
+  these ways are now written on threads of their own and waited for 500 ms at most,
+  100 ms once shutdown is requested.
+- `ready()` writes the report without holding the port lock, and gives up 500 ms
+  after shutdown is requested.
+- **Changed:** a module that makes its context anew and calls `ready()` again is
+  ended if the disk stands still for about 4 s meanwhile, and no cleanup runs
+  then; until now it became ready once the disk was back.
 
-### An `apply` whose plan cannot be recorded leaves the deployment running
+#### A disk that does not answer no longer keeps modules running
+
+- The owner saved its state with an `fsync` on the thread that serves `stop` and
+  ends processes. While that `fsync` did not return, `reiny stop`, SIGTERM,
+  failure handling and `suspend_deployment` did nothing, and the modules went on
+  running. The state is now written on a thread of its own.
+- `reiny stop` fails with `stopped, but the state could not be saved: …` when
+  everything has ended but the record of it could not be written. It waits up to
+  10 s for the disk. A write that fails with an error is reported the same way.
+- While the state is unwritten, no module is restarted and an `apply` waits; after
+  10 s without progress it is refused.
+- An `apply` on a disk that takes no writes is refused and leaves the running
+  deployment as it is.
+- Starting a module and taking over a plan no longer `fsync` the bindings and the
+  cached plan. The records of SSH placements are saved off the owner's loop.
+- The owner wrote `.reiny/owner.log` on that thread, too. A line that did not
+  return, such as the warning for a module that withdrew its readiness, held the
+  same things; one that failed, on a full or read-only disk, ended the owner, and
+  the modules were killed without their cleanup. The log now has a thread of its
+  own and drops what it cannot write.
+- A component deployment told those who wait that it had stopped before it wrote
+  the last record. When that write failed, `reiny stop` failed as it should, but a
+  foreground `run` or `apply` ended with success.
+- With a read-only `.reiny`, `reiny stop` reported `deployment has no live owner: removing
+  owner endpoint ...`. It now says
+  `stopped, but the state could not be saved: ...`, as for any record that fails after
+  the modules have ended.
+
+#### An `apply` whose plan cannot be recorded leaves the deployment running
 
 - The owner writes the new plan in full beside `.reiny/prepared.json` before it
   stops anything, and only renames it afterwards. When the plan could not be
@@ -252,7 +334,40 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
 - An `apply` of another root, deployment or domain is refused before anything is
   written, and an `apply` that ends without adopting its plan leaves the record.
 
-### A repeated `apply` of a component deployment keeps the hosts it does not change
+#### A log that cannot be written no longer ends a module
+
+- With stdout and stderr on a full disk, or on a pipe that nobody reads any more, the
+  first line logged panicked (exit 101), so a driver that logs in its cleanup died
+  before releasing what it holds. Such lines are now lost and the program goes on. A
+  program that installs its own `tracing` subscriber
+  (`install_tracing: false`) needs `.log_internal_errors(false)` there.
+
+#### Warnings about received messages no longer run on the engine's threads
+
+A log write that blocks (a pipe nobody reads) or panics (a full disk) on such a
+thread kept `reiny stop` from the module. reiny now writes these lines on a thread
+of its own: 64 may wait, further ones are dropped, and a process that is killed
+may not write the last ones. The log subscriber that reiny installs no longer
+reports a failed write on standard error.
+
+#### A stray `close` no longer keeps a module running after its owner is gone
+
+On Unix a module watches the deployment owner on a descriptor of its own. That
+descriptor now has a high number (1000, or with a lower limit of open files
+the first of 500, 250, 125 and so on that it allows), so that a second `close` of a number the program had for a file of its
+own does not hit it. A program that closes or replaces the watched descriptor,
+with `closefrom` for example, keeps running. That is new for one that closes only
+the high numbers, such as `close_range(16, ..)`: 0.12.0 stopped it, and could
+still start an owned child; now `spawn_owned_child` fails and says that
+the descriptor was closed. An owned child gets the pipe on the
+same high number, which a Node wrapper hands on to the programs it starts: an SDK
+program among them now stops when the owner is gone, unless the wrapper runs
+`delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
+"When the owner is gone".
+
+### Component hosts
+
+#### A repeated `apply` of a component deployment keeps the hosts it does not change
 
 - A repeated `apply` replaces only the affected component hosts: those whose
   fingerprint or whose components' fingerprints differ, and those not running
@@ -274,165 +389,128 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   deployment is degraded after admission: no host is restarted, so it cannot
   become ready.
 
-### Breaking: a full `fifo` input drops its oldest sample
+#### A component that was told to stop is no longer read as one that exited by itself
 
-Up to 0.12.0 a subscriber with the default `fifo` buffer that held 256 unread
-samples made the engine's receive thread wait. That held back the publisher of a
-`command` stream, and everything else the module received, the request of
-`reiny stop` among it, so a module could be killed without its cleanup.
+- In a component host, a stop that arrived while `run` was being polled could make a
+  `run` that saw it and returned be reported as `UnexpectedExit` ("run returned before
+  shutdown"): the host ended as `failed` with exit status 1. It now stops as told.
 
-Now nothing waits: the oldest sample is thrown away, for every `qos`, `command`
-included. A **fast** reader loses samples too when more than 256 arrive before it
-gets to them: in one measurement, of 20 000 samples sent at full speed it lost
-between 21 and 2320, where it lost none before; at 1 kHz it lost none.
-`SubscriberStats::dropped` counts them and `blocked` is always 0.
+#### A stray connection no longer fails the start of a component host
 
-The same buffer stands behind `reiny bridge`, the side of `reiny-ros2` that sends
-to ROS, and the inputs of components: where they used to make the sender wait,
-they now lose samples. `reiny topic echo` reads through it too, so with `--count`
-it may not reach its number when samples arrive faster than it prints them.
-`reiny topic hz` and `bw` may show too little for the same reason.
+- The owner took the first connection on the host's loopback port for the host. A
+  port that had been used before can still be dialled by whoever had it, such as a
+  Zenoh peer that retries a router which is gone, and then the host, also one that
+  replaces a running driver host, did not start. The owner now takes the connection
+  that authenticates with the session's nonce and drops any other. Hosts that are
+  built already work unchanged.
 
-When you update, look for inputs whose every sample matters. A command that is
-sent once belongs in an RPC whose reply is checked; a stream that must be complete
-needs a reader that keeps up. For a command of which only the newest value counts,
-set `buffer: { latest: 1 }` in the manifest of the module that receives it
-(see [docs/modules.md](docs/modules.md)).
+#### A connection that has not authenticated to the owner is held to 1 MiB
 
-### Warnings about received messages no longer run on the engine's threads
+- A connection to a component host session that announces a first message of more
+  than 1 MiB is turned away before anything of it is held (the protocol allows 8 MiB
+  once the host is in). A start that fails names what was turned away as a further
+  fact, not as its cause.
 
-A log write that blocks (a pipe nobody reads) or panics (a full disk) on such a
-thread kept `reiny stop` from the module. reiny now writes these lines on a thread
-of its own: 64 may wait, further ones are dropped, and a process that is killed
-may not write the last ones. The log subscriber that reiny installs no longer
-reports a failed write on standard error.
-
-### A foreground `run` or `apply` of components fails when its stop is not recorded
-
-- A component deployment told those who wait that it had stopped before it wrote
-  the last record. When that write failed, `reiny stop` failed as it should, but a
-  foreground `run` or `apply` ended with success.
-
-### Breaking: `reiny status` exits 1 when the owner does not answer
-
-- An owner that lived but did not answer made `reiny status` wait 30 s in silence and
-  print the last record with `owner_alive: false` and exit 0. It now says on stderr
-  after 5 s that it is still waiting, and after 30 s, as before, shows the last
-  record and says what it is worth.
-- It exits 1 when an owner runs, or may run, and did not answer. The record is still
-  printed on stdout. A deployment whose owner has ended still gives 0.
-- `owner_alive` now means that the process of the owner runs, not that it answered.
-
-### Breaking: `bag record` keeps what arrived, and exits 1 when it could not
-
-- A disk that fell behind for longer than the input buffers covered lost samples
-  without a word, and the exit status was 0. The recorder now takes every sample
-  as it arrives (the `buffer:` of an input does not apply), holds up to 256 MiB of
-  them for all inputs together, writes them after Ctrl+C, `--duration` or a stop,
-  and counts what reached it and is not in the file. The log time of a sample is
-  when it arrived, not when it was written.
-- The last line is `<file> — N messages, 0 dropped` (exit 0), or with exit 1
-  `<file> — complete file, M samples lost (N messages written)`,
-  `<file> — complete file, but the transport closed: what was sent after that is
-  missing (N messages written)`, `<file> — moved or removed while recording: …` or
-  `<file> — incomplete file: <why>`. Update scripts that read
-  `<file> — N messages`.
-- When a deployment stops the recorder, it writes for at most 1 s and then
-  completes the file. 1.8 s after the stop it prints the `incomplete file` line if
-  the file is not complete yet, and goes on until the owner kills it.
-- An `--out` that is already there is renamed to `<name>.<n>.<extension>` instead
-  of being written over, also when started by hand. Nothing deletes these files.
-  Leave a recorder at `restart: manual`: with `on_failure` one that ends by itself,
-  with `--duration` or on a full disk, is started again and again.
-- SIGTERM and SIGHUP end a recording as Ctrl+C does. Before, they left a file that
-  could not be read. A SIGHUP that is ignored (`nohup`) stays ignored.
-- A recorder whose transport closes under it says so and exits 1.
-- `--ready-json` records as before, without the queue, the count and the last
-  line. It too keeps an existing `--out` and ends on SIGTERM and SIGHUP.
-
-### `reiny stop` with a read-only `.reiny` says that everything stopped
-
-- It reported `deployment has no live owner: removing owner endpoint ...`. It now says
-  `stopped, but the state could not be saved: ...`, as for any record that fails after
-  the modules have ended.
-
-### A disk that does not answer no longer keeps modules running
-
-- The owner saved its state with an `fsync` on the thread that serves `stop` and
-  ends processes. While that `fsync` did not return, `reiny stop`, SIGTERM,
-  failure handling and `suspend_deployment` did nothing, and the modules went on
-  running. The state is now written on a thread of its own.
-- `reiny stop` fails with `stopped, but the state could not be saved: …` when
-  everything has ended but the record of it could not be written. It waits up to
-  10 s for the disk. A write that fails with an error is reported the same way.
-- While the state is unwritten, no module is restarted and an `apply` waits; after
-  10 s without progress it is refused.
-- An `apply` on a disk that takes no writes is refused and leaves the running
-  deployment as it is.
-- Starting a module and taking over a plan no longer `fsync` the bindings and the
-  cached plan. The records of SSH placements are saved off the owner's loop.
-- The owner wrote `.reiny/owner.log` on that thread, too. A line that did not
-  return, such as the warning for a module that withdrew its readiness, held the
-  same things; one that failed, on a full or read-only disk, ended the owner, and
-  the modules were killed without their cleanup. The log now has a thread of its
-  own and drops what it cannot write.
-- `reiny stop`, and an `apply` that is being cancelled, no longer panic when a
-  message cannot be written, which left the modules running.
-
-### Breaking: a module ends when its transport closes under it
-
-**Update the CLI together with the modules, or a task that lost its transport
-counts as completed.**
-
-A callback that panics now ends a zenoh or iceoryx2 engine, as it already ended
-`Local` and a link. Before, delivery stopped while publishing still returned
-`Ok`, peers kept seeing the module and it stayed `ready`.
-
-A module of a deployment whose transport closes, that way or because the program
-closes the session it handed in while the module is not shutting down, can no longer be
-reached by `reiny stop`. It now requests shutdown, logs `the transport closed:
-...`, withdraws its readiness, and `run_with` returns an error, so `restart` acts
-as set. A task that ends this way is `Failed` whatever it exits with: the reason is
-the name of an empty file beside the report, which a full disk often still takes.
-Only where no file can be created there (a read-only or deleted directory, no free
-inode) is a task that exits 0 `Completed`. A launcher older than this release
-goes by the exit status. A cleanup of more than 2 s ends
-the module `Failed` without a restart. A component host fails with
-`ReadinessLost`. A network that is only lost for a while does not do any of this.
-Close a session of your own after `run_with` has returned, or drop the
-`ModuleContext` first. A link now also closes, and a zenoh session gives a
-publishing thread back, when the log about the panic cannot be written.
-
-**Authors of an engine:** when your engine closes, drop the callbacks of the
-responders first, before any other callback, and hold the callback of `respond`
-for as long as its guard. The SDK takes its drop for the loss of the transport,
-so an engine that returns `Ok` and drops it ends every module at its start.
-
-### A stray `close` no longer keeps a module running after its owner is gone
-
-On Unix a module watches the deployment owner on a descriptor of its own. That
-descriptor now has a high number (1000, or with a lower limit of open files
-the first of 500, 250, 125 and so on that it allows), so that a second `close` of a number the program had for a file of its
-own does not hit it. A program that closes or replaces the watched descriptor,
-with `closefrom` for example, keeps running. That is new for one that closes only
-the high numbers, such as `close_range(16, ..)`: 0.12.0 stopped it, and could
-still start an owned child; now `spawn_owned_child` fails and says that
-the descriptor was closed. An owned child gets the pipe on the
-same high number, which a Node wrapper hands on to the programs it starts: an SDK
-program among them now stops when the owner is gone, unless the wrapper runs
-`delete process.env.REINY_OWNER_LEASE` first. See `docs/modules.md`,
-"When the owner is gone".
-
-### Fixed
+#### A replacement and the disk, and an owner that hangs in it
 
 - What new component hosts need from the disk (directories, log files,
-  `zenoh_config`, the plan record) is made before anything is stopped, and not on
+  `zenoh_config`) is made before anything is stopped, and not on
   the owner's loop. A disk that fails or hangs there refuses the `apply`; before,
   it could hang the owner after the old host had ended.
 - An owner that hangs in a replacement of component hosts after its first stop,
   wherever that is, lets go of all of them after 10 s without progress: each
   stops as if the owner were gone, and nothing more is started.
 - The notice of a full restart counts a stopped host that shares a `bin_dir`.
+
+### Command line, bindings and firmware
+
+#### The CLI no longer panics when what it prints cannot be written
+
+- With standard output or standard error closed (`reiny run | head -1`) or on a
+  full disk, `apply`, `run`, `stop`, `status` and other commands panicked and ended
+  with code 101, also after they had done their work. Such lines are now lost:
+  what happens to the deployment and the exit code are those of the command
+  itself, and a foreground `run` goes on until it is stopped. A `reiny stop` or a
+  cancelled `apply` that panicked so left the modules running.
+- A command whose output is its result (`status`, `plan`, `check`,
+  `capabilities`, the `list` and `info` commands, `service call`, `bag info`)
+  keeps its code when the reader has gone, and exits with 1 and the reason if the
+  output cannot be written for another reason, so that a cut file is not taken
+  for a success. `apply`, `run` and `stop` drop what they cannot write.
+- `reiny topic echo`, `hz` and `bw` end quietly with code 0 once nobody reads
+  their output, and fail with code 1 if it cannot be written for another reason.
+- The event streams that another program reads (`--events`, `--ready-json`) fail
+  as before when they cannot be written: when the reader of `--events` goes away,
+  a first `apply` stops the whole deployment at its next event, with its cleanup.
+
+#### `bag play` no longer fails on a message older than the first
+
+- A bag need not be in time order: several inputs are stamped before they are
+  queued, and the wall clock of the recorder can be set back. A message older than
+  the first one panicked a debug build of `bag play` and made a release build wait
+  practically for ever. One up to 100 ms older than what was played before it is
+  now sent at once.
+- **Changed:** one that is older by more means a clock that was set back. The
+  replay goes on from there with the pauses of the recording, and warns once for
+  each time it was set back;
+  until now what lay between the two times was sent in one burst.
+- **Changed:** `--start` and `--duration` count seconds of the replay, which in a
+  bag in time order is the same as before.
+- `--rate nan` and `--rate inf` are refused; they sent everything without pauses.
+
+#### The bindings tell how many samples a subscription dropped
+
+- A subscription of the Python, Kotlin, Swift and Ruby bindings, of C++, C#,
+  JavaScript and TypeScript has `stats()` (`Stats()` in C#); in C it is
+  `reiny_subscription_stats`. `received` is every live sample that reached the
+  subscription's receive buffer, those dropped later included, and `dropped` is
+  the received samples that a full buffer threw away before they could be read.
+  Nothing is printed by itself.
+- Rebuild the native library and regenerate the UniFFI bindings together.
+
+#### The Kotlin binding compiles
+
+- The generated Kotlin did not compile: the field of its error was called
+  `message`, which `Throwable` already has. In Kotlin it is now
+  `FfiException.Failure.reason`; the other languages keep their names.
+
+#### `reiny-link`: sending no longer validates the peer's Hello each time
+
+- `Link` validated the whole port table of the peer's Hello again for every message
+  it sent, comparing every entry with every other one. On a 400 MHz STM32H743 one
+  send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
+  validated only when it arrives. The checks, the API and the wire format are
+  unchanged.
+
+### Known limits
+
+- After an owner has died (`kill -9`, a crash), **do not `apply` at once:** the old modules run
+  on for 2 to 3 s, so there are two drivers (the same on 0.12.0); with component hosts on a
+  fixed port the early `apply` fails with `ContextOpen` and everything stays stopped. Wait until
+  the old processes are gone, at least 4 s.
+- An owner that hangs in a file call (Unix) answers nothing: `reiny stop` gives up with exit 1
+  and has stopped nothing. To stop at once, run `kill -KILL` on the `owner_pid` in
+  `.reiny/state.json`; SDK modules then stop by their lease, end the others by hand or cut the
+  power. (In a replacement of component hosts such an owner lets go of them by itself after
+  10 s.)
+- `docker stop` and a service manager send SIGTERM to `run` / `apply`, which gives no cleanup.
+  In a container use `--stop-signal SIGINT` and `docker stop -t 15`; under systemd set both
+  `KillMode=mixed` and `KillSignal=SIGINT`.
+- A `reiny apply` or `run` whose stdout or stderr is a full pipe that nobody reads can hang, and
+  Ctrl+C has no effect. `reiny stop` still stops the deployment, and the command ends once the
+  pipe is read. Read it, or send it to a file.
+- A `reiny bag record --ready-json` whose stdout is a full pipe that nobody reads records no
+  further than its input buffer holds (256 samples) and can end with none of them: in one check
+  it exited 1 with nothing of 600 in the file. Read its output.
+- A module that has closed one of its contexts keeps the mark of a withdrawal,
+  so a link to it that is cut for 2 s or more still stops it, as before.
+- A `reiny stop` that never reached the owner makes a later `apply` whose sessions take
+  more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
+- The `tracing` subscriber that `run_with` installs still writes on the thread that
+  logs.
+- While the owner waits for the new plan to be renamed, or for the state after a failed
+  start, it notices no process that ends, lets no deadline run out and answers no `status`:
+  up to 10 s each, about 20 s together.
 
 ## 0.12.0 - 2026-12-25
 

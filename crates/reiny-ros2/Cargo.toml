@@ -22,7 +22,7 @@ lyrical = ["ros2-client/lyrical"]
 
 [dependencies]
 # Only for the `ModuleContext` and `Engine` vocabulary (does not pull in zenoh).
-reiny = { path = "../reiny", version = "0.12.0" }
+reiny = { path = "../reiny", version = "0.12.1" }
 ros2-client = { version = "0.12", default-features = false, features = ["dds"] }
 prost = { workspace = true }
 # `export_auto` / `import_auto`: dynamic decode / encode via descriptors, bridged to serde.
