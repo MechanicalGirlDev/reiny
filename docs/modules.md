@@ -1142,8 +1142,17 @@ result (`status`, `plan`, `check`, `list`, `info`, `call`, `echo` and the like) 
 with 1 and the reason on standard error, unless its code is not 0 anyway; `apply`,
 `run` and `stop` drop what they cannot write. The event stream of `--events` is read
 by a program and is not dropped: when that reader goes away, a first `apply` stops
-the whole deployment at its next event, with its cleanup. While nobody reads the
-output (a full pipe), Ctrl+C has no effect: use `reiny stop`.
+the whole deployment at its next event, with its cleanup.
+
+An output that is there and takes nothing (a full pipe that nobody reads, a disk
+that does not answer) holds no signal and no stop. Log lines and what `apply`, `run`
+and `stop` print are never waited for: beyond 4 MiB waiting they are dropped, a later
+line says how many, and the command waits at most 500 ms for them as it ends. Results,
+`--events` and `--ready-json` wait for their reader (`bag record` goes on recording
+meanwhile); the record of `stop --json` is such a result too, so it exits with 1 if it
+cannot be written, although the deployment has stopped; after Ctrl+C (and whatever else
+asks the command to stop) for 500 ms more, and then what is not taken is lost, so the
+event stream can have a gap in `seq`.
 
 | Command | Effect |
 | --- | --- |

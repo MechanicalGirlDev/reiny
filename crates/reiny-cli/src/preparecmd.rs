@@ -69,17 +69,14 @@ impl Protocol {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *seq = seq.checked_add(1).context("protocol sequence overflow")?;
-        let mut stdout = std::io::stdout().lock();
-        serde_json::to_writer(
-            &mut stdout,
-            &Envelope {
-                v: 1,
-                seq: *seq,
-                payload: event,
-            },
-        )?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
+        let mut line = serde_json::to_vec(&Envelope {
+            v: 1,
+            seq: *seq,
+            payload: event,
+        })?;
+        line.push(b'\n');
+        // One that a signal left untaken is lost: the signal says how this ends.
+        crate::output::deliver(line)?;
         Ok(())
     }
 }

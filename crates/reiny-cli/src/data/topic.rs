@@ -184,8 +184,11 @@ fn publish(args: &PubArgs) -> Result<()> {
     }
     {
         let stop = Arc::clone(&stop);
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
-            .context("installing Ctrl+C handler")?;
+        ctrlc::set_handler(move || {
+            crate::output::interrupt();
+            stop.store(true, Ordering::SeqCst);
+        })
+        .context("installing Ctrl+C handler")?;
     }
 
     // Defaults: one message and out. `--rate` on its own runs until Ctrl+C; a `--count` above one
@@ -263,8 +266,11 @@ fn echo(args: &EchoArgs) -> Result<()> {
     }
     {
         let stop = Arc::clone(&stop);
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
-            .context("installing Ctrl+C handler")?;
+        ctrlc::set_handler(move || {
+            crate::output::interrupt();
+            stop.store(true, Ordering::SeqCst);
+        })
+        .context("installing Ctrl+C handler")?;
     }
     let deadline = args
         .duration
@@ -480,8 +486,11 @@ fn rate(args: &RateArgs, mode: Mode) -> Result<()> {
     }
     {
         let stop = Arc::clone(&stop);
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
-            .context("installing Ctrl+C handler")?;
+        ctrlc::set_handler(move || {
+            crate::output::interrupt();
+            stop.store(true, Ordering::SeqCst);
+        })
+        .context("installing Ctrl+C handler")?;
     }
     let deadline = args
         .duration

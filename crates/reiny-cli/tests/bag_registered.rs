@@ -485,3 +485,86 @@ async fn bag_failed_initialization_never_reports_ready() -> Result<()> {
     recorder.cleanup().await?;
     result
 }
+
+/// A `bag_ready` that nobody reads holds neither the recording nor its end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_whose_events_are_not_read_records_and_ends_at_ctrl_c() -> Result<()> {
+    const SENT: u32 = 600;
+    let directory = tempfile::tempdir()?;
+    let bindings = directory.path().join("bindings.json");
+    let bag = directory.path().join("unread.mcap");
+    recording(&bindings)?;
+    let (session, endpoint) = fabric().await?;
+    let domain = "bag-unread";
+    let key = format!("reiny/v3/{domain}/producer/@out/first/bag.Probe");
+    let schema = format!("{key}/@schema/bag.Probe");
+    let reply_key = schema.clone();
+    let _schema = session
+        .declare_queryable(schema)
+        .callback(move |query| {
+            let _ = query.reply(reply_key.clone(), DESCRIPTOR).wait();
+        })
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    let _presence = session
+        .liveliness()
+        .declare_token(key.clone())
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    let (_reader, writer) = full_pipe()?;
+    let mut recorder = tokio::process::Command::new(BIN)
+        .args(["bag", "record", "--ready-json", "--module-bindings"])
+        .arg(&bindings)
+        .args(["--domain", domain, "--connect", &endpoint])
+        .args(["--zenoh-mode", "client", "--out"])
+        .arg(&bag)
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    // Nothing tells when it has subscribed: its `bag_ready` is what is not read.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for seq in 0..SENT {
+        session
+            .put(key.clone(), Probe { seq }.encode_to_vec())
+            .attachment(Probe::SCHEMA_FINGERPRINT.to_le_bytes().to_vec())
+            .congestion_control(zenoh::qos::CongestionControl::Block)
+            .wait()
+            .map_err(anyhow::Error::msg)?;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid = recorder.id().context("recorder PID")?.to_string();
+    ensure!(
+        std::process::Command::new("kill")
+            .args(["-INT", &pid])
+            .status()?
+            .success()
+    );
+    let status = tokio::time::timeout(DEADLINE, recorder.wait()).await??;
+    let bytes = std::fs::read(&bag)?;
+    let messages = mcap::MessageStream::new(&bytes)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), usize::try_from(SENT)?, "{status}");
+    ensure!(status.success(), "{status}");
+    Ok(())
+}
+
+/// A pipe filled to the last byte, which stays so while the reader is held.
+#[cfg(unix)]
+fn full_pipe() -> Result<(std::io::PipeReader, std::io::PipeWriter)> {
+    use std::os::fd::AsRawFd as _;
+
+    let (reader, mut writer) = std::io::pipe()?;
+    let fd = writer.as_raw_fd();
+    // SAFETY: `fd` is the open write end that `writer` holds.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    let set = |flags: libc::c_int| unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+    ensure!(set(flags | libc::O_NONBLOCK) == 0, "fcntl");
+    for chunk in [4096, 1] {
+        while writer.write(&vec![b'x'; chunk]).is_ok() {}
+    }
+    ensure!(set(flags & !libc::O_NONBLOCK) == 0, "fcntl");
+    Ok((reader, writer))
+}

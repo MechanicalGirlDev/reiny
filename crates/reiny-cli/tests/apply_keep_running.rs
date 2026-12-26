@@ -3,6 +3,8 @@
 
 #[path = "apply_keep_running/closed_output.rs"]
 mod closed_output;
+#[path = "apply_keep_running/stuck_output.rs"]
+mod stuck_output;
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
