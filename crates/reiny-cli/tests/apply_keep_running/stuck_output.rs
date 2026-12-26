@@ -95,16 +95,27 @@ fn a_run_answers_a_signal(joined: bool, stuck: Stuck, events: bool, name: &str) 
         arguments.extend(["--events", "jsonl"]);
     }
     let (mut run, _readers) = stick(deployment.command(&arguments), stuck)?;
-    wait_until(&format!("{case}: the deployment"), || {
-        Ok(deployment
-            .status()
-            .is_ok_and(|status| status.phase == DeploymentPhase::Ready))
-    })?;
-    std::thread::sleep(Duration::from_secs(1));
+    // An event stream is waited for, so the deployment goes only as far as its first events.
+    if events {
+        std::thread::sleep(Duration::from_secs(3));
+    } else {
+        wait_until(&format!("{case}: the deployment"), || {
+            Ok(deployment
+                .status()
+                .is_ok_and(|status| status.phase == DeploymentPhase::Ready))
+        })?;
+        std::thread::sleep(Duration::from_secs(1));
+    }
     ensure!(run.0.try_wait()?.is_none(), "{case}: ended by itself");
     signal(&run, name)?;
     ended(&mut run, &case)?;
-    Ok(())
+    // A first run takes its deployment with it; a joined one leaves it.
+    wait_until(&format!("{case}: the end"), || {
+        let ready = deployment
+            .status()
+            .is_ok_and(|status| status.phase == DeploymentPhase::Ready);
+        Ok(ready == joined)
+    })
 }
 
 #[test]

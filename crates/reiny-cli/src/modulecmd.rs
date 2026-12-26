@@ -150,6 +150,7 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     }
     // A script must not take an old record for the state of now. stderr has said why.
     if unsure {
+        crate::output::finish();
         std::process::exit(1);
     }
     Ok(())

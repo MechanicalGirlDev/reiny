@@ -269,6 +269,10 @@ fn stop_on_signals(
     runtime: &tokio::runtime::Runtime,
     stop: impl Fn() + Clone + Send + 'static,
 ) -> Result<()> {
+    let stop = move || {
+        crate::output::interrupt();
+        stop();
+    };
     ctrlc::set_handler({
         let stop = stop.clone();
         move || stop()
@@ -310,8 +314,7 @@ fn ignored(signal: libc::c_int) -> bool {
 
 /// Print a line; one that cannot be written must not end the recorder another way.
 fn say(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "{line}");
+    out!("{line}");
 }
 
 /// What becomes of a file that is not complete by its deadline. An owner kills 2 s after its
@@ -361,7 +364,6 @@ const OUTLASTS_THE_KILL: Duration = Duration::from_secs(5);
 /// Say that the file is incomplete and end the process after `stay`: the thread that writes it
 /// does not return. If it does after all, the file is completed and the process ends before that.
 fn give_up(out: &str, written: u64, stay: Duration) -> ! {
-    use std::io::Write;
     let line = format!(
         "{out} — incomplete file: the disk did not take the rest in time ({written} messages \
          handed to the file, of which fewer may be readable)"
@@ -369,9 +371,8 @@ fn give_up(out: &str, written: u64, stay: Duration) -> ! {
     aside(move || say(&line));
     std::thread::sleep(stay);
     let error = format!("incomplete file: {out}");
-    aside(move || {
-        let _ = writeln!(std::io::stderr(), "{error}");
-    });
+    err!("{error}");
+    crate::output::finish();
     std::process::exit(1)
 }
 
@@ -443,11 +444,9 @@ enum RecordEvent<'a> {
 }
 
 fn record_event(event: &RecordEvent<'_>) -> Result<()> {
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(&mut stdout, event)?;
-    writeln!(stdout)?;
-    stdout.flush()?;
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    crate::output::deliver(line)?;
     Ok(())
 }
 

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### An output that takes nothing no longer holds the CLI
+
+- While nobody read a full pipe, Ctrl+C did not stop a foreground `run`, `apply
+  --detach` and `stop` did not end although their work was done, and `echo`, `hz` and
+  `bw` could not be ended with Ctrl+C. Log lines and what `apply`, `run` and `stop`
+  print are now written on a thread of their own and never waited for.
+- **Changed:** lines beyond 4 MiB waiting, and those not out within 500 ms as a
+  command ends, are dropped, also with a reader that is only slow. A line says how
+  many were dropped. The error that a command ends with comes before the rest.
+- **Changed:** results, `--events` and `--ready-json` still wait for their reader,
+  but only for 500 ms once the command was asked to stop.
+
 ### The bindings tell how many samples a subscription dropped
 
 - A subscription of the Python, Kotlin, Swift and Ruby bindings, of C++, C#,
