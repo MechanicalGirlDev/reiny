@@ -490,6 +490,17 @@ async fn bag_failed_initialization_never_reports_ready() -> Result<()> {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorder_whose_events_are_not_read_records_and_ends_at_ctrl_c() -> Result<()> {
+    recorder_that_is_not_read("-INT").await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_whose_events_are_not_read_records_and_ends_at_a_termination() -> Result<()> {
+    recorder_that_is_not_read("-TERM").await
+}
+
+#[cfg(unix)]
+async fn recorder_that_is_not_read(signal: &str) -> Result<()> {
     const SENT: u32 = 600;
     let directory = tempfile::tempdir()?;
     let bindings = directory.path().join("bindings.json");
@@ -538,7 +549,7 @@ async fn a_recorder_whose_events_are_not_read_records_and_ends_at_ctrl_c() -> Re
     let pid = recorder.id().context("recorder PID")?.to_string();
     ensure!(
         std::process::Command::new("kill")
-            .args(["-INT", &pid])
+            .args([signal, &pid])
             .status()?
             .success()
     );

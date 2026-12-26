@@ -16,6 +16,7 @@ mod flowart;
 mod modulecmd;
 mod preparecmd;
 mod project;
+mod signals;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -168,21 +169,30 @@ enum Command {
 }
 
 fn main() -> std::process::ExitCode {
-    // Also when unwinding: the lines handed over are still to be written.
-    let _written = Written;
-    match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            output::last(&format!("{error:#}"));
-            if matches!(
-                error.downcast_ref::<reiny_launch::PrepareError>(),
-                Some(reiny_launch::PrepareError::Cancelled)
-            ) {
-                std::process::ExitCode::from(130)
-            } else {
-                std::process::ExitCode::FAILURE
+    let mut cancelled = false;
+    let code = {
+        // Also when unwinding: the lines handed over are still to be written.
+        let _written = Written;
+        match run() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                output::last(&format!("{error:#}"));
+                if matches!(
+                    error.downcast_ref::<reiny_launch::PrepareError>(),
+                    Some(reiny_launch::PrepareError::Cancelled)
+                ) {
+                    cancelled = true;
+                    std::process::ExitCode::from(130)
+                } else {
+                    std::process::ExitCode::FAILURE
+                }
             }
         }
+    };
+    // Only now: the deployment is cleaned up and everything is said.
+    match signals::noted_end() {
+        Some(signal) if cancelled => signals::end_by(signal),
+        _ => code,
     }
 }
 
