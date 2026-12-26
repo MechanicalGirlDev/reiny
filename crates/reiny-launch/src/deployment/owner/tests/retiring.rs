@@ -1319,7 +1319,7 @@ fn threads_that_a_round_does_not_ask_are_let_go() -> Result<()> {
     let (mut deployment, _observer) = running(&["camera"], &[])?;
     let beside = never_answered(&mut deployment);
     deployment.owner.retiring.hold_busy(true);
-    deployment.owner.observe()?;
+    deployment.owner.observe_modules()?;
     let wanted = || {
         let senders = beside.lock().unwrap_or_else(PoisonError::into_inner);
         let held = senders.iter().filter(|it| {
@@ -1330,7 +1330,7 @@ fn threads_that_a_round_does_not_ask_are_let_go() -> Result<()> {
     };
     assert_eq!(wanted(), 2);
     deployment.owner.retiring.hold_busy(false);
-    deployment.owner.observe()?;
+    deployment.owner.observe_modules()?;
     assert_eq!(wanted(), 0);
     deployment.owner.stop_all()
 }
