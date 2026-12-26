@@ -89,7 +89,17 @@ impl Hosted {
         name: &str,
         error: &str,
     ) -> Result<()> {
-        record(deployment, name, error)?;
+        let turned_away = self
+            .sessions
+            .get(name)
+            .and_then(|session| session.door.as_ref()?.turned_away());
+        match turned_away {
+            Some(why) => {
+                let error = format!("{error}; {why}");
+                record(deployment, name, &error)?;
+            }
+            None => record(deployment, name, error)?,
+        }
         // A host that was asked to stop has nothing left to decide.
         if self
             .sessions
@@ -188,7 +198,7 @@ impl Hosted {
         }
         session.stop_deadline = Some(stop.1);
         session.stop_requested = true;
-        session.listener = None;
+        session.door = None;
         session.nonce = None;
         session.phase = Phase::Stopping;
         status::phase(deployment, name, HostPhase::Stopping);
@@ -300,7 +310,7 @@ impl Hosted {
             .get_mut(name)
             .context("missing reaped host session")?;
         session.channel = None;
-        session.listener = None;
+        session.door = None;
         session.gate = None;
         session.phase = Phase::Terminal;
         Ok(())
@@ -376,7 +386,7 @@ mod tests {
     fn session(writer: &Arc<StateWriter>) -> Session {
         Session {
             writer: Arc::clone(writer),
-            listener: None,
+            door: None,
             channel: None,
             identity: record().identity,
             nonce: None,

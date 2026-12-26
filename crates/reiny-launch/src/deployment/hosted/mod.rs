@@ -17,6 +17,7 @@ use super::{DeploymentPhase, DeploymentStatus, OwnedProcess, START_GRACE, STOP_G
 mod assignment;
 mod channel;
 mod codec;
+mod door;
 mod events;
 mod replace;
 mod shutdown;
@@ -49,7 +50,7 @@ enum Admission {
 }
 
 struct Session {
-    listener: Option<Arc<TcpListener>>,
+    door: Option<door::Door>,
     channel: Option<channel::Channel>,
     identity: SessionIdentity,
     nonce: Option<protocol::Nonce>,
