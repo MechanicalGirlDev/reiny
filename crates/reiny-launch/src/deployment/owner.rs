@@ -308,6 +308,8 @@ impl Owner<'_> {
         stop: &AtomicBool,
         on_listening: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        // Handed over, not read back: the directory may hold the record of an earlier owner.
+        self.observer.owned_by(&self.status.owner_generation);
         // A stop from here on means that nothing is started.
         let stops = StopNotice::watch(&self.desired.root);
         let mut result = (|| {

@@ -61,10 +61,11 @@ fn a_stop_sent_before_the_process_started_is_not_obeyed() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn the_stop_of_the_owner_says_when_it_was_asked_for() -> Result<()> {
-    let deployment = Deployment::start(&["healthy"], "report")?;
+/// Stop the deployment: what its owner asks carries its own name and a time after the start of
+/// the module, as the module has been told them.
+fn stopped_by_its_own_owner(deployment: &Deployment) -> Result<()> {
     let (owner, started) = spawned(deployment.pid("healthy")?)?;
+    assert_eq!(owner, deployment.status()?.owner_generation);
     // Beside the module, which answers.
     let requests = deployment
         .router
@@ -90,4 +91,34 @@ fn the_stop_of_the_owner_says_when_it_was_asked_for() -> Result<()> {
         "no cleanup"
     );
     Ok(())
+}
+
+#[test]
+fn the_stop_of_the_owner_says_when_it_was_asked_for() -> Result<()> {
+    stopped_by_its_own_owner(&Deployment::start(&["healthy"], "report")?)
+}
+
+/// The directory keeps the record of the owner before, which the next one must not be taken for.
+#[test]
+fn the_stop_of_a_later_owner_of_a_directory_says_its_own_name() -> Result<()> {
+    let deployment = Deployment::start(&["healthy"], "report")?;
+    let earlier = deployment.status()?.owner_generation;
+    stopped_by_its_own_owner(&deployment)?;
+    let deadline = Instant::now() + PATIENCE;
+    while DeploymentClient::find(deployment.root.path())?.is_some() {
+        ensure!(Instant::now() < deadline, "the first owner stays");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(deployment.root.path().join("healthy.cleaned"))?;
+    let applied = Command::new(BIN)
+        .args(["apply", "--detach", "--ready-timeout", "60"])
+        .arg(deployment.root.path())
+        .output()?;
+    ensure!(
+        applied.status.success(),
+        "apply: {}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_ne!(deployment.status()?.owner_generation, earlier);
+    stopped_by_its_own_owner(&deployment)
 }
