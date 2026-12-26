@@ -1564,6 +1564,11 @@ applied, whether anything is running, and how to see and stop the deployment.
 - In a container, `docker stop` sends SIGTERM, which gives no cleanup, with `run` as with
   `apply`: start it with `--stop-signal SIGINT` (or an entry point that calls `reiny stop`
   on TERM) and stop it with `docker stop -t 15`.
+- Under systemd, with the foreground `reiny apply` that starts the deployment as the
+  service, set both `KillMode=mixed` and `KillSignal=SIGINT`: only `apply` is signalled, and
+  the owner stops the modules in its order. `KillMode=mixed` alone gives no cleanup at all,
+  and the default, `control-group`, signals a driver together with what needs it. The
+  default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
