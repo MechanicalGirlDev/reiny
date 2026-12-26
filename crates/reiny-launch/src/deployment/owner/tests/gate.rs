@@ -2,6 +2,7 @@
 
 use std::os::fd::AsRawFd as _;
 
+use super::super::applying::Since;
 use super::failed_starts::one_module;
 use super::*;
 
@@ -267,5 +268,39 @@ fn a_wait_for_ready_ends_at_a_refusal() -> Result<()> {
     assert!(error.contains("not started: "), "{error}");
     owner.stop_all()?;
     drop(held);
+    Ok(())
+}
+
+/// The owner lives on after an `apply` that failed, so a wait that ends with an error
+/// must not leave its check behind. With no hosts to watch, the first look beside the
+/// wait is such an error.
+#[test]
+fn a_wait_at_the_gate_that_fails_leaves_no_check_behind() -> Result<()> {
+    let (_root, mut owner, held, [first, _second]) = one_held()?;
+    owner.stop_all()?;
+    let since = Since {
+        interrupted: &|| false,
+        failed: false,
+    };
+
+    let waited = owner.wait_at_the_gate(std::slice::from_ref(&first), &since);
+
+    let error = format!("{:#}", waited.err().context("the wait did not fail")?);
+    assert!(error.contains("hosted owner state"), "{error}");
+    let path = std::fs::read_dir(owner.cache.join("alive"))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| !name.to_string_lossy().contains("-second-"))
+        })
+        .context("the lock that was held")?;
+    drop(held);
+    // Long enough for a check that was left behind to take the lock.
+    std::thread::sleep(Duration::from_millis(500));
+    let file = std::fs::File::options().read(true).write(true).open(path)?;
+    // SAFETY: `flock` on an open descriptor.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    ensure!(locked == 0, "the owner holds the lock");
     Ok(())
 }

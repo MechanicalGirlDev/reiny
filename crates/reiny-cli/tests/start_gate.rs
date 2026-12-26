@@ -347,22 +347,19 @@ fn an_apply_right_after_a_killed_owner_waits_for_its_modules() -> Result<()> {
     let deployment = Deployment::new("lingers", "report")?;
     deployment.applied()?;
     let runs = std::env::var("REINY_GATE_RUNS").map_or(Ok(1), |runs| runs.parse::<usize>())?;
-    let mut refused = 0;
+    let mut refused = Vec::new();
     for run in 1..=runs {
         deployment.kill_owner()?;
         let asked = Instant::now();
         let output = deployment.apply()?;
-        println!(
-            "run {run}: apply ok={} after {:?}, two drivers seen {} times",
-            output.status.success(),
-            asked.elapsed(),
-            deployment.doubled().len()
-        );
-        refused += usize::from(!output.status.success());
+        if !output.status.success() {
+            let said = String::from_utf8_lossy(&output.stderr);
+            refused.push(format!("run {run} after {:?}: {said}", asked.elapsed()));
+        }
     }
 
     assert_eq!(deployment.doubled(), Vec::<String>::new(), "two drivers");
-    assert_eq!(refused, 0);
+    assert_eq!(refused, Vec::<String>::new());
     assert_eq!(deployment.starts().len(), runs + 1);
     Ok(())
 }
@@ -526,21 +523,15 @@ fn an_interrupt_ends_an_apply_that_waits_at_the_gate() -> Result<()> {
     );
     let output = apply.wait_with_output()?;
 
-    println!(
-        "DBG took {:?} code={:?} said={} LOG={}",
-        asked.elapsed(),
-        output.status,
-        String::from_utf8_lossy(&output.stderr).replace('\n', " | "),
-        std::fs::read_to_string(deployment.root.path().join(".reiny/owner.log"))
-            .unwrap_or_default()
-            .replace('\n', " | ")
-    );
+    let took = asked.elapsed();
+    let said = String::from_utf8_lossy(&output.stderr);
+    let log = std::fs::read_to_string(deployment.root.path().join(".reiny/owner.log"))?;
     assert!(
-        asked.elapsed() < Duration::from_secs(4),
-        "{:?}",
-        asked.elapsed()
+        took < Duration::from_secs(4),
+        "{took:?} {}: {said}\n{log}",
+        output.status
     );
-    assert!(!output.status.success());
+    assert!(!output.status.success(), "{said}");
     assert_eq!(deployment.starts().len(), 1);
     assert!(deployment.status().is_err(), "an owner stays");
     Ok(())
@@ -642,11 +633,6 @@ fn an_owner_that_refused_a_restart_ends_well_when_it_is_stopped() -> Result<()> 
         }
         let output = apply.wait_with_output()?;
         let said = String::from_utf8_lossy(&output.stderr);
-        println!(
-            "OBS {how} after a refused restart: {} {said:.600}",
-            output.status
-        );
-
         assert!(!said.contains("the deployment owner"), "{how}: {said}");
         match how {
             "alone" => {

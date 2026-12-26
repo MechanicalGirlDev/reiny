@@ -77,13 +77,11 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
             done.store(true, Ordering::Release);
             (applied, watch.join().unwrap_or(usize::MAX))
         });
-        println!(
-            "OBS hosts run {run}: apply ok={} after {:?}, at most {most} host processes",
-            applied.is_ok(),
-            started.elapsed()
+        applied.with_context(|| format!("run {run} after {:?}", started.elapsed()))?;
+        ensure!(
+            most <= HOSTS.len(),
+            "run {run}: {most} host processes at once"
         );
-        applied?;
-        ensure!(most <= HOSTS.len(), "{most} host processes at once");
     }
 
     // A replacement: one host is gone, and something still holds its lock.
@@ -95,8 +93,11 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
     let held = hold(&root, PRODUCER)?;
     let asked = Instant::now();
     let refused = main.apply().err().context("apply beside a held lock")?;
-    println!("OBS refused after {:?}: {refused:#}", asked.elapsed());
-    ensure!(refused.to_string().contains("not started"), "{refused:#}");
+    ensure!(
+        refused.to_string().contains("not started"),
+        "after {:?}: {refused:#}",
+        asked.elapsed()
+    );
     ensure!(pid(&main, PRODUCER)?.is_none(), "the host was started");
     ensure!(
         [pid(&main, CONSUMER)?, pid(&main, STEADY)?] == kept,
@@ -113,7 +114,6 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
         drop(apply.join());
         (stopped, took)
     });
-    println!("OBS stop during the wait took {took:?}");
     ensure!(stopped?["phase"] == "stopped");
     ensure!(took < Duration::from_secs(6), "stop took {took:?}");
     ensure!(hosts_running(&root) == 0, "a host was left");
@@ -154,7 +154,6 @@ fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) 
         ensure!(refused, "the apply succeeded");
         Ok::<_, anyhow::Error>(took)
     })?;
-    println!("OBS a kept host failed during the wait: apply ended after {took:?}");
     ensure!(took < Duration::from_secs(6), "waited {took:?}");
     wait("the suspension", || {
         Ok(main.status()?["phase"] == "suspended")
@@ -183,13 +182,11 @@ fn a_living_owner_that_refuses_everything(net: &Net, main: &Deployment, root: &P
         net.rebuild()?;
         main.prepare(net, &layout)?;
         let refused = main.apply().err().context("apply beside a held lock")?;
-        println!("OBS all refused: {refused:#}");
         let status = main.status()?;
-        println!(
-            "OBS status phase={} owner_alive={} error={}",
-            status["phase"], status["owner_alive"], status["error"]
+        ensure!(
+            status["phase"] == "stopped" && status["owner_alive"] == false,
+            "after the refusal {refused:#}: {status:#}"
         );
-        ensure!(status["phase"] == "stopped" && status["owner_alive"] == false);
         ensure!(hosts_running(root) == 0, "a host runs");
         // Refused again while the lock is held.
         ensure!(main.apply().is_err(), "a second apply beside the lock");
@@ -202,10 +199,6 @@ fn a_living_owner_that_refuses_everything(net: &Net, main: &Deployment, root: &P
         ensure!(hosts_running(root) == 0, "started by itself");
         main.apply()?;
         ensure!(main.status()?["phase"] == "ready");
-        println!(
-            "OBS apply once free ({round}): ready, {} hosts",
-            hosts_running(root)
-        );
         main.stop()?;
     }
     Ok(())
@@ -254,7 +247,6 @@ fn hosts_that_wait_in_a_full_restart(net: &Net, main: &Deployment, root: &Path) 
                 ensure!(hosts_running(root) == HOSTS.len());
                 main.stop()?;
             }
-            println!("OBS full restart that waited, stop={stop}: as expected");
             Ok(())
         })?;
     }
@@ -279,11 +271,6 @@ fn a_refusal_names_the_host_that_is_blocked(
     ensure!(main.apply().is_err(), "apply beside a held lock");
     let status = main.status()?;
     let error = |host: &str| status["component_hosts"][host]["error"].to_string();
-    println!(
-        "OBS blocked {PRODUCER}: {} / {CONSUMER}: {}",
-        error(PRODUCER),
-        error(CONSUMER)
-    );
     ensure!(
         error(PRODUCER).contains("not started"),
         "{}",

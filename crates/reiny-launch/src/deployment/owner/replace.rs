@@ -112,7 +112,19 @@ impl Owner<'_> {
 
     /// Wait until the hosts `starting` may be started, watching those that stay. A stop
     /// ends the wait and is left to the caller.
-    fn wait_at_the_gate(
+    pub(super) fn wait_at_the_gate(
+        &mut self,
+        starting: &[String],
+        since: &Since,
+    ) -> Result<std::result::Result<Locks, Refusal>> {
+        let waited = self.ask_while_waiting(starting, since);
+        // However the wait ended: a check whose answer nobody takes keeps its locks, and
+        // the owner lives on after an `apply` that failed.
+        self.gate.clear();
+        waited
+    }
+
+    fn ask_while_waiting(
         &mut self,
         starting: &[String],
         since: &Since,
@@ -129,8 +141,6 @@ impl Owner<'_> {
             self.note()?;
             std::thread::park_timeout(TICK);
         }
-        // Nobody takes the answer any more, and one that stays untaken keeps its locks.
-        self.gate.clear();
         Ok(Ok(Locks::default()))
     }
 
