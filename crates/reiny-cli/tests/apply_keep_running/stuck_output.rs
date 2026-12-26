@@ -1,42 +1,16 @@
 //! An output that is there and takes nothing: a full pipe that nobody reads. It must not keep a
 //! signal from working, nor a command that only reports from ending.
 
-use std::io::{PipeReader, PipeWriter, Write as _};
-use std::os::fd::AsRawFd as _;
+use std::io::PipeReader;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus, Stdio};
 
 use super::closed_output::Sink;
+use super::full_pipe::full_pipe;
 use super::*;
 
 /// How long a command has to end in.
 const SOON: Duration = Duration::from_secs(15);
-
-/// A pipe filled to the last byte. It stays so for as long as the reader is held.
-fn full_pipe() -> Result<(PipeReader, PipeWriter)> {
-    let (reader, mut writer) = std::io::pipe()?;
-    let fd = writer.as_raw_fd();
-    let nonblocking = |on: bool| {
-        // SAFETY: `fd` is the open write end that `writer` holds.
-        let done = unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            let other = flags & !libc::O_NONBLOCK;
-            libc::fcntl(
-                fd,
-                libc::F_SETFL,
-                if on { flags | libc::O_NONBLOCK } else { other },
-            )
-        };
-        ensure!(done == 0, "fcntl: {}", std::io::Error::last_os_error());
-        Ok(())
-    };
-    nonblocking(true)?;
-    for chunk in [4096, 1] {
-        while writer.write(&vec![b'x'; chunk]).is_ok() {}
-    }
-    nonblocking(false)?;
-    Ok((reader, writer))
-}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stuck {
@@ -374,5 +348,63 @@ fn a_signal_ends_an_apply_that_waits_for_its_prepared_file() -> Result<()> {
     signal(&apply, "-INT")?;
     let status = ended(&mut apply, "-INT")?;
     ensure!(status.code() == Some(130), "-INT: {status}");
+    Ok(())
+}
+
+/// Where the two outputs are two places, the one that nobody reads does not hold the other.
+#[test]
+fn a_standard_output_that_is_not_read_leaves_standard_error() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let apply = deployment.command(&["apply", "--detach", "--ready-timeout", READY]);
+    ensure!(Sink::Gone.code(apply)? == Some(0), "apply");
+    let (_reader, writer) = full_pipe()?;
+    let mut run = deployment.command(&["run", "--ready-timeout", READY]);
+    run.stdout(writer).stderr(Stdio::piped());
+    let mut run = Running(run.spawn()?);
+    // Nothing tells that it follows: its record is what is not read.
+    std::thread::sleep(Duration::from_secs(3));
+    signal(&run, "-INT")?;
+    ended(&mut run, "run")?;
+    let mut said = String::new();
+    let mut errors = run.0.stderr.take().context("stderr")?;
+    std::io::Read::read_to_string(&mut errors, &mut said)?;
+    assert!(said.contains("did not stop the deployment"), "{said}");
+    Ok(())
+}
+
+/// `prepare` and a controlled `apply` are cancelled as `apply` is: their wait for the reader
+/// of their events ends too.
+#[test]
+fn a_cancel_ends_prepare_and_a_controlled_apply_whose_events_are_not_read() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("silent", Behaviour::Silent)])?;
+    let out = deployment.root.path().join("prepared.json");
+    let mut prepare = Command::new(BIN);
+    prepare
+        .arg("prepare")
+        .arg(deployment.root.path())
+        .arg("--out")
+        .arg(&out);
+    prepare.args(["--events", "jsonl"]);
+    let (mut prepare, _readers) = stick(prepare, Stuck::Out)?;
+    // Nothing tells how far it is: its first event is what is not read.
+    std::thread::sleep(Duration::from_secs(3));
+    ensure!(prepare.0.try_wait()?.is_none(), "prepare ended by itself");
+    signal(&prepare, "-INT")?;
+    ended(&mut prepare, "prepare")?;
+
+    let (_reader, writer) = full_pipe()?;
+    let mut apply = deployment.command(&["apply", "--control-stdin", "--events", "jsonl"]);
+    apply
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .stderr(Stdio::null());
+    let mut apply = Running(apply.spawn()?);
+    std::thread::sleep(Duration::from_secs(3));
+    ensure!(apply.0.try_wait()?.is_none(), "apply ended by itself");
+    let mut controls = apply.0.stdin.take().context("stdin")?;
+    std::io::Write::write_all(&mut controls, b"{\"v\":1,\"cmd\":\"cancel\"}\n")?;
+    ended(&mut apply, "apply --control-stdin")?;
     Ok(())
 }

@@ -101,9 +101,21 @@ pub(crate) fn interrupt() {
 }
 
 /// This process is a deployment owner, whose log is all that is left of it: wait longer for it.
-pub(crate) fn owner_log() {
+///
+/// The threads that write it start here, and an owner without them does not start: it would
+/// write on its loop, where a disk that does not answer holds every stop and fault handling.
+pub(crate) fn owner_log() -> io::Result<()> {
     OWNER.store(true, Ordering::SeqCst);
     AT_THE_END.store(1000, Ordering::SeqCst);
+    have_threads(&[queue(Stream::Out), queue(Stream::Err)])
+}
+
+/// Whether each of `queues` has the thread that writes it.
+fn have_threads(queues: &[&Queue]) -> io::Result<()> {
+    match queues.iter().find_map(|queue| queue.refused.get()) {
+        Some(why) => Err(io::Error::new(why.kind(), why.to_string())),
+        None => Ok(()),
+    }
 }
 
 /// Wait for the lines handed over, but not for an output that does not take them.
@@ -122,8 +134,12 @@ fn finish_all(queues: &[&Queue], deadline: Instant, for_the_last: Duration) {
     for queue in queues {
         drop(queue.wait_until_written(queue.state(), early));
     }
-    for queue in queues {
-        queue.keep_the_last();
+    let lost: u64 = queues.iter().map(|queue| queue.keep_the_last()).sum();
+    // Before the last error, on standard error, which is the last of the queues.
+    if lost > 0
+        && let Some(errors) = queues.last()
+    {
+        errors.tell_first(lost);
     }
     for queue in queues {
         drop(queue.wait_until_written(queue.state(), deadline));
@@ -193,6 +209,19 @@ fn write_to(stream: Stream, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+fn lines(bytes: &[u8]) -> u64 {
+    let ends = bytes.split_inclusive(|byte| *byte == b'\n').count();
+    u64::try_from(ends.max(1)).unwrap_or(u64::MAX)
+}
+
+fn lost_note(lost: u64) -> String {
+    format!("WARN reiny: {lost} log lines were lost: the log did not take them\n")
+}
+
+fn write_through(sink: &Mutex<Writes>, to: Stream, bytes: &[u8]) -> io::Result<()> {
+    (sink.lock().unwrap_or_else(PoisonError::into_inner))(to, bytes)
+}
+
 struct Entry {
     stream: Stream,
     bytes: Vec<u8>,
@@ -212,7 +241,13 @@ struct State {
     stuck: bool,
 }
 
+type Writes = Box<dyn FnMut(Stream, &[u8]) -> io::Result<()> + Send>;
+
 struct Queue {
+    /// Set where the thread of this queue did not start: whoever has a line writes it.
+    direct: OnceLock<Arc<Mutex<Writes>>>,
+    /// Why it did not.
+    refused: OnceLock<io::Error>,
     state: Mutex<State>,
     changed: Condvar,
     capacity: usize,
@@ -223,17 +258,37 @@ impl Queue {
         capacity: usize,
         sink: impl FnMut(Stream, &[u8]) -> io::Result<()> + Send + 'static,
     ) -> Arc<Self> {
+        Self::start_on(capacity, sink, |work| {
+            std::thread::Builder::new()
+                .name("reiny-output".into())
+                .spawn(work)
+                .map(drop)
+        })
+    }
+
+    fn start_on(
+        capacity: usize,
+        sink: impl FnMut(Stream, &[u8]) -> io::Result<()> + Send + 'static,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) -> Arc<Self> {
         let queue = Arc::new(Self {
+            direct: OnceLock::new(),
+            refused: OnceLock::new(),
             state: Mutex::default(),
             changed: Condvar::new(),
             capacity,
         });
         let writer = Arc::clone(&queue);
-        let started = std::thread::Builder::new()
-            .name("reiny-output".into())
-            .spawn(move || writer.write_all(sink));
-        // Without the thread every line is lost, and every wait ends at the first signal.
-        drop(started);
+        let sink: Arc<Mutex<Writes>> = Arc::new(Mutex::new(Box::new(sink)));
+        let threads = Arc::clone(&sink);
+        let started = spawn(Box::new(move || {
+            writer.write_all(|to, bytes| write_through(&threads, to, bytes));
+        }));
+        if let Err(why) = started {
+            // As before there was a thread: an output that takes nothing then holds the caller.
+            drop(queue.direct.set(sink));
+            drop(queue.refused.set(why));
+        }
         queue
     }
 
@@ -248,10 +303,21 @@ impl Queue {
     }
 
     fn hand_over(&self, stream: Stream, bytes: Vec<u8>, last: bool) {
+        if let Some(sink) = self.direct.get() {
+            // As a line of the queue, this one may be lost, and is counted then.
+            let failed = write_through(sink, stream, &bytes).is_err();
+            let failed = if failed { lines(&bytes) } else { 0 };
+            let missing = std::mem::take(&mut self.state().lost) + failed;
+            let note = || lost_note(missing);
+            if missing > 0 && write_through(sink, Stream::Err, note().as_bytes()).is_err() {
+                self.state().lost += missing;
+            }
+            return;
+        }
         let mut state = self.state();
         // One line longer than the capacity still goes out when nothing else waits.
         if !last && state.bytes > 0 && state.bytes + bytes.len() > self.capacity {
-            state.lost += 1;
+            state.lost += lines(&bytes);
             return;
         }
         let done = None;
@@ -272,6 +338,9 @@ impl Queue {
         bytes: Vec<u8>,
         interrupted: &AtomicBool,
     ) -> io::Result<bool> {
+        if let Some(sink) = self.direct.get() {
+            return write_through(sink, stream, &bytes).map(|()| true);
+        }
         let (done, written) = sync_channel(1);
         let (done, last) = (Some(done), false);
         self.push(
@@ -306,12 +375,35 @@ impl Queue {
         }
     }
 
-    /// Drop what has not gone out, but for the last error.
-    fn keep_the_last(&self) {
+    /// Drop what has not gone out, but for the last error. Returns how many lines that loses,
+    /// with those that are lost and not yet told.
+    fn keep_the_last(&self) -> u64 {
         let mut state = self.state();
-        if state.writing || !state.waiting.is_empty() {
-            state.waiting.retain(|entry| entry.last);
+        if !state.writing && state.waiting.is_empty() {
+            return 0;
         }
+        let mut lost = std::mem::take(&mut state.lost);
+        state.waiting.retain(|entry| {
+            if !entry.last {
+                lost += lines(&entry.bytes);
+            }
+            entry.last
+        });
+        lost
+    }
+
+    /// Put the note of `lost` lines ahead of what waits.
+    fn tell_first(&self, lost: u64) {
+        let note = Entry {
+            stream: Stream::Err,
+            bytes: lost_note(lost).into_bytes(),
+            done: None,
+            last: true,
+        };
+        let mut state = self.state();
+        state.bytes += note.bytes.len();
+        state.waiting.push_front(note);
+        self.changed.notify_all();
     }
 
     fn wait_until_written<'a>(
@@ -338,9 +430,7 @@ impl Queue {
                     told = true;
                     state.writing = true;
                     drop(state);
-                    let note = format!(
-                        "WARN reiny: {lost} log lines were lost: the log did not take them\n"
-                    );
+                    let note = lost_note(lost);
                     let failed = sink(Stream::Err, note.as_bytes()).is_err();
                     state = self.state();
                     state.lost += if failed { lost } else { 0 };
@@ -365,7 +455,8 @@ impl Queue {
             match entry.done {
                 // Nobody is left to tell when the wait was given up.
                 Some(done) => drop(done.send(result)),
-                None => state.lost += u64::from(result.is_err()),
+                None if result.is_err() => state.lost += lines(&entry.bytes),
+                None => {}
             }
         }
     }
@@ -521,7 +612,120 @@ mod tests {
         assert!(waited >= PATIENCE, "{waited:?}");
         drop(release);
         drain(&queue);
-        assert_eq!(sink.text(), "held\nwhy\n");
+        assert_eq!(
+            sink.text(),
+            "held\nWARN reiny: 1 log lines were lost: the log did not take them\nwhy\n"
+        );
+        Ok(())
+    }
+
+    /// As where the system gives no further thread.
+    #[test]
+    fn without_its_thread_a_queue_writes_where_it_is_called() -> Result<()> {
+        let sink = Sink::default();
+        let taken = sink.clone();
+        let queue = Queue::start_on(
+            64,
+            move |_, bytes| taken.write(bytes),
+            |_| Err(ErrorKind::WouldBlock.into()),
+        );
+        put(&queue, "line");
+        let writer = Arc::clone(&queue);
+        let delivered = soon(move || {
+            writer.deliver(Stream::Out, b"result\n".to_vec(), &AtomicBool::new(false))
+        })??;
+        assert!(delivered);
+        assert_eq!(sink.text(), "line\nresult\n");
+        Ok(())
+    }
+
+    /// The queue of a process whose system gives no thread for it.
+    fn refused(sink: &Sink) -> Arc<Queue> {
+        let taken = sink.clone();
+        Queue::start_on(
+            64,
+            move |_, bytes| taken.write(bytes),
+            |_| Err(ErrorKind::WouldBlock.into()),
+        )
+    }
+
+    #[test]
+    fn one_queue_without_its_thread_is_told_and_takes_its_lines_all_the_same() {
+        let (out, err) = (Sink::default(), Sink::default());
+        let (started, without) = (out.queue(64), refused(&err));
+
+        assert!(have_threads(&[&started, &started]).is_ok());
+        assert!(have_threads(&[&started, &without]).is_err());
+        assert!(have_threads(&[&without, &started]).is_err());
+
+        put(&started, "one");
+        put(&without, "two");
+        drain(&started);
+        assert_eq!((out.text(), err.text()), ("one\n".into(), "two\n".into()));
+    }
+
+    #[test]
+    fn a_line_that_a_caller_cannot_write_is_counted_until_it_can_be_told() {
+        let sink = Sink::default();
+        let queue = refused(&sink);
+        sink.full.store(true, Ordering::SeqCst);
+        put(&queue, "one");
+        put(&queue, "two");
+        sink.full.store(false, Ordering::SeqCst);
+
+        put(&queue, "three");
+
+        assert_eq!(
+            sink.text(),
+            "three\nWARN reiny: 2 log lines were lost: the log did not take them\n"
+        );
+    }
+
+    #[test]
+    fn what_the_end_drops_is_told_before_the_last_error() -> Result<()> {
+        let sink = Sink::default();
+        let (taken, release) = sink.hold();
+        let queue = sink.queue(64);
+        put(&queue, "held");
+        taken.recv_timeout(SOON)?;
+        put(&queue, "one");
+        put(&queue, "two\nthree");
+        queue.hand_over(Stream::Err, b"why\n".to_vec(), true);
+
+        let began = Instant::now();
+        let ending = Arc::clone(&queue);
+        let ended = std::thread::spawn(move || finish_all(&[&ending], began + SOON, ALMOST));
+        // What is left once the end has cut it down.
+        while queue.state().waiting.iter().any(|entry| !entry.last) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        drop(release);
+        ended
+            .join()
+            .map_err(|_| anyhow::anyhow!("the end panicked"))?;
+
+        assert_eq!(
+            sink.text(),
+            "held\nWARN reiny: 3 log lines were lost: the log did not take them\nwhy\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_queue_still_takes_the_last_error() -> Result<()> {
+        let sink = Sink::default();
+        let (taken, release) = sink.hold();
+        let queue = sink.queue(4);
+        put(&queue, "held");
+        taken.recv_timeout(SOON)?;
+        put(&queue, "fills it");
+
+        queue.hand_over(Stream::Err, b"why\n".to_vec(), true);
+        drop(release);
+        drain(&queue);
+
+        assert!(sink.text().contains("why\n"), "{}", sink.text());
         Ok(())
     }
 
@@ -545,7 +749,7 @@ mod tests {
         let ended = std::thread::spawn(move || {
             finish_all(&[&ending[0], &ending[1]], began + SOON, ALMOST);
         });
-        while errors.state().waiting.len() > 1 {
+        while errors.state().waiting.iter().any(|entry| !entry.last) {
             std::thread::sleep(Duration::from_millis(10));
         }
         let cut = began.elapsed();

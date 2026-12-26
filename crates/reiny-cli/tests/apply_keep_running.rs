@@ -3,6 +3,7 @@
 
 #[path = "apply_keep_running/closed_output.rs"]
 mod closed_output;
+mod full_pipe;
 #[path = "apply_keep_running/stuck_output.rs"]
 mod stuck_output;
 

@@ -26,12 +26,14 @@
   print are now written on a thread of their own and never waited for.
 - **Changed:** lines beyond 4 MiB waiting, and those not out within 500 ms as a
   command ends, are dropped, also with a reader that is only slow. A line says how
-  many were dropped. The error that a command ends with comes before the rest.
+  many were dropped, if the output takes it within that time. The error that a command ends with comes before the rest.
 - **Changed:** results, `--events` and `--ready-json` still wait for their reader,
   but only for 500 ms once the command was asked to stop.
 - **Changed:** the record of `reiny stop --json` is a result: it waits for its
   reader, and `stop` exits with 1 if it cannot be written, although the deployment
-  has stopped. Without `--json` it is printed as before.
+  has stopped. Without `--json`
+  it is not waited for: what a reader has not taken 500 ms after the command ends is
+  lost.
 - `bag record --ready-json` records while nobody reads its `bag_ready`; it waited
   before the first message.
 - This lifts two of the known limits of 0.12.1: `apply` / `run` on a full pipe, and

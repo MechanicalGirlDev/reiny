@@ -1150,9 +1150,11 @@ and `stop` print are never waited for: beyond 4 MiB waiting they are dropped, a 
 line says how many, and the command waits at most 500 ms for them as it ends. Results,
 `--events` and `--ready-json` wait for their reader (`bag record` goes on recording
 meanwhile); the record of `stop --json` is such a result too, so it exits with 1 if it
-cannot be written, although the deployment has stopped; after Ctrl+C (and whatever else
-asks the command to stop) for 500 ms more, and then what is not taken is lost, so the
-event stream can have a gap in `seq`.
+cannot be written, although the deployment has stopped. After Ctrl+C or a `cancel` on
+`--control-stdin`, and for `bag record` also after SIGTERM, SIGHUP or a stop of its
+module, they are waited for 500 ms more, and then what is not taken is lost, so the
+event stream can have a gap in `seq`. A `reiny stop` does not end the wait of a
+foreground `run` or `apply` for the reader of its events.
 
 | Command | Effect |
 | --- | --- |

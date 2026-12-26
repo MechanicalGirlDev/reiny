@@ -4,6 +4,12 @@ use std::io::{BufRead, Write};
 use std::process::Stdio;
 use std::time::Duration;
 
+#[cfg(unix)]
+mod full_pipe;
+
+#[cfg(unix)]
+use full_pipe::full_pipe;
+
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use reiny::{Descriptor, MessageType};
@@ -500,6 +506,13 @@ async fn a_recorder_whose_events_are_not_read_records_and_ends_at_a_termination(
 }
 
 #[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_whose_events_are_not_read_records_and_ends_at_a_stop_of_its_module()
+-> Result<()> {
+    recorder_that_is_not_read("stop").await
+}
+
+#[cfg(unix)]
 async fn recorder_that_is_not_read(signal: &str) -> Result<()> {
     const SENT: u32 = 600;
     let directory = tempfile::tempdir()?;
@@ -547,35 +560,18 @@ async fn recorder_that_is_not_read(signal: &str) -> Result<()> {
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
     let pid = recorder.id().context("recorder PID")?.to_string();
-    ensure!(
-        std::process::Command::new("kill")
+    if signal == "stop" {
+        stop(&session, domain).await?;
+    } else {
+        let kill = std::process::Command::new("kill")
             .args([signal, &pid])
-            .status()?
-            .success()
-    );
+            .status()?;
+        ensure!(kill.success(), "kill {signal}");
+    }
     let status = tokio::time::timeout(DEADLINE, recorder.wait()).await??;
     let bytes = std::fs::read(&bag)?;
     let messages = mcap::MessageStream::new(&bytes)?.collect::<std::result::Result<Vec<_>, _>>()?;
     assert_eq!(messages.len(), usize::try_from(SENT)?, "{status}");
     ensure!(status.success(), "{status}");
     Ok(())
-}
-
-/// A pipe filled to the last byte, which stays so while the reader is held.
-#[cfg(unix)]
-fn full_pipe() -> Result<(std::io::PipeReader, std::io::PipeWriter)> {
-    use std::os::fd::AsRawFd as _;
-
-    let (reader, mut writer) = std::io::pipe()?;
-    let fd = writer.as_raw_fd();
-    // SAFETY: `fd` is the open write end that `writer` holds.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: as above.
-    let set = |flags: libc::c_int| unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
-    ensure!(set(flags | libc::O_NONBLOCK) == 0, "fcntl");
-    for chunk in [4096, 1] {
-        while writer.write(&vec![b'x'; chunk]).is_ok() {}
-    }
-    ensure!(set(flags & !libc::O_NONBLOCK) == 0, "fcntl");
-    Ok((reader, writer))
 }

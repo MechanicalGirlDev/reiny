@@ -529,6 +529,8 @@ fn register_record(
     guards.push(engine.respond(
         &stop_key,
         Box::new(move |query| {
+            // As a signal does: nothing waits for an output without end from here on.
+            crate::output::interrupt();
             stop.send_replace(true);
             let _ = query.reply(&reply_key, b"ack".to_vec(), None);
         }),
