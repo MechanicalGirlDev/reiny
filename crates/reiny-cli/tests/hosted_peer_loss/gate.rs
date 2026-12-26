@@ -119,21 +119,28 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
     ensure!(hosts_running(&root) == 0, "a host was left");
     drop(held);
 
-    // A host that stays ends the deployment during the wait: nothing is waited for then.
+    a_kept_host_fails_during_the_wait(&net, &main, &root)?;
+    a_living_owner_that_refuses_everything(&net, &main, &root)?;
+    hosts_that_wait_in_a_full_restart(&net, &main, &root)?;
+    a_refusal_names_the_host_that_is_blocked(&net, &main, &root)
+}
+
+/// A host that stays ends the deployment during the wait: nothing is waited for then.
+fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) -> Result<()> {
     let mut layout = Layout::new(&HOSTS, false);
     layout.suspend = vec![STEADY];
     for part in &mut layout.parts {
         part.settings.stop_millis = 100;
     }
-    main.prepare(&net, &layout)?;
+    main.prepare(net, &layout)?;
     main.apply()?;
-    signal(pid(&main, PRODUCER)?.context("producer")?, "-KILL")?;
+    signal(pid(main, PRODUCER)?.context("producer")?, "-KILL")?;
     wait("the owner to see the crash", || {
-        Ok(pid(&main, PRODUCER)?.is_none())
+        Ok(pid(main, PRODUCER)?.is_none())
     })?;
-    let held = hold(&root, PRODUCER)?;
+    let held = hold(root, PRODUCER)?;
     // Asked before: the owner answers nothing while it replaces hosts.
-    let steady = pid(&main, STEADY)?.context("steady")?;
+    let steady = pid(main, STEADY)?.context("steady")?;
     let took = std::thread::scope(|scope| {
         let apply = scope.spawn(|| {
             let asked = Instant::now();
@@ -154,7 +161,7 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
     })?;
     drop(held);
     main.stop()?;
-    a_living_owner_that_refuses_everything(&net, &main, &root)
+    Ok(())
 }
 
 /// Every host changes, so all are stopped and started anew, and one lock is held: the
@@ -197,5 +204,93 @@ fn a_living_owner_that_refuses_everything(net: &Net, main: &Deployment, root: &P
         );
         main.stop()?;
     }
+    Ok(())
+}
+
+/// Every host changes and one lock is held for a while: they all start when it is let go,
+/// and none when a `stop` comes during the wait.
+fn hosts_that_wait_in_a_full_restart(net: &Net, main: &Deployment, root: &Path) -> Result<()> {
+    let layout = Layout::new(&HOSTS, false);
+    for stop in [false, true] {
+        main.prepare(net, &layout)?;
+        main.apply()?;
+        signal(pid(main, PRODUCER)?.context("producer")?, "-KILL")?;
+        wait("the owner to see the crash", || {
+            Ok(pid(main, PRODUCER)?.is_none())
+        })?;
+        let held = hold(root, PRODUCER)?;
+        net.rebuild()?;
+        main.prepare(net, &layout)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let apply = scope.spawn(|| main.apply());
+            // Into the wait: every old host is gone and no new one is there.
+            wait("the old hosts to end", || Ok(hosts_running(root) == 0))?;
+            std::thread::sleep(Duration::from_secs(2));
+            ensure!(!apply.is_finished(), "did not wait");
+            ensure!(hosts_running(root) == 0, "started beside the lock");
+            if stop {
+                let asked = Instant::now();
+                main.stop()?;
+                ensure!(
+                    asked.elapsed() < Duration::from_secs(6),
+                    "{:?}",
+                    asked.elapsed()
+                );
+                drop(held);
+                ensure!(
+                    apply.join().map_err(|_| anyhow::anyhow!("panic"))?.is_err(),
+                    "the apply succeeded"
+                );
+                std::thread::sleep(Duration::from_secs(2));
+                ensure!(hosts_running(root) == 0, "started after the stop");
+            } else {
+                drop(held);
+                apply.join().map_err(|_| anyhow::anyhow!("panic"))??;
+                ensure!(main.status()?["phase"] == "ready");
+                ensure!(hosts_running(root) == HOSTS.len());
+                main.stop()?;
+            }
+            println!("OBS full restart that waited, stop={stop}: as expected");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Two hosts are replaced and the second of them is blocked.
+fn a_refusal_names_the_host_that_is_blocked(
+    net: &Net,
+    main: &Deployment,
+    root: &Path,
+) -> Result<()> {
+    main.prepare(net, &Layout::new(&HOSTS, false))?;
+    main.apply()?;
+    for host in [CONSUMER, PRODUCER] {
+        signal(pid(main, host)?.context("pid")?, "-KILL")?;
+    }
+    wait("the owner to see both", || {
+        Ok(pid(main, CONSUMER)?.is_none() && pid(main, PRODUCER)?.is_none())
+    })?;
+    let held = hold(root, PRODUCER)?;
+    ensure!(main.apply().is_err(), "apply beside a held lock");
+    let status = main.status()?;
+    let error = |host: &str| status["component_hosts"][host]["error"].to_string();
+    println!(
+        "OBS blocked {PRODUCER}: {} / {CONSUMER}: {}",
+        error(PRODUCER),
+        error(CONSUMER)
+    );
+    ensure!(
+        error(PRODUCER).contains("not started"),
+        "{}",
+        error(PRODUCER)
+    );
+    ensure!(
+        !error(CONSUMER).contains("not started"),
+        "{}",
+        error(CONSUMER)
+    );
+    drop(held);
+    main.stop()?;
     Ok(())
 }

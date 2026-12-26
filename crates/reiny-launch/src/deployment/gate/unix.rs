@@ -6,7 +6,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
-use super::{Command, Locks, cannot_tell};
+use super::{Command, Locks, Refusal, cannot_tell};
 
 /// The first line of a lock file, before the boot, the pid namespace and the `stat` of the
 /// process that was started.
@@ -29,7 +29,17 @@ pub(super) enum Blocker {
 }
 
 impl Blocker {
-    pub(super) fn describe(&self) -> String {
+    pub(super) fn refusal(&self) -> Refusal {
+        Refusal {
+            name: match self {
+                Self::Held { name, .. } => Some(name.clone()),
+                Self::Unknown(_) => None,
+            },
+            why: self.describe(),
+        }
+    }
+
+    fn describe(&self) -> String {
         match self {
             Self::Unknown(why) => cannot_tell(why),
             Self::Held {
@@ -245,6 +255,7 @@ unsafe fn record(lock: RawFd, header: &[u8]) {
 #[cfg(target_os = "linux")]
 struct Stat {
     state: char,
+    parent: u32,
     group: u32,
     started: u64,
 }
@@ -256,6 +267,7 @@ fn parse(stat: &str) -> Option<Stat> {
     let fields: Vec<_> = after.split_whitespace().collect();
     Some(Stat {
         state: fields.first()?.chars().next()?,
+        parent: fields.get(1)?.parse().ok()?,
         group: fields.get(2)?.parse().ok()?,
         started: fields.get(19)?.parse().ok()?,
     })
@@ -334,7 +346,7 @@ fn holders(path: &Path) -> Vec<u32> {
     if let (Ok(path), Ok(processes)) = (std::fs::canonicalize(path), processes()) {
         return processes
             .into_iter()
-            .filter(|pid| *pid != std::process::id())
+            .filter(|pid| *pid != std::process::id() && !is_starting(*pid))
             .filter(|pid| {
                 std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|open| {
                     open.flatten()
@@ -345,6 +357,15 @@ fn holders(path: &Path) -> Vec<u32> {
     }
     let _ = path;
     Vec::new()
+}
+
+/// Whether `pid` is a child of this process that has not yet run its program. Until its
+/// `exec` it has a copy of every descriptor, the locks among them.
+#[cfg(target_os = "linux")]
+fn is_starting(pid: u32) -> bool {
+    let line = |of: &str| std::fs::read(format!("/proc/{of}/cmdline")).ok();
+    stat_of(pid).is_some_and(|stat| stat.parent == std::process::id())
+        && line(&pid.to_string()) == line("self")
 }
 
 fn command_line(pid: u32) -> String {

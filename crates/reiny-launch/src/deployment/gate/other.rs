@@ -3,14 +3,14 @@
 
 use std::path::PathBuf;
 
-use super::Locks;
+use super::{Locks, Refusal};
 
 pub(super) struct Blocker;
 
 impl Blocker {
     #[expect(clippy::unused_self, reason = "there is never a blocker here")]
-    pub(super) fn describe(&self) -> String {
-        String::new()
+    pub(super) fn refusal(&self) -> Refusal {
+        Refusal::of_the_check("")
     }
 }
 

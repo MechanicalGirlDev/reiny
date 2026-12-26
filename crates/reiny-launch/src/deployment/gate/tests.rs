@@ -13,7 +13,7 @@ fn free(gate: &mut Gate, name: &str) -> Locks {
         match gate.ask(&[name.to_owned()], false) {
             Answer::Free(locks) => return locks,
             Answer::Wait => std::thread::sleep(Duration::from_millis(10)),
-            Answer::Refused(why) => panic!("refused: {why}"),
+            Answer::Refused(refusal) => panic!("refused: {}", refusal.why),
         }
         assert!(Instant::now() < end, "no answer");
     }
@@ -25,7 +25,7 @@ fn refusal(gate: &mut Gate, name: &str) -> String {
         match gate.ask(&[name.to_owned()], false) {
             Answer::Free(_) => panic!("free"),
             Answer::Wait => std::thread::sleep(Duration::from_millis(10)),
-            Answer::Refused(why) => return why,
+            Answer::Refused(refusal) => return refusal.why,
         }
         assert!(Instant::now() < end, "no answer");
     }
@@ -125,6 +125,7 @@ fn a_lock_that_stays_is_waited_for_and_then_refused() {
     assert!(why.contains("still holds"), "{why}");
     assert!(!why.contains("reiny stop"), "{why}");
     drop(held);
+    gate.limit = LIMIT;
     drop(free(&mut gate, "drive"));
 }
 
@@ -152,7 +153,7 @@ fn the_look_at_everything_finds_what_no_longer_has_a_name_in_the_plan() {
         match gate.ask(&[], true) {
             Answer::Free(_) => panic!("free"),
             Answer::Wait => std::thread::sleep(Duration::from_millis(10)),
-            Answer::Refused(why) => break why,
+            Answer::Refused(refusal) => break refusal.why,
         }
         assert!(Instant::now() < end, "no answer");
     };
@@ -213,7 +214,7 @@ fn third_line(record: &str) -> usize {
 fn a_group_whose_number_was_given_to_another_process_is_not_waited_for() {
     let root = tempfile::tempdir().expect("root");
     let mut gate = gate(root.path());
-    gate.limit = Duration::from_millis(300);
+    gate.limit = Duration::from_secs(5);
     let locks = free(&mut gate, "drive");
     let mut command = sleeper();
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
@@ -247,7 +248,9 @@ fn a_group_whose_number_was_given_to_another_process_is_not_waited_for() {
         let (_, rest) = stat.split_once(' ').expect("pid");
         std::fs::write(file, format!("{header}{} {rest}", newcomer.id())).expect("record");
     }
+    gate.limit = LIMIT;
     drop(free(&mut gate, "drive"));
+    gate.limit = Duration::from_secs(5);
 
     // With its own start time it is what was recorded, and it is found by its group.
     let now = std::fs::read_to_string(format!("/proc/{}/stat", newcomer.id())).expect("stat");
@@ -277,4 +280,126 @@ fn a_disk_that_does_not_answer_holds_the_loop_up_once_however_many_ask() {
     }
 
     assert!(asked.elapsed() < FIRST * 3, "{:?}", asked.elapsed());
+}
+
+/// A child that another thread starts has a copy of every descriptor until its `exec`; a
+/// refusal must not send the user after it.
+#[test]
+fn a_child_that_has_not_yet_run_its_program_is_not_named_as_a_holder() {
+    use std::os::unix::process::CommandExt as _;
+
+    let root = tempfile::tempdir().expect("root");
+    let mut gate = gate(root.path());
+    let held = free(&mut gate, "drive");
+    let starting = std::thread::spawn(|| {
+        let mut command = sleeper();
+        // SAFETY: `sleep` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::sleep(2);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("child");
+        child.kill().expect("kill");
+        child.wait().expect("child");
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    gate.limit = Duration::from_millis(200);
+
+    let why = refusal(&mut gate, "drive");
+
+    assert!(why.contains("still holds"), "{why}");
+    starting.join().expect("starting");
+    drop(held);
+}
+
+/// What a lock file holds for the process `pid`, as of this boot and pid namespace.
+fn record_of(pid: u32) -> (String, String, String) {
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("boot");
+    let namespace = std::fs::read_link("/proc/self/ns/pid").expect("namespace");
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+    (
+        boot.trim().to_owned(),
+        namespace.display().to_string(),
+        stat,
+    )
+}
+
+/// The files of `name`, which exist after a first look.
+fn files_of(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    ["project", "shared"]
+        .into_iter()
+        .flat_map(|directory| {
+            std::fs::read_dir(root.join(directory))
+                .expect("files")
+                .flatten()
+                .map(|entry| entry.path())
+        })
+        .collect()
+}
+
+#[test]
+fn a_record_of_another_boot_or_pid_namespace_says_nothing() {
+    let root = tempfile::tempdir().expect("root");
+    let mut gate = gate(root.path());
+    drop(free(&mut gate, "drive"));
+    let mut command = sleeper();
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut member = command.spawn().expect("member");
+    let (boot, namespace, stat) = record_of(member.id());
+    let write = |boot: &str, namespace: &str| {
+        for file in files_of(root.path()) {
+            let record = format!("reiny-gate 1\n{boot}\n{namespace}\n{stat}");
+            std::fs::write(file, record).expect("record");
+        }
+    };
+    gate.limit = Duration::from_secs(5);
+    write(&boot, &namespace);
+    let why = refusal(&mut gate, "drive");
+    assert!(why.contains(&format!("pid {} ", member.id())), "{why}");
+
+    gate.limit = LIMIT;
+    for (boot, namespace) in [
+        ("another-boot", namespace.as_str()),
+        (boot.as_str(), "pid:[1]"),
+    ] {
+        write(boot, namespace);
+        drop(free(&mut gate, "drive"));
+    }
+    member.kill().expect("kill");
+    member.wait().expect("member");
+}
+
+#[test]
+fn a_zombie_in_the_group_is_not_waited_for() {
+    let root = tempfile::tempdir().expect("root");
+    let mut gate = gate(root.path());
+    drop(free(&mut gate, "drive"));
+    let mut command = sleeper();
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut leader = command.spawn().expect("leader");
+    let (boot, namespace, stat) = record_of(leader.id());
+    // A member of the group that has ended and that nothing has reaped yet.
+    let mut command = Command::new("true");
+    let group = i32::try_from(leader.id()).expect("group");
+    std::os::unix::process::CommandExt::process_group(&mut command, group);
+    let mut zombie = command.spawn().expect("zombie");
+    leader.kill().expect("kill");
+    leader.wait().expect("leader");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !std::fs::read_to_string(format!("/proc/{}/stat", zombie.id()))
+        .expect("stat")
+        .contains(") Z ")
+    {
+        assert!(Instant::now() < end, "no zombie");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for file in files_of(root.path()) {
+        let record = format!("reiny-gate 1\n{boot}\n{namespace}\n{stat}");
+        std::fs::write(file, record).expect("record");
+    }
+
+    drop(free(&mut gate, "drive"));
+    zombie.wait().expect("zombie");
 }

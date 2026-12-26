@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use super::super::gate::Locks;
 use super::super::{PreparedDeployment, ProcessLauncher, ProcessObservation, SshTarget};
 use super::{
     BTreeSet, Context, DeploymentStatus, Hosted, Phase, Result, Session, SessionIdentity,
@@ -30,6 +31,7 @@ impl Hosted {
         targets: &BTreeMap<String, SshTarget>,
         launcher: &mut ProcessLauncher,
         staged: &mut BTreeMap<String, Staged>,
+        locks: &Locks,
     ) -> Result<()> {
         for name in desired.component_hosts.keys() {
             if self.sessions.contains_key(name) {
@@ -37,8 +39,15 @@ impl Hosted {
             }
             self.lifelines.check()?;
             let started = match staged.remove(name) {
-                None => self.spawn_one(desired, deployment, launcher, name, targets.get(name)),
-                Some(staged) => self.start_staged(desired, deployment, launcher, staged),
+                None => self.spawn_one(
+                    desired,
+                    deployment,
+                    launcher,
+                    name,
+                    targets.get(name),
+                    locks,
+                ),
+                Some(staged) => self.start_staged(desired, deployment, launcher, staged, locks),
             };
             self.lifelines.progress();
             if let Err(error) = started {
@@ -56,6 +65,7 @@ impl Hosted {
         launcher: &mut ProcessLauncher,
         name: &str,
         target: Option<&SshTarget>,
+        locks: &Locks,
     ) -> Result<()> {
         let host = desired
             .component_hosts
@@ -102,7 +112,7 @@ impl Hosted {
             super::super::remote::reserve(&self.writer, &desired.root, record)?;
         }
         complete(&mut command, reader, &directory)?;
-        launcher.locks.hand_to(name, &mut command);
+        locks.hand_to(name, &mut command);
         let process = launcher
             .spawn(command, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;
@@ -139,6 +149,7 @@ impl Hosted {
         deployment: &mut DeploymentStatus,
         launcher: &mut ProcessLauncher,
         staged: Staged,
+        locks: &Locks,
     ) -> Result<()> {
         let Staged {
             name,
@@ -161,7 +172,7 @@ impl Hosted {
         let (nonce, listener) = endpoint()?;
         self.lifelines.hold_listener(&listener);
         let bootstrap = bootstrap(listener.local_addr()?, None, &identity, &nonce)?;
-        launcher.locks.hand_to(&name, &mut command);
+        locks.hand_to(&name, &mut command);
         let process = launcher
             .spawn(command, ProcessObservation::Hosted)
             .with_context(|| format!("spawning component host {name}"))?;

@@ -45,8 +45,6 @@ pub(super) struct ProcessLauncher {
     /// Those of earlier processes that something still reads: as before, only the end of the
     /// owner ends them.
     earlier: Vec<OwnerLease>,
-    /// The locks of what is about to be started; empty again right after.
-    pub(super) locks: Locks,
 }
 
 impl ProcessLauncher {
@@ -56,7 +54,6 @@ impl ProcessLauncher {
             directory,
             leases: BTreeMap::new(),
             earlier: Vec::new(),
-            locks: Locks::default(),
             runtime: Arc::new(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -79,6 +76,7 @@ impl ProcessLauncher {
         node: &PreparedModule,
         domain: &str,
         owner: &str,
+        locks: &Locks,
     ) -> Result<(u64, OwnedProcess)> {
         let generation = self
             .next_generation()
@@ -124,7 +122,7 @@ impl ProcessLauncher {
             None => command.env_remove(SPAWNED_ENV),
         };
         let (lease, _read_end) = OwnerLease::hand_to(&mut command)?;
-        self.locks.hand_to(&node.namespace, &mut command);
+        locks.hand_to(&node.namespace, &mut command);
         let process = self
             .spawn(
                 command,

@@ -57,6 +57,9 @@ pub fn serve_remote(
     Owner::new(prepared, observer, targets)?.serve(stop, on_listening)
 }
 
+/// Before the reason of a start that the gate has refused.
+const NOT_STARTED: &str = "not started: ";
+
 struct Owner<'a> {
     desired: PreparedDeployment,
     observer: &'a dyn ModuleObserver,
@@ -530,6 +533,15 @@ impl Owner<'_> {
         }
     }
 
+    /// The first module that the gate has refused, with the reason.
+    fn not_started(&self) -> Option<String> {
+        self.status.modules.iter().find_map(|(name, module)| {
+            let error = module.error.as_deref()?;
+            (module.phase == DeploymentPhase::Failed && error.starts_with(NOT_STARTED))
+                .then(|| format!("{name}: {error}"))
+        })
+    }
+
     fn wait_outcome(&self, waiter: &Waiter) -> Option<Result<DeploymentStatus>> {
         match waiter.action {
             // A module being stopped for a fault fails a wait for `Ready` at once.
@@ -537,6 +549,12 @@ impl Owner<'_> {
                 return self.retiring.fault().map(|fault| {
                     let phase = self.status.phase;
                     Err(anyhow::anyhow!("deployment {phase:?}: {fault}"))
+                });
+            }
+            Action::WaitReady { .. } if self.not_started().is_some() => {
+                return self.not_started().map(|why| {
+                    let phase = self.status.phase;
+                    Err(anyhow::anyhow!("deployment {phase:?}: {why}"))
                 });
             }
             Action::WaitReady { .. } => match self.status.phase {
@@ -889,7 +907,7 @@ impl Owner<'_> {
         match self.gate.ask(&[], true) {
             Answer::Free(_) => self.cleared = true,
             Answer::Wait => self.status.phase = DeploymentPhase::Starting,
-            Answer::Refused(why) => self.refuse_all(&why),
+            Answer::Refused(refusal) => self.refuse_all(&refusal.why),
         }
         self.cleared
     }
@@ -914,11 +932,8 @@ impl Owner<'_> {
         match self.gate.ask(std::slice::from_ref(name), false) {
             Answer::Free(locks) => {
                 self.held.remove(name);
-                self.launcher.locks = locks;
-                let spawned = self.spawn(node);
-                // From here on only the process holds its lock.
-                self.launcher.locks = Locks::default();
-                if let Err(error) = spawned {
+                // Dropped here: from then on only the process holds its lock.
+                if let Err(error) = self.spawn(node, &locks) {
                     self.failed(name, &format!("{error:#}"), restart)?;
                 }
             }
@@ -934,9 +949,9 @@ impl Owner<'_> {
                 status.error = None;
                 status.report = None;
             }
-            Answer::Refused(why) => {
+            Answer::Refused(refusal) => {
                 self.held.remove(name);
-                let error = format!("not started: {why}");
+                let error = format!("{NOT_STARTED}{}", refusal.why);
                 tracing::error!(module = %name, "{error}");
                 self.failed(name, &error, false)?;
             }
@@ -968,17 +983,12 @@ impl Owner<'_> {
         let names = self.local_hosts(&self.desired);
         self.hosts_held = false;
         match self.gate.ask(&names, false) {
-            Answer::Free(locks) => {
-                self.launcher.locks = locks;
-                let started = self.start_hosted();
-                self.launcher.locks = Locks::default();
-                return started;
-            }
+            Answer::Free(locks) => return self.start_hosted(&locks),
             Answer::Wait => {
                 self.hosts_held = true;
                 self.status.phase = DeploymentPhase::Starting;
             }
-            Answer::Refused(why) => self.refuse_all(&why),
+            Answer::Refused(refusal) => self.refuse_all(&refusal.why),
         }
         Ok(())
     }
@@ -1095,9 +1105,6 @@ impl Owner<'_> {
     }
 
     fn stop_all(&mut self) -> Result<()> {
-        if self.hosts_held {
-            self.drop_held();
-        }
         if self.hosted.is_some() {
             return self.stop_hosted();
         }
@@ -1110,7 +1117,7 @@ impl Owner<'_> {
         finished.and(stopped)
     }
 
-    fn start_hosted(&mut self) -> Result<()> {
+    fn start_hosted(&mut self, locks: &Locks) -> Result<()> {
         self.graph_generation = self
             .graph_generation
             .checked_add(1)
@@ -1127,6 +1134,7 @@ impl Owner<'_> {
             &self.remote,
             &mut self.launcher,
             &mut self.staged,
+            locks,
         )
     }
 
@@ -1175,11 +1183,12 @@ impl Owner<'_> {
                 .is_some_and(|hosted| hosted.matches(&digest)))
     }
 
-    fn spawn(&mut self, node: &PreparedModule) -> Result<()> {
+    fn spawn(&mut self, node: &PreparedModule, locks: &Locks) -> Result<()> {
         let (generation, process) = self.launcher.launch_module(
             node,
             &self.desired.domain,
             &self.status.owner_generation,
+            locks,
         )?;
         let pid = process.id().context("spawned child has no process ID")?;
         self.children.insert(node.namespace.clone(), process);
@@ -1256,6 +1265,9 @@ impl Owner<'_> {
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
+            if self.retiring.suspending() {
+                break;
+            }
             self.retries.remove(&name);
             let node = self.node(&name)?;
             self.start(&node, true)?;

@@ -130,10 +130,12 @@ fn modules_that_are_gone_leave_no_leases() -> Result<()> {
     let mut node = owner.desired.nodes[0].clone();
     for count in 0..20 {
         node.namespace = format!("plan-{count}");
-        let (_, mut process) =
-            owner
-                .launcher
-                .launch_module(&node, &owner.desired.domain, "owner")?;
+        let (_, mut process) = owner.launcher.launch_module(
+            &node,
+            &owner.desired.domain,
+            "owner",
+            &crate::deployment::gate::Locks::default(),
+        )?;
         process.terminate()?;
     }
     // One of them may still be going.

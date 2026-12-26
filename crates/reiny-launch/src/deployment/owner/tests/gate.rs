@@ -148,10 +148,124 @@ fn an_owner_that_refused_everything_stays_until_it_is_asked_again() -> Result<()
     assert_eq!(owner.status.phase, DeploymentPhase::Failed);
 
     // What an `apply` does with a plan it takes over.
+    owner.gate.limit = super::super::super::gate::LIMIT;
     owner.status.phase = DeploymentPhase::Starting;
     owner.status.error = None;
     owner.reconcile()?;
-    assert_eq!(owner.children.len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while owner.children.is_empty() {
+        ensure!(
+            Instant::now() < deadline,
+            "not started: {:#?}",
+            owner.status
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        owner.observe()?;
+    }
     owner.stop_all()?;
+    Ok(())
+}
+
+#[test]
+fn a_module_that_is_held_back_counts_as_one_that_comes_back() -> Result<()> {
+    let (_root, mut owner, held, [first, _second]) = one_held()?;
+    let fingerprint = owner.status.modules[&first].desired_fingerprint.clone();
+    owner.proven_fingerprints.insert(first.clone(), fingerprint);
+
+    owner.keep_proven_modules();
+
+    assert!(
+        owner
+            .kept_by_apply
+            .as_ref()
+            .context("kept")?
+            .contains(&first)
+    );
+    owner.stop_all()?;
+    drop(held);
+    Ok(())
+}
+
+/// Two restarts that are due in one pass, of which the first is refused and suspends.
+#[test]
+fn a_second_restart_is_not_held_back_once_the_first_refusal_suspends() -> Result<()> {
+    let (_root, mut owner, held, [first, second]) = one_held()?;
+    owner.stop_all()?;
+    owner
+        .desired
+        .nodes
+        .iter_mut()
+        .find(|node| node.namespace == first)
+        .context("first")?
+        .run
+        .on_failure = FailurePolicy::SuspendDeployment;
+    // The second one waits at the gate as well.
+    let second_file = std::fs::read_dir(owner.cache.join("alive"))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().contains("-second-"))
+        .context("lock file")?;
+    let second_held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(second_file)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // SAFETY: `flock` on an open descriptor.
+    while unsafe { libc::flock(second_held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        ensure!(Instant::now() < deadline, "the lock stays");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    owner.status.phase = DeploymentPhase::Starting;
+    owner.retries.insert(first.clone(), Instant::now());
+    owner.retries.insert(second.clone(), Instant::now());
+    owner.gate.refuse_next(&first);
+
+    owner.observe()?;
+
+    // Nothing runs that would have to stop, so the suspension is over at once.
+    assert_eq!(
+        owner.status.phase,
+        DeploymentPhase::Suspended,
+        "{:#?}",
+        owner.status
+    );
+    assert!(owner.held.is_empty(), "held: {:?}", owner.held);
+    assert_ne!(
+        owner.status.modules[&second].phase,
+        DeploymentPhase::Starting
+    );
+    drop((held, second_held));
+    Ok(())
+}
+
+/// A refused module stays down until an `apply`, so a wait for `Ready` ends at once, also
+/// while the rest goes on.
+#[test]
+fn a_wait_for_ready_ends_at_a_refusal() -> Result<()> {
+    let (_root, mut owner, held, [first, _second]) = one_held()?;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let waiter = Waiter {
+        stream: std::net::TcpStream::connect(listener.local_addr()?)?,
+        action: Action::WaitReady { timeout_ms: 60_000 },
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+    };
+    ensure!(owner.wait_outcome(&waiter).is_none(), "nothing to wait for");
+    owner.held.clear();
+    owner.gate.clear();
+    owner.retries.insert(first.clone(), Instant::now());
+    owner.gate.refuse_next(&first);
+
+    owner.observe()?;
+
+    assert_eq!(owner.status.phase, DeploymentPhase::Degraded);
+    let error = owner
+        .wait_outcome(&waiter)
+        .context("still waiting")?
+        .err()
+        .context("ready")?
+        .to_string();
+    assert!(error.contains("not started: "), "{error}");
+    owner.stop_all()?;
+    drop(held);
     Ok(())
 }

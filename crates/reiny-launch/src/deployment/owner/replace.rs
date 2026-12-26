@@ -1,6 +1,6 @@
 //! A changed `apply` of a component deployment that leaves some hosts running.
 
-use super::super::gate::{Answer, Locks};
+use super::super::gate::{Answer, Locks, Refusal};
 use super::applying::{STOPPED, Since};
 use super::plan_record::StagedPlan;
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, digest, hosted};
@@ -49,7 +49,7 @@ impl Owner<'_> {
         // What the old hosts started may still be there.
         let mut starting = self.local_hosts(prepared);
         starting.retain(|name| !keep.contains(name));
-        let refused = self.wait_at_the_gate(&starting, since)?;
+        let gate = self.wait_at_the_gate(&starting, since)?;
         // Retiring takes a while, in which a stop may arrive or a kept host may end the
         // deployment.
         let stopped = (since.interrupted)();
@@ -104,55 +104,64 @@ impl Owner<'_> {
                 self.graph_generation,
                 digest,
             );
-        self.spawn_replacements(starting.first(), refused)?;
+        self.spawn_replacements(&starting, gate)?;
         self.observe()?;
         self.publish()?;
         Ok(true)
     }
 
-    /// Wait until the hosts `starting` may be started, watching those that stay; the
-    /// answer says why they may not. A stop ends the wait and is left to the caller.
-    fn wait_at_the_gate(&mut self, starting: &[String], since: &Since) -> Result<Option<String>> {
+    /// Wait until the hosts `starting` may be started, watching those that stay. A stop
+    /// ends the wait and is left to the caller.
+    fn wait_at_the_gate(
+        &mut self,
+        starting: &[String],
+        since: &Since,
+    ) -> Result<std::result::Result<Locks, Refusal>> {
         // A host that stays may end the deployment, after which nothing is started.
         while !(since.interrupted)() && !self.hosted.as_ref().is_some_and(hosted::Hosted::abandoned)
         {
             match self.gate.ask(starting, false) {
-                Answer::Free(locks) => {
-                    self.launcher.locks = locks;
-                    break;
-                }
-                Answer::Refused(why) => return Ok(Some(format!("not started: {why}"))),
+                Answer::Free(locks) => return Ok(Ok(locks)),
+                Answer::Refused(refusal) => return Ok(Err(refusal)),
                 Answer::Wait => {}
             }
             self.observe_hosted()?;
             self.note()?;
             std::thread::park_timeout(TICK);
         }
-        Ok(None)
+        Ok(Ok(Locks::default()))
     }
 
-    /// Start the hosts that are new in the adopted plan, or record on `first` of them why
-    /// they are not.
+    /// Start the hosts `starting` of the adopted plan, or record on the one that is in the
+    /// way why none is.
     fn spawn_replacements(
         &mut self,
-        first: Option<&String>,
-        refused: Option<String>,
+        starting: &[String],
+        gate: std::result::Result<Locks, Refusal>,
     ) -> Result<()> {
         let running = self.hosted.as_mut().context("missing hosted owner state")?;
-        if let (Some(why), Some(name)) = (refused, first) {
-            tracing::error!(host = %name, "{why}");
-            self.staged.clear();
-            return running.fail(&self.desired, &mut self.status, name, &why);
-        }
-        let spawned = running.spawn(
+        let locks = match gate {
+            Ok(locks) => locks,
+            Err(refusal) => {
+                let why = format!("not started: {}", refusal.why);
+                let name = refusal
+                    .name
+                    .as_ref()
+                    .or_else(|| starting.first())
+                    .context("a refusal without a host to start")?;
+                tracing::error!(host = %name, "{why}");
+                self.staged.clear();
+                return running.fail(&self.desired, &mut self.status, name, &why);
+            }
+        };
+        // The locks are dropped on return: from then on only the hosts hold theirs.
+        running.spawn(
             &self.desired,
             &mut self.status,
             &self.remote,
             &mut self.launcher,
             &mut self.staged,
-        );
-        // From here on only the hosts hold their locks.
-        self.launcher.locks = Locks::default();
-        spawned
+            &locks,
+        )
     }
 }

@@ -44,7 +44,22 @@ pub(super) enum Answer {
     /// Ask again.
     Wait,
     /// Why not; nothing starts by itself afterwards.
-    Refused(String),
+    Refused(Refusal),
+}
+
+/// Why a start is refused, and for which of the names asked about where that can be told.
+pub(super) struct Refusal {
+    pub(super) name: Option<String>,
+    pub(super) why: String,
+}
+
+impl Refusal {
+    fn of_the_check(why: &str) -> Self {
+        Self {
+            name: None,
+            why: cannot_tell(why),
+        }
+    }
 }
 
 /// The locks of processes that are about to be started. The owner drops them right after
@@ -69,7 +84,7 @@ impl Locks {
 
 enum Report {
     Held,
-    Done(Result<Locks, String>),
+    Done(Result<Locks, Refusal>),
 }
 
 struct Asked {
@@ -120,7 +135,7 @@ impl Gate {
         if !self.asked.contains_key(&key) {
             match self.check(names.to_vec(), everything) {
                 Ok(asked) => self.asked.insert(key.clone(), asked),
-                Err(error) => return Answer::Refused(cannot_tell(&error)),
+                Err(error) => return Answer::Refused(Refusal::of_the_check(&error)),
             };
             if !self.silent {
                 wait = FIRST;
@@ -142,18 +157,37 @@ impl Gate {
         let answer = match report {
             Ok(Report::Done(Ok(locks))) => Answer::Free(locks),
             Ok(Report::Done(Err(why))) => Answer::Refused(why),
-            Err(TryRecvError::Disconnected) => Answer::Refused(cannot_tell("the check ended")),
+            Err(TryRecvError::Disconnected) => {
+                Answer::Refused(Refusal::of_the_check("the check ended"))
+            }
             Ok(Report::Held) | Err(TryRecvError::Empty) if Instant::now() < asked.until => {
                 return Answer::Wait;
             }
-            Ok(Report::Held) | Err(TryRecvError::Empty) => Answer::Refused(cannot_tell(&format!(
-                "the disk does not answer at {} or {}",
-                self.directories[0].display(),
-                self.directories[1].display()
-            ))),
+            Ok(Report::Held) | Err(TryRecvError::Empty) => {
+                Answer::Refused(Refusal::of_the_check(&format!(
+                    "the disk does not answer at {} or {}",
+                    self.directories[0].display(),
+                    self.directories[1].display()
+                )))
+            }
         };
         self.asked.remove(&key);
         answer
+    }
+
+    /// Make the next answer about `name` alone a refusal.
+    #[cfg(test)]
+    pub(super) fn refuse_next(&mut self, name: &str) {
+        let (sender, answer) = std::sync::mpsc::channel();
+        let _ = sender.send(Report::Done(Err(Refusal::of_the_check("a test"))));
+        self.asked.insert(
+            (vec![name.to_owned()], false),
+            Asked {
+                answer,
+                until: Instant::now() + self.limit,
+                cancel: Arc::default(),
+            },
+        );
     }
 
     /// Give up the checks under way.
@@ -182,7 +216,7 @@ impl Gate {
                     let looked = platform::look(&directories, &names, everything);
                     let done = match looked {
                         Ok(locks) => Ok(locks),
-                        Err(blocker) if Instant::now() >= end => Err(blocker.describe()),
+                        Err(blocker) if Instant::now() >= end => Err(blocker.refusal()),
                         Err(_) => {
                             if !told {
                                 told = true;
