@@ -70,6 +70,9 @@ internal static class Native
     internal static extern int SessionIsShutdown(ulong session, out byte requested);
     [DllImport(Library, EntryPoint = "reiny_publisher_send", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int PublisherSend(ulong publisher, byte[] data, nuint size);
+    [DllImport(Library, EntryPoint = "reiny_subscription_stats", CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int SubscriptionStats(ulong subscription, out ulong received, out ulong dropped);
+
     [DllImport(Library, EntryPoint = "reiny_subscription_receive", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int SubscriptionReceive(ulong subscription, ulong timeout, out ulong handle);
     [DllImport(Library, EntryPoint = "reiny_message_payload", CallingConvention = CallingConvention.Cdecl)]
