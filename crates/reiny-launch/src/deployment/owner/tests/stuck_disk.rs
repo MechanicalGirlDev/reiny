@@ -789,7 +789,7 @@ enum Change {
 /// start fails and the state cannot be written, as asked. It stops nothing, so it never gives
 /// the deployment up.
 fn driver_survives(change: Change, hangs: bool, start_fails: bool, unwritable: bool) -> Result<()> {
-    let mut served = Served::start(|run| {
+    let served = Served::start(|run| {
         if change == Change::FailedBefore {
             run.restart = RestartPolicy::Manual;
         }
