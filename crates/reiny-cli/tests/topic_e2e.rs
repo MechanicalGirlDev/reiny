@@ -7,7 +7,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -133,6 +133,16 @@ fn reiny_with_policy(
     buffer: reiny::bindings::ReceiveBuffer,
     replay: reiny::bindings::Replay,
 ) -> Output {
+    reiny_into(args, buffer, replay, Stdio::piped())
+}
+
+/// `reiny` with a standard output that takes `stdout`.
+fn reiny_into(
+    args: &[&str],
+    buffer: reiny::bindings::ReceiveBuffer,
+    replay: reiny::bindings::Replay,
+    stdout: Stdio,
+) -> Output {
     let bindings =
         std::env::temp_dir().join(format!("reiny-topic-bindings-{}.json", std::process::id()));
     let mut contract: reiny::bindings::ModuleBindings = serde_yaml::from_str(
@@ -171,6 +181,7 @@ fn reiny_with_policy(
             "--zenoh-mode",
             "client",
         ])
+        .stdout(stdout)
         .output()
         .expect("spawn reiny");
     std::fs::remove_file(bindings).unwrap();
@@ -410,6 +421,62 @@ fn topic_node_service_against_live_launch() {
         out.contains("120570726f6265"),
         "raw hex of \"probe\": {out}"
     );
+
+    // `echo | head`: with its reader gone, a command that goes on printing ends quietly.
+    let live_only = |args: &[&str], stdout: Stdio| {
+        let began = std::time::Instant::now();
+        let buffer = reiny::bindings::ReceiveBuffer::Fifo;
+        let output = reiny_into(args, buffer, reiny::bindings::Replay::Live, stdout);
+        let took = began.elapsed();
+        assert!(took.as_secs() < 30, "{args:?} went on for {took:?}");
+        output
+    };
+    for command in ["echo", "hz", "bw"] {
+        let unread = std::io::pipe().unwrap().1;
+        let args = ["topic", command, "Probe", "--duration", "60"];
+        let output = live_only(&args, unread.into());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{command}: {said}");
+        assert!(!said.contains("panicked"), "{command}: {said}");
+    }
+    // A full disk is a failure of `echo`, and an ordinary one.
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        let args = ["topic", "echo", "Probe", "--duration", "60"];
+        let output = live_only(&args, full.unwrap().into());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(said.contains("writing to standard output"), "{said}");
+    }
+
+    // A result is not written: 1 for a full disk, the usual code for a reader that has gone.
+    for args in [
+        &["topic", "list"][..],
+        &["node", "list"],
+        &["node", "info", "ctrl"],
+        &["service", "list"],
+        &["service", "call", "Add", r#"{"a": 1, "b": 2}"#],
+    ] {
+        let buffer = reiny::bindings::ReceiveBuffer::Fifo;
+        let into = |stdout: Stdio| reiny_into(args, buffer, reiny::bindings::Replay::Live, stdout);
+        let unread = into(std::io::pipe().unwrap().1.into());
+        let said = String::from_utf8_lossy(&unread.stderr);
+        assert_eq!(unread.status.code(), Some(0), "{args:?}: {said}");
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+            let output = into(full.unwrap().into());
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {said}");
+            assert!(
+                said.contains("writing to standard output"),
+                "{args:?}: {said}"
+            );
+            let called = said.contains("the service was called");
+            assert_eq!(called, args[1] == "call", "{args:?}: {said}");
+        }
+    }
 
     // The SDK, not a CLI-specific queue, implements latest buffering and retained replay.
     live.store(false, Ordering::SeqCst);

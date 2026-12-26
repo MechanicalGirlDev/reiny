@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### The CLI no longer panics when what it prints cannot be written
+
+- With standard output or standard error closed (`reiny run | head -1`) or on a
+  full disk, `apply`, `run`, `stop`, `status` and other commands panicked and ended
+  with code 101, also after they had done their work. Such lines are now lost:
+  what happens to the deployment and the exit code are those of the command
+  itself, and a foreground `run` goes on until it is stopped.
+- A command whose output is its result (`status`, `plan`, `check`,
+  `capabilities`, the `list` and `info` commands, `service call`, `bag info`)
+  keeps its code when the reader has gone, and exits with 1 and the reason if the
+  output cannot be written for another reason, so that a cut file is not taken
+  for a success. `apply`, `run` and `stop` drop what they cannot write.
+- `reiny topic echo`, `hz` and `bw` end quietly with code 0 once nobody reads
+  their output, and fail with code 1 if it cannot be written for another reason.
+- The event streams that another program reads (`--events`, `--ready-json`) fail
+  as before when they cannot be written: when the reader of `--events` goes away,
+  a first `apply` stops the whole deployment at its next event, with its cleanup.
+
 ### The end of a module that cannot mark its withdrawal
 
 - The process is ended no sooner than 2 s after the program was asked to stop. Where a

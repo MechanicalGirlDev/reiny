@@ -20,6 +20,8 @@
 //! Linux binds libc directly and needs nothing extra. Windows / macOS need **libclang**, because
 //! `iceoryx2-pal-posix` runs bindgen (`LIBCLANG_PATH` = the directory holding `libclang.dll` / `.so`).
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
