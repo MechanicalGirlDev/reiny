@@ -292,7 +292,7 @@ fn record_info_play_round_trip_and_live_guard() {
         .declare_subscriber("reiny/v3/replay/**/@out/*/*")
         .wait()
         .expect("replay sub");
-    // Its second message is older than its first: it is played at once.
+    // Its second message is older than its first: it is finished at once.
     let disordered = bag.with_extension("disordered.mcap");
     restamp(&bag, &disordered, |index, first| {
         (index == 1).then(|| first - 1_000_000_000)
@@ -328,7 +328,7 @@ fn record_info_play_round_trip_and_live_guard() {
         Some(if index < 3 { early } else { late() })
     });
     let began = std::time::Instant::now();
-    let played = Command::new(BIN)
+    let finished = Command::new(BIN)
         .args(["bag", "play"])
         .arg(&set_back)
         .args(play_args("set-back"))
@@ -336,8 +336,8 @@ fn record_info_play_round_trip_and_live_guard() {
         .expect("play");
     let took = began.elapsed();
     std::fs::remove_file(&set_back).expect("remove the set back bag");
-    let said = String::from_utf8_lossy(&played.stderr);
-    assert!(played.status.success(), "{said}");
+    let said = String::from_utf8_lossy(&finished.stderr);
+    assert!(finished.status.success(), "{said}");
     assert!(
         took >= Duration::from_secs(8),
         "the pauses were not kept: {took:?}"
@@ -352,13 +352,13 @@ fn record_info_play_round_trip_and_live_guard() {
     for rate in ["nan", "inf", "0", "-1"] {
         let mut args = play_args("rate");
         let at = args.iter().position(|it| it == "--rate").expect("--rate");
-        args.splice(at..at + 2, [format!("--rate={rate}").into()]);
+        args.splice(at..at + 2, [format!("--rate={rate}")]);
         let mut command = Command::new(BIN);
         command.args(["bag", "play"]).arg(&bag).args(args);
-        let refused = command.output().expect("play");
-        let said = String::from_utf8_lossy(&refused.stderr);
+        let outcome = command.output().expect("play");
+        let said = String::from_utf8_lossy(&outcome.stderr);
         assert!(
-            !refused.status.success() && said.contains("--rate"),
+            !outcome.status.success() && said.contains("--rate"),
             "{rate}: {said}"
         );
     }

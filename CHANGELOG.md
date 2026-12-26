@@ -7,11 +7,14 @@
 - A bag need not be in time order: several inputs are stamped before they are
   queued, and the wall clock of the recorder can be set back. A message older than
   the first one panicked a debug build of `bag play` and made a release build wait
-  practically for ever. It is now sent at once, in the order of the file; so after
-  a clock that was set back by more than the recording had run, the rest follows
-  without pauses.
-- `--duration` no longer ends the replay at the first message beyond it, so one
-  stamp far ahead does not cut off what follows.
+  practically for ever. One up to 1 s older than what was played before it is now
+  sent at once.
+- **Changed:** one that is older by more means a clock that was set back. The
+  replay goes on from there with the pauses of the recording, and warns once;
+  until now what lay between the two times was sent in one burst.
+- **Changed:** `--start` and `--duration` count seconds of the replay, which in a
+  bag in time order is the same as before.
+- `--rate nan` and `--rate inf` are refused; they sent everything without pauses.
 
 ### The bindings tell how many samples a subscription dropped
 
