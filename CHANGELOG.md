@@ -17,6 +17,10 @@
   `apply` or `run` cleans up after a failure, and a cleanup that cannot finish (the
   owner was killed or ended with an error), give the reason and exit status 1. 0.12.1
   called both a cancellation (exit 130).
+- The 15 s that 0.12.1 advised for `docker stop -t` and `TimeoutStopSec` were too
+  short: give 25 s.
+- A signal to an `apply --prepared` that reads a pipe says what stays running, or
+  that it cannot be told.
 - The notice of a slow stop no longer says that `kill` ends `apply`: it names
   `kill -KILL`.
 - `apply --prepared` that waits for a pipe to give the file ends at a signal too, 1 s after

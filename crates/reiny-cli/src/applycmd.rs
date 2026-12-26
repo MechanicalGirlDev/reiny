@@ -110,12 +110,18 @@ fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
         Ok(prepared) => prepared,
         Err(error) => {
             let error = control.failure(error);
+            // A prepared plan that has arrived names its deployment too.
+            let looked = described.as_deref().or(root.as_deref());
             // A stopped deployment is not one that this apply leaves running.
             let spared = (!watch.stopped())
-                .then(|| spare::unsent(described.as_deref(), control))
+                .then(|| spare::unsent(looked, control))
                 .flatten();
             let error = match spared {
                 Some(spared) => spared.annotate(error),
+                None if looked.is_none() && is_cancellation(&error) => error.context(
+                    "whether a deployment is running cannot be told: the prepared file, which \
+                     names it, had not arrived; see `reiny status` in its directory",
+                ),
                 None => watch.annotate(error),
             };
             return failed(&protocol, error);
@@ -226,6 +232,10 @@ fn apply(
         Some(client) if owner.is_none() && result.is_err() && !watch.stopped() => {
             let read = || spare::settled(|| client.status(), control, STOP_DEADLINE);
             spare::spare(read, control, &prepared.root, &plan)
+        }
+        // Cancelled before it looked for an owner: the plan says where to look.
+        None if owner.is_none() && result.is_err() && !watch.stopped() => {
+            spare::unsent(Some(&prepared.root), control)
         }
         _ => None,
     };

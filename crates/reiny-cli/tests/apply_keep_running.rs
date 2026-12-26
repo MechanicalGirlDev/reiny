@@ -2079,3 +2079,53 @@ fn a_prepared_file_that_arrives_soon_after_a_signal_is_still_read() -> Result<()
     assert_eq!(code, None, "{message}");
     Ok(())
 }
+
+/// A plan from a pipe names its deployment: what stays running is told where it has arrived,
+/// and that it cannot be told where it has not.
+#[test]
+fn a_signal_to_an_apply_of_a_plan_from_a_pipe_says_what_stays_running() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let elsewhere = tempfile::tempdir()?;
+    let prepared = elsewhere.path().join("prepared.json");
+    let out = prepared.to_str().context("path")?;
+    let made = deployment.command(&["prepare", "--out", out]).output()?;
+    ensure!(made.status.success(), "prepare: {}", stderr(&made));
+    let plan = std::fs::read(&prepared)?;
+    let fifo = elsewhere.path().join("plan.fifo");
+    ensure!(
+        Command::new("mkfifo").arg(&fifo).status()?.success(),
+        "mkfifo"
+    );
+    for arrives in [true, false] {
+        let apply = Running(
+            Command::new(BIN)
+                .args(["apply", "--detach", "--prepared"])
+                .arg(&fifo)
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        // Opens once `apply` reads the plan.
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo)?;
+        signal("-TERM", &apply.0.id().to_string())?;
+        let held = if arrives {
+            std::thread::sleep(Duration::from_millis(100));
+            std::io::Write::write_all(&mut writer, &plan)?;
+            drop(writer);
+            None
+        } else {
+            Some(writer)
+        };
+        let (code, message) = finish(apply)?;
+        drop(held);
+        assert_eq!(code, None, "{message}");
+        let says = if arrives {
+            "did not stop the deployment, which is still running"
+        } else {
+            "cannot be told"
+        };
+        assert!(message.contains(says), "arrives={arrives}: {message}");
+        assert!(alive(healthy)?);
+    }
+    deployment.stop_leaves_nothing(healthy)
+}

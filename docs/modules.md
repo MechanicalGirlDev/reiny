@@ -1583,7 +1583,9 @@ reach them.
 Ctrl+C during an `apply` on a deployment that was already running only stops
 waiting. Nothing is stopped: modules changed or added by this `apply` go on
 starting. The exit status is 130, and the message says whether the new plan was
-applied, whether anything is running, and how to see and stop the deployment.
+applied, whether anything is running, and how to see and stop the deployment. A
+`--prepared` file names its deployment: where a pipe had not delivered it, the message
+says that this cannot be told.
 
 - While the owner is taking over the new plan, `apply` says that it is waiting
   and waits for the answer (at most 30 s), then reads the status (at most 5 s). A
@@ -1613,12 +1615,14 @@ applied, whether anything is running, and how to see and stop the deployment.
   which can include an owner detached from an earlier command there.
 - In a container and under systemd, see
   [In a container and under systemd](#in-a-container-and-under-systemd).
-- The 15 s are not generous: with a silent bus and a hung disk a stop took 14.1 s, with a hung
-  disk alone up to 12.9 s, and with `docker stop -t 10` the disk case ends in SIGKILL. Do not
-  set it lower, in `docker stop -t` or in `TimeoutStopSec`.
+- Give a stop 25 s: `docker stop -t 25`, and `TimeoutStopSec` not below 25 s. With a
+  disk that hangs, under `owner.log` too, a silent bus and a fault just before, a stop
+  took 15.2 s and up to 19.6 s. In that case the modules had ended by 8.4 s at the
+  latest; what a shorter limit loses is the message that the state could not be saved,
+  and the exit status.
 - The cleanup is cut off 2 s (real time) after the request or the end of the lease. A module
   that cannot run meanwhile (memory exhausted, swapping, `SIGSTOP`) does not finish it, and
-  the times given for a stop (`docker stop -t 15`) hold only on a host that is not in that
+  the times given for a stop (`docker stop -t 25`) hold only on a host that is not in that
   state. First make the robot safe: release the motors, or, where a release would let it
   fall, bring it to its safe pose. Do everything slow after that. All of it, making the
   robot safe included, has these 2 s.
@@ -1681,7 +1685,7 @@ plan needs. An answer that comes later is ignored.
 
 In a container, run the deployment in the foreground as PID 1 (exec form), with or
 without `--init`. `docker stop` then stops the modules with their cleanup. Give it
-`-t 15`: its default of 10 s can end in SIGKILL.
+`-t 25`: its default of 10 s can end in SIGKILL.
 
 ```dockerfile
 CMD ["reiny", "run", "/app/main.yaml"]
@@ -1700,7 +1704,7 @@ With the default, `control-group`, systemd signals every process at once: a modu
 built on the SDK still cleans up, but a process that a module started, such as a
 vendor's tool, is ended before the module can use it, and a module that handles no
 SIGTERM ends without cleanup. The default `TimeoutStopSec` of 90 s is enough; do not
-set it below 15 s. `KillSignal=SIGINT` is not needed; a unit that has it needs
+set it below 25 s. `KillSignal=SIGINT` is not needed; a unit that has it needs
 `SuccessExitStatus=130` too, or it ends as `failed`.
 
 Or let `reiny stop` stop the modules; `systemctl stop` then sends its signal only to
