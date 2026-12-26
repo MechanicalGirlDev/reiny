@@ -41,6 +41,8 @@ pub(crate) trait Bus: Send + Sync + 'static {
     /// Use `plan` from now on. Must not wait for the bus.
     fn install(&self, plan: Self::Plan) -> Result<()>;
     fn ready(&self, namespace: &str) -> Result<bool>;
+    /// Who makes the requests from now on. Must not wait.
+    fn owned_by(&self, _owner_generation: &str) {}
     /// What a request made now carries, to say whom it is meant for. Must not wait.
     fn stamp(&self) -> Vec<u8> {
         Vec::new()
@@ -195,6 +197,10 @@ impl<B: Bus> Bounded<B> {
 }
 
 impl<B: Bus> ModuleObserver for Bounded<B> {
+    fn owned_by(&self, owner_generation: &str) {
+        self.bus.owned_by(owner_generation);
+    }
+
     /// Gives up, too, when a stop is asked for meanwhile.
     fn configure(&self, prepared: &PreparedDeployment) -> Result<()> {
         let earlier = lock(&self.late_open).take();

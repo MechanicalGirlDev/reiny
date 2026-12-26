@@ -15,7 +15,7 @@ pub(super) struct BusObserver {
     domain: String,
     sessions: RwLock<Sessions>,
     closer: Closer<Sessions>,
-    /// The `owner_generation` of this owner; `None` while it cannot be read.
+    /// The `owner_generation` of this owner, once it has said so.
     owner: OnceLock<String>,
 }
 
@@ -52,14 +52,6 @@ impl bounded::Bus for BusObserver {
 
     fn open(&self, prepared: &PreparedDeployment, opened: &dyn Fn()) -> Result<Sessions> {
         anyhow::ensure!(prepared.domain == self.domain, "deployment domain changed");
-        // The owner has recorded its state before it asks for its sessions, and its generation
-        // does not change. No lock is held over the read: a disk that hangs must not keep
-        // `stamp`, and with it a stop request, waiting.
-        if self.owner.get().is_none()
-            && let Ok(Some(status)) = reiny_launch::last_status(&prepared.root)
-        {
-            let _ = self.owner.set(status.owner_generation);
-        }
         let previous = self.sessions()?;
         let mut sessions = BTreeMap::new();
         for node in &prepared.nodes {
@@ -114,6 +106,11 @@ impl bounded::Bus for BusObserver {
                 .result()
                 .is_ok_and(|sample| sample.key_expr().as_str() == key)
         }))
+    }
+
+    fn owned_by(&self, owner_generation: &str) {
+        // One owner, whose generation does not change.
+        let _ = self.owner.set(owner_generation.to_owned());
     }
 
     /// `<owner>:<nanoseconds>` on the monotonic clock, as the owner tells each process when it
@@ -298,84 +295,41 @@ mod tests {
         reiny_launch::DeploymentPlan::load(root, false)?.prepare()
     }
 
-    /// A read of the state that hangs holds the thread that opens, and no stop request.
+    /// The owner says who it is, so that no file is read for it: a state that hangs in being
+    /// read holds neither `configure` nor a stop request.
     #[cfg(unix)]
     #[test]
     fn a_state_that_hangs_in_being_read_holds_no_stop_request() -> Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let prepared = one_node(root)?;
         let namespace = prepared.nodes[0].namespace.clone();
-        let state = root.join(".reiny/state.json");
         std::fs::create_dir_all(root.join(".reiny"))?;
-        let hang = || -> Result<()> {
-            let made = std::process::Command::new("mkfifo").arg(&state).status()?;
-            ensure!(made.success(), "no pipe");
-            Ok(())
-        };
-        let observer = Arc::new(Bounded::new(
-            BusObserver::new(prepared.domain.clone()),
-            LIMITS,
-            Arc::default(),
-        ));
-        // Nothing on record yet, so the next `configure` reads again.
-        observer.configure(&prepared)?;
-        hang()?;
-        let again = {
-            let (observer, prepared) = (Arc::clone(&observer), prepared.clone());
-            std::thread::spawn(move || observer.configure(&prepared))
-        };
-        // Opens only once the other end is being read.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let writer = loop {
-            let opened = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&state);
-            match opened {
-                Ok(writer) => break writer,
-                Err(error) => ensure!(Instant::now() < deadline, "never read: {error}"),
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let (done, asked) = std::sync::mpsc::channel();
-        {
-            let (observer, namespace) = (Arc::clone(&observer), namespace.clone());
-            std::thread::spawn(move || done.send(observer.request_stop(&namespace).is_ok()));
-        }
-        // Nothing answers it, so it fails; what counts is that it comes back.
-        let came_back = asked.recv_timeout(Duration::from_secs(10));
-        drop(writer);
-        again
-            .join()
-            .map_err(|_| anyhow::anyhow!("configure panicked"))??;
-        ensure!(came_back.is_ok(), "the stop request hangs with the read");
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join(".reiny/state.json"))
+            .status()?;
+        ensure!(made.success(), "no pipe");
 
-        // Known once: not read again.
-        std::fs::remove_file(&state)?;
-        let record = serde_json::json!({
-            "version": 3, "root": root, "deployment": "test-open", "domain": prepared.domain,
-            "owner_generation": "first", "owner_pid": 1, "owner_alive": true, "revision": 1,
-            "phase": "ready", "modules": {}, "resources": {},
+        let (done, came_back) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let observer = Bounded::new(
+                BusObserver::new(prepared.domain.clone()),
+                LIMITS,
+                Arc::default(),
+            );
+            observer.owned_by("first");
+            let configured = observer.configure(&prepared).is_ok();
+            // Nothing answers it, so it fails; what counts is that it comes back.
+            let _ = observer.request_stop(&namespace);
+            let bus = BusObserver::new(prepared.domain.clone());
+            bus.owned_by("first");
+            let stamped = bus.stamp().starts_with(b"first:");
+            done.send((configured, stamped))
         });
-        std::fs::write(&state, record.to_string())?;
-        let bus = Arc::new(BusObserver::new(prepared.domain.clone()));
-        bus.install(bus.open(&prepared, &|| ())?)?;
-        ensure!(bus.stamp().starts_with(b"first:"), "no owner in the stamp");
-        std::fs::remove_file(&state)?;
-        hang()?;
-        let (done, opened) = std::sync::mpsc::channel();
-        {
-            let (bus, prepared) = (Arc::clone(&bus), prepared.clone());
-            std::thread::spawn(move || done.send(bus.open(&prepared, &|| ()).is_ok()));
-        }
         ensure!(
-            opened.recv_timeout(Duration::from_secs(10)) == Ok(true),
-            "read again"
+            came_back.recv_timeout(Duration::from_secs(20)) == Ok((true, true)),
+            "held by the state, or no owner in the stamp"
         );
-        ensure!(bus.stamp().starts_with(b"first:"), "the owner is forgotten");
         Ok(())
     }
 
