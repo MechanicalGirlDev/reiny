@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Once a stop request has been kept for its 2 s for nothing, the next ones end the module's
+  lease along with the request. A stop that first waits for a faulty module on a silent bus
+  so reaches the healthy ones 2 s sooner.
+
 ## 0.12.1 - 2026-12-26
 
 The deployment owner and the modules keep working, and stop, where a bus, a disk or a log

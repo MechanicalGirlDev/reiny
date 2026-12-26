@@ -3,6 +3,8 @@
 //! deployment `Degraded` while only a part is being stopped) is decided here.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::Scope;
 
@@ -27,6 +29,8 @@ pub(super) struct Retiring<'a> {
     pub(super) ask: Ask<'a>,
     modules: BTreeMap<String, Leaving>,
     suspension: Option<Suspension>,
+    /// Whether a stop request has waited its whole time in vain, with none answered since.
+    pub(super) unanswered: Arc<AtomicBool>,
 }
 
 /// How far a `suspend_deployment` has come.
@@ -63,11 +67,14 @@ struct Leaving {
 impl<'a> Retiring<'a> {
     /// Requests are made in place until [`Owner::asking_from`] puts threads behind them.
     pub(super) fn new(observer: &'a dyn ModuleObserver) -> Self {
+        let unanswered = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&unanswered);
         Self {
             ask: Box::new(move |name, lease, answered| {
-                request(observer, &name, lease.as_ref());
+                request(observer, &name, lease.as_ref(), &shared);
                 drop(answered);
             }),
+            unanswered,
             modules: BTreeMap::new(),
             suspension: None,
         }
@@ -100,10 +107,27 @@ impl<'a> Retiring<'a> {
 /// Ask `name` to stop over the bus and, without an answer, by the end of its lease: a module
 /// built on the SDK shuts down when that ends. The thread that asks does both, so that the
 /// lease ends when the request is given up, whatever the loop is waiting for meanwhile.
-pub(super) fn request(observer: &dyn ModuleObserver, name: &str, lease: Option<&OwnerLease>) {
+pub(super) fn request(
+    observer: &dyn ModuleObserver,
+    name: &str,
+    lease: Option<&OwnerLease>,
+    unanswered: &AtomicBool,
+) {
+    // A bus that has just kept a request for nothing is not waited for again before the
+    // module learns of the stop: the lease ends along with the request.
+    if unanswered.load(Ordering::Relaxed)
+        && let Some(lease) = lease
+    {
+        lease.end();
+    }
+    let began = Instant::now();
     let answer = catch_unwind(AssertUnwindSafe(|| observer.request_stop(name)));
     if matches!(answer, Ok(Ok(()))) {
+        unanswered.store(false, Ordering::Relaxed);
         return;
+    }
+    if began.elapsed() >= STOP_GRACE {
+        unanswered.store(true, Ordering::Relaxed);
     }
     // Before the line below, which may have to wait for the log.
     if let Some(lease) = lease {
@@ -128,9 +152,11 @@ impl<'a> Owner<'a> {
         let mut owner: Owner<'scope> = self;
         let observer = owner.observer;
         owner.ask = super::asking::beside(scope, observer);
+        let unanswered = Arc::clone(&owner.retiring.unanswered);
         owner.retiring.ask = Box::new(move |name, lease, answered| {
+            let unanswered = Arc::clone(&unanswered);
             scope.spawn(move || {
-                request(observer, &name, lease.as_ref());
+                request(observer, &name, lease.as_ref(), &unanswered);
                 drop(answered);
             });
         });
