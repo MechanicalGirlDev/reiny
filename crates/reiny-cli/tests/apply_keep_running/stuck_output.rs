@@ -336,7 +336,8 @@ fn a_signal_ends_an_apply_that_waits_for_its_prepared_file() -> Result<()> {
         apply.args(["apply", "--prepared"]).arg(&fifo);
         apply.stdout(Stdio::null()).stderr(Stdio::null());
         let mut apply = Running(apply.spawn()?);
-        std::thread::sleep(Duration::from_secs(1));
+        // Opens once `apply` reads the plan, and gives it nothing.
+        let _plan = std::fs::OpenOptions::new().write(true).open(&fifo)?;
         signal(&apply, name)?;
         ends_by(&mut apply, number, name)?;
     }

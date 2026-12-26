@@ -1998,3 +1998,84 @@ fn a_hangup_that_was_ignored_at_the_start_stays_ignored() -> Result<()> {
     }
     Ok(())
 }
+
+/// A supervisor that takes death by its signal for a clean stop must not take a failure for one:
+/// a signal that comes while a failed start is cleaned up leaves it a failure.
+#[test]
+fn a_signal_during_the_cleanup_of_a_failed_start_leaves_it_a_failure() -> Result<()> {
+    for kind in ["-TERM", "-INT"] {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        // The request to stop the module is where the cleanup begins.
+        let (asked, stops) = std::sync::mpsc::channel();
+        let _stop = deployment
+            .session
+            .declare_queryable(format!("reiny/v3/{0}/{0}/silent/@stop", deployment.name))
+            .callback(move |_| {
+                let _ = asked.send(());
+            })
+            .wait()
+            .map_err(anyhow::Error::msg)?;
+        let run = spawn(&deployment, &["run", "--ready-timeout", NEVER_READY])?;
+        stops.recv_timeout(PATIENCE).context("no stop request")?;
+        // The owner's deadline is a moment before that of `run`, whose failure this is.
+        std::thread::sleep(Duration::from_millis(500));
+        signal(kind, &run.0.id().to_string())?;
+        let (code, message) = finish(run)?;
+        assert_eq!(code, Some(1), "{kind}: {message}");
+        assert!(message.contains("timed out"), "{kind}: {message}");
+    }
+    Ok(())
+}
+
+/// A cleanup that cannot finish is a failure, whatever had asked for it.
+#[test]
+fn a_cleanup_that_loses_the_owner_is_a_failure() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let mut run = spawn(
+        &deployment,
+        &["run", "--events", "jsonl", "--ready-timeout", READY],
+    )?;
+    until_event(&mut run, "ready")?;
+    let owner = deployment.status()?.owner_pid.to_string();
+    let healthy = deployment.written_pid("healthy")?;
+    signal("-STOP", &owner)?;
+    signal("-TERM", &run.0.id().to_string())?;
+    // Nothing tells that the signal has been taken up.
+    std::thread::sleep(Duration::from_secs(1));
+    signal("-KILL", &owner)?;
+    let (code, message) = finish(run)?;
+    // A shell is no module of the SDK: its lease does not end it.
+    signal("-KILL", &healthy.to_string())?;
+    assert_eq!(code, Some(1), "{message}");
+    assert!(message.contains("deployment owner ended with"), "{message}");
+    Ok(())
+}
+
+/// A writer that is delivering is waited for, so that the deployment it means is known.
+#[test]
+fn a_prepared_file_that_arrives_soon_after_a_signal_is_still_read() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fifo = directory.path().join("prepared.json");
+    ensure!(
+        Command::new("mkfifo").arg(&fifo).status()?.success(),
+        "mkfifo"
+    );
+    let apply = Running(
+        Command::new(BIN)
+            .args(["apply", "--prepared"])
+            .arg(&fifo)
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    // Opens once `apply` reads the plan.
+    let mut plan = std::fs::OpenOptions::new().write(true).open(&fifo)?;
+    signal("-TERM", &apply.0.id().to_string())?;
+    std::thread::sleep(Duration::from_millis(300));
+    std::io::Write::write_all(&mut plan, b"not a plan").context("apply stopped reading")?;
+    drop(plan);
+    let (code, message) = finish(apply)?;
+    assert_eq!(code, None, "{message}");
+    Ok(())
+}

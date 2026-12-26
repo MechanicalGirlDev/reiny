@@ -13,6 +13,12 @@
   SIGHUP while it starts now stops what it has started. Until now the deployment
   went on starting. Do not wrap such a command in `timeout` where it should go on:
   `--ready-timeout` limits the wait. Over a connection that can drop, use `nohup`.
+- **Changed:** a failure stays one, also with Ctrl+C. A signal that comes while
+  `apply` or `run` cleans up after a failure, and a cleanup that cannot finish (the
+  owner was killed or ended with an error), give the reason and exit status 1. 0.12.1
+  called both a cancellation (exit 130).
+- The notice of a slow stop no longer says that `kill` ends `apply`: it names
+  `kill -KILL`.
 - `apply --prepared` that waits for a pipe to give the file ends at a signal too, 1 s after
   it.
 - This lifts the known limit of 0.12.1 that `docker stop` and a service manager give no

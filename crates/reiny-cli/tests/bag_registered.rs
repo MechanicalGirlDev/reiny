@@ -547,8 +547,19 @@ async fn recorder_that_is_not_read(signal: &str) -> Result<()> {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    // Nothing tells when it has subscribed: its `bag_ready` is what is not read.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Its `@sub` token is there once it has subscribed; its `bag_ready` is what is not read.
+    let token = format!("reiny/v3/{domain}/recorder/@in/sample/bag.Probe/@sub");
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let replies = session.liveliness().get(&token).await?;
+            if replies.recv_async().await.is_ok() {
+                return Ok::<_, zenoh::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+    .map_err(anyhow::Error::msg)?;
     for seq in 0..SENT {
         session
             .put(key.clone(), Probe { seq }.encode_to_vec())

@@ -177,10 +177,7 @@ fn main() -> std::process::ExitCode {
             Ok(()) => std::process::ExitCode::SUCCESS,
             Err(error) => {
                 output::last(&format!("{error:#}"));
-                if matches!(
-                    error.downcast_ref::<reiny_launch::PrepareError>(),
-                    Some(reiny_launch::PrepareError::Cancelled)
-                ) {
+                if applycmd::is_cancellation(&error) {
                     cancelled = true;
                     std::process::ExitCode::from(130)
                 } else {

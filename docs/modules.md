@@ -1151,8 +1151,8 @@ line says how many, and the command waits at most 500 ms for them as it ends. Re
 `--events` and `--ready-json` wait for their reader (`bag record` goes on recording
 meanwhile); the record of `stop --json` is such a result too, so it exits with 1 if it
 cannot be written, although the deployment has stopped. After Ctrl+C or a `cancel` on
-`--control-stdin`, and for `bag record` also after SIGTERM, SIGHUP or a stop of its
-module, they are waited for 500 ms more, and then what is not taken is lost, so the
+`--control-stdin`, for `run`, `apply` and `bag record` also after SIGTERM or SIGHUP, and
+for `bag record` after a stop of its module, they are waited for 500 ms more, and then what is not taken is lost, so the
 event stream can have a gap in `seq`. A `reiny stop` does not end the wait of a
 foreground `run` or `apply` for the reader of its events.
 
@@ -1595,6 +1595,13 @@ applied, whether anything is running, and how to see and stop the deployment.
   to 30 s for that owner without printing anything.
 - Ctrl+C before that, for instance during a build, leaves the plan unapplied.
 - A second Ctrl+C never changes the outcome.
+- A failure stays one. A signal that comes while `apply` or `run` cleans up after a
+  failure does not turn it into a cancellation, and a cleanup that cannot finish,
+  because the owner had to be killed or ended with an error, is a failure too: the
+  reason is printed and the exit status is 1.
+- While a stop takes long, `kill` does no more than Ctrl+C. `kill -KILL` of the owner
+  stops the modules built on the SDK; `kill -KILL` of `apply` leaves the owner, so a
+  hung one keeps its modules running.
 - A foreground `apply` or `run` that joined a running deployment leaves it
   running too. Use `reiny stop`.
 - On Unix, SIGTERM and SIGHUP (a closed terminal) do what Ctrl+C does, in all of
@@ -1709,7 +1716,11 @@ ExecStop=/usr/bin/reiny stop /app/main.yaml
 Such a unit stays `active` when the deployment stops later by itself.
 
 None of this gives the modules an order: the healthy modules are asked at the same
-moment, so a cleanup must not count on another module still being there.
+moment, so a cleanup must not count on another module still being there. Instead,
+keep the driver and the code that parks the robot in one module, which parks first and
+then releases. Or let the driver itself bring the robot to its safe pose within its
+2 s; that also works when the owner dies. After a stop request `Subscriber::recv`
+returns `None`, so a cleanup cannot read the joint state from a subscription.
 
 reiny 0.12.1 and earlier do not handle SIGTERM in `run` and `apply`, and in a
 container the modules are killed without cleanup. There, set `STOPSIGNAL SIGINT`;
