@@ -118,6 +118,13 @@ export!(reiny_subscription_receive(handle: u64, timeout: u64, out: *mut u64) {
     };
     Ok(())
 });
+export!(reiny_subscription_stats(handle: u64, received: *mut u64, dropped: *mut u64) {
+    output(received)?; output(dropped)?;
+    let stats = subscription(handle)?.stats();
+    *received = stats.received;
+    *dropped = stats.dropped;
+    Ok(())
+});
 export!(reiny_message_payload(handle: u64, out: *mut u64) {
     output(out)?;
     *out = insert(Object::Buffer(Arc::new(message(handle)?.payload.clone())))?;
