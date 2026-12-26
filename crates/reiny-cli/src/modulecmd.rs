@@ -23,6 +23,7 @@ use crate::bus::KEY_ROOT;
 mod observer;
 mod planning;
 use observer::BusObserver;
+use observer::bounded::{Bounded, LIMITS};
 pub(crate) use planning::plan;
 
 /// How long `status` waits for an owner that it has asked. As long as `stop` does: an owner
@@ -263,8 +264,10 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
     let prepared: PreparedDeployment =
         serde_json::from_slice(&std::fs::read(path)?).context("reading prepared deployment")?;
     prepared.verify()?;
-    let observer = BusObserver::open(&prepared)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let observer = BusObserver::new(prepared.domain.clone());
+    let observer = Bounded::new(observer, LIMITS, Arc::clone(&stop));
+    observer.configure(&prepared)?;
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
         .context("installing owner stop handler")?;

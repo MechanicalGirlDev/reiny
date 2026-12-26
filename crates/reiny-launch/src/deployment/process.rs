@@ -3,17 +3,47 @@ use std::process::Stdio;
 
 use super::lease::OwnerLease;
 use super::{
-    Arc, ChildWrapper, Command, CommandWrap, Context, Duration, Instant, PathBuf, PreparedModule,
-    Result, replace_json,
+    Arc, BTreeMap, ChildWrapper, Command, CommandWrap, Context, Duration, Instant, PathBuf,
+    PreparedModule, Result, replace_json,
 };
+
+/// Read by the SDK, as `<owner>:<nanoseconds>` on the owner's monotonic clock: a stop request of
+/// this owner that is older was meant for an earlier process.
+const SPAWNED_ENV: &str = "REINY_SPAWNED";
+
+/// The value of [`SPAWNED_ENV`] for a process started now.
+#[cfg(unix)]
+fn spawned(owner: &str) -> Option<String> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock is written into one live `timespec`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) } != 0 {
+        return None;
+    }
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    let now = seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?;
+    Some(format!("{owner}:{now}"))
+}
+
+/// Without the value every stop request is obeyed.
+#[cfg(not(unix))]
+fn spawned(_owner: &str) -> Option<String> {
+    None
+}
 
 /// Allocates one monotonic generation sequence for both process modes.
 pub(super) struct ProcessLauncher {
     generation: u64,
     directory: PathBuf,
     runtime: Arc<tokio::runtime::Runtime>,
-    /// One for all modules of this owner; dropped only with it.
-    lease: OwnerLease,
+    /// The lease of each module's latest process, by namespace.
+    leases: BTreeMap<String, OwnerLease>,
+    /// Those of earlier processes that something still reads: as before, only the end of the
+    /// owner ends them.
+    earlier: Vec<OwnerLease>,
 }
 
 impl ProcessLauncher {
@@ -21,7 +51,8 @@ impl ProcessLauncher {
         Ok(Self {
             generation: 0,
             directory,
-            lease: OwnerLease::new()?,
+            leases: BTreeMap::new(),
+            earlier: Vec::new(),
             runtime: Arc::new(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -43,6 +74,7 @@ impl ProcessLauncher {
         &mut self,
         node: &PreparedModule,
         domain: &str,
+        owner: &str,
     ) -> Result<(u64, OwnedProcess)> {
         let generation = self
             .next_generation()
@@ -70,7 +102,6 @@ impl ProcessLauncher {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        self.lease.hand_to(&mut command);
         if let Some(directory) = &node.config_dir {
             command.env("REINY_CONFIG_DIR", directory);
         }
@@ -83,6 +114,12 @@ impl ProcessLauncher {
         for endpoint in &node.provider.connect {
             command.arg("--connect").arg(endpoint);
         }
+        // The owner may itself have been started by a process that has one.
+        match spawned(owner) {
+            Some(spawned) => command.env(SPAWNED_ENV, spawned),
+            None => command.env_remove(SPAWNED_ENV),
+        };
+        let (lease, _read_end) = OwnerLease::hand_to(&mut command)?;
         let process = self
             .spawn(
                 command,
@@ -93,7 +130,29 @@ impl ProcessLauncher {
                 },
             )
             .with_context(|| format!("spawning module {}", node.namespace))?;
+        if let Some(replaced) = self.leases.insert(node.namespace.clone(), lease) {
+            self.earlier.push(replaced);
+        }
+        self.earlier.retain(OwnerLease::is_read);
+        // A module that is gone from the plan leaves its lease here, which nothing reads.
+        self.leases.retain(|_, lease| lease.is_read());
         Ok((generation, process))
+    }
+
+    /// The lease of the latest process of the module `name`. To end it tells that process,
+    /// and no later one, to stop without being asked over the bus.
+    pub(super) fn lease(&self, name: &str) -> Option<OwnerLease> {
+        self.leases.get(name).cloned()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn earlier_leases(&self) -> usize {
+        self.earlier.len()
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn leases_held(&self) -> usize {
+        self.leases.len() + self.earlier.len()
     }
 
     pub(super) fn spawn(

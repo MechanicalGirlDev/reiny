@@ -219,6 +219,14 @@ fn helper() {
     };
     match mode.as_str() {
         "cooperative" => serve_until_shutdown(),
+        "stopping" => run_with(options(), |cloudy| async move {
+            // As after a `@stop`, with a cleanup that takes a while.
+            cloudy.shutdown_now();
+            say("up");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Ok(())
+        })
+        .expect("run"),
         "ignores-shutdown" => run_with(options(), |cloudy| async move {
             say("up");
             cloudy.shutdown().await;
@@ -654,6 +662,29 @@ fn a_module_stops_cooperatively_when_its_owner_is_gone() {
         "{:?}",
         gone.elapsed()
     );
+    let said = said_by_the_sdk(&module);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("could not ask this module to stop")),
+        "{said:?}"
+    );
+}
+
+/// What the SDK wrote for itself: without a log subscriber it warns on stderr.
+fn said_by_the_sdk(module: &Module) -> Vec<String> {
+    let lines = module.warnings.iter();
+    lines.filter(|line| line.starts_with("reiny: ")).collect()
+}
+
+/// The owner closes the lease of a module whose answer to `@stop` is late, too. One that got
+/// the request has nothing to warn about.
+#[test]
+fn a_module_that_is_stopping_already_does_not_warn_when_its_lease_ends() {
+    let (mut module, owner) = Module::spawn("stopping");
+    module.wait_for("up");
+    drop(owner);
+    assert!(module.exit().success());
+    assert_eq!(said_by_the_sdk(&module), Vec::<String>::new());
 }
 
 #[test]

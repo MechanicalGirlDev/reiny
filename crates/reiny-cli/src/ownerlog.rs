@@ -26,9 +26,10 @@ pub(crate) fn start() -> io::Result<OwnerLog> {
 }
 
 /// What a process says last: an owner hands it to its log, which `finish` then waits for.
+/// There it is marked, so that the `apply` that started the owner can find it.
 pub(crate) fn say(line: &str) {
     match OWNER.get() {
-        Some(log) => log.clone().line(format!("{line}\n").into_bytes()),
+        Some(log) => log.clone().line(format!("Error: {line}\n").into_bytes()),
         None => err!("{line}"),
     }
 }
