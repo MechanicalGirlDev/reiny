@@ -7,10 +7,6 @@ import reiny_component as base
 from reiny_component import jobs
 
 NS = 5_000_000_000
-LIBRARY_SHA = "8d11f369520261cb8fc4409c7e4c61b52337294f9fc71fcee7e324b80c78dcc6"
-HEADER_SHA = "0e19eae5843cb7b4440656fa90aed09704963a4f5db1ceec7e324f14b9db4400"
-SERVICE_SHA = "8e8341ada1f5b8399d5413ba42074ae48daffc24ff6bf028d2fcdce157816b6c"
-STEP_SHA = "5ca3df75cff391f44a01138589c35d364368ebc8a32a44f60765adcc49a416d4"
 PROGRESS = b"\x01\x00\xff"
 SUCCESS = b"\x07\x00\xff"
 

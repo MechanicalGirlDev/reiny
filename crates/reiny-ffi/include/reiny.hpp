@@ -82,6 +82,14 @@ public:
     }
 };
 
+/// `received`: every live sample that reached the receive buffer, those dropped later included.
+/// `dropped`: the received samples that a full buffer threw away before they could be read.
+/// In one result `dropped` is never larger than `received`.
+struct SubscriberStats {
+    uint64_t received;
+    uint64_t dropped;
+};
+
 class Subscription : public Handle {
 public:
     using Handle::Handle;
@@ -90,6 +98,11 @@ public:
         check(reiny_subscription_receive(get(), timeout_ms, &out));
         if (out) return Message(out);
         return std::nullopt;
+    }
+    SubscriberStats stats() const {
+        SubscriberStats value{};
+        check(reiny_subscription_stats(get(), &value.received, &value.dropped));
+        return value;
     }
 };
 

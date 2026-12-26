@@ -39,3 +39,10 @@ C and C++ smokes without linking or running the native library.
 empty one, `reiny_session_is_shutdown` tells which it was. A loop that only receives again is killed
 without cleanup:
 [A module of a deployment has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping).
+
+## Dropped samples
+
+A full receive buffer drops its oldest sample and prints nothing. `reiny_subscription_stats(subscription, &received, &dropped)`
+tells: `received` is every live sample that reached the subscription's receive buffer, those
+dropped later included, and `dropped` is the received samples that a full buffer threw
+away before they could be read; a retained value of `replay: last` is in neither.

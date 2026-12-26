@@ -30,6 +30,7 @@ export function loadLibrary(path = process.env.REINY_FFI_LIBRARY) {
     session_is_shutdown: "int32_t reiny_session_is_shutdown(uint64_t session, _Out_ uint8_t *out)",
     publisher_send: "int32_t reiny_publisher_send(uint64_t publisher, const uint8_t *data, size_t size)",
     subscription_receive: "int32_t reiny_subscription_receive(uint64_t subscription, uint64_t timeout, _Out_ uint64_t *out)",
+    subscription_stats: "int32_t reiny_subscription_stats(uint64_t subscription, _Out_ uint64_t *received, _Out_ uint64_t *dropped)",
     message_payload: "int32_t reiny_message_payload(uint64_t message, _Out_ uint64_t *out)",
     message_source: "int32_t reiny_message_source(uint64_t message, _Out_ uint64_t *out)",
     message_source_port: "int32_t reiny_message_source_port(uint64_t message, _Out_ uint64_t *out)",
@@ -149,6 +150,11 @@ export class Publisher extends Resource {
 }
 
 export class Subscription extends Resource {
+  stats() {
+    const received = [0], dropped = [0];
+    check(native().subscription_stats(this.handle, received, dropped));
+    return { received: BigInt(received[0]), dropped: BigInt(dropped[0]) };
+  }
   receive(timeoutMs) {
     const message = BigInt(output("subscription_receive", this.handle, timeout(timeoutMs)));
     if (message === 0n) return undefined;

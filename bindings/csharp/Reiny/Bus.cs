@@ -8,6 +8,17 @@ public abstract class Resource : IDisposable
 
     internal Resource(ulong handle) => this.handle = handle;
 
+    /// <summary>The handle, without waiting for an operation in progress.</summary>
+    internal ulong Current
+    {
+        get
+        {
+            var current = Interlocked.Read(ref handle);
+            ObjectDisposedException.ThrowIf(current == 0, this);
+            return current;
+        }
+    }
+
     internal T WithHandle<T>(Func<ulong, T> operation)
     {
         lock (gate)
@@ -105,9 +116,26 @@ public sealed class Publisher : Resource
 
 public sealed record Message(byte[] Payload, string Source, string SourcePort, ulong? Schema, ulong? Timestamp);
 
+/// <summary>In one result <c>Dropped</c> is never larger than <c>Received</c>.</summary>
+/// <param name="Received">Every live sample that reached the receive buffer, those dropped later
+/// included.</param>
+/// <param name="Dropped">The received samples that a full buffer threw away before they could be
+/// read.</param>
+public sealed record SubscriberStats(ulong Received, ulong Dropped);
+
 public sealed class Subscription : Resource
 {
     internal Subscription(ulong handle) : base(handle) { }
+
+    /// <summary>The counts so far. Does not wait for a Receive in progress.</summary>
+    public SubscriberStats Stats()
+    {
+        // Not WithHandle: Receive holds its lock for as long as it waits. A handle released
+        // meanwhile is an error from the library, as handles are never reused.
+        var subscription = Current;
+        Native.Check(Native.SubscriptionStats(subscription, out var received, out var dropped));
+        return new SubscriberStats(received, dropped);
+    }
 
     /// <summary>Blocks until a message arrives or the timeout expires; null means timeout.</summary>
     public Message? Receive(ulong timeoutMs) => WithHandle<Message?>(subscription =>
