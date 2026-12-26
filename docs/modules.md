@@ -1572,7 +1572,9 @@ applied, whether anything is running, and how to see and stop the deployment.
 - The cleanup is cut off 2 s (real time) after the request or the end of the lease. A module
   that cannot run meanwhile (memory exhausted, swapping, `SIGSTOP`) does not finish it, and
   the times given for a stop (`docker stop -t 15`) hold only on a host that is not in that
-  state. Release the motors first, and do everything slow after that.
+  state. First make the robot safe: release the motors, or, where a release would let it
+  fall, bring it to its safe pose. Do everything slow after that. All of it, making the
+  robot safe included, has these 2 s.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
