@@ -3,6 +3,7 @@
 
 use std::io::{PipeReader, PipeWriter, Write as _};
 use std::os::fd::AsRawFd as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Command, ExitStatus, Stdio};
 
 use super::closed_output::Sink;
@@ -229,4 +230,149 @@ fn the_record_of_stop_json_is_a_result() -> Result<()> {
     stop.stdout(std::fs::File::options().write(true).open("/dev/full")?);
     assert_eq!(stop.stderr(Stdio::null()).status()?.code(), Some(1));
     wait_gone(pid)
+}
+
+const TERMINATIONS: [(&str, i32); 2] = [("-TERM", 15), ("-HUP", 1)];
+
+/// The command ends by the signal it got, which only tells something together with its cleanup.
+fn ends_by(child: &mut Running, number: i32, what: &str) -> Result<()> {
+    let status = ended(child, what)?;
+    ensure!(status.signal() == Some(number), "{what}: {status}");
+    Ok(())
+}
+
+#[test]
+fn a_termination_during_a_start_that_is_not_read_stops_what_it_started() -> Result<()> {
+    for command in [&["apply", "--detach"][..], &["run"]] {
+        for stuck in [Stuck::Out, Stuck::Err, Stuck::Both] {
+            for (name, number) in TERMINATIONS {
+                let case = format!("{command:?} {stuck:?} {name}");
+                let mut deployment = Deployment::new()?;
+                deployment.describe(&[("silent", Behaviour::Silent)])?;
+                let mut arguments = command.to_vec();
+                arguments.extend(["--ready-timeout", READY]);
+                let (mut start, _readers) = stick(deployment.command(&arguments), stuck)?;
+                wait_until(&case, || Ok(deployment.written_pid("silent").is_ok()))?;
+                let silent = deployment.written_pid("silent")?;
+                signal(&start, name)?;
+                ends_by(&mut start, number, &case)?;
+                ensure!(deployment.client()?.is_none(), "{case}: the owner stays");
+                wait_gone(silent).context(case)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The event stream is waited for, so a start that nobody reads stands before its first module.
+#[test]
+fn a_termination_ends_a_start_whose_events_are_not_read() -> Result<()> {
+    for (name, number) in TERMINATIONS {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        let arguments = [
+            "apply",
+            "--detach",
+            "--events",
+            "jsonl",
+            "--ready-timeout",
+            READY,
+        ];
+        let (mut apply, _readers) = stick(deployment.command(&arguments), Stuck::Out)?;
+        std::thread::sleep(Duration::from_secs(3));
+        ensure!(apply.0.try_wait()?.is_none(), "{name}: ended by itself");
+        signal(&apply, name)?;
+        ends_by(&mut apply, number, name)?;
+        ensure!(deployment.client()?.is_none(), "{name}: the owner stays");
+    }
+    Ok(())
+}
+
+/// As with Ctrl+C, what a replacing `apply` has handed over goes on without it.
+#[test]
+fn a_termination_of_a_replacing_apply_that_is_not_read_leaves_the_deployment() -> Result<()> {
+    for command in [&["apply", "--detach"][..], &["apply"]] {
+        for (name, number) in TERMINATIONS {
+            let case = format!("{command:?} {name}");
+            let mut deployment = Deployment::new()?;
+            let healthy = deployment.start_healthy()?;
+            deployment.describe(&[
+                ("healthy", Behaviour::Healthy),
+                ("silent", Behaviour::Silent),
+            ])?;
+            let mut arguments = command.to_vec();
+            arguments.extend(["--ready-timeout", READY]);
+            let (mut apply, _readers) = stick(deployment.command(&arguments), Stuck::Both)?;
+            let silent = wait_started(&deployment, "silent")?;
+            signal(&apply, name)?;
+            ends_by(&mut apply, number, &case)?;
+            ensure!(
+                alive(healthy)? && alive(silent)?,
+                "{case}: a module is gone"
+            );
+            deployment.stop_leaves_nothing(healthy)?;
+        }
+    }
+    Ok(())
+}
+
+/// The first signal decides, whether the second comes while its wait for the output is still
+/// running or during the cleanup after it.
+#[test]
+fn a_second_signal_to_a_start_that_is_not_read_changes_nothing() -> Result<()> {
+    for (first, number, second) in [
+        ("-TERM", 15, "-INT"),
+        ("-HUP", 1, "-TERM"),
+        ("-TERM", 15, "-TERM"),
+    ] {
+        for after in [100, 900] {
+            let case = format!("{first}, {second} after {after} ms");
+            let mut deployment = Deployment::new()?;
+            deployment.describe(&[("silent", Behaviour::Silent)])?;
+            let run = deployment.command(&["run", "--ready-timeout", READY]);
+            let (mut run, _readers) = stick(run, Stuck::Both)?;
+            wait_until(&case, || Ok(deployment.written_pid("silent").is_ok()))?;
+            let silent = deployment.written_pid("silent")?;
+            signal(&run, first)?;
+            std::thread::sleep(Duration::from_millis(after));
+            ensure!(
+                run.0.try_wait()?.is_none(),
+                "{case}: ended before the second"
+            );
+            signal(&run, second)?;
+            ends_by(&mut run, number, &case)?;
+            ensure!(deployment.client()?.is_none(), "{case}: the owner stays");
+            wait_gone(silent).context(case)?;
+        }
+    }
+    Ok(())
+}
+
+/// A prepared file may be a pipe whose writer has nothing to give yet.
+#[test]
+fn a_signal_ends_an_apply_that_waits_for_its_prepared_file() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fifo = directory.path().join("prepared.json");
+    ensure!(
+        Command::new("mkfifo").arg(&fifo).status()?.success(),
+        "mkfifo"
+    );
+    for (name, number) in TERMINATIONS {
+        let mut apply = Command::new(BIN);
+        apply.args(["apply", "--prepared"]).arg(&fifo);
+        apply.stdout(Stdio::null()).stderr(Stdio::null());
+        let mut apply = Running(apply.spawn()?);
+        std::thread::sleep(Duration::from_secs(1));
+        signal(&apply, name)?;
+        ends_by(&mut apply, number, name)?;
+    }
+    let mut apply = Command::new(BIN);
+    apply.args(["apply", "--prepared"]).arg(&fifo);
+    apply.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut apply = Running(apply.spawn()?);
+    std::thread::sleep(Duration::from_secs(1));
+    signal(&apply, "-INT")?;
+    let status = ended(&mut apply, "-INT")?;
+    ensure!(status.code() == Some(130), "-INT: {status}");
+    Ok(())
 }
