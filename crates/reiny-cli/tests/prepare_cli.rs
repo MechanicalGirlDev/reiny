@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use reiny_engine_zenoh::zenoh::{self, Wait};
 use reiny_launch::{ApplyEvent, PrepareEvent, PreparedDeployment};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
 const DEADLINE: Duration = Duration::from_secs(45);
@@ -193,7 +193,7 @@ fn protocol(stdout: &[u8], status: &str) -> Result<Vec<Value>> {
 
 struct Cli {
     child: tokio::process::Child,
-    lines: Lines<BufReader<tokio::process::ChildStdout>>,
+    lines: BufReader<tokio::process::ChildStdout>,
     stdout: Vec<u8>,
     stderr: tempfile::NamedTempFile,
     owner_log: PathBuf,
@@ -250,7 +250,7 @@ impl Cli {
             .stderr(stderr.reopen()?)
             .kill_on_drop(true)
             .spawn()?;
-        let lines = BufReader::new(child.stdout.take().context("stdout")?).lines();
+        let lines = BufReader::new(child.stdout.take().context("stdout")?);
         Ok(Self {
             child,
             lines,
@@ -271,15 +271,16 @@ impl Cli {
 
     async fn event(&mut self, name: &str) -> Result<Value> {
         loop {
-            let line = tokio::time::timeout(DEADLINE, self.lines.next_line())
-                .await
-                .with_context(|| format!("waiting for {name}; {}", self.diagnostic()))??
-                .with_context(|| {
-                    format!(
-                        "CLI ended: {}",
-                        std::fs::read_to_string(self.stderr.path()).unwrap_or_default()
-                    )
-                })?;
+            let line =
+                tokio::time::timeout(DEADLINE, next_line("the CLI's stdout", &mut self.lines))
+                    .await
+                    .with_context(|| format!("waiting for {name}; {}", self.diagnostic()))??
+                    .with_context(|| {
+                        format!(
+                            "CLI ended: {}",
+                            std::fs::read_to_string(self.stderr.path()).unwrap_or_default()
+                        )
+                    })?;
             self.stdout.extend_from_slice(line.as_bytes());
             self.stdout.push(b'\n');
             let event: Value = serde_json::from_str(&line)?;
@@ -300,9 +301,10 @@ impl Cli {
     }
 
     async fn finish(mut self, status: &str, code: i32) -> Result<Vec<Value>> {
-        while let Some(line) = tokio::time::timeout(DEADLINE, self.lines.next_line())
-            .await
-            .with_context(|| format!("waiting for CLI stdout EOF; {}", self.diagnostic()))??
+        while let Some(line) =
+            tokio::time::timeout(DEADLINE, next_line("the CLI's stdout", &mut self.lines))
+                .await
+                .with_context(|| format!("waiting for CLI stdout EOF; {}", self.diagnostic()))??
         {
             self.stdout.extend_from_slice(line.as_bytes());
             self.stdout.push(b'\n');
@@ -313,9 +315,10 @@ impl Cli {
         let exit = tokio::time::timeout(DEADLINE, self.child.wait())
             .await
             .with_context(|| format!("waiting for CLI process exit; {}", self.diagnostic()))??;
-        while let Some(line) = tokio::time::timeout(DEADLINE, self.lines.next_line())
-            .await
-            .context("waiting for stdout EOF after CLI process exit")??
+        while let Some(line) =
+            tokio::time::timeout(DEADLINE, next_line("the CLI's stdout", &mut self.lines))
+                .await
+                .context("waiting for stdout EOF after CLI process exit")??
         {
             self.stdout.extend_from_slice(line.as_bytes());
             self.stdout.push(b'\n');
@@ -324,7 +327,7 @@ impl Cli {
             exit.code(),
             Some(code),
             "{}",
-            std::fs::read_to_string(self.stderr.path())?
+            String::from_utf8_lossy(&std::fs::read(self.stderr.path())?)
         );
         protocol(&self.stdout, status)
     }
@@ -384,12 +387,29 @@ async fn connection(
         .await
         .context("waiting for fixture connection")??;
     let mut socket = BufReader::new(socket);
-    let mut line = String::new();
-    tokio::time::timeout(DEADLINE, socket.read_line(&mut line))
+    let line = tokio::time::timeout(DEADLINE, next_line("the fixture's socket", &mut socket))
         .await
         .context("waiting for fixture identity")??;
-    ensure!(!line.is_empty(), "fixture did not identify itself");
+    ensure!(line.is_some(), "fixture did not identify itself");
     Ok(socket)
+}
+
+/// The next line of `source`. One that is not UTF-8 fails naming the source, with its bytes.
+async fn next_line(
+    source: &str,
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+) -> Result<Option<String>> {
+    let mut bytes = Vec::new();
+    if reader.read_until(b'\n', &mut bytes).await? == 0 {
+        return Ok(None);
+    }
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    }
+    match String::from_utf8(bytes) {
+        Ok(line) => Ok(Some(line)),
+        Err(error) => anyhow::bail!("{source} is not UTF-8: {:?}", error.as_bytes()),
+    }
 }
 
 async fn closed(mut socket: BufReader<tokio::net::TcpStream>) -> Result<()> {

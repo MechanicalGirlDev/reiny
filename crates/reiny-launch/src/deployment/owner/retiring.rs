@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::Scope;
 
 use super::super::lease::OwnerLease;
+use super::asking::Heard;
 use super::readiness::WITHDREW;
 use super::{
     BTreeMap, Context, DeploymentPhase, Duration, FailurePolicy, Instant, ModuleObserver,
@@ -15,6 +16,8 @@ use super::{
 
 /// How long after it was asked a module is killed when the request never returns.
 const UNANSWERED: Duration = Duration::from_secs(4);
+/// How long a stop waits to hear of the modules, all of them together.
+const LAST_LOOK: Duration = Duration::from_millis(100);
 
 /// Sends one stop request and drops the sender once it is over, however it ended. The lease
 /// is the one of the asked process.
@@ -330,6 +333,7 @@ impl<'a> Owner<'a> {
     /// being stopped for a fault end first, as they may need the healthy ones to come to
     /// rest. Nothing is started meanwhile, and the record says `Stopping`.
     pub(super) fn retire_before_stop(&mut self) -> Result<()> {
+        self.look_for_reports();
         let reported = |it: &OwnedProcess| it.has_withdrawn();
         if !self.retiring.busy() && !self.children.values().any(reported) {
             return Ok(());
@@ -344,6 +348,29 @@ impl<'a> Owner<'a> {
         // A suspension would ask the healthy modules after one grace.
         self.retiring.suspension = None;
         noted.and(reported).and(self.finish_retiring())
+    }
+
+    /// Ask about the modules once more: one that reported its fault since the last observation
+    /// would be asked together with those it needs. Its mark counts only if the bus says that
+    /// it is not ready, and without an answer in time nothing is concluded.
+    pub(super) fn look_for_reports(&mut self) {
+        let asked: Vec<_> = self
+            .children
+            .iter()
+            .filter_map(|(name, it)| {
+                let report = it.module_readiness().ok()?.0.to_owned();
+                Some((name.clone(), (self.ask)(name.clone(), report)))
+            })
+            .collect();
+        let until = Instant::now() + LAST_LOOK;
+        for (name, answers) in asked {
+            let left = until.saturating_duration_since(Instant::now());
+            if let Ok(Ok(Heard::NotReady { marked: true })) = answers.recv_timeout(left)
+                && let Some(process) = self.children.get_mut(&name)
+            {
+                process.withdrawn_for(true);
+            }
+        }
     }
 
     /// A module that reported a fault and has not ended is faulty too. It is asked with the

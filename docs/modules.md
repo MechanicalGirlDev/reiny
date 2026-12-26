@@ -1371,10 +1371,13 @@ returned by itself counts as one of these: a stop that comes then records it as
 `Failed`, and can take up to 2 s longer. Such a stop takes up to 4 s longer than the stop
 of a healthy deployment. None of this waits for the disk.
 
-This holds for the reports that the owner has seen. While it replaces modules for
-an `apply`, or is already waiting in such a stop for a faulty module, it reads
-none, for up to about 4 s each: a module that reports a fault then is asked
-together with the others and can lose its driver.
+This holds for the reports that the owner has seen. As such a stop begins, it
+asks about the modules once more, for at most 100 ms together, so a fault reported
+since it last looked counts, also one from while it replaced modules for an
+`apply`, if the bus says within that time that the module is not ready. A report
+that it does not hear of then, or one made later, at the very moment of the stop
+or while the owner waits for a faulty module (up to about 4 s), is asked together
+with the others and can lose its driver.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, and for a process that publishes its report without

@@ -1334,3 +1334,66 @@ fn threads_that_a_round_does_not_ask_are_let_go() -> Result<()> {
     assert_eq!(wanted(), 0);
     deployment.owner.stop_all()
 }
+
+/// A report made at the same moment as a stop is one the owner has not observed yet.
+#[test]
+fn a_stop_looks_once_more_for_a_report_the_owner_has_not_seen() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let logger = deployment.sibling("a-logger");
+    let generation = deployment.owner.status.modules[&logger].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    std::fs::write(directory.join("report.json.withdrawn"), "")?;
+    set_unready(observer, &logger, true);
+    deployment.owner.stop_all()?;
+    let logger = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger);
+    assert!(
+        waited >= STOP_GRACE,
+        "asked {waited:?} after the faulty one"
+    );
+    assert_eq!(
+        status(&deployment, "a-logger").error.as_deref(),
+        Some(WITHDREW)
+    );
+    Ok(())
+}
+
+/// Never more than the one deadline, however many modules there are and however many of them
+/// the bus says nothing about.
+#[test]
+fn the_last_look_waits_once_for_all_modules() -> Result<()> {
+    let (mut deployment, observer) = running(&EIGHTEEN, &[])?;
+    let beside = never_answered(&mut deployment);
+    let began = Instant::now();
+    deployment.owner.look_for_reports();
+    let took = began.elapsed();
+    let asked = beside.lock().unwrap_or_else(PoisonError::into_inner).len();
+    assert_eq!(asked, EIGHTEEN.len() + 1);
+    // 100 ms; one wait for each would be 1.8 s.
+    assert!(took < Duration::from_secs(1), "the look took {took:?}");
+    deployment.owner.ask = super::super::asking::in_place(observer);
+    deployment.owner.stop_all()
+}
+
+/// One process, two contexts: the closed one has left its mark, the other is ready. The bus
+/// says ready, so the mark says nothing.
+#[test]
+fn a_stop_does_not_take_a_healthy_module_with_a_mark_for_faulty() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let logger = deployment.sibling("a-logger");
+    std::fs::write(mark_of(&mut deployment, &logger), "")?;
+    deployment.owner.stop_all()?;
+    let logger_asked = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let apart = driver
+        .saturating_duration_since(logger_asked)
+        .max(logger_asked.saturating_duration_since(driver));
+    assert!(apart < STOP_GRACE / 2, "asked {apart:?} apart");
+    assert_ne!(
+        status(&deployment, "a-logger").error.as_deref(),
+        Some(WITHDREW)
+    );
+    assert_ne!(phase_of(&deployment, &logger), DeploymentPhase::Failed);
+    Ok(())
+}
