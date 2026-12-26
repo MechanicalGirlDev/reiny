@@ -294,7 +294,9 @@ fn record_info_play_round_trip_and_live_guard() {
         .expect("replay sub");
     // Its second message is older than its first: it is played at once.
     let disordered = bag.with_extension("disordered.mcap");
-    make_second_message_older(&bag, &disordered);
+    restamp(&bag, &disordered, |index, first| {
+        (index == 1).then(|| first - 1_000_000_000)
+    });
     let mut play = Player(
         Command::new(BIN)
             .args(["bag", "play"])
@@ -316,6 +318,50 @@ fn record_info_play_round_trip_and_live_guard() {
     };
     std::fs::remove_file(&disordered).expect("remove the disordered bag");
     assert!(ended.success(), "play of a disordered bag: {ended}");
+
+    // The recorder's clock was set back by an hour after the third message, and what follows is
+    // 32 s apart, 4 s at this rate: those pauses are kept.
+    let set_back = bag.with_extension("set-back.mcap");
+    restamp(&bag, &set_back, |index, first| {
+        let early = first + index * 10_000_000;
+        let late = || first - 3_600_000_000_000 + (index - 3) * 32_000_000_000;
+        Some(if index < 3 { early } else { late() })
+    });
+    let began = std::time::Instant::now();
+    let played = Command::new(BIN)
+        .args(["bag", "play"])
+        .arg(&set_back)
+        .args(play_args("set-back"))
+        .output()
+        .expect("play");
+    let took = began.elapsed();
+    std::fs::remove_file(&set_back).expect("remove the set back bag");
+    let said = String::from_utf8_lossy(&played.stderr);
+    assert!(played.status.success(), "{said}");
+    assert!(
+        took >= Duration::from_secs(8),
+        "the pauses were not kept: {took:?}"
+    );
+    assert_eq!(
+        said.matches("clock of the recorder was set back").count(),
+        1,
+        "{said}"
+    );
+
+    // A rate that would leave no pauses, or never end one.
+    for rate in ["nan", "inf", "0", "-1"] {
+        let mut args = play_args("rate");
+        let at = args.iter().position(|it| it == "--rate").expect("--rate");
+        args.splice(at..at + 2, [format!("--rate={rate}").into()]);
+        let mut command = Command::new(BIN);
+        command.args(["bag", "play"]).arg(&bag).args(args);
+        let refused = command.output().expect("play");
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success() && said.contains("--rate"),
+            "{rate}: {said}"
+        );
+    }
 
     // Looped, so that the player is still up while its messages arrive.
     let player = Player(
@@ -413,18 +459,16 @@ fn record_info_play_round_trip_and_live_guard() {
     std::fs::remove_file(bindings_path).unwrap();
 }
 
-/// `bag`, with the time of its second message put a second before that of the first.
-fn make_second_message_older(bag: &std::path::Path, out: &std::path::Path) {
+/// `bag`, with the times that `stamp` gives for a message's index and the first time.
+fn restamp(bag: &std::path::Path, out: &std::path::Path, stamp: impl Fn(u64, u64) -> Option<u64>) {
     let bytes = std::fs::read(bag).expect("read bag");
     let file = std::fs::File::create(out).expect("create bag");
     let mut writer = mcap::Writer::new(std::io::BufWriter::new(file)).expect("writer");
     let mut first = None;
-    for (index, message) in mcap::MessageStream::new(&bytes).expect("bag").enumerate() {
+    for (index, message) in (0..).zip(mcap::MessageStream::new(&bytes).expect("bag")) {
         let mut message = message.expect("message");
         let first = *first.get_or_insert(message.log_time);
-        if index == 1 {
-            message.log_time = first - 1_000_000_000;
-        }
+        message.log_time = stamp(index, first).unwrap_or(message.log_time);
         writer.write(&message).expect("write");
     }
     writer.finish().expect("finish");
