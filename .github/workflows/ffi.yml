@@ -56,14 +56,15 @@ jobs:
         run: |
           cp "$REINY_FFI_LIBRARY" bindings/generated/python/
           PYTHONPATH=bindings/generated/python python bindings/python/smoke.py
-      # Red also when a module runs no test at all. `test_component_step` and
-      # `test_component_job` are not here: they still demand particular builds.
+      # Red also when a module runs no test at all.
       - name: Python native tests
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE/bindings/python"
           REINY_COMPONENT_LIBRARY="$REINY_FFI_LIBRARY" REINY_STEP_LIBRARY="$REINY_FFI_LIBRARY" \
+            REINY_JOB_LIBRARY="$REINY_FFI_LIBRARY" \
             timeout 300 python bindings/python/run_native_tests.py \
-            test_component test_step_semantics test_component_process
+            test_component test_step_semantics test_component_process \
+            test_component_step test_component_job test_old_library
       - name: JavaScript and TypeScript native smoke
         working-directory: bindings/javascript
         run: |
