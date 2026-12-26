@@ -106,9 +106,18 @@ pub(crate) fn finish() {
     }
 }
 
+/// Every queue has until `deadline` for all of it, side by side; then the last error alone has
+/// what is left.
 fn finish_all(queues: &[&Queue], deadline: Instant, for_the_last: Duration) {
+    let early = deadline.checked_sub(for_the_last).unwrap_or(deadline);
     for queue in queues {
-        queue.finish(deadline, for_the_last);
+        drop(queue.wait_until_written(queue.state(), early));
+    }
+    for queue in queues {
+        queue.keep_the_last();
+    }
+    for queue in queues {
+        drop(queue.wait_until_written(queue.state(), deadline));
     }
 }
 
@@ -288,14 +297,11 @@ impl Queue {
         }
     }
 
-    /// Until `deadline`, for all of it; then the last error alone has what is left.
-    fn finish(&self, deadline: Instant, for_the_last: Duration) {
-        let early = deadline.checked_sub(for_the_last).unwrap_or(deadline);
-        let state = self.wait_until_written(self.state(), early);
-        let mut state = state;
+    /// Drop what has not gone out, but for the last error.
+    fn keep_the_last(&self) {
+        let mut state = self.state();
         if state.writing || !state.waiting.is_empty() {
             state.waiting.retain(|entry| entry.last);
-            drop(self.wait_until_written(state, deadline));
         }
     }
 
