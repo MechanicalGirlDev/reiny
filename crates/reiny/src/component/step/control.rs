@@ -28,6 +28,19 @@ use std::time::Duration;
 #[path = "tests/gate.rs"]
 mod tests;
 
+#[cfg(test)]
+impl Gate {
+    /// An active gate and the clock a step component would watch.
+    pub(in crate::component) fn watched()
+    -> crate::Result<(std::sync::Arc<Self>, watch::Receiver<ClockSnapshot>)> {
+        let scheduler = crate::step::StepScheduler::new(super::tests::graph(), Duration::ZERO)?;
+        let gate = Self::new(scheduler.clock());
+        gate.activate();
+        let clock = gate.subscribe();
+        Ok((gate, clock))
+    }
+}
+
 pub(super) type RunResult = Result<Arc<StepReceipt>, StepRunError>;
 
 pub(super) struct Run {

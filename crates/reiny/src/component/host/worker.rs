@@ -150,11 +150,13 @@ impl Lifecycle {
                     HostErrorCode::Run,
                 ))
                 .await?;
-            Err(Interrupted::Failure(HostError::new(
-                HostErrorCode::UnexpectedExit,
-                Some(id),
-                "run returned before shutdown",
-            )))
+            Err(monitor.asked_to_stop().unwrap_or_else(|| {
+                Interrupted::Failure(HostError::new(
+                    HostErrorCode::UnexpectedExit,
+                    Some(id),
+                    "run returned before shutdown",
+                ))
+            }))
         }
         .await;
         let interrupted = match lifecycle {
