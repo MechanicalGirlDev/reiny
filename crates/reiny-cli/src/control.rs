@@ -10,6 +10,8 @@ use reiny_launch::{
 };
 use serde::Deserialize;
 
+use crate::signals::{self, Signal};
+
 #[derive(Clone, Default)]
 pub(crate) struct Control {
     cancel: CancelToken,
@@ -22,7 +24,12 @@ struct State {
     error: Option<String>,
     finished: bool,
     cancelled_at: Option<std::time::Instant>,
+    /// The SIGTERM or SIGHUP that cancelled, if one of them was what did.
+    ended_by: Signal,
 }
+
+/// How long after a cancellation a read may still end by itself.
+const READ_ON: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +50,20 @@ impl Control {
         let signal = control.clone();
         ctrlc::set_handler(move || signal.request(None))
             .context("installing cancellation handler")?;
+        control.listen(stdin)
+    }
+
+    /// As [`Control::install`], with SIGTERM and SIGHUP cancelling as Ctrl+C does: for
+    /// `run` and `apply`, which have a deployment to clean up.
+    pub(crate) fn install_for_apply(stdin: bool) -> Result<Self> {
+        let control = Self::default();
+        let signalled = control.clone();
+        signals::on_stop(move |signal| signalled.cancel_by(signal, None))?;
+        control.listen(stdin)
+    }
+
+    fn listen(self, stdin: bool) -> Result<Self> {
+        let control = self;
         if stdin {
             let input = control.clone();
             std::thread::Builder::new()
@@ -90,6 +111,46 @@ impl Control {
     }
 
     pub(crate) fn request(&self, error: Option<String>) {
+        self.cancel_by(None, error);
+    }
+
+    /// The signal by which the process has to end: the SIGTERM or SIGHUP that came before
+    /// anything else had cancelled. Later ones change nothing.
+    pub(crate) fn ended_by(&self) -> Signal {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ended_by
+    }
+
+    /// What `read` returns. A prepared file may be a pipe whose writer has nothing to give, and
+    /// a signal that is handled ends no read: a read that is not done [`READ_ON`] after the
+    /// cancellation is left behind. One that is delivering still tells which deployment was meant.
+    pub(crate) fn unless_cancelled<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        let (done, result) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("reiny-read".into())
+            .spawn(move || drop(done.send(read())))?;
+        loop {
+            match result.recv_timeout(std::time::Duration::from_millis(20)) {
+                Ok(value) => return Ok(value),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self
+                        .cancelled_at()
+                        .is_some_and(|at| at.elapsed() >= READ_ON)
+                    {
+                        self.check()?;
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn cancel_by(&self, signal: Signal, error: Option<String>) {
         // First: `active` holds the lock below while it waits for an output.
         crate::output::interrupt();
         let mut state = self
@@ -101,6 +162,9 @@ impl Control {
         }
         if state.error.is_none() {
             state.error = error;
+        }
+        if state.cancelled_at.is_none() {
+            state.ended_by = signal;
         }
         state
             .cancelled_at
