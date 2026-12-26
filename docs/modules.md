@@ -374,8 +374,8 @@ not add step execution to manifests or provide remote process supervision.
 - Give the driver its own watchdog for commands. Nothing tells it that the host
   which sends them is gone or hangs, and it keeps the last command.
 - `reiny stop` is no emergency stop: the hardware needs one of its own. All
-  hosts are asked at once: a driver lets go within 0.1 s, while a controller in
-  another host is still parking.
+  hosts are asked at once: a driver lets go as soon as its own stop hook is
+  through, also while a controller in another host is still parking.
 - Send no command in `prepare`. It reaches a driver that stays, even when the
   `apply` is then refused.
 - Put `on_failure: suspend_deployment` on every host. Once the hosts are running,
@@ -386,9 +386,11 @@ not add step execution to manifests or provide remote process supervision.
   `suspend_deployment` the driver goes on with its last command.
 - A suspension is not kept: the next `apply` starts everything, the driver
   included. Look at `reiny status` first.
-- Before it stops anything for new hosts, the owner makes their directories and
-  log files, reads their `zenoh_config` and records the plan. If that fails or the
-  disk does not answer within 10 s, `apply` is refused and every host goes on.
+- Before it stops anything, the owner makes the directories and log files of the
+  new hosts, reads their `zenoh_config` and writes the new plan beside the
+  record, all away from its loop. If that fails or the disk does not answer
+  within 10 s, `apply` is refused, every host goes on and `reiny stop` is
+  answered. So it is for an `apply` that only removes hosts.
 - A replacement that hangs after its first stop (starting the new executable,
   reaping the old host, reading the stop note, a failing disk) is watched: when
   the owner makes no progress for 10 s, it closes the control connections of all
@@ -397,9 +399,10 @@ not add step execution to manifests or provide remote process supervision.
   about 4 s. Nothing more is started. The owner process itself goes on; once it
   gets past the hang, the deployment is `Failed` with that reason and the next
   `apply` starts it anew.
-  - If the disk hangs while a commanding host is replaced, the driver that stays
-    holds its last command for about 13 s. It needs a watchdog of its own on the
-    age of its commands.
+  - If the disk hangs while a commanding host is replaced, the stop hook of the
+    driver that stays begins 10.4 to 11.6 s after the hang, and the driver holds
+    its last command for that and the length of the hook. It needs a watchdog of
+    its own on the age of its commands.
   - `reiny stop` during the hang gets no answer and exits 1, saying that the
     deployment may still be running, although its hosts stop within 14 s.
   - If the hang never ends, end every `reiny apply` that is still waiting, then
@@ -895,6 +898,13 @@ publisher or subscriber, so keep every port for as long as the module runs.
 configured server. `cloudy.rpc_server::<Request>("calculate")?` implements an RPC
 output. Both request and response types need compiled schema fingerprints.
 
+The order in which `apply` starts modules is not guaranteed, and `ready()` does not wait
+for anyone else's. A call made right after the start can therefore find no server and
+fail with `NoReply`. The SDK has no call that waits for a server, so send the first call
+again after a short delay while it answers `NoReply`, and give up when shutdown is
+requested. `NoReply` also means that a server dropped the request without answering:
+repeat only a request that may run twice, or ask with a harmless one first.
+
 For an `owned_children` entry, resolve the helper with
 `cloudy.artifact("worker")?`, build a `tokio::process::Command`, and pass it to
 `cloudy.spawn_owned_child("worker", &mut command, runtime_directory)?`.
@@ -1374,10 +1384,14 @@ returned by itself counts as one of these: a stop that comes then records it as
 `Failed`, and can take up to 2 s longer. Such a stop takes up to 4 s longer than the stop
 of a healthy deployment. None of this waits for the disk.
 
-This holds for the reports that the owner has seen. While it replaces modules for
-an `apply`, or is already waiting in such a stop for a faulty module, it reads
-none, for up to about 4 s each: a module that reports a fault then is asked
-together with the others and can lose its driver.
+This holds for the reports that the owner has seen. As such a stop begins, it
+asks about the modules once more, for at most 100 ms together. One that it then
+finds to have withdrawn since it last looked, also while it replaced modules for
+an `apply`, is asked first as well, but is not recorded as `Failed`: a module
+that was signalled along with the owner withdraws as it ends. `owner.log` names
+it. A report that the owner does not hear of then, or one made later, at the very
+moment of the stop or while the owner waits for a faulty module (up to about 4 s),
+is asked together with the others and can lose its driver.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, and for a process that publishes its report without
@@ -1516,6 +1530,33 @@ or does not answer holds back neither a stop nor failure handling.
 - An `apply` writes the state once more before it changes anything. If that fails,
   the `apply` is refused with `the state cannot be saved, so nothing was changed`
   and the deployment goes on as before.
+- It then writes the new plan in full to `.reiny/prepared.json.next`, also before
+  it stops anything. If that fails, it is refused with `nothing was changed: the
+  new plan cannot be recorded`. Once what the plan replaces has stopped, the file
+  is renamed to `prepared.json`, which nothing reads: it is a record.
+  - With component hosts the rename is not waited for. The new hosts start at
+    once; if it fails, the owner logs `the plan on record is not the one that
+    runs` in `.reiny/owner.log`, and `apply` does not say so. The same is so for
+    an `apply` of process modules that stops nothing: it succeeds, with that line
+    in the log.
+  - `apply` gives everything up only when it has stopped something itself. With
+    process modules, if it has: a rename that fails or is not answered within
+    10 s stops everything, and `apply` says why. So does a new module that cannot
+    be started while the state cannot be written either. Otherwise what runs goes
+    on. A state that cannot be written still ends the owner once it changes.
+  - A start that fails is left to the restart policy: `apply` waits for
+    readiness, and succeeds when a restart heals it.
+  - A staging that fails may leave a half-written `prepared.json.next`; nothing
+    reads it. While the owner waits for a rename, it notices no process that
+    ends, lets no deadline run out and answers no `status`, for up to 10 s. The
+    wait for the state after a failed start is another of up to 10 s: about 20 s
+    together.
+  - Process modules that share a `bin_dir` share its frozen bundle too. Adding or
+    removing a module whose executable the others do not run, or changing one of
+    those files, restarts all of them: they count as stopped, and a rename that
+    fails then stops everything. Give each module its own `bin_dir`.
+  - After a `reiny stop` on a disk that never answers, `reiny status` may show
+    the state from before, such as `starting`.
 - Where the owner runs inside a longer-lived process and ends while the disk still
   holds a write, the deployment's lock is kept until that write has returned: it
   would otherwise land on the state of a new owner.
@@ -1523,8 +1564,8 @@ or does not answer holds back neither a stop nor failure handling.
   taken over). The one exception is the reservation of a remote host, which must be
   on disk before SSH is run: the owner waits up to 10 s for it and otherwise does
   not start the host. A `reiny stop` that arrives meanwhile waits that long too.
-- Not covered: the bindings and the plan are still written, without the sync, on
-  the owner's loop. A file system on which such a `write`, or creating a directory
+- Not covered: the bindings are still written, without the sync, on the owner's
+  loop. A file system on which such a `write`, or creating a directory
   or a module's log file, blocks still holds a start or an `apply`.
 
 ### Cancelling `apply`
@@ -1559,6 +1600,18 @@ applied, whether anything is running, and how to see and stop the deployment.
   killed this way leaves the owner running.
 - Windows: untested. A console sends Ctrl+C to every process attached to it,
   which can include an owner detached from an earlier command there.
+- In a container, `docker stop` sends SIGTERM, which gives no cleanup, with `run` as with
+  `apply`: start it with `--stop-signal SIGINT` (or an entry point that calls `reiny stop`
+  on TERM) and stop it with `docker stop -t 15`.
+- Under systemd, with the foreground `reiny apply` that starts the deployment as the
+  service, set both `KillMode=mixed` and `KillSignal=SIGINT`: only `apply` is signalled, and
+  the owner stops the modules in its order. `KillMode=mixed` alone gives no cleanup at all,
+  and the default, `control-group`, signals a driver together with what needs it. The
+  default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s.
+- The cleanup is cut off 2 s (real time) after the request or the end of the lease. A module
+  that cannot run meanwhile (memory exhausted, swapping, `SIGSTOP`) does not finish it, and
+  the times given for a stop (`docker stop -t 15`) hold only on a host that is not in that
+  state. Release the motors first, and do everything slow after that.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
@@ -1570,12 +1623,57 @@ On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
 deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
 started, as under `nohup`, stays ignored by it and by its modules.
 
+### When the bus does not answer the owner
+
+The owner asks for readiness and for a cooperative stop over the bus, and waits for each
+answer only so long: 3 s for readiness, 2 s for a stop, 30 s for each session that a
+plan needs. An answer that comes later is ignored.
+
+- The first query without an answer holds the owner for those 3 s; `status` and a stop wait
+  as long. It is the only wait of that round, whatever the number of modules.
+- While the bus does not answer, a module that was `Ready` is `Degraded` and keeps
+  running; it is `Ready` again with the next answer. The owner concludes nothing new without
+  an answer about a module that was `Ready`: a mark alone may be of one closed context of a
+  healthy module, so a fault that its SDK marks meanwhile is acted on once the bus answers;
+  `reiny stop` works meanwhile. A withdrawal that the bus had already borne out goes on
+  counting. A module that has not been found ready by its start deadline has not started, with
+  or without an answer. `owner.log` says when the bus stopped answering and when it answered again;
+  `status` shows only that readiness was lost.
+- When a stop request gets no answer, the owner ends that module's lease (see [When the
+  owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
+  its own cleanup, within the usual two seconds. The lease ends 2 s after the request whatever
+  else the owner is doing. A module that does not end is killed 4 s after the request.
+  Other modules, and all modules on Windows, are killed after them, as before.
+- While a module is being stopped, the owner asks about each other module from a thread of
+  its own, so that nothing holds it up when the kill is due.
+- With a bus that answers nothing, an owned child gets the end of its lease when its parent
+  does, so a cleanup of the parent that needs the child can lose it.
+- `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
+  8 s while failed modules are still being stopped, as those go first. A stop does not wait
+  for a readiness answer that is late: it gives the query up 0.3 s after it was made, so
+  that a bus that has only just fallen silent adds no more than that.
+- During an `apply` that needs new sessions, `status` is not answered until they are
+  open, 30 s at most for each. A stop cuts that wait short after 1 s.
+- A stop request that the owner gave up on may still leave it later, when the bus moves
+  again, and it names the module, not the process. It says when the owner asked for it, and a
+  process that the same owner has started since ignores it, with one line in its log. Update
+  the CLI and the modules together: a module built with reiny 0.12.0 obeys such a request,
+  and because the lease of its predecessor now ends early, it can get one that was not meant
+  for it in cases where with 0.12.0 it did not. On Windows every request is obeyed, as before.
+- At most 8 stop requests of one module are left hanging. A further one is not sent, and
+  that module's lease ends at once.
+- A `reiny stop` whose request never reached the living owner leaves its note behind. Every
+  later `apply` whose sessions take more than 1 s to open then fails with `a stop was asked
+  for`, and modules that it had already replaced stay `Stopped`. Run `reiny stop`, then
+  `apply`.
+
 ### When the owner is gone
 
 SIGKILL cannot be handled, SIGQUIT is not, and an owner can crash. On Unix the
-modules then notice by themselves: each inherits the read end of a pipe whose
-only write end the owner holds, and its end of file can only mean that the owner
-process has ended. A stopped or slow owner and a network fault end nothing.
+modules then notice by themselves: each inherits the read end of a pipe of its own,
+whose only write end the owner holds. Its end of file means that the owner process
+has ended, or that the owner is stopping this module and its request over the bus
+got no answer. A stopped or slow owner and a network fault alone end nothing.
 
 - A module built on the SDK, in any language, requests shutdown, and its process
   exits two seconds later if it is still there, without running destructors or

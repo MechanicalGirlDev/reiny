@@ -6,6 +6,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::Scope;
 
+use super::super::lease::OwnerLease;
+use super::asking::meaning;
 use super::readiness::WITHDREW;
 use super::{
     BTreeMap, Context, DeploymentPhase, Duration, FailurePolicy, Instant, ModuleObserver,
@@ -14,9 +16,12 @@ use super::{
 
 /// How long after it was asked a module is killed when the request never returns.
 const UNANSWERED: Duration = Duration::from_secs(4);
+/// How long a stop waits to hear of the modules, all of them together.
+const LAST_LOOK: Duration = Duration::from_millis(100);
 
-/// Sends one stop request and drops the sender once it is over, however it ended.
-pub(super) type Ask<'a> = Box<dyn Fn(String, Sender<()>) + 'a>;
+/// Sends one stop request and drops the sender once it is over, however it ended. The lease
+/// is the one of the asked process.
+pub(super) type Ask<'a> = Box<dyn Fn(String, Option<OwnerLease>, Sender<()>) + 'a>;
 
 pub(super) struct Retiring<'a> {
     pub(super) ask: Ask<'a>,
@@ -59,7 +64,10 @@ impl<'a> Retiring<'a> {
     /// Requests are made in place until [`Owner::asking_from`] puts threads behind them.
     pub(super) fn new(observer: &'a dyn ModuleObserver) -> Self {
         Self {
-            ask: Box::new(move |name, answered| request(observer, &name, answered)),
+            ask: Box::new(move |name, lease, answered| {
+                request(observer, &name, lease.as_ref());
+                drop(answered);
+            }),
             modules: BTreeMap::new(),
             suspension: None,
         }
@@ -73,6 +81,12 @@ impl<'a> Retiring<'a> {
         self.suspension.is_some()
     }
 
+    /// As while something is being stopped, without anything that is.
+    #[cfg(test)]
+    pub(super) fn hold_busy(&mut self, busy: bool) {
+        self.suspension = busy.then_some(Suspension::Everyone);
+    }
+
     pub(super) fn busy(&self) -> bool {
         !self.modules.is_empty() || self.suspending()
     }
@@ -83,17 +97,26 @@ impl<'a> Retiring<'a> {
     }
 }
 
-fn request(observer: &dyn ModuleObserver, name: &str, answered: Sender<()>) {
-    match catch_unwind(AssertUnwindSafe(|| observer.request_stop(name))) {
-        Ok(Ok(())) => {}
+/// Ask `name` to stop over the bus and, without an answer, by the end of its lease: a module
+/// built on the SDK shuts down when that ends. The thread that asks does both, so that the
+/// lease ends when the request is given up, whatever the loop is waiting for meanwhile.
+pub(super) fn request(observer: &dyn ModuleObserver, name: &str, lease: Option<&OwnerLease>) {
+    let answer = catch_unwind(AssertUnwindSafe(|| observer.request_stop(name)));
+    if matches!(answer, Ok(Ok(()))) {
+        return;
+    }
+    // Before the line below, which may have to wait for the log.
+    if let Some(lease) = lease {
+        lease.end();
+    }
+    match answer {
         Ok(Err(error)) => {
             tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
         }
-        Err(_) => {
+        _ => {
             tracing::error!(%name, "the stop request panicked; enforcing owned-process deadline");
         }
     }
-    drop(answered);
 }
 
 impl<'a> Owner<'a> {
@@ -104,8 +127,12 @@ impl<'a> Owner<'a> {
     {
         let mut owner: Owner<'scope> = self;
         let observer = owner.observer;
-        owner.retiring.ask = Box::new(move |name, answered| {
-            scope.spawn(move || request(observer, &name, answered));
+        owner.ask = super::asking::beside(scope, observer);
+        owner.retiring.ask = Box::new(move |name, lease, answered| {
+            scope.spawn(move || {
+                request(observer, &name, lease.as_ref());
+                drop(answered);
+            });
         });
         owner
     }
@@ -244,7 +271,8 @@ impl<'a> Owner<'a> {
                 let (answered, answer) = channel();
                 leaving.kill_at = Some(now + UNANSWERED);
                 leaving.answer = Some(answer);
-                (self.retiring.ask)(name.clone(), answered);
+                let lease = self.launcher.lease(name);
+                (self.retiring.ask)(name.clone(), lease, answered);
             }
         }
         noted
@@ -305,8 +333,10 @@ impl<'a> Owner<'a> {
     /// being stopped for a fault end first, as they may need the healthy ones to come to
     /// rest. Nothing is started meanwhile, and the record says `Stopping`.
     pub(super) fn retire_before_stop(&mut self) -> Result<()> {
+        let withdrawing = self.look_for_reports();
         let reported = |it: &OwnedProcess| it.has_withdrawn();
-        if !self.retiring.busy() && !self.children.values().any(reported) {
+        if !self.retiring.busy() && withdrawing.is_empty() && !self.children.values().any(reported)
+        {
             return Ok(());
         }
         self.status.phase = DeploymentPhase::Stopping;
@@ -315,10 +345,44 @@ impl<'a> Owner<'a> {
         let noted = self.note();
         // While everyone is being suspended, a module's fault gives the deployment no reason.
         self.retiring.suspension = Some(Suspension::Everyone);
-        let reported = self.stop_the_reported();
+        let mut first = self.stop_the_reported();
+        // Without a reason: they end as in any other stop.
+        for name in withdrawing {
+            tracing::info!(
+                module = name,
+                "withdrew its readiness as the stop began: asked before the others"
+            );
+            first = first.and(self.begin_stopping(&name, None, Holds::Nothing));
+        }
         // A suspension would ask the healthy modules after one grace.
         self.retiring.suspension = None;
-        noted.and(reported).and(self.finish_retiring())
+        noted.and(first).and(self.finish_retiring())
+    }
+
+    /// The modules that have withdrawn since the last observation, which would be asked
+    /// together with those they need. This decides the order only, not what is recorded of
+    /// them: one that was signalled along with the owner withdraws as it ends, without a fault.
+    /// Without an answer in time nothing is concluded.
+    pub(super) fn look_for_reports(&mut self) -> Vec<String> {
+        let asked: Vec<_> = self
+            .children
+            .iter()
+            .filter(|(name, it)| !self.retiring.contains(name) && !it.has_withdrawn())
+            .filter_map(|(name, it)| {
+                let report = it.module_readiness().ok()?.0.to_owned();
+                Some((name.clone(), (self.ask)(name.clone(), report)))
+            })
+            .collect();
+        let until = Instant::now() + LAST_LOOK;
+        asked
+            .into_iter()
+            .filter(|(_, answers)| {
+                let left = until.saturating_duration_since(Instant::now());
+                let heard = answers.recv_timeout(left);
+                heard.is_ok_and(|it| it.is_ok_and(|heard| meaning(Some(heard), false, false).1))
+            })
+            .map(|(name, _)| name)
+            .collect()
     }
 
     /// A module that reported a fault and has not ended is faulty too. It is asked with the

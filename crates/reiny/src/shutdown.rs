@@ -88,8 +88,14 @@ impl Shutdown {
 
     /// Request shutdown (idempotent).
     pub(crate) fn trigger(&self) {
-        self.inner.flag.store(true, Ordering::SeqCst);
+        // Before the flag: who sees the flag can then look up what raised it.
         self.hosted_event(HostedEvent::StopRequested);
+        self.inner.flag.store(true, Ordering::SeqCst);
+        // Once more after it: a gate attached meanwhile can have seen neither the event nor
+        // the flag.
+        if let Some(hook) = self.inner.stop_hook.get() {
+            hook.mark_stop();
+        }
         self.inner.notify.notify_waiters();
     }
 
@@ -147,6 +153,25 @@ impl Shutdown {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// Whoever sees the flag raised can look up what raised it.
+    #[test]
+    fn the_hosted_event_is_published_before_the_flag_is_raised() {
+        struct Seen(Shutdown, Arc<OnceLock<bool>>);
+        impl StopHook for Seen {
+            fn mark_stop(&self) {
+                let _ = self.1.set(self.0.is_triggered());
+            }
+        }
+        let shutdown = Shutdown::hosted();
+        let raised_first = Arc::new(OnceLock::new());
+        shutdown.attach_step_gate(Arc::new(Seen(shutdown.clone(), Arc::clone(&raised_first))));
+
+        shutdown.trigger();
+
+        assert_eq!(raised_first.get(), Some(&false), "the flag came first");
+        assert!(shutdown.is_triggered());
+    }
 
     #[test]
     fn starts_untriggered_then_triggers() {

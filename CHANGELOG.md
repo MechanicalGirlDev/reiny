@@ -18,6 +18,49 @@
   has stopped. Without `--json` it is printed as before.
 - `bag record --ready-json` records while nobody reads its `bag_ready`; it waited
   before the first message.
+### A component that was told to stop is no longer read as one that exited by itself
+
+- In a component host, a stop that arrived while `run` was being polled could make a
+  `run` that saw it and returned be reported as `UnexpectedExit` ("run returned before
+  shutdown"): the host ended as `failed` with exit status 1. It now stops as told.
+
+### A deployment owner is no longer held up by the bus
+
+- A bus call that does not return no longer blocks the owner. A readiness query is
+  given up after 3 s (the module counts as not ready until the bus answers), a stop
+  request after 2 s, the opening of a session after 30 s. A stop cuts a hanging open
+  short after 1 s.
+- When a stop request gets no answer, the owner ends the lease of that one module. A
+  module built on the SDK then shuts down with its own cleanup, so a bus that hangs
+  does not cost it. Each module now has a lease pipe of its own.
+- With such a bus `reiny stop` takes up to about 4 s, and up to about 8 s while failed
+  modules are still being stopped. A stop does not wait for a readiness answer that is
+  under way: a round of the owner then waits about 250 ms for a silent bus, and under 0.5 s
+  at worst, whatever the number of modules.
+- The owner no longer closes its bus sessions when it ends, so a peer that does not
+  answer cannot delay its exit.
+- A module's answer to a stop request now reaches the owner at once, also while
+  another holder of the key does not answer.
+- When the owner gives up before `apply` has heard from it, `apply` says why.
+- A stop request says when the owner asked for it. A process that the same owner has
+  started since ignores it, so that a request that was slow on its way does not stop
+  the module that has replaced the one it was meant for.
+- While a module is being stopped, the owner asks about the others beside its loop.
+- While the bus does not answer, the owner concludes nothing new about a module that was
+  `Ready`: a fault that it marks is acted on once the bus answers, and `reiny stop` works
+  meanwhile. A withdrawal that the bus had borne out goes on counting, and a module that has
+  not been found ready by its start deadline has not started.
+- **Changed:** an `Err` of `ModuleObserver::ready` that is a `std::io::Error` of kind
+  `TimedOut` now says that no answer came; until now it ended the owner.
+- **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
+  look at the time of a request: with a bus that is slow towards it, the module that
+  replaces another one can be stopped by the request for the old one, also where 0.12.0
+  did not do that: with a delay of 4 s the new CLI with an old module does worse than the old
+  CLI with it. On Windows every request is obeyed, as before.
+- What stays: a module that has closed one of its contexts keeps the mark of a withdrawal,
+  so a link to it that is cut for 2 s or more still stops it, as before.
+- What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
+  more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 
 ### A connection that has not authenticated to the owner is held to 1 MiB
 
@@ -142,7 +185,9 @@ while it brings the robot to rest. A faulty module that hangs can delay the
 healthy ones by 2 s where they were asked at once before. The healthy modules
 are asked at the same moment. `reiny stop`, a signal and every other end of the
 deployment also wait for the faulty modules before they ask the others, those
-that have just reported a fault themselves included, so such a stop can take up
+that have just reported a fault themselves included (the stop asks about the
+modules once more as it begins, for at most 100 ms together; what only this look
+finds is asked first but not recorded as `Failed`), so such a stop can take up
 to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
 while the deployment is being suspended can be refused; apply again.
 
@@ -169,6 +214,29 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   send took about 1 ms, so a 1 kHz loop could not keep up. The Hello is now
   validated only when it arrives. The checks, the API and the wire format are
   unchanged.
+
+### An `apply` whose plan cannot be recorded leaves the deployment running
+
+- The owner writes the new plan in full beside `.reiny/prepared.json` before it
+  stops anything, and only renames it afterwards. When the plan could not be
+  written, `apply` failed after the modules or hosts to be replaced had been
+  stopped, and they stayed stopped. It is now refused before anything stops.
+- For process modules of which the `apply` has stopped some: if the rename fails,
+  or a disk does not answer it within 10 s, everything is stopped with its cleanup
+  and `apply` says why. So it is when a new module cannot be started and the state
+  cannot be written. An `apply` that has stopped nothing waits for no rename and
+  never stops the deployment itself.
+- A write of the state that fails once during an `apply` and then goes through
+  stops nothing; the `apply` still names it.
+- Component hosts do not wait for the rename: a failure is logged, and the hosts
+  are replaced all the same.
+- Neither the write nor the rename runs on the owner's loop: a disk that does not
+  answer them holds back no `reiny stop`.
+- So it is for component hosts, also for an `apply` that only removes some: that
+  one still wrote the plan on the loop, so that a hanging disk held `reiny stop`.
+- An `apply` of another root, deployment or domain is refused before anything is
+  written, and an `apply` that ends without adopting its plan leaves the record.
+
 ### A repeated `apply` of a component deployment keeps the hosts it does not change
 
 - A repeated `apply` replaces only the affected component hosts: those whose

@@ -22,6 +22,8 @@ const PATIENCE: Duration = Duration::from_millis(500);
 /// The part of it that is kept for the last error, when not everything gets out.
 const FOR_THE_LAST: Duration = Duration::from_millis(100);
 
+/// This process is a deployment owner.
+static OWNER: AtomicBool = AtomicBool::new(false);
 /// A signal has come: from here on nothing is waited for without end.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 /// How long this process waits for its outputs as it ends, in ms.
@@ -65,9 +67,15 @@ pub(crate) fn line(to: Stream, line: std::fmt::Arguments<'_>) {
     queue(to).hand_over(to, format!("{line}\n").into_bytes(), false);
 }
 
-/// The error a command ends with: it goes out even where the lines before it do not.
+/// The error a command ends with: it goes out even where the lines before it do not. An owner
+/// marks it in its log, so that the `apply` that started the owner can find it there.
 pub(crate) fn last(line: &str) {
-    queue(Stream::Err).hand_over(Stream::Err, format!("{line}\n").into_bytes(), true);
+    let mark = if OWNER.load(Ordering::SeqCst) {
+        "Error: "
+    } else {
+        ""
+    };
+    queue(Stream::Err).hand_over(Stream::Err, format!("{mark}{line}\n").into_bytes(), true);
 }
 
 /// Write `bytes` to standard output and wait until they are there. `Ok(false)` once a signal has
@@ -94,6 +102,7 @@ pub(crate) fn interrupt() {
 
 /// This process is a deployment owner, whose log is all that is left of it: wait longer for it.
 pub(crate) fn owner_log() {
+    OWNER.store(true, Ordering::SeqCst);
     AT_THE_END.store(1000, Ordering::SeqCst);
 }
 

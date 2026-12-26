@@ -8,6 +8,8 @@
 
 #[path = "withdrawn_readiness/owner_log.rs"]
 mod owner_log;
+#[path = "withdrawn_readiness/stale_stop.rs"]
+mod stale_stop;
 #[path = "withdrawn_readiness/stop_order.rs"]
 mod stop_order;
 #[path = "withdrawn_readiness/unmarked.rs"]
@@ -71,6 +73,14 @@ fn module() {
     reiny::run_with(options, |cloudy| serve(cloudy, mode, PathBuf::from(root))).expect("module");
 }
 
+/// Write a file that another process reads, so that it is there whole or not at all.
+fn hand_over(path: &Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    std::fs::write(&part, content)?;
+    std::fs::rename(&part, path)
+}
+
 /// A host that withdraws its readiness while the one thread that would act on it is blocked.
 fn blocked_host(options: RuntimeOptions, root: &Path) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -92,8 +102,8 @@ fn blocked_host(options: RuntimeOptions, root: &Path) {
             .expect("child");
         child.wait_ready().await.expect("child ready");
         cloudy.ready().expect("ready");
-        std::fs::write(
-            root.join("blocked-host.pid"),
+        hand_over(
+            &root.join("blocked-host.pid"),
             std::process::id().to_string(),
         )
         .expect("pid");
@@ -145,8 +155,8 @@ fn own_session(mode: &str, root: &Path) {
     let engine = Arc::new(Zenoh::from_session(session_of_the_arguments()));
     let options = RuntimeOptions::from_args("module", Arc::clone(&engine));
     let ready = |cloudy: &ModuleContext| -> reiny::Result<()> {
-        std::fs::write(
-            root.join(format!("{mode}.pid")),
+        hand_over(
+            &root.join(format!("{mode}.pid")),
             std::process::id().to_string(),
         )?;
         cloudy.ready()
@@ -170,7 +180,7 @@ fn own_session(mode: &str, root: &Path) {
             Ok(())
         });
         let said = result.map_or_else(|error| format!("{error:#}"), |()| "ok".to_owned());
-        std::fs::write(root.join(format!("{mode}.result")), said).expect("result");
+        hand_over(&root.join(format!("{mode}.result")), said).expect("result");
         return;
     }
     // A program that runs its own loop: what it exits with says nothing about the reason.
@@ -210,8 +220,8 @@ fn own_session(mode: &str, root: &Path) {
 }
 
 async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Result<()> {
-    std::fs::write(
-        root.join(format!("{mode}.pid")),
+    hand_over(
+        &root.join(format!("{mode}.pid")),
         std::process::id().to_string(),
     )?;
     if mode == "host" {
@@ -281,7 +291,7 @@ struct Deployment {
     root: tempfile::TempDir,
     name: String,
     /// The router every module and the owner connect to.
-    _router: zenoh::Session,
+    router: zenoh::Session,
     /// Set where the test holds the owner's log.
     log: Option<owner_log::Log>,
 }
@@ -413,6 +423,8 @@ impl Deployment {
         } else {
             std::os::unix::process::CommandExt::process_group(&mut apply, 0);
         }
+        // As from inside a module of another deployment: no process may be given this.
+        apply.env("REINY_SPAWNED", "outer:18446744073709551615");
         let apply = apply
             .arg(root.path())
             .stdin(Stdio::null())
@@ -422,7 +434,7 @@ impl Deployment {
         let deployment = Self {
             root,
             name,
-            _router: router,
+            router,
             log,
         };
         Ok((deployment, apply))

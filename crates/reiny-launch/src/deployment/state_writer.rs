@@ -10,7 +10,7 @@ use super::{BTreeMap, Context, Duration, FileLock, Instant, Path, PathBuf, Resul
 /// How long the loop gives a disk that keeps up, before it goes on without it.
 const PATIENCE: Duration = Duration::from_millis(100);
 /// How long the owner waits for a disk where it cannot go on without it.
-const SAVE_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const SAVE_LIMIT: Duration = Duration::from_secs(10);
 
 type Job = Box<dyn FnOnce(&Path) -> Result<()> + Send>;
 
