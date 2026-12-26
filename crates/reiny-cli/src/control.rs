@@ -28,6 +28,9 @@ struct State {
     ended_by: Signal,
 }
 
+/// How long after a cancellation a read may still end by itself.
+const READ_ON: std::time::Duration = std::time::Duration::from_secs(1);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Message {
@@ -120,8 +123,9 @@ impl Control {
             .ended_by
     }
 
-    /// What `read` returns, or the cancellation if that comes first. A prepared file may be a
-    /// pipe whose writer has nothing to give, and a signal that is handled ends no read.
+    /// What `read` returns. A prepared file may be a pipe whose writer has nothing to give, and
+    /// a signal that is handled ends no read: a read that is not done [`READ_ON`] after the
+    /// cancellation is left behind. One that is delivering still tells which deployment was meant.
     pub(crate) fn unless_cancelled<T: Send + 'static>(
         &self,
         read: impl FnOnce() -> T + Send + 'static,
@@ -133,7 +137,14 @@ impl Control {
         loop {
             match result.recv_timeout(std::time::Duration::from_millis(20)) {
                 Ok(value) => return Ok(value),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.check()?,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self
+                        .cancelled_at()
+                        .is_some_and(|at| at.elapsed() >= READ_ON)
+                    {
+                        self.check()?;
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
         }

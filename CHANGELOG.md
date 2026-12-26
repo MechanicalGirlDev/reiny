@@ -13,7 +13,8 @@
   SIGHUP while it starts now stops what it has started. Until now the deployment
   went on starting. Do not wrap such a command in `timeout` where it should go on:
   `--ready-timeout` limits the wait. Over a connection that can drop, use `nohup`.
-- `apply --prepared` that waits for a pipe to give the file ends at a signal too.
+- `apply --prepared` that waits for a pipe to give the file ends at a signal too, 1 s after
+  it.
 - This lifts the known limit of 0.12.1 that `docker stop` and a service manager give no
   cleanup: `--stop-signal SIGINT` and `KillSignal=SIGINT` are no longer needed.
 
