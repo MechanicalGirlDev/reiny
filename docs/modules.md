@@ -1569,6 +1569,10 @@ applied, whether anything is running, and how to see and stop the deployment.
   the owner stops the modules in its order. `KillMode=mixed` alone gives no cleanup at all,
   and the default, `control-group`, signals a driver together with what needs it. The
   default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s.
+- The cleanup is cut off 2 s (real time) after the request or the end of the lease. A module
+  that cannot run meanwhile (memory exhausted, swapping, `SIGSTOP`) does not finish it, and
+  the times given for a stop (`docker stop -t 15`) hold only on a host that is not in that
+  state. Release the motors first, and do everything slow after that.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
