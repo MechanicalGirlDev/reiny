@@ -26,6 +26,8 @@
 //! `Caps.attachment = false`: fingerprints travel in Hello, not arbitrary per-frame attachments.
 //! Outgoing data and requests must supply a matching fingerprint before reaching the link.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -88,7 +90,7 @@ type Responder = Shared<Box<dyn RawQuery>>;
 #[derive(Default)]
 struct State {
     peer: Option<PeerInfo>,
-    /// Shared so that a callback runs after the lock is released: it may block (a full Fifo) or
+    /// Shared so that a callback runs after the lock is released: it may block or
     /// publish, and neither may hold up `put`.
     subscribers: Vec<(u64, Key, Shared<Sample>)>,
     responders: Vec<(u64, Key, Responder)>,
@@ -189,7 +191,7 @@ impl LinkEngine {
         let host = Arc::new(host);
         let state = Arc::new(Mutex::new(State::default()));
         let (stop, stopped) = oneshot::channel();
-        // A thread of its own: a callback may block (a full Fifo), and on a runtime worker it
+        // A thread of its own: a callback may block, and on a runtime worker it
         // would take the driver, and with it every send, down with it.
         let runtime = Handle::current();
         let events = Arc::downgrade(&host);

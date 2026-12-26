@@ -5,6 +5,10 @@ cdylib_name = "reiny_ffi"
 package_name = "dev.mechanicalgirl.reiny"
 cdylib_name = "reiny_ffi"
 
+# `message` is a property of Kotlin's `Throwable`, so the generated error did not compile.
+[bindings.kotlin.rename]
+"FfiError.Failure.message" = "reason"
+
 [bindings.swift]
 module_name = "Reiny"
 ffi_module_name = "ReinyFFI"

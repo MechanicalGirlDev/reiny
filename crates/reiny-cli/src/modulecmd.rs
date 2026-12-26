@@ -23,6 +23,7 @@ use crate::bus::KEY_ROOT;
 mod observer;
 mod planning;
 use observer::BusObserver;
+use observer::bounded::{Bounded, LIMITS};
 pub(crate) use planning::plan;
 
 /// How long `status` waits for an owner that it has asked. As long as `stop` does: an owner
@@ -101,14 +102,14 @@ fn observe(root: &Path) -> Result<(DeploymentStatus, bool)> {
                 }
                 (None, _) => "No status has been recorded yet.",
             };
-            eprintln!("reiny status: {what}\n{why}\n{shown}");
+            err!("reiny status: {what}\n{why}\n{shown}");
             // Its own record, and its process holds the root: it runs, answer or not.
             if let Some(record) = &mut record {
                 record.owner_alive = pid.is_some();
             }
         }
         Err(error) => {
-            eprintln!("reiny status: cannot tell whether the deployment owner runs: {error:#}");
+            err!("reiny status: cannot tell whether the deployment owner runs: {error:#}");
         }
     }
     let record = record.context("deployment has no recorded state")?;
@@ -120,7 +121,7 @@ fn notice_of_a_slow_answer() -> mpsc::Sender<()> {
     let (waiting, answered) = mpsc::channel();
     let notice = std::thread::Builder::new().spawn(move || {
         if answered.recv_timeout(STATUS_NOTICE) == Err(RecvTimeoutError::Timeout) {
-            eprintln!(
+            err!(
                 "reiny status: the deployment owner has not answered for {} s; waiting up to {} s.",
                 STATUS_NOTICE.as_secs(),
                 STATUS_WAIT.as_secs()
@@ -146,10 +147,11 @@ pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     if json {
         print_json(&state)?;
     } else {
-        println!("{}", serde_json::to_string_pretty(&state)?);
+        result!("{}", serde_json::to_string_pretty(&state)?);
     }
     // A script must not take an old record for the state of now. stderr has said why.
     if unsure {
+        crate::output::finish();
         std::process::exit(1);
     }
     Ok(())
@@ -166,19 +168,21 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         match reiny_launch::root_is_owned(&root) {
             Ok(true) => compare_with_record(path, &root)?,
             Ok(false) => {}
-            Err(error) => crate::warn(format_args!(
+            Err(error) => err!(
                 "warning: the owner lock cannot be read: {error:#}; stopping without \
                  comparing the names"
-            )),
+            ),
         }
     }
     let state = reiny_launch::stop(&root)?;
+    // It is JSON with `--json` or without. Asked for with `--json` it is the result, which a
+    // script reads whole or is told; without, the stop is what was asked for, and it is done.
     if json {
-        print_json(&state)
+        print_json(&state)?;
     } else {
-        println!("{}", serde_json::to_string_pretty(&state)?);
-        Ok(())
+        out!("{}", serde_json::to_string_pretty(&state)?);
     }
+    Ok(())
 }
 
 /// Refuse, or warn, as the record of the running owner says. A deployment that ended is
@@ -205,7 +209,7 @@ fn compare_with_record(manifest: &Path, root: &Path) -> Result<()> {
         return Ok(());
     }
     if let Some(warning) = refuse_another_deployment(manifest, root, || Ok(record?.deployment))? {
-        crate::warn(format_args!("warning: {warning}"));
+        err!("warning: {warning}");
     }
     Ok(())
 }
@@ -266,8 +270,10 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
     let prepared: PreparedDeployment =
         serde_json::from_slice(&std::fs::read(path)?).context("reading prepared deployment")?;
     prepared.verify()?;
-    let observer = BusObserver::open(&prepared)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let observer = BusObserver::new(prepared.domain.clone());
+    let observer = Bounded::new(observer, LIMITS, Arc::clone(&stop));
+    observer.configure(&prepared)?;
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
         .context("installing owner stop handler")?;
@@ -411,7 +417,7 @@ pub(crate) fn root_dir(path: &Path) -> Result<PathBuf> {
 }
 
 fn print_json(value: &impl Serialize) -> Result<()> {
-    println!("{}", serde_json::to_string_pretty(value)?);
+    result!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }
 

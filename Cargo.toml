@@ -56,6 +56,7 @@ unused_lifetimes = "warn"
 # so that the allows below can override them (higher priority wins).
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
 
 # --- Keep panic paths and shortcuts out of library code ---
 # Replace unwrap/expect/panic in public code with error types. Tests and build.rs

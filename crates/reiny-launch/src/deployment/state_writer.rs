@@ -2,6 +2,7 @@
 //! must hold back neither a stop nor the owner's loop.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::{BTreeMap, Context, Duration, FileLock, Instant, Path, PathBuf, Result};
@@ -9,7 +10,7 @@ use super::{BTreeMap, Context, Duration, FileLock, Instant, Path, PathBuf, Resul
 /// How long the loop gives a disk that keeps up, before it goes on without it.
 const PATIENCE: Duration = Duration::from_millis(100);
 /// How long the owner waits for a disk where it cannot go on without it.
-const SAVE_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const SAVE_LIMIT: Duration = Duration::from_secs(10);
 
 type Job = Box<dyn FnOnce(&Path) -> Result<()> + Send>;
 
@@ -113,6 +114,21 @@ impl StateWriter {
         queue.handed += 1;
         queue.stalled_since.get_or_insert_with(Instant::now);
         self.0.changed.notify_all();
+    }
+
+    /// Run `job` on the writer's thread, which a disk that hangs may hold for good, and hand
+    /// back what it gives. What nobody waits for any more is dropped there.
+    pub(super) fn ask<T: Send + 'static>(
+        &self,
+        path: PathBuf,
+        job: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Receiver<T> {
+        let (sender, answer) = sync_channel(1);
+        self.write(path, move |path| {
+            drop(sender.send(job(path)));
+            Ok(())
+        });
+        answer
     }
 
     /// Whether something handed over is still unwritten.

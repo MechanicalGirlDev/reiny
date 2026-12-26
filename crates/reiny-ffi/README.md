@@ -139,7 +139,9 @@ LocalBus sessions communicate only with sessions attached to that same object.
 Use the generated `.kt` source in package `dev.mechanicalgirl.reiny`, the
 native library for each target architecture, and JNA 5. The generated source
 specifies its imports; Kotlin objects support deterministic `.use { ... }`
-cleanup. Compile `bindings/kotlin/Smoke.kt` together with the generated source:
+cleanup. The text of an error is in `FfiException.Failure.reason` here, not
+`message` as in the other languages, because `Throwable` has a `message` of its
+own. Compile `bindings/kotlin/Smoke.kt` together with the generated source:
 
 ```sh
 kotlinc bindings/generated/kotlin/dev/mechanicalgirl/reiny/*.kt bindings/kotlin/Smoke.kt \
@@ -208,8 +210,9 @@ async Python application, or Node.js event loop. Rust async callers should use
 reject calls inside an active Tokio runtime.
 
 Each subscription uses the receive-buffer policy from its prepared contract;
-the default is a 256-message FIFO with backpressure. Drain it to avoid stalling
-delivery. `receive(timeout_ms)` returns no
+the default is a 256-message FIFO. When it is full its oldest message is dropped,
+also on a `command` input, and the publisher is not held back: drain it, and send
+what must not be lost as a service call whose reply you check. `receive(timeout_ms)` returns no
 message on timeout or shutdown, and the two look alike: a loop asks
 `Session.is_shutdown()`, or it is killed without cleanup. See
 [a binding module has to ask whether it is stopping](../../docs/modules.md#a-binding-module-has-to-ask-whether-it-is-stopping). Concurrent receivers compete for the same
@@ -218,6 +221,22 @@ receives and prevents further receive delivery. Releasing a publisher or subscri
 after `ready()` requests a shutdown too, so keep them for as long as the module
 runs. It is cooperative shutdown,
 not forced disposal; it does not revoke publisher handles or remove presence.
+
+Nothing is printed when samples are dropped. Ask the subscription:
+
+```python
+stats = subscription.stats()
+if stats.dropped:
+    print(f"{stats.dropped} of {stats.received} samples were dropped")
+```
+
+`received` is every live sample that reached the subscription's receive buffer, those
+dropped later included, and `dropped` is the received samples that a full buffer threw
+away before they could be read; a retained value of `replay: last` is in neither.
+In one result `dropped` is never larger than `received`.
+The call does not wait for a `receive` in progress and works after a shutdown. It is
+`stats()` in Python, Kotlin, Swift, Ruby, C++, JavaScript and TypeScript, `Stats()` in
+C#, `reiny_subscription_stats` in C, and `stats()` of the Rust subscribers.
 
 ## Checks
 

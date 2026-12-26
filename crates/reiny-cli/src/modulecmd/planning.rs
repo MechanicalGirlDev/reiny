@@ -1,9 +1,20 @@
 use super::{
     BTreeMap, DeploymentClient, DeploymentPlan, IsTerminal, Path, Result, Serialize, print_json,
 };
+use anyhow::Context as _;
 
 pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
     let plan = DeploymentPlan::load(path, update)?;
+    let reported = report(&plan, json);
+    if update {
+        // Whatever fails now, the revisions have been taken.
+        reported.context("the lock file of the Git modules has been written")
+    } else {
+        reported
+    }
+}
+
+fn report(plan: &DeploymentPlan, json: bool) -> Result<()> {
     let current = DeploymentClient::find(&plan.workspace_path(""))?
         .map(|client| client.status())
         .transpose()?;
@@ -13,21 +24,21 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
             "stop the existing owner before changing deployment or domain"
         );
     }
-    let changes = planned_changes(&plan, current.as_ref());
+    let changes = planned_changes(plan, current.as_ref());
     if json {
         print_json(&PlanView {
-            declaration: &plan,
+            declaration: plan,
             changes: &changes,
         })?;
     } else {
-        println!("deployment {} (domain {})", plan.deployment, plan.domain);
+        result!("deployment {} (domain {})", plan.deployment, plan.domain);
         for (namespace, binary, builds, bindings) in plan.native_processes() {
             let preparation = if builds {
                 "check declared build"
             } else {
                 "verify installed binary"
             };
-            println!("  {namespace}: {binary} — {preparation}");
+            result!("  {namespace}: {binary} — {preparation}");
             for (port, input) in &bindings.inputs {
                 let routes = plan
                     .routes_to(namespace, port)
@@ -44,32 +55,33 @@ pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
                         }
                     })
                     .collect::<Vec<_>>();
-                println!(
+                result!(
                     "    in.{port}: {} <- {}",
                     input.contract.type_name,
                     routes.join(", ")
                 );
             }
             for (port, output) in &bindings.outputs {
-                println!(
+                result!(
                     "    out.{port}: {} {:?}",
-                    output.contract.type_name, output.contract.kind
+                    output.contract.type_name,
+                    output.contract.kind
                 );
             }
         }
         for (address, source) in plan.resource_origins() {
-            println!("  artifact {address} ← {}", source.display());
+            result!("  artifact {address} ← {}", source.display());
         }
         for (name, binary) in plan.host_executables() {
-            println!("  host {name}: {binary}");
+            result!("  host {name}: {binary}");
         }
         for (namespace, factory, revision, host) in plan.component_placements() {
-            println!("  {namespace}: {factory}@{revision} on {host}");
+            result!("  {namespace}: {factory}@{revision} on {host}");
         }
         for change in &changes {
-            println!("  {}: {}", change.action, change.namespace);
+            result!("  {}: {}", change.action, change.namespace);
         }
-        print_flow(&plan);
+        print_flow(plan)?;
     }
     Ok(())
 }
@@ -136,7 +148,7 @@ fn planned_changes(
     changes
 }
 
-fn print_flow(plan: &DeploymentPlan) {
+fn print_flow(plan: &DeploymentPlan) -> Result<()> {
     let namespaces: Vec<_> = plan
         .native_processes()
         .map(|(namespace, ..)| namespace)
@@ -192,8 +204,9 @@ fn print_flow(plan: &DeploymentPlan) {
         .collect();
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     for line in crate::flowart::render(&names, &edges, color) {
-        println!("{line}");
+        result!("{line}");
     }
+    Ok(())
 }
 
 #[derive(Serialize)]

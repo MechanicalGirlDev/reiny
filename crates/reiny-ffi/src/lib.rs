@@ -1,6 +1,8 @@
 //! Foreign-language handles for prepared, named module endpoints.
 //! Synchronous methods run on ordinary threads; endpoint handles retain the session.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use reiny::{DeclaredPublisher, ModuleContext, RawEnvelope, RawSubscriber, RuntimeOptions};
 use std::future::Future;
 use std::sync::Arc;
@@ -204,6 +206,7 @@ impl Session {
             .raw_input(name, type_name, schema)
             .map_err(failure)?;
         Ok(Arc::new(Subscription {
+            stats: Box::new(receiver.stats_reader()),
             receiver: tokio::sync::Mutex::new(receiver),
             session: self.clone(),
         }))
@@ -246,15 +249,38 @@ impl Publisher {
     }
 }
 
+/// What the receive buffer of a [`Subscription`] has done since it was opened.
+///
+/// In one result `dropped` is never larger than `received`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SubscriberStats {
+    /// Every live sample that reached the subscription's receive buffer, those dropped later
+    /// included. A retained value of `replay: last` is in neither count.
+    pub received: u64,
+    /// The received samples that a full buffer threw away before they could be read.
+    pub dropped: u64,
+}
+
 /// Named input with contract-owned receive buffering.
 #[derive(uniffi::Object)]
 pub struct Subscription {
     receiver: tokio::sync::Mutex<RawSubscriber>,
+    /// Not behind `receiver`, which a waiting [`Subscription::receive`] holds.
+    stats: Box<dyn Fn() -> reiny::SubscriberStats + Send + Sync>,
     session: Arc<Session>,
 }
 
 #[uniffi::export]
 impl Subscription {
+    /// The counts so far. Returns at once, also while another thread waits in
+    /// [`receive`](Self::receive) and after a shutdown.
+    pub fn stats(&self) -> SubscriberStats {
+        let reiny::SubscriberStats {
+            received, dropped, ..
+        } = (self.stats)();
+        SubscriberStats { received, dropped }
+    }
+
     /// Receive within the deadline, including time waiting for concurrent callers.
     pub fn receive(&self, timeout_ms: u64) -> Result<Option<Message>, FfiError> {
         self.session.wait(async {

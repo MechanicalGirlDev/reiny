@@ -24,6 +24,7 @@ mod lifecycle;
 mod rejection;
 mod staged;
 mod support;
+mod told;
 mod unresponsive;
 
 const PATIENCE: Duration = Duration::from_secs(5);

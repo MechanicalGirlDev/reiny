@@ -22,6 +22,7 @@ use std::time::Duration;
 use prost::Message;
 
 use crate::bus_metadata::declare_schema;
+use crate::deferred_log;
 use crate::engine::{Engine, Guard, Key, RawQuery};
 use crate::shutdown::Shutdown;
 use crate::{MessageType, Result, Service};
@@ -125,7 +126,9 @@ impl<S: Service> RpcServer<S> {
 fn reply_err(query: Box<dyn RawQuery>, message: String) {
     let key = query.key().clone();
     if let Err(e) = query.reply_err(message.into_bytes()) {
-        tracing::warn!(key = %key, error = %e, "reply_err failed");
+        deferred_log::write(move || {
+            tracing::warn!(key = %key, error = %e, "reply_err failed");
+        });
     }
 }
 

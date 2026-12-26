@@ -328,18 +328,20 @@ const CHILD_STOP_BOUND: Duration = Duration::from_millis(1500);
 /// cleans up after shutdown (makes hardware safe, say), keep its `JoinHandle` and await it inside
 /// `user`, on every way out of it.
 ///
-/// A module of a deployment also shuts down when the deployment owner is gone, and is ended two
-/// seconds later; see [`ModuleContext::open`].
+/// A module of a deployment also shuts down when the deployment owner is gone, or is stopping it
+/// and cannot ask it to over the bus, and is ended two seconds later; see
+/// [`ModuleContext::open`].
 pub fn run_with<F, Fut>(opts: RuntimeOptions, user: F) -> Result<()>
 where
     F: FnOnce(ModuleContext) -> Fut,
     Fut: Future<Output = Result<()>>,
 {
     if opts.install_tracing {
+        // A line that cannot be written is lost, and the failure is not reported: the report goes
+        // to standard error with `eprintln!`, which panics when that fails too, as on a full disk.
+        // That takes the logging thread with it, and a log in a cleanup would end the program.
         let _ = tracing_subscriber::fmt()
             .with_max_level(opts.max_level())
-            // A line that cannot be written is lost. Telling of that on stderr panics where
-            // stderr takes nothing either, and a log in a cleanup would end the program there.
             .log_internal_errors(false)
             .try_init();
     }

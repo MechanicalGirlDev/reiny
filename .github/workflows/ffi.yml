@@ -27,6 +27,7 @@ permissions:
 jobs:
   smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       REINY_FFI_LIBRARY: ${{ github.workspace }}/target/debug/libreiny_ffi.so
     steps:
@@ -55,6 +56,15 @@ jobs:
         run: |
           cp "$REINY_FFI_LIBRARY" bindings/generated/python/
           PYTHONPATH=bindings/generated/python python bindings/python/smoke.py
+      # Red also when a module runs no test at all.
+      - name: Python native tests
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE/bindings/python"
+          REINY_COMPONENT_LIBRARY="$REINY_FFI_LIBRARY" REINY_STEP_LIBRARY="$REINY_FFI_LIBRARY" \
+            REINY_JOB_LIBRARY="$REINY_FFI_LIBRARY" \
+            timeout 300 python bindings/python/run_native_tests.py \
+            test_component test_step_semantics test_component_process \
+            test_component_step test_component_job test_old_library
       - name: JavaScript and TypeScript native smoke
         working-directory: bindings/javascript
         run: |
@@ -63,6 +73,29 @@ jobs:
           npm test
           npm run smoke
           npm run smoke:typescript
+      # The toolchains of the next three come with the runner image.
+      - name: Kotlin native smoke
+        run: |
+          curl -sSfLO --max-time 60 --retry 3 https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.17.0/jna-5.17.0.jar
+          echo "b3a9408e7c51e08ef0e3bfcc08f443f6ec0f6191ba8cd7c18d53d2b22e5bdbc0  jna-5.17.0.jar" | sha256sum --check
+          kotlinc bindings/generated/kotlin/dev/mechanicalgirl/reiny/*.kt bindings/kotlin/Smoke.kt \
+            -cp jna-5.17.0.jar -include-runtime -d target/reiny-kotlin-smoke.jar
+          java -Djna.library.path=target/debug \
+            -cp target/reiny-kotlin-smoke.jar:jna-5.17.0.jar SmokeKt
+      - name: Swift native smoke
+        run: |
+          generated=bindings/generated/swift
+          map="-fmodule-map-file=$generated/ReinyFFI.modulemap"
+          swiftc -emit-library -emit-module -module-name Reiny "$generated/Reiny.swift" \
+            -I "$generated" -Xcc "$map" -L target/debug -lreiny_ffi \
+            -emit-module-path "$generated/Reiny.swiftmodule" -o "$generated/libReiny.so"
+          swiftc bindings/swift/Smoke.swift -I "$generated" -L "$generated" -lReiny \
+            -Xcc "$map" -L target/debug -lreiny_ffi -o target/reiny-swift-smoke
+          LD_LIBRARY_PATH="target/debug:$generated" target/reiny-swift-smoke
+      - name: Ruby native smoke
+        run: |
+          gem install --user-install --no-document ffi --version 1.17.4
+          LD_LIBRARY_PATH=target/debug ruby -I bindings/generated/ruby bindings/ruby/smoke.rb
       - name: C and C++ native smoke
         run: |
           cc -std=c11 -Wall -Wextra -Werror -Icrates/reiny-ffi/include \

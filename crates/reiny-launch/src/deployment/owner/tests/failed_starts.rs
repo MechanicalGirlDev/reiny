@@ -157,6 +157,7 @@ impl Deployment {
     pub(super) fn retry_now(&mut self) -> Result<Option<Duration>> {
         let due = self.owner.retries.get_mut(&self.name).context("no retry")?;
         *due = Instant::now();
+        self.owner.writer.wait(Duration::from_secs(10));
         let observed = Instant::now();
         self.owner.observe()?;
         Ok(self.retry_delay_since(observed))
@@ -197,7 +198,7 @@ impl Deployment {
     }
 }
 
-pub(super) fn one_module(
+pub(in crate::deployment::owner) fn one_module(
     root: &Path,
     script: &str,
     configure: impl FnOnce(&mut RunSpec),

@@ -41,6 +41,8 @@
 //! tested with no network at all: `RuntimeOptions::new(id, Arc::new(Local::new()))`.
 //!
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,6 +53,7 @@ mod bus_metadata;
 pub mod component;
 #[path = "managed/config.rs"]
 mod contract_io;
+mod deferred_log;
 pub mod encoded;
 pub mod engine;
 pub mod job;

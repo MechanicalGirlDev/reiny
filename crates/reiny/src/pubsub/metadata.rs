@@ -4,6 +4,7 @@ use std::marker::PhantomData;
 
 use tokio::sync::mpsc;
 
+use crate::deferred_log;
 use crate::engine::{self, Engine, Guard, Key, RawQuery, SCHEMA_CHUNK};
 use crate::shutdown::Shutdown;
 use crate::{Descriptor, Result};
@@ -32,7 +33,10 @@ pub(crate) fn declare_schema(
         &reply_key,
         Box::new(move |query: Box<dyn RawQuery>| {
             if let Err(e) = query.reply(&callback_key, descriptor.file_set.to_vec(), None) {
-                tracing::warn!(key = %callback_key, error = %e, "schema reply failed");
+                let key = callback_key.clone();
+                deferred_log::write(move || {
+                    tracing::warn!(key = %key, error = %e, "schema reply failed");
+                });
             }
         }),
     )

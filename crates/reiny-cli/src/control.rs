@@ -121,6 +121,8 @@ impl Control {
     }
 
     fn cancel_by(&self, signal: Signal, error: Option<String>) {
+        // First: `active` holds the lock below while it waits for an output.
+        crate::output::interrupt();
         let mut state = self
             .state
             .lock()

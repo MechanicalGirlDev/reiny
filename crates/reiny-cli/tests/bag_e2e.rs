@@ -233,6 +233,23 @@ fn record_info_play_round_trip_and_live_guard() {
         "info lacks the Probe fingerprint: {info_out}"
     );
 
+    // A table that was not written is not a success; a reader that has gone changes nothing.
+    let print_to = |stdout: std::process::Stdio| {
+        let mut command = Command::new(BIN);
+        command.args(["bag", "info"]).arg(&bag).stdout(stdout);
+        command.output().expect("info")
+    };
+    let unread = print_to(std::io::pipe().expect("pipe").1.into());
+    assert_eq!(unread.status.code(), Some(0), "info into a closed pipe");
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        let output = print_to(full.expect("/dev/full").into());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(said.contains("writing to standard output"), "{said}");
+    }
+
     // --- play: into another domain, with the source rewritten to bag, and picked up on the test side ---
     let mut playing_bindings = bindings;
     playing_bindings.inputs.clear();
@@ -275,6 +292,60 @@ fn record_info_play_round_trip_and_live_guard() {
         .declare_subscriber("reiny/v3/replay/**/@out/*/*")
         .wait()
         .expect("replay sub");
+    // A little out of order behind the first message that `--start` lets through: at once.
+    let disordered = bag.with_extension("disordered.mcap");
+    restamp(&bag, &disordered, |index, first| {
+        Some(first + [0, 600_000_000, 550_000_000][usize::from(index > 0) + usize::from(index > 1)])
+    });
+    let mut args = play_args("disordered");
+    args.extend(["--start".into(), "0.5".into()]);
+    let finished = finishes(&disordered, args);
+    std::fs::remove_file(&disordered).expect("remove the disordered bag");
+    let said = String::from_utf8_lossy(&finished.stderr);
+    assert!(
+        finished.status.success(),
+        "play of a disordered bag: {said}"
+    );
+
+    // The recorder's clock was set back by an hour after the third message, and what follows is
+    // 32 s apart, 4 s at this rate: those pauses are kept.
+    let set_back = bag.with_extension("set-back.mcap");
+    restamp(&bag, &set_back, |index, first| {
+        let early = first + index * 10_000_000;
+        let late = || first - 3_600_000_000_000 + (index - 3) * 32_000_000_000;
+        Some(if index < 3 { early } else { late() })
+    });
+    let began = std::time::Instant::now();
+    let finished = finishes(&set_back, play_args("set-back"));
+    let took = began.elapsed();
+    std::fs::remove_file(&set_back).expect("remove the set back bag");
+    let said = String::from_utf8_lossy(&finished.stderr);
+    assert!(finished.status.success(), "{said}");
+    assert!(
+        took >= Duration::from_secs(8),
+        "the pauses were not kept: {took:?}"
+    );
+    assert_eq!(
+        said.matches("clock of the recorder was set back").count(),
+        1,
+        "{said}"
+    );
+
+    // A rate that would leave no pauses, or never end one.
+    for rate in ["nan", "inf", "0", "-1"] {
+        let mut args = play_args("rate");
+        let at = args.iter().position(|it| it == "--rate").expect("--rate");
+        args.splice(at..at + 2, [format!("--rate={rate}")]);
+        let mut command = Command::new(BIN);
+        command.args(["bag", "play"]).arg(&bag).args(args);
+        let outcome = command.output().expect("play");
+        let said = String::from_utf8_lossy(&outcome.stderr);
+        assert!(
+            !outcome.status.success() && said.contains("--rate"),
+            "{rate}: {said}"
+        );
+    }
+
     // Looped, so that the player is still up while its messages arrive.
     let player = Player(
         Command::new(BIN)
@@ -369,4 +440,49 @@ fn record_info_play_round_trip_and_live_guard() {
     drop(probe_pub);
     let _ = std::fs::remove_file(&bag);
     std::fs::remove_file(bindings_path).unwrap();
+}
+
+/// `reiny bag play` of `bag`, which has to end by itself: a replay that waits for a stamp fails
+/// here rather than hang.
+fn finishes<A: AsRef<std::ffi::OsStr>>(
+    bag: &std::path::Path,
+    args: impl IntoIterator<Item = A>,
+) -> std::process::Output {
+    let mut command = Command::new(BIN);
+    command.args(["bag", "play"]).arg(bag).args(args);
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut play = Player(command.spawn().expect("spawn play"));
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while play.0.try_wait().expect("play status").is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "still playing after 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut output = std::process::Output {
+        status: play.0.wait().expect("play status"),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    let stderr = play.0.stderr.as_mut().expect("piped");
+    std::io::Read::read_to_end(stderr, &mut output.stderr).expect("stderr");
+    output
+}
+
+/// `bag`, with the times that `stamp` gives for a message's index and the first time.
+fn restamp(bag: &std::path::Path, out: &std::path::Path, stamp: impl Fn(u64, u64) -> Option<u64>) {
+    let bytes = std::fs::read(bag).expect("read bag");
+    let file = std::fs::File::create(out).expect("create bag");
+    let mut writer = mcap::Writer::new(std::io::BufWriter::new(file)).expect("writer");
+    let mut first = None;
+    for (index, message) in (0..).zip(mcap::MessageStream::new(&bytes).expect("bag")) {
+        let mut message = message.expect("message");
+        let first = *first.get_or_insert(message.log_time);
+        message.log_time = stamp(index, first).unwrap_or(message.log_time);
+        writer.write(&message).expect("write");
+    }
+    writer.finish().expect("finish");
 }

@@ -17,9 +17,13 @@ use super::{DeploymentPhase, DeploymentStatus, OwnedProcess, START_GRACE, STOP_G
 mod assignment;
 mod channel;
 mod codec;
+mod door;
 mod events;
+mod replace;
 mod shutdown;
 mod spawn;
+use super::lifelines::Lifelines;
+pub(super) use spawn::{Staged, stage};
 mod status;
 mod tick;
 
@@ -46,7 +50,7 @@ enum Admission {
 }
 
 struct Session {
-    listener: Option<TcpListener>,
+    door: Option<door::Door>,
     channel: Option<channel::Channel>,
     identity: SessionIdentity,
     nonce: Option<protocol::Nonce>,
@@ -57,6 +61,8 @@ struct Session {
     startup_deadline: Instant,
     stop_deadline: Option<Instant>,
     stop_reason: Option<StopReason>,
+    /// The owner asked for the stop, before the host reported an outcome of its own.
+    stop_requested: bool,
     failure: Option<String>,
     remote: Option<super::remote::RemoteOwnership>,
     gate: Option<super::remote::Gate>,
@@ -64,6 +70,8 @@ struct Session {
 }
 
 pub(super) struct Hosted {
+    /// Set by the owner, which watches its loop while hosts are replaced.
+    pub(in crate::deployment) lifelines: Lifelines,
     // Drop the processes before sessions: SSH verification readers wait for EOF.
     children: BTreeMap<String, OwnedProcess>,
     sessions: BTreeMap<String, Session>,
@@ -71,6 +79,11 @@ pub(super) struct Hosted {
     admission: Admission,
     deadline: Instant,
     digest: String,
+    /// Hosts of an earlier admission that a replacement leaves running.
+    kept: BTreeSet<String>,
+    /// Whether the plan that a replacement takes the place of has a host that suspends the
+    /// deployment.
+    replaced_suspends: bool,
     writer: Arc<StateWriter>,
 }
 
@@ -81,6 +94,7 @@ impl Hosted {
         writer: Arc<StateWriter>,
     ) -> Result<Self> {
         Ok(Self {
+            lifelines: Lifelines::default(),
             writer,
             children: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -88,6 +102,8 @@ impl Hosted {
             admission: Admission::Preparing,
             deadline: Instant::now() + START_GRACE,
             digest: super::digest(&serde_json::to_vec(prepared)?),
+            kept: BTreeSet::new(),
+            replaced_suspends: false,
         })
     }
 
@@ -137,4 +153,5 @@ pub(super) fn validate(
     Ok(())
 }
 
+pub use replace::restarts_every_component_host;
 pub(super) use status::install;

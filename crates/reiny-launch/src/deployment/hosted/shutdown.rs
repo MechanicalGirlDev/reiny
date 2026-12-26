@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::super::PreparedDeployment;
+use super::super::{PreparedDeployment, suspends_anywhere};
 use protocol::{HostOutcome, Milliseconds};
 
 use super::{
@@ -57,7 +57,31 @@ impl Session {
     }
 }
 
+pub(super) fn suspends(desired: &PreparedDeployment, name: &str) -> bool {
+    desired
+        .component_hosts
+        .get(name)
+        .is_some_and(|host| host.spec.on_failure == crate::FailurePolicy::SuspendDeployment)
+}
+
 impl Hosted {
+    /// Stop the hosts being admitted and leave the kept ones running.
+    fn abandon_admission(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+    ) -> Result<()> {
+        self.admission = Admission::Active;
+        deployment.phase = DeploymentPhase::Degraded;
+        let stop = (StopReason::AdmissionAborted, Instant::now() + STOP_GRACE);
+        for name in desired.component_hosts.keys() {
+            if !self.kept.contains(name) {
+                self.request_stop(deployment, name, stop)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn fail(
         &mut self,
         desired: &PreparedDeployment,
@@ -65,58 +89,73 @@ impl Hosted {
         name: &str,
         error: &str,
     ) -> Result<()> {
-        let status = deployment
-            .component_hosts
-            .get_mut(name)
-            .context("failed host status missing")?;
-        if status.error.is_none() {
-            status.error = Some(error.to_owned());
-        } else if !status
-            .cleanup_errors
-            .iter()
-            .any(|existing| existing == error)
-        {
-            status.cleanup_errors.push(error.to_owned());
+        let turned_away = self
+            .sessions
+            .get(name)
+            .and_then(|session| session.door.as_ref()?.turned_away());
+        match turned_away {
+            Some(why) => {
+                let error = format!("{error}; {why}");
+                record(deployment, name, &error)?;
+            }
+            None => record(deployment, name, error)?,
         }
-        for instance in deployment
-            .components
-            .values_mut()
-            .filter(|instance| instance.host == name)
+        // A host that was asked to stop has nothing left to decide.
+        if self
+            .sessions
+            .get(name)
+            .is_some_and(|session| session.stop_requested)
         {
-            instance.error.get_or_insert_with(|| error.to_owned());
+            return Ok(());
         }
-        deployment
-            .error
-            .get_or_insert_with(|| format!("{name}: {error}"));
         match self.admission {
-            Admission::Preparing | Admission::Committing | Admission::Activating => self.stop_all(
-                desired,
-                deployment,
-                StopReason::AdmissionAborted,
-                DeploymentPhase::Failed,
-            ),
-            Admission::Active => {
-                let policy = desired
-                    .component_hosts
-                    .get(name)
-                    .context("failed host missing")?
-                    .spec
-                    .on_failure;
-                match policy {
-                    crate::FailurePolicy::Report => {
-                        deployment.phase = DeploymentPhase::Degraded;
-                        self.stop_one(deployment, name)
-                    }
-                    crate::FailurePolicy::SuspendDeployment => self.stop_all(
-                        desired,
-                        deployment,
-                        StopReason::DeploymentFailure,
-                        DeploymentPhase::Suspended,
-                    ),
+            Admission::Preparing | Admission::Committing | Admission::Activating
+                if self.kept.is_empty() =>
+            {
+                self.stop_all(
+                    desired,
+                    deployment,
+                    StopReason::AdmissionAborted,
+                    DeploymentPhase::Failed,
+                )
+            }
+            // A replacement failed: the new hosts are stopped, or everything is.
+            Admission::Preparing | Admission::Committing | Admission::Activating
+                if !self.kept.contains(name) =>
+            {
+                if self.replaced_suspends || suspends_anywhere(desired) {
+                    self.suspend(desired, deployment)
+                } else {
+                    self.abandon_admission(desired, deployment)
+                }
+            }
+            // A host that runs: its own policy decides.
+            Admission::Preparing
+            | Admission::Committing
+            | Admission::Activating
+            | Admission::Active => {
+                if suspends(desired, name) {
+                    self.suspend(desired, deployment)
+                } else {
+                    deployment.phase = DeploymentPhase::Degraded;
+                    self.stop_one(deployment, name)
                 }
             }
             Admission::Aborting(_) | Admission::Finished => Ok(()),
         }
+    }
+
+    fn suspend(
+        &mut self,
+        desired: &PreparedDeployment,
+        deployment: &mut DeploymentStatus,
+    ) -> Result<()> {
+        self.stop_all(
+            desired,
+            deployment,
+            StopReason::DeploymentFailure,
+            DeploymentPhase::Suspended,
+        )
     }
 
     pub(in crate::deployment) fn stop_all(
@@ -144,7 +183,7 @@ impl Hosted {
         )
     }
 
-    fn request_stop(
+    pub(super) fn request_stop(
         &mut self,
         deployment: &mut DeploymentStatus,
         name: &str,
@@ -158,7 +197,8 @@ impl Hosted {
             return Ok(());
         }
         session.stop_deadline = Some(stop.1);
-        session.listener = None;
+        session.stop_requested = true;
+        session.door = None;
         session.nonce = None;
         session.phase = Phase::Stopping;
         status::phase(deployment, name, HostPhase::Stopping);
@@ -270,11 +310,38 @@ impl Hosted {
             .get_mut(name)
             .context("missing reaped host session")?;
         session.channel = None;
-        session.listener = None;
+        session.door = None;
         session.gate = None;
         session.phase = Phase::Terminal;
         Ok(())
     }
+}
+
+fn record(deployment: &mut DeploymentStatus, name: &str, error: &str) -> Result<()> {
+    let status = deployment
+        .component_hosts
+        .get_mut(name)
+        .context("failed host status missing")?;
+    if status.error.is_none() {
+        status.error = Some(error.to_owned());
+    } else if !status
+        .cleanup_errors
+        .iter()
+        .any(|existing| existing == error)
+    {
+        status.cleanup_errors.push(error.to_owned());
+    }
+    for instance in deployment
+        .components
+        .values_mut()
+        .filter(|instance| instance.host == name)
+    {
+        instance.error.get_or_insert_with(|| error.to_owned());
+    }
+    deployment
+        .error
+        .get_or_insert_with(|| format!("{name}: {error}"));
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -319,7 +386,7 @@ mod tests {
     fn session(writer: &Arc<StateWriter>) -> Session {
         Session {
             writer: Arc::clone(writer),
-            listener: None,
+            door: None,
             channel: None,
             identity: record().identity,
             nonce: None,
@@ -333,6 +400,7 @@ mod tests {
             startup_deadline: Instant::now(),
             stop_deadline: Some(Instant::now()),
             stop_reason: Some(StopReason::Requested),
+            stop_requested: true,
             failure: None,
             remote: Some(record()),
             gate: None,

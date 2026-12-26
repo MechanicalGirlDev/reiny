@@ -1,5 +1,10 @@
 //! Module deployment, typed bus inspection and build-time schema tools.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+#[macro_use]
+mod output;
+
 mod applycmd;
 mod bridgecmd;
 mod bundle;
@@ -9,12 +14,10 @@ mod control;
 mod data;
 mod flowart;
 mod modulecmd;
-mod ownerlog;
 mod preparecmd;
 mod project;
 mod signals;
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -167,26 +170,37 @@ enum Command {
 
 fn main() -> std::process::ExitCode {
     let mut cancelled = false;
-    let code = match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            ownerlog::say(&format!("{error:#}"));
-            if matches!(
-                error.downcast_ref::<reiny_launch::PrepareError>(),
-                Some(reiny_launch::PrepareError::Cancelled)
-            ) {
-                cancelled = true;
-                std::process::ExitCode::from(130)
-            } else {
-                std::process::ExitCode::FAILURE
+    let code = {
+        // Also when unwinding: the lines handed over are still to be written.
+        let _written = Written;
+        match run() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                output::last(&format!("{error:#}"));
+                if matches!(
+                    error.downcast_ref::<reiny_launch::PrepareError>(),
+                    Some(reiny_launch::PrepareError::Cancelled)
+                ) {
+                    cancelled = true;
+                    std::process::ExitCode::from(130)
+                } else {
+                    std::process::ExitCode::FAILURE
+                }
             }
         }
     };
-    ownerlog::finish();
     // Only now: the deployment is cleaned up and everything is said.
     match signals::noted_end() {
         Some(signal) if cancelled => signals::end_by(signal),
         _ => code,
+    }
+}
+
+struct Written;
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        output::finish();
     }
 }
 
@@ -265,8 +279,8 @@ fn dispatch(command: Command) -> Result<()> {
             modulecmd::stop(&path, json)
         }
         Command::Supervise { prepared } => {
-            let log = ownerlog::start().context("starting the log thread")?;
-            init_tracing_into("info", move || log.clone());
+            output::owner_log();
+            init_tracing("info");
             modulecmd::supervise(&prepared)
         }
         Command::Bundle {
@@ -326,9 +340,9 @@ fn capabilities(json: bool) -> Result<()> {
         controlled_apply: true,
     };
     if json {
-        println!("{}", serde_json::to_string(&capabilities)?);
+        result!("{}", serde_json::to_string(&capabilities)?);
     } else {
-        println!("{}", serde_json::to_string_pretty(&capabilities)?);
+        result!("{}", serde_json::to_string_pretty(&capabilities)?);
     }
     Ok(())
 }
@@ -364,30 +378,17 @@ fn positional_module(argv: &[String]) -> Option<PathBuf> {
     (!first.starts_with('-') && !COMMANDS.contains(&first.as_str())).then(|| PathBuf::from(first))
 }
 
-/// A line for standard error that may be lost. `eprintln!` panics when it cannot be
-/// written, and nothing on the way to a stop may fail for that.
-pub(crate) fn warn(line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
 fn init_tracing(level: &str) {
-    init_tracing_into(level, std::io::stderr);
-}
-
-fn init_tracing_into<W>(level: &str, writer: W)
-where
-    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
-{
     let level = tracing::Level::from_str(level).unwrap_or(tracing::Level::INFO);
     if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(level)
-        .with_writer(writer)
+        .with_writer(|| output::Log)
         // A line that cannot be written is lost. `tracing` would say so with `eprintln!`,
         // which panics when standard error is what takes no writes.
         .log_internal_errors(false)
         .try_init()
     {
-        eprintln!("tracing already initialized: {error}");
+        err!("tracing already initialized: {error}");
     }
 }
 

@@ -39,6 +39,8 @@
 //! - `qos` configures only the ROS endpoint; it cannot override the reiny port's policy.
 //!   [`DdsQos`] specifies DDS reliability independently of reiny congestion control.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use prost::Message as ProstMessage;

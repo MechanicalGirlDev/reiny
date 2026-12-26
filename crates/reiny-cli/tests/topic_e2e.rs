@@ -7,7 +7,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -133,6 +133,28 @@ fn reiny_with_policy(
     buffer: reiny::bindings::ReceiveBuffer,
     replay: reiny::bindings::Replay,
 ) -> Output {
+    reiny_into(args, buffer, replay, Stdio::piped())
+}
+
+/// `reiny` with a standard output that takes `stdout`.
+fn reiny_into(
+    args: &[&str],
+    buffer: reiny::bindings::ReceiveBuffer,
+    replay: reiny::bindings::Replay,
+    stdout: Stdio,
+) -> Output {
+    reiny_run(args, buffer, replay, |mut command| {
+        command.stdout(stdout).output().expect("spawn reiny")
+    })
+}
+
+/// `reiny` as `run` starts it and waits for it.
+fn reiny_run(
+    args: &[&str],
+    buffer: reiny::bindings::ReceiveBuffer,
+    replay: reiny::bindings::Replay,
+    run: impl FnOnce(Command) -> Output,
+) -> Output {
     let bindings =
         std::env::temp_dir().join(format!("reiny-topic-bindings-{}.json", std::process::id()));
     let mut contract: reiny::bindings::ModuleBindings = serde_yaml::from_str(
@@ -157,7 +179,8 @@ fn reiny_with_policy(
     }
     let report = bindings.with_extension("report.json");
     std::fs::write(&bindings, serde_json::to_vec(&contract).unwrap()).unwrap();
-    let output = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    command
         .args(args)
         .env("REINY_MODULE_REPORT", &report)
         .args(["--name", "sim"])
@@ -170,9 +193,8 @@ fn reiny_with_policy(
             endpoint(),
             "--zenoh-mode",
             "client",
-        ])
-        .output()
-        .expect("spawn reiny");
+        ]);
+    let output = run(command);
     std::fs::remove_file(bindings).unwrap();
     if data && output.status.success() {
         let actual: reiny::bindings::ModuleReport =
@@ -411,6 +433,101 @@ fn topic_node_service_against_live_launch() {
         "raw hex of \"probe\": {out}"
     );
 
+    // `echo | head`: with its reader gone, a command that goes on printing ends quietly.
+    let live_only = |args: &[&str], stdout: Stdio| {
+        let began = std::time::Instant::now();
+        let buffer = reiny::bindings::ReceiveBuffer::Fifo;
+        let output = reiny_into(args, buffer, reiny::bindings::Replay::Live, stdout);
+        let took = began.elapsed();
+        assert!(took.as_secs() < 30, "{args:?} went on for {took:?}");
+        output
+    };
+    for command in ["echo", "hz", "bw"] {
+        let unread = std::io::pipe().unwrap().1;
+        let args = ["topic", command, "Probe", "--duration", "60"];
+        let output = live_only(&args, unread.into());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{command}: {said}");
+        assert!(!said.contains("panicked"), "{command}: {said}");
+    }
+    // A full disk is a failure of `echo`, and an ordinary one.
+    #[cfg(target_os = "linux")]
+    {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+        let args = ["topic", "echo", "Probe", "--duration", "60"];
+        let output = live_only(&args, full.unwrap().into());
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{said}");
+        assert!(said.contains("writing to standard output"), "{said}");
+    }
+
+    // A result is not written: 1 for a full disk, the usual code for a reader that has gone.
+    for args in [
+        &["topic", "list"][..],
+        &["node", "list"],
+        &["node", "info", "ctrl"],
+        &["service", "list"],
+        &["service", "call", "Add", r#"{"a": 1, "b": 2}"#],
+    ] {
+        let buffer = reiny::bindings::ReceiveBuffer::Fifo;
+        let into = |stdout: Stdio| reiny_into(args, buffer, reiny::bindings::Replay::Live, stdout);
+        let unread = into(std::io::pipe().unwrap().1.into());
+        let said = String::from_utf8_lossy(&unread.stderr);
+        assert_eq!(unread.status.code(), Some(0), "{args:?}: {said}");
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+            let output = into(full.unwrap().into());
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {said}");
+            assert!(
+                said.contains("writing to standard output"),
+                "{args:?}: {said}"
+            );
+            let called = said.contains("the service was called");
+            assert_eq!(called, args[1] == "call", "{args:?}: {said}");
+        }
+    }
+
+    // With an output that takes nothing and is not closed, Ctrl+C ends them all the same.
+    #[cfg(unix)]
+    for command in ["echo", "hz", "bw"] {
+        let args = ["topic", command, "Probe"];
+        let buffer = reiny::bindings::ReceiveBuffer::Fifo;
+        let output = reiny_run(
+            &args,
+            buffer,
+            reiny::bindings::Replay::Live,
+            |mut it: Command| {
+                let (_reader, writer) = full_pipe();
+                let mut child = it
+                    .stdout(writer)
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn");
+                std::thread::sleep(Duration::from_secs(4));
+                assert!(
+                    child.try_wait().expect("status").is_none(),
+                    "{command} ended"
+                );
+                let kill = Command::new("kill")
+                    .args(["-INT", &child.id().to_string()])
+                    .status();
+                assert!(kill.expect("kill").success());
+                let began = std::time::Instant::now();
+                while child.try_wait().expect("status").is_none() {
+                    if began.elapsed() > Duration::from_secs(10) {
+                        child.kill().expect("kill");
+                        panic!("{command} does not answer Ctrl+C");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                child.wait_with_output().expect("output")
+            },
+        );
+        assert_eq!(output.status.code(), Some(0), "{command}");
+    }
+
     // The SDK, not a CLI-specific queue, implements latest buffering and retained replay.
     live.store(false, Ordering::SeqCst);
     let _retained = fab
@@ -528,4 +645,24 @@ fn topic_node_service_against_live_launch() {
         !reiny(&["topic", "pub", "Nope", "{}"]).status.success(),
         "an undescribed type must fail rather than guess"
     );
+}
+
+/// A pipe filled to the last byte, which stays so while the reader is held.
+#[cfg(unix)]
+fn full_pipe() -> (std::io::PipeReader, std::io::PipeWriter) {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+
+    let (reader, mut writer) = std::io::pipe().expect("pipe");
+    let fd = writer.as_raw_fd();
+    // SAFETY: `fd` is the open write end that `writer` holds.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: as above.
+    let set = |flags: libc::c_int| assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
+    set(flags | libc::O_NONBLOCK);
+    for chunk in [4096, 1] {
+        while writer.write(&vec![b'x'; chunk]).is_ok() {}
+    }
+    set(flags & !libc::O_NONBLOCK);
+    (reader, writer)
 }

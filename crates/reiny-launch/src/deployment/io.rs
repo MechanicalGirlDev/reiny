@@ -257,7 +257,7 @@ pub(super) mod held {
         Hold(directory.to_owned())
     }
 
-    pub(super) fn wait(path: &Path) -> std::io::Result<()> {
+    pub(in crate::deployment) fn wait(path: &Path) -> std::io::Result<()> {
         let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
         if refused.iter().any(|directory| path.starts_with(directory)) {
             return Err(std::io::ErrorKind::StorageFull.into());

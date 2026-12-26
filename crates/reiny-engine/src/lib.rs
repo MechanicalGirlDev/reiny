@@ -11,8 +11,9 @@
 //!
 //! - **reiny owns the receive buffers.** An engine only calls a callback per sample / event / query,
 //!   and it must call them from a **non-async thread** (which is what zenoh does; `Local` uses a
-//!   dedicated one). reiny's callbacks only push onto a channel, and a full Fifo blocks the engine's
-//!   thread (exactly as zenoh's `FifoChannel` does).
+//!   dedicated one). reiny's callbacks only push onto a buffer and never wait for its reader: a
+//!   full one drops its oldest sample. A callback that blocks holds up the engine's thread, with
+//!   every subscription and `@stop` on it.
 //! - **A callback that panics ends the engine.** Nothing may go on looking healthy while its
 //!   delivery is dead: from then on publishing fails, the engine's presence tokens are gone for
 //!   every observer and new ones are never seen, so that whoever watches can act. The other
@@ -27,6 +28,8 @@
 //!   [`RawReplies::next`] — which must be **cancel-safe** (it sits in a `Subscriber::recv` select arm).
 //! - Features an engine lacks are declared through [`Caps`]. reiny turns a missing feature into a
 //!   build-time error (never a silent downgrade). The exception is attachments: without them a
+
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

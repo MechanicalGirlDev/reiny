@@ -70,7 +70,7 @@ pub enum Replay {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "BufferRepr", into = "BufferRepr")]
 pub enum ReceiveBuffer {
-    /// The bounded, blocking default queue.
+    /// The default queue of 256 samples, in order. Full, it drops the oldest; nothing waits.
     #[default]
     Fifo,
     /// Discard the oldest sample on overflow.

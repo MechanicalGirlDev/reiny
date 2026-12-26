@@ -263,8 +263,7 @@ fn ensure_whole(ending: &Ending, out: &str) -> Result<()> {
 
 /// Print a line; one that cannot be written must not end the recorder another way.
 fn say(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "{line}");
+    out!("{line}");
 }
 
 /// What becomes of a file that is not complete by its deadline. An owner kills 2 s after its
@@ -314,7 +313,6 @@ const OUTLASTS_THE_KILL: Duration = Duration::from_secs(5);
 /// Say that the file is incomplete and end the process after `stay`: the thread that writes it
 /// does not return. If it does after all, the file is completed and the process ends before that.
 fn give_up(out: &str, written: u64, stay: Duration) -> ! {
-    use std::io::Write;
     let line = format!(
         "{out} — incomplete file: the disk did not take the rest in time ({written} messages \
          handed to the file, of which fewer may be readable)"
@@ -322,9 +320,8 @@ fn give_up(out: &str, written: u64, stay: Duration) -> ! {
     aside(move || say(&line));
     std::thread::sleep(stay);
     let error = format!("incomplete file: {out}");
-    aside(move || {
-        let _ = writeln!(std::io::stderr(), "{error}");
-    });
+    err!("{error}");
+    crate::output::finish();
     std::process::exit(1)
 }
 
@@ -396,12 +393,14 @@ enum RecordEvent<'a> {
 }
 
 fn record_event(event: &RecordEvent<'_>) -> Result<()> {
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(&mut stdout, event)?;
-    writeln!(stdout)?;
-    stdout.flush()?;
+    crate::output::deliver(event_line(event)?)?;
     Ok(())
+}
+
+fn event_line(event: &RecordEvent<'_>) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 enum PendingRecord {
@@ -428,6 +427,7 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let untold = stop.clone();
     let runtime = tokio::runtime::Runtime::new()?;
     let interrupt = stop.clone();
     crate::signals::on_stop(move |_| {
@@ -452,15 +452,23 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     };
     let mut registered = register_record(engine, bindings, contracts, domain, stop)?;
     anyhow::ensure!(!*stopping.borrow(), "bag registration cancelled");
-    record_event(&RecordEvent::BagReady {
+    let ready = event_line(&RecordEvent::BagReady {
         v: 1,
         domain: &registered.domain,
         inputs: registered.bindings.inputs.len(),
         sources: registered.contracts.len(),
     })?;
+    // Waited for beside the recording, which a reader that is slow must not hold.
+    let told = std::thread::spawn(move || {
+        crate::output::deliver(ready).inspect_err(|_| {
+            untold.send_replace(true);
+        })
+    });
     let result = runtime.block_on(registered.record_pending(args, &mut state, &mut stopping));
     // Even a rejected sample leaves an inspectable finalized file, but never a success sentinel.
     state.writer.finish().map_err(anyhow::Error::msg)?;
+    told.join()
+        .map_err(|_| anyhow::anyhow!("writing `bag_ready` panicked"))??;
     let count = result?;
     record_event(&RecordEvent::BagFinished {
         v: 1,
@@ -926,8 +934,8 @@ fn play(args: &PlayArgs) -> Result<()> {
         "bag play requires --map recorded-key=output"
     );
     let domain = args.bus.domain();
-    if args.rate <= 0.0 {
-        bail!("--rate must be positive");
+    if !(args.rate.is_finite() && args.rate > 0.0) {
+        bail!("--rate must be a positive number");
     }
     let bytes =
         std::fs::read(&args.file).with_context(|| format!("reading {}", args.file.display()))?;
@@ -970,11 +978,23 @@ fn play(args: &PlayArgs) -> Result<()> {
         tracing::warn!("no messages in the selected range");
         return Ok(());
     }
-    let first = msgs[0].0;
+    for time in msgs.iter().filter_map(|it| it.set_back_to) {
+        tracing::warn!(
+            "the clock of the recorder was set back: the replay goes on from {} without waiting",
+            utc_full(time)
+        );
+    }
+    let first = msgs[0].at;
 
     loop {
         let t0 = Instant::now();
-        for (log_time, channel_id, data) in &msgs {
+        for Due {
+            at,
+            channel_id,
+            data,
+            ..
+        } in &msgs
+        {
             if stop.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -982,7 +1002,8 @@ fn play(args: &PlayArgs) -> Result<()> {
                 continue;
             };
             // Sleep to an absolute deadline (so it does not drift the way accumulated relative sleeps do).
-            let target = t0 + Duration::from_nanos(((log_time - first) as f64 / args.rate) as u64);
+            // What is a little older than the first one played is due at once.
+            let target = t0 + after(at.saturating_sub(first), args.rate);
             while !stop.load(Ordering::SeqCst) && Instant::now() < target {
                 std::thread::sleep(
                     target
@@ -1194,30 +1215,77 @@ fn declare_play_channels(
     Ok(channels)
 }
 
-/// Read an MCAP linearly, cut to `--start` / `--duration`, yielding (`log_time`, `channel_id`, `data`).
-fn replay_order(
-    bytes: &[u8],
-    start: Option<f64>,
-    duration: Option<f64>,
-) -> Result<Vec<(u64, u16, Vec<u8>)>> {
-    let mut first: Option<u64> = None;
+/// A message older than the newest one before it by more than this: the recorder's clock was set
+/// back. By less, it is only out of order.
+///
+/// Five inputs of 100 to 1000 Hz step back 5 ms at most, on two cores too: this is 20 times that.
+const SET_BACK: u64 = 100_000_000;
+
+/// The time of a replay at rate 1, in ns from the first message of the file. It follows the
+/// stamps, except where the clock was set back: there it goes on without a pause.
+#[derive(Default)]
+struct Timeline {
+    /// A stamp and its time in the replay, from which the following stamps are counted.
+    base: Option<(u64, u64)>,
+    /// The newest stamp since then.
+    newest: u64,
+}
+
+impl Timeline {
+    /// When the message stamped `time`, the next one of the file, is due, and whether the clock
+    /// was set back before it.
+    fn due(&mut self, time: u64) -> (u64, bool) {
+        let (stamp, at) = *self.base.get_or_insert((time, 0));
+        if time.saturating_add(SET_BACK) < self.newest {
+            let now = at.saturating_add(self.newest.saturating_sub(stamp));
+            self.base = Some((time, now));
+            self.newest = time;
+            return (now, true);
+        }
+        self.newest = self.newest.max(time);
+        (at.saturating_add(time.saturating_sub(stamp)), false)
+    }
+}
+
+/// How long after the start a message due `at` ns into the replay is sent.
+fn after(at: u64, rate: f64) -> Duration {
+    Duration::from_nanos((at as f64 / rate) as u64)
+}
+
+struct Due {
+    /// See [`Timeline`].
+    at: u64,
+    channel_id: u16,
+    data: Vec<u8>,
+    /// The stamp of this message, if the clock was set back before it.
+    set_back_to: Option<u64>,
+}
+
+/// Read an MCAP linearly, in the order of the file, cut to `--start` / `--duration` of the replay.
+fn replay_order(bytes: &[u8], start: Option<f64>, duration: Option<f64>) -> Result<Vec<Due>> {
+    let mut timeline = Timeline::default();
     let mut out = Vec::new();
     for msg in mcap::MessageStream::new(bytes).map_err(anyhow::Error::msg)? {
         let msg = msg.map_err(anyhow::Error::msg)?;
-        let base = *first.get_or_insert(msg.log_time);
-        let offset_ns = msg.log_time.saturating_sub(base);
+        let (at, set_back) = timeline.due(msg.log_time);
         if let Some(s) = start
-            && offset_ns < (s * 1e9) as u64
+            && at < (s * 1e9) as u64
         {
             continue;
         }
         if let Some(d) = duration {
+            // Not the end of the bag: a later message can be a little earlier.
             let from = start.unwrap_or(0.0);
-            if offset_ns > ((from + d) * 1e9) as u64 {
-                break;
+            if at > ((from + d) * 1e9) as u64 {
+                continue;
             }
         }
-        out.push((msg.log_time, msg.channel.id, msg.data.into_owned()));
+        out.push(Due {
+            at,
+            channel_id: msg.channel.id,
+            data: msg.data.into_owned(),
+            set_back_to: set_back.then_some(msg.log_time),
+        });
     }
     Ok(out)
 }
@@ -1246,7 +1314,7 @@ fn info(args: &InfoArgs) -> Result<()> {
     let start = stats.message_start_time;
     let end = stats.message_end_time;
     let span_s = (end.saturating_sub(start)) as f64 / 1e9;
-    println!(
+    result!(
         "{}  {:.1} s  ({} → {})  {} messages",
         args.file.display(),
         span_s,
@@ -1264,7 +1332,7 @@ fn info(args: &InfoArgs) -> Result<()> {
     domains.sort_unstable();
     domains.dedup();
     if !domains.is_empty() {
-        println!("domain: {}", domains.join(", "));
+        result!("domain: {}", domains.join(", "));
     }
 
     // One row per channel: source / type / count / mean Hz / latched / schema + fingerprint.
@@ -1308,9 +1376,12 @@ fn info(args: &InfoArgs) -> Result<()> {
             .fingerprint
             .as_deref()
             .map_or(String::new(), |f| format!("  {f}"));
-        println!(
+        result!(
             "  {:<w_src$}  {:<w_ty$}  {:>7}  {:>6.1} Hz  {latched}  schema {schema}{fp}",
-            r.source, r.ty, r.count, r.hz,
+            r.source,
+            r.ty,
+            r.count,
+            r.hz,
         );
     }
     Ok(())
@@ -1639,5 +1710,105 @@ mod tests {
         assert_eq!(utc_stamp(1_756_289_642_000_000_000), "20250827-101402");
         // A leap day: 2024-02-29 00:00:00 UTC = 1709164800
         assert_eq!(civil(1_709_164_800), (2024, 2, 29, 0, 0, 0));
+    }
+
+    /// When each of the stamps (in ms) is sent, in ms after the start, and how often the clock
+    /// was set back.
+    fn schedule(stamps: &[u64], rate: f64) -> (Vec<u64>, usize) {
+        let mut timeline = Timeline::default();
+        let mut jumps = 0;
+        let due = stamps.iter().map(|stamp| {
+            let (at, set_back) = timeline.due(stamp * 1_000_000);
+            jumps += usize::from(set_back);
+            u64::try_from(after(at, rate).as_millis()).unwrap()
+        });
+        (due.collect(), jumps)
+    }
+
+    #[test]
+    fn what_is_a_little_out_of_order_is_sent_at_once() {
+        // A millisecond, then exactly 100 ms, behind the newest one.
+        let (due, jumps) = schedule(&[5000, 5100, 5099, 5200, 5100, 5300], 1.0);
+        assert_eq!(due, [0, 100, 99, 200, 100, 300]);
+        assert_eq!(jumps, 0);
+    }
+
+    /// Small steps back add up: each is measured from the newest stamp, not from the one before.
+    #[test]
+    fn it_is_the_newest_stamp_that_the_next_one_is_measured_from() {
+        let (due, jumps) = schedule(&[5000, 6000, 5950, 5890, 5990], 1.0);
+        assert_eq!(due, [0, 1000, 950, 1000, 1100]);
+        assert_eq!(jumps, 1);
+    }
+
+    #[test]
+    fn a_clock_set_back_keeps_the_pauses_that_follow() {
+        // By 30 s in the middle of a recording, and not below its first stamp.
+        let (due, jumps) = schedule(&[100_000, 160_000, 130_000, 130_500, 131_000], 1.0);
+        assert_eq!(due, [0, 60_000, 60_000, 60_500, 61_000]);
+        assert_eq!(jumps, 1);
+        // Below the first stamp.
+        let (due, jumps) = schedule(&[100_000, 101_000, 40_000, 42_000], 1.0);
+        assert_eq!(due, [0, 1000, 1000, 3000]);
+        assert_eq!(jumps, 1);
+    }
+
+    #[test]
+    fn every_setting_back_counts_and_the_rate_applies_after_it() {
+        let stamps = [100_000, 104_000, 50_000, 52_000, 10_000, 9_999, 16_000];
+        let (due, jumps) = schedule(&stamps, 2.0);
+        assert_eq!(due, [0, 2000, 2000, 3000, 3000, 3000, 6000]);
+        assert_eq!(jumps, 2);
+    }
+
+    #[test]
+    fn a_message_far_ahead_is_waited_for_and_the_clock_then_counts_as_set_back() {
+        let (due, jumps) = schedule(&[10_000, 11_000, 1_000_000, 12_000, 13_000], 1.0);
+        assert_eq!(due, [0, 1000, 990_000, 990_000, 991_000]);
+        assert_eq!(jumps, 1);
+    }
+
+    /// A bag with one message per time, in that order.
+    fn bag_of(times_ms: &[u64]) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut writer = mcap::Writer::new(&mut bytes).unwrap();
+        let channel = writer
+            .add_channel(0, "key", "protobuf", &BTreeMap::new())
+            .unwrap();
+        for (sequence, time) in (0..).zip(times_ms) {
+            let header = mcap::records::MessageHeader {
+                channel_id: channel,
+                sequence,
+                log_time: time * 1_000_000,
+                publish_time: 0,
+            };
+            writer.write_to_known_channel(&header, &[]).unwrap();
+        }
+        writer.finish().unwrap();
+        drop(writer);
+        bytes.into_inner()
+    }
+
+    /// `--start` and `--duration` count the seconds of the replay, not stamps.
+    #[test]
+    fn start_and_duration_count_along_the_replay() {
+        let bag = bag_of(&[100_000, 110_000, 50_000, 52_000, 54_000]);
+        let at = |start, duration| -> Vec<u64> {
+            let due = replay_order(&bag, start, duration).unwrap();
+            due.iter().map(|it| it.at / 1_000_000_000).collect()
+        };
+        assert_eq!(at(None, None), [0, 10, 10, 12, 14]);
+        assert_eq!(at(None, Some(5.0)), [0]);
+        assert_eq!(at(Some(10.0), Some(2.0)), [10, 10, 12]);
+        assert_eq!(at(Some(11.0), None), [12, 14]);
+    }
+
+    /// A message past the end of `--duration` does not end the bag: the next one can be a little
+    /// earlier, and within it.
+    #[test]
+    fn what_is_past_the_duration_does_not_end_the_replay() {
+        let due = replay_order(&bag_of(&[0, 1050, 960]), None, Some(1.0)).unwrap();
+        let at: Vec<u64> = due.iter().map(|it| it.at / 1_000_000).collect();
+        assert_eq!(at, [0, 960]);
     }
 }

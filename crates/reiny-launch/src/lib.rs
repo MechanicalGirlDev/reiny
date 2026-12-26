@@ -3,6 +3,8 @@
 //! Endpoint aliases resolve to their executable publisher, without forwarding data.
 //! Communication observation is supplied by the CLI; this crate remains engine-neutral.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 mod acquire;
 mod apply_progress;
 mod artifacts;
@@ -26,7 +28,7 @@ pub use deployment::{
     ComponentHostStatus, ComponentStatus, DeploymentClient, DeploymentPhase, DeploymentStatus,
     ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget, StopNotice,
     StopSubscription, TerminalSubscription, last_status, reconcile_remote, remote_ownership,
-    root_is_owned, serve, serve_remote, stop,
+    restarts_every_component_host, root_is_owned, serve, serve_remote, stop,
 };
 pub use modules::{
     ArtifactResource, BUNDLE_SLOT_PREFIX, DeploymentPlan, ExecutableModule, FailurePolicy,

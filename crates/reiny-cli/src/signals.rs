@@ -9,6 +9,11 @@ pub(crate) type Signal = Option<i32>;
 /// Call `stop` for Ctrl+C and for each SIGTERM and SIGHUP. One of the two that whoever started
 /// the command ignores stays ignored (`nohup`). Windows has Ctrl+C only.
 pub(crate) fn on_stop(stop: impl Fn(Signal) + Clone + Send + 'static) -> Result<()> {
+    // Whichever it is, nothing waits for an output without end from here on.
+    let stop = move |signal| {
+        crate::output::interrupt();
+        stop(signal);
+    };
     ctrlc::set_handler({
         let stop = stop.clone();
         move || stop(None)

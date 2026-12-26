@@ -81,14 +81,23 @@ pub(super) fn spare(
     let cancelled = control.check().is_err();
     let state = match &status {
         Ok(status)
+            if status.phase == DeploymentPhase::Stopping
+                && status
+                    .component_hosts
+                    .values()
+                    .any(|host| host.pid.is_some()) =>
+        {
+            Some("so apply did not stop it; its owner is stopping every component host")
+        }
+        Ok(status)
             if status
                 .component_hosts
                 .values()
                 .any(|host| host.pid.is_some()) =>
         {
             Some(
-                "so apply did not stop it; changing a component deployment restarts every \
-                 component host, so the processes running now may be new",
+                "so apply did not stop it; component hosts that the new plan does not affect \
+                 keep running, and the others may be new or stopped",
             )
         }
         Ok(status) if status.modules.values().any(|module| module.pid.is_some()) => {
@@ -117,6 +126,9 @@ pub(super) fn spare(
     let note = if cancelled {
         let plan = match plan {
             Plan::NotSent => "the new plan was not applied".to_owned(),
+            Plan::Unconfirmed(error) if error.contains("nothing was changed") => {
+                format!("the owner refused the new plan ({error})")
+            }
             Plan::Unconfirmed(error) => format!(
                 "the owner did not confirm the new plan ({error}), so it may be partly applied"
             ),
@@ -216,9 +228,17 @@ mod tests {
     }
 
     #[test]
+    fn hosts_that_are_being_stopped_are_not_said_to_keep_running() -> Result<()> {
+        let note = note("stopping", None, Some(7))?.unwrap_or_default();
+        assert!(note.contains("stopping every component host"), "{note}");
+        assert!(!note.contains("keep running"), "{note}");
+        Ok(())
+    }
+
+    #[test]
     fn running_component_hosts_may_have_been_restarted() -> Result<()> {
         let note = note("degraded", None, Some(7))?.unwrap_or_default();
-        assert!(note.contains("restarts every component host"), "{note}");
+        assert!(note.contains("may be new or stopped"), "{note}");
         Ok(())
     }
 
@@ -297,6 +317,14 @@ mod tests {
             assert!(note.contains("the new plan was not applied"), "{note}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn a_refusal_that_changed_nothing_is_not_called_partly_applied() {
+        let plan = Plan::Unconfirmed("the disk does not answer; nothing was changed".into());
+        let note = cancelled_note(Err(anyhow::anyhow!("gone")), &plan).unwrap_or_default();
+        assert!(!note.contains("partly applied"), "{note}");
+        assert!(note.contains("nothing was changed"), "{note}");
     }
 
     #[test]
