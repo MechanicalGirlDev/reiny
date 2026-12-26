@@ -292,32 +292,20 @@ fn record_info_play_round_trip_and_live_guard() {
         .declare_subscriber("reiny/v3/replay/**/@out/*/*")
         .wait()
         .expect("replay sub");
-    // Its second message is older than its first: it is finished at once.
+    // A little out of order behind the first message that `--start` lets through: at once.
     let disordered = bag.with_extension("disordered.mcap");
     restamp(&bag, &disordered, |index, first| {
-        (index == 1).then(|| first - 1_000_000_000)
+        Some(first + [0, 600_000_000, 550_000_000][usize::from(index > 0) + usize::from(index > 1)])
     });
-    let mut play = Player(
-        Command::new(BIN)
-            .args(["bag", "play"])
-            .arg(&disordered)
-            .args(play_args("disordered"))
-            .spawn()
-            .expect("spawn play"),
-    );
-    let until = std::time::Instant::now() + Duration::from_secs(20);
-    let ended = loop {
-        if let Some(status) = play.0.try_wait().expect("play status") {
-            break status;
-        }
-        assert!(
-            std::time::Instant::now() < until,
-            "still playing after 20 s"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let mut args = play_args("disordered");
+    args.extend(["--start".into(), "0.5".into()]);
+    let finished = finishes(&disordered, args);
     std::fs::remove_file(&disordered).expect("remove the disordered bag");
-    assert!(ended.success(), "play of a disordered bag: {ended}");
+    let said = String::from_utf8_lossy(&finished.stderr);
+    assert!(
+        finished.status.success(),
+        "play of a disordered bag: {said}"
+    );
 
     // The recorder's clock was set back by an hour after the third message, and what follows is
     // 32 s apart, 4 s at this rate: those pauses are kept.
@@ -328,12 +316,7 @@ fn record_info_play_round_trip_and_live_guard() {
         Some(if index < 3 { early } else { late() })
     });
     let began = std::time::Instant::now();
-    let finished = Command::new(BIN)
-        .args(["bag", "play"])
-        .arg(&set_back)
-        .args(play_args("set-back"))
-        .output()
-        .expect("play");
+    let finished = finishes(&set_back, play_args("set-back"));
     let took = began.elapsed();
     std::fs::remove_file(&set_back).expect("remove the set back bag");
     let said = String::from_utf8_lossy(&finished.stderr);
@@ -457,6 +440,36 @@ fn record_info_play_round_trip_and_live_guard() {
     drop(probe_pub);
     let _ = std::fs::remove_file(&bag);
     std::fs::remove_file(bindings_path).unwrap();
+}
+
+/// `reiny bag play` of `bag`, which has to end by itself: a replay that waits for a stamp fails
+/// here rather than hang.
+fn finishes<A: AsRef<std::ffi::OsStr>>(
+    bag: &std::path::Path,
+    args: impl IntoIterator<Item = A>,
+) -> std::process::Output {
+    let mut command = Command::new(BIN);
+    command.args(["bag", "play"]).arg(bag).args(args);
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut play = Player(command.spawn().expect("spawn play"));
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while play.0.try_wait().expect("play status").is_none() {
+        assert!(
+            std::time::Instant::now() < until,
+            "still playing after 60 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut output = std::process::Output {
+        status: play.0.wait().expect("play status"),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+    };
+    let stderr = play.0.stderr.as_mut().expect("piped");
+    std::io::Read::read_to_end(stderr, &mut output.stderr).expect("stderr");
+    output
 }
 
 /// `bag`, with the times that `stamp` gives for a message's index and the first time.

@@ -205,9 +205,9 @@ and returns to the head.
 
 `at` is the time of the replay at rate 1. It is `log_time − first log_time` while the log times ascend.
 
-- A message up to 1 s older than the newest one before it is out of order: it is sent at once.
+- A message up to 100 ms older than the newest one before it is out of order: it is sent at once.
 - One that is older by more says that the recorder's clock was set back. It is sent at once too, the pauses after it
-  are those of the recording again, and one warning names its time.
+  are those of the recording again, and one warning for each setting back names its time.
 - A message far ahead is waited for, as any pause of a recording is; Ctrl+C ends the wait. To get past it, use
   `--start` (below) or a higher `--rate`.
 - `--start` and `--duration` count seconds of this replay at rate 1, not differences of log times.

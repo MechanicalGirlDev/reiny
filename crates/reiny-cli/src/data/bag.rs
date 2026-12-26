@@ -1256,7 +1256,9 @@ fn declare_play_channels(
 
 /// A message older than the newest one before it by more than this: the recorder's clock was set
 /// back. By less, it is only out of order.
-const SET_BACK: u64 = 1_000_000_000;
+///
+/// Five inputs of 100 to 1000 Hz step back 5 ms at most, on two cores too: this is 20 times that.
+const SET_BACK: u64 = 100_000_000;
 
 /// The time of a replay at rate 1, in ns from the first message of the file. It follows the
 /// stamps, except where the clock was set back: there it goes on without a pause.
@@ -1764,10 +1766,18 @@ mod tests {
 
     #[test]
     fn what_is_a_little_out_of_order_is_sent_at_once() {
-        // A millisecond, then exactly a second, behind the newest one.
-        let (due, jumps) = schedule(&[5000, 5100, 5099, 5200, 4200, 5300], 1.0);
-        assert_eq!(due, [0, 100, 99, 200, 0, 300]);
+        // A millisecond, then exactly 100 ms, behind the newest one.
+        let (due, jumps) = schedule(&[5000, 5100, 5099, 5200, 5100, 5300], 1.0);
+        assert_eq!(due, [0, 100, 99, 200, 100, 300]);
         assert_eq!(jumps, 0);
+    }
+
+    /// Small steps back add up: each is measured from the newest stamp, not from the one before.
+    #[test]
+    fn it_is_the_newest_stamp_that_the_next_one_is_measured_from() {
+        let (due, jumps) = schedule(&[5000, 6000, 5950, 5890, 5990], 1.0);
+        assert_eq!(due, [0, 1000, 950, 1000, 1100]);
+        assert_eq!(jumps, 1);
     }
 
     #[test]
@@ -1798,17 +1808,17 @@ mod tests {
     }
 
     /// A bag with one message per time, in that order.
-    fn bag_of(times_s: &[u64]) -> Vec<u8> {
+    fn bag_of(times_ms: &[u64]) -> Vec<u8> {
         let mut bytes = std::io::Cursor::new(Vec::new());
         let mut writer = mcap::Writer::new(&mut bytes).unwrap();
         let channel = writer
             .add_channel(0, "key", "protobuf", &BTreeMap::new())
             .unwrap();
-        for (sequence, time) in (0..).zip(times_s) {
+        for (sequence, time) in (0..).zip(times_ms) {
             let header = mcap::records::MessageHeader {
                 channel_id: channel,
                 sequence,
-                log_time: time * 1_000_000_000,
+                log_time: time * 1_000_000,
                 publish_time: 0,
             };
             writer.write_to_known_channel(&header, &[]).unwrap();
@@ -1821,7 +1831,7 @@ mod tests {
     /// `--start` and `--duration` count the seconds of the replay, not stamps.
     #[test]
     fn start_and_duration_count_along_the_replay() {
-        let bag = bag_of(&[100, 110, 50, 52, 54]);
+        let bag = bag_of(&[100_000, 110_000, 50_000, 52_000, 54_000]);
         let at = |start, duration| -> Vec<u64> {
             let due = replay_order(&bag, start, duration).unwrap();
             due.iter().map(|it| it.at / 1_000_000_000).collect()
@@ -1830,5 +1840,14 @@ mod tests {
         assert_eq!(at(None, Some(5.0)), [0]);
         assert_eq!(at(Some(10.0), Some(2.0)), [10, 10, 12]);
         assert_eq!(at(Some(11.0), None), [12, 14]);
+    }
+
+    /// A message past the end of `--duration` does not end the bag: the next one can be a little
+    /// earlier, and within it.
+    #[test]
+    fn what_is_past_the_duration_does_not_end_the_replay() {
+        let due = replay_order(&bag_of(&[0, 1050, 960]), None, Some(1.0)).unwrap();
+        let at: Vec<u64> = due.iter().map(|it| it.at / 1_000_000).collect();
+        assert_eq!(at, [0, 960]);
     }
 }
