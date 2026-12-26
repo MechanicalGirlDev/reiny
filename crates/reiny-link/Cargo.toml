@@ -19,7 +19,7 @@ std = ["dep:tokio", "dep:tracing", "prost/std", "cobs/std"]
 serial = ["std", "dep:tokio-serial"]
 
 [dependencies]
-reiny-core = { path = "../reiny-core", version = "0.12.0" }
+reiny-core = { path = "../reiny-core", version = "0.12.1" }
 # no_std prost (alloc required). Not inherited: the workspace `prost` assumes std.
 prost = { version = "0.14", default-features = false }
 # Framing (COBS) and CRC-16/KERMIT. Both work in no_std.
