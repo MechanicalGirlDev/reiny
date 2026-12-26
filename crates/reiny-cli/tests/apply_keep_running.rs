@@ -3,10 +3,13 @@
 
 #[path = "apply_keep_running/closed_output.rs"]
 mod closed_output;
+mod full_pipe;
+#[path = "apply_keep_running/stuck_output.rs"]
+mod stuck_output;
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -872,26 +875,6 @@ fn ctrl_c_while_building_leaves_the_new_plan_unapplied() -> Result<()> {
     assert_cancelled_and_kept(code, &message, "the new plan was not applied");
     assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
     deployment.stop_leaves_nothing(healthy)
-}
-
-/// SIGTERM and SIGHUP are not handled: `apply` dies without a message.
-#[test]
-fn a_killed_repeated_apply_leaves_the_deployment() -> Result<()> {
-    for kind in ["-TERM", "-HUP"] {
-        let mut deployment = Deployment::new()?;
-        let healthy = deployment.start_healthy()?;
-        deployment.describe(&[
-            ("healthy", Behaviour::Healthy),
-            ("silent", Behaviour::Silent),
-        ])?;
-        let apply = spawn(&deployment, &["apply", "--ready-timeout", READY])?;
-        wait_started(&deployment, "silent")?;
-        signal(kind, &apply.0.id().to_string())?;
-        assert_eq!(finish(apply)?.0, None, "{kind}");
-        assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, healthy);
-        deployment.stop_leaves_nothing(healthy)?;
-    }
-    Ok(())
 }
 
 /// The owner is paused before it can answer, so that Ctrl+C arrives while `apply` has no
@@ -1826,4 +1809,323 @@ fn a_record_that_cannot_be_read_does_not_keep_stop_from_stopping() -> Result<()>
     );
     wait_gone(healthy)?;
     wait_gone(owner)
+}
+
+const INT: i32 = 2;
+const TERM: i32 = 15;
+const HUP: i32 = 1;
+const SIGNALS: [(&str, i32); 3] = [("-INT", INT), ("-TERM", TERM), ("-HUP", HUP)];
+
+/// The stderr of an interrupted `apply` or `run`, which ended as `by` asks for: Ctrl+C
+/// with exit code 130, SIGTERM and SIGHUP by the signal itself.
+fn ended_by(apply: Running, by: i32) -> Result<String> {
+    let mut apply = apply;
+    let mut message = String::new();
+    apply
+        .0
+        .stderr
+        .take()
+        .context("apply stderr")?
+        .read_to_string(&mut message)?;
+    let status = apply.0.wait()?;
+    let expected = if by == INT {
+        (Some(130), None)
+    } else {
+        (None, Some(by))
+    };
+    ensure!(
+        (status.code(), status.signal()) == expected,
+        "ended with {status}, expected {expected:?}: {message}"
+    );
+    Ok(message)
+}
+
+/// The events of an `apply`, read until the one named `wanted`. The rest are drained aside.
+fn until_event(apply: &mut Running, wanted: &str) -> Result<()> {
+    let mut events = BufReader::new(apply.0.stdout.take().context("events")?).lines();
+    loop {
+        let line = events.next().context("apply ended early")??;
+        if serde_json::from_str::<Value>(&line)?["event"] == wanted {
+            break;
+        }
+    }
+    std::thread::spawn(move || events.for_each(drop));
+    Ok(())
+}
+
+#[test]
+fn a_signal_while_a_first_apply_or_run_starts_stops_what_it_started() -> Result<()> {
+    for command in ["apply", "run"] {
+        for detach in [false, true] {
+            for (kind, by) in SIGNALS {
+                let case = format!("{command} detach={detach} {kind}");
+                let mut deployment = Deployment::new()?;
+                deployment.describe(&[("silent", Behaviour::Silent)])?;
+                let mut arguments = vec![command, "--ready-timeout", READY];
+                if detach {
+                    arguments.push("--detach");
+                }
+                let apply = spawn(&deployment, &arguments)?;
+                wait_until("its PID", || Ok(deployment.written_pid("silent").is_ok()))?;
+                let silent = deployment.written_pid("silent")?;
+                signal(kind, &apply.0.id().to_string())?;
+                let message = ended_by(apply, by).context(case.clone())?;
+                assert!(!message.contains("did not stop"), "{case}: {message}");
+                assert!(deployment.client()?.is_none(), "{case}");
+                wait_gone(silent).context(case)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_signal_to_a_first_apply_or_run_that_follows_stops_the_deployment() -> Result<()> {
+    for command in ["apply", "run"] {
+        for (kind, by) in SIGNALS {
+            let case = format!("{command} {kind}");
+            let mut deployment = Deployment::new()?;
+            deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+            let mut apply = spawn(
+                &deployment,
+                &[command, "--events", "jsonl", "--ready-timeout", READY],
+            )?;
+            until_event(&mut apply, "ready")?;
+            let healthy = deployment.written_pid("healthy")?;
+            signal(kind, &apply.0.id().to_string())?;
+            ended_by(apply, by).context(case.clone())?;
+            assert!(deployment.client()?.is_none(), "{case}");
+            wait_gone(healthy).context(case)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_signal_to_an_apply_or_run_that_joined_leaves_the_deployment() -> Result<()> {
+    for command in ["apply", "run"] {
+        for (kind, by) in SIGNALS {
+            let case = format!("{command} {kind}");
+            let mut deployment = Deployment::new()?;
+            let healthy = deployment.start_healthy()?;
+            // Following: the joined command has nothing left to change.
+            let mut follows = spawn(&deployment, &[command, "--events", "jsonl"])?;
+            until_event(&mut follows, "ready")?;
+            signal(kind, &follows.0.id().to_string())?;
+            let message = ended_by(follows, by).context(case.clone())?;
+            assert!(
+                message.contains("did not stop the deployment"),
+                "{case}: {message}"
+            );
+            // Waiting for readiness.
+            deployment.describe(&[
+                ("healthy", Behaviour::Healthy),
+                ("silent", Behaviour::Silent),
+            ])?;
+            let waits = spawn(
+                &deployment,
+                &[command, "--detach", "--ready-timeout", READY],
+            )?;
+            let silent = wait_started(&deployment, "silent")?;
+            signal(kind, &waits.0.id().to_string())?;
+            let message = ended_by(waits, by).context(case.clone())?;
+            assert!(
+                message.contains("did not stop the deployment"),
+                "{case}: {message}"
+            );
+            assert!(alive(healthy)? && alive(silent)?, "{case}");
+            deployment.stop_leaves_nothing(healthy)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_signal_decides_and_a_second_changes_nothing() -> Result<()> {
+    for (first, by, second) in [
+        ("-TERM", TERM, "-INT"),
+        ("-TERM", TERM, "-TERM"),
+        ("-INT", INT, "-TERM"),
+        ("-INT", INT, "-HUP"),
+        ("-HUP", HUP, "-TERM"),
+    ] {
+        let case = format!("{first} then {second}");
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        let apply = spawn(&deployment, &["run", "--ready-timeout", READY])?;
+        wait_until("its PID", || Ok(deployment.written_pid("silent").is_ok()))?;
+        let silent = deployment.written_pid("silent")?;
+        signal(first, &apply.0.id().to_string())?;
+        // The cleanup takes the grace of a stop that nothing answers.
+        std::thread::sleep(Duration::from_millis(300));
+        signal(second, &apply.0.id().to_string())?;
+        ended_by(apply, by).context(case.clone())?;
+        assert!(deployment.client()?.is_none(), "{case}");
+        wait_gone(silent).context(case)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hangup_that_was_ignored_at_the_start_stays_ignored() -> Result<()> {
+    for command in ["apply", "run"] {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+        // As under `nohup`.
+        let mut apply = Running(
+            Command::new("/bin/sh")
+                .args(["-c", "trap '' HUP; exec \"$0\" \"$@\"", BIN])
+                .args([command, "--events", "jsonl", "--ready-timeout", READY])
+                .arg(deployment.root.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        until_event(&mut apply, "ready")?;
+        signal("-HUP", &apply.0.id().to_string())?;
+        std::thread::sleep(Duration::from_secs(1));
+        ensure!(
+            apply.0.try_wait()?.is_none(),
+            "{command} ended on an ignored SIGHUP"
+        );
+        ensure!(
+            deployment.client()?.is_some(),
+            "{command} stopped on an ignored SIGHUP"
+        );
+        signal("-TERM", &apply.0.id().to_string())?;
+        ended_by(apply, TERM)?;
+        assert!(deployment.client()?.is_none());
+    }
+    Ok(())
+}
+
+/// A supervisor that takes death by its signal for a clean stop must not take a failure for one:
+/// a signal that comes while a failed start is cleaned up leaves it a failure.
+#[test]
+fn a_signal_during_the_cleanup_of_a_failed_start_leaves_it_a_failure() -> Result<()> {
+    for kind in ["-TERM", "-INT"] {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("silent", Behaviour::Silent)])?;
+        // The request to stop the module is where the cleanup begins.
+        let (asked, stops) = std::sync::mpsc::channel();
+        let _stop = deployment
+            .session
+            .declare_queryable(format!("reiny/v3/{0}/{0}/silent/@stop", deployment.name))
+            .callback(move |_| {
+                let _ = asked.send(());
+            })
+            .wait()
+            .map_err(anyhow::Error::msg)?;
+        let run = spawn(&deployment, &["run", "--ready-timeout", NEVER_READY])?;
+        stops.recv_timeout(PATIENCE).context("no stop request")?;
+        // The owner's deadline is a moment before that of `run`, whose failure this is.
+        std::thread::sleep(Duration::from_millis(500));
+        signal(kind, &run.0.id().to_string())?;
+        let (code, message) = finish(run)?;
+        assert_eq!(code, Some(1), "{kind}: {message}");
+        assert!(message.contains("timed out"), "{kind}: {message}");
+    }
+    Ok(())
+}
+
+/// A cleanup that cannot finish is a failure, whatever had asked for it.
+#[test]
+fn a_cleanup_that_loses_the_owner_is_a_failure() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let mut run = spawn(
+        &deployment,
+        &["run", "--events", "jsonl", "--ready-timeout", READY],
+    )?;
+    until_event(&mut run, "ready")?;
+    let owner = deployment.status()?.owner_pid.to_string();
+    let healthy = deployment.written_pid("healthy")?;
+    signal("-STOP", &owner)?;
+    signal("-TERM", &run.0.id().to_string())?;
+    // Nothing tells that the signal has been taken up.
+    std::thread::sleep(Duration::from_secs(1));
+    signal("-KILL", &owner)?;
+    let (code, message) = finish(run)?;
+    // A shell is no module of the SDK: its lease does not end it.
+    signal("-KILL", &healthy.to_string())?;
+    assert_eq!(code, Some(1), "{message}");
+    assert!(message.contains("deployment owner ended with"), "{message}");
+    Ok(())
+}
+
+/// A writer that is delivering is waited for, so that the deployment it means is known.
+#[test]
+fn a_prepared_file_that_arrives_soon_after_a_signal_is_still_read() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fifo = directory.path().join("prepared.json");
+    ensure!(
+        Command::new("mkfifo").arg(&fifo).status()?.success(),
+        "mkfifo"
+    );
+    let apply = Running(
+        Command::new(BIN)
+            .args(["apply", "--prepared"])
+            .arg(&fifo)
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    // Opens once `apply` reads the plan.
+    let mut plan = std::fs::OpenOptions::new().write(true).open(&fifo)?;
+    signal("-TERM", &apply.0.id().to_string())?;
+    std::thread::sleep(Duration::from_millis(300));
+    std::io::Write::write_all(&mut plan, b"not a plan").context("apply stopped reading")?;
+    drop(plan);
+    let (code, message) = finish(apply)?;
+    assert_eq!(code, None, "{message}");
+    Ok(())
+}
+
+/// A plan from a pipe names its deployment: what stays running is told where it has arrived,
+/// and that it cannot be told where it has not.
+#[test]
+fn a_signal_to_an_apply_of_a_plan_from_a_pipe_says_what_stays_running() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let elsewhere = tempfile::tempdir()?;
+    let prepared = elsewhere.path().join("prepared.json");
+    let out = prepared.to_str().context("path")?;
+    let made = deployment.command(&["prepare", "--out", out]).output()?;
+    ensure!(made.status.success(), "prepare: {}", stderr(&made));
+    let plan = std::fs::read(&prepared)?;
+    let fifo = elsewhere.path().join("plan.fifo");
+    ensure!(
+        Command::new("mkfifo").arg(&fifo).status()?.success(),
+        "mkfifo"
+    );
+    for arrives in [true, false] {
+        let apply = Running(
+            Command::new(BIN)
+                .args(["apply", "--detach", "--prepared"])
+                .arg(&fifo)
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        // Opens once `apply` reads the plan.
+        let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo)?;
+        signal("-TERM", &apply.0.id().to_string())?;
+        let held = if arrives {
+            std::thread::sleep(Duration::from_millis(100));
+            std::io::Write::write_all(&mut writer, &plan)?;
+            drop(writer);
+            None
+        } else {
+            Some(writer)
+        };
+        let (code, message) = finish(apply)?;
+        drop(held);
+        assert_eq!(code, None, "{message}");
+        let says = if arrives {
+            "did not stop the deployment, which is still running"
+        } else {
+            "cannot be told"
+        };
+        assert!(message.contains(says), "arrives={arrives}: {message}");
+        assert!(alive(healthy)?);
+    }
+    deployment.stop_leaves_nothing(healthy)
 }

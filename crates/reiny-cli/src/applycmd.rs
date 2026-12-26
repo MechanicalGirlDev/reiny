@@ -58,7 +58,13 @@ pub(crate) fn apply_path(
 }
 
 pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
-    let control = Control::install(args.control_stdin)?;
+    let control = Control::install_for_apply(args.control_stdin)?;
+    let result = start(args, &control);
+    crate::signals::note_end(control.ended_by());
+    result
+}
+
+fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
     let protocol = Protocol::new(args.events);
     let timeout = Duration::try_from_secs_f64(args.ready_timeout)
         .context("invalid readiness deadline")
@@ -77,34 +83,45 @@ pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
         .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
     // Read once: a pipe gives its bytes only once.
     let file = args.prepared.map(|path| {
-        std::fs::read(&path).with_context(|| format!("reading prepared file {}", path.display()))
+        control
+            .unless_cancelled(move || {
+                std::fs::read(&path)
+                    .with_context(|| format!("reading prepared file {}", path.display()))
+            })
+            .and_then(|read| read)
     });
     let root = match &file {
         Some(Ok(bytes)) => stopped::root(None, Some(bytes)),
         Some(Err(_)) => None,
         None => stopped::root(args.path.as_deref(), None),
     };
-    let watch = StopWatch::start(root.as_deref(), &control)?;
+    let watch = StopWatch::start(root.as_deref(), control)?;
     let running = Running::at(root.as_deref());
     let prepared = (|| {
         if let Some(bytes) = file {
             PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
         } else {
             let path = args.path.as_deref().unwrap_or(Path::new("."));
-            let plan = preparecmd::load(path, &args.build, &control)?;
-            preparecmd::materialize(&plan, &args.build, &control, &Protocol::new(None))
+            let plan = preparecmd::load(path, &args.build, control)?;
+            preparecmd::materialize(&plan, &args.build, control, &Protocol::new(None))
         }
     })();
     let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             let error = control.failure(error);
+            // A prepared plan that has arrived names its deployment too.
+            let looked = described.as_deref().or(root.as_deref());
             // A stopped deployment is not one that this apply leaves running.
             let spared = (!watch.stopped())
-                .then(|| spare::unsent(described.as_deref(), &control))
+                .then(|| spare::unsent(looked, control))
                 .flatten();
             let error = match spared {
                 Some(spared) => spared.annotate(error),
+                None if looked.is_none() && is_cancellation(&error) => error.context(
+                    "whether a deployment is running cannot be told: the prepared file, which \
+                     names it, had not arrived; see `reiny status` in its directory",
+                ),
                 None => watch.annotate(error),
             };
             return failed(&protocol, error);
@@ -216,6 +233,10 @@ fn apply(
             let read = || spare::settled(|| client.status(), control, STOP_DEADLINE);
             spare::spare(read, control, &prepared.root, &plan)
         }
+        // Cancelled before it looked for an owner: the plan says where to look.
+        None if owner.is_none() && result.is_err() && !watch.stopped() => {
+            spare::unsent(Some(&prepared.root), control)
+        }
         _ => None,
     };
     // `reiny stop` is already stopping a deployment that this apply did not start.
@@ -224,10 +245,8 @@ fn apply(
         let running = client.as_ref().filter(|_| !stopped);
         result = stop_and_reap(result, running, owner.as_mut(), control);
     }
-    result = match result {
-        Ok(()) => control.check(),
-        Err(error) => Err(control.failure(error)),
-    };
+    // A failure stays one, whatever asks the command to stop after it.
+    result = result.and_then(|()| control.check());
     // Last, as `failure` replaces the error of a cancelled apply.
     if let Some(spared) = &spared {
         result = result.map_err(|error| spared.annotate(error));
@@ -295,18 +314,34 @@ fn stop_and_reap(
     if let Some(client) = running
         && let Err(error) = client.stop()
         && owner.is_none()
-        && result.is_ok()
     {
-        result = Err(error.context("stopping deployment"));
+        result = unfinished(result, error.context("stopping deployment"));
     }
     if let Some(owner) = &mut owner {
         // Only now that the stop is sent: the limit is read from a disk, which may hang.
         let deadline = asked + owner.stop_limit();
         if let Err(error) = owner.reap(deadline.saturating_duration_since(Instant::now())) {
-            result = Err(error.context("reaping deployment owner"));
+            result = unfinished(result, error.context("reaping deployment owner"));
         }
     }
     result
+}
+
+/// What a command ends with whose cleanup could not do all of it: a failure, also where it was
+/// only asked to stop, as something may still run.
+fn unfinished(result: Result<()>, why: anyhow::Error) -> Result<()> {
+    match result {
+        Err(first) if !is_cancellation(&first) => Err(first.context(format!("{why:#}"))),
+        _ => Err(why),
+    }
+}
+
+/// Whether `error` says no more than that the command was asked to stop.
+pub(crate) fn is_cancellation(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<reiny_launch::PrepareError>(),
+        Some(reiny_launch::PrepareError::Cancelled)
+    )
 }
 
 /// Wait for readiness. Cancellation stops the deployment only when this process
@@ -440,10 +475,7 @@ fn finish(protocol: &Protocol, result: Result<()>) -> Result<()> {
     let (status, error) = match &result {
         Ok(()) => (ApplyStatus::Stopped, None),
         Err(error) => (
-            if matches!(
-                error.downcast_ref::<reiny_launch::PrepareError>(),
-                Some(reiny_launch::PrepareError::Cancelled)
-            ) {
+            if is_cancellation(error) {
                 ApplyStatus::Cancelled
             } else {
                 ApplyStatus::Failed
@@ -642,13 +674,14 @@ impl Owner {
                     // Nothing but this `apply` kills an owner that hangs.
                     let hung = owner.map(|pid| {
                         format!(
-                            " If the modules do not stop, the owner may be hung: ending this \
-                             command then leaves them running; `kill -KILL {pid}` stops the \
-                             modules built on the SDK."
+                            " If the modules do not stop, the owner may be hung: `kill -KILL \
+                             {pid}` stops the modules built on the SDK, while ending this command \
+                             leaves them running."
                         )
                     });
                     format!(
-                        " `kill {}` ends this command and leaves the owner to finish the stop.{}",
+                        " `kill` does not shorten it either. `kill -KILL {}` ends this command \
+                         alone and leaves the owner to finish the stop.{}",
                         std::process::id(),
                         hung.unwrap_or_default()
                     )
@@ -672,19 +705,30 @@ impl Owner {
         self.reaped = true;
     }
 
+    /// Wait for the owner, and kill what does not end. One that had to be killed, or that ended
+    /// with an error, may have left modules running: that is an error.
     fn reap(&mut self, timeout: Duration) -> Result<()> {
         self.lease.take();
-        match self.runtime.block_on(async {
+        let ended = match self.runtime.block_on(async {
             tokio::time::timeout(timeout, self.child.inner_mut().inner_mut().wait()).await
         }) {
-            Ok(result) => {
-                result.context("waiting for deployment owner")?;
-            }
-            Err(_) => return self.terminate(),
-        }
+            Ok(status) => Some(status.context("waiting for deployment owner")?),
+            Err(_) => None,
+        };
         // The leader-only deadline above is not tree completion. Terminate any
         // stragglers and retain the completion wrapper through its final wait.
-        self.terminate()
+        self.terminate()?;
+        match ended {
+            Some(status) if status.success() => Ok(()),
+            Some(status) => anyhow::bail!(
+                "the deployment owner ended with {status}, see {}",
+                self.root.join(".reiny/owner.log").display()
+            ),
+            None => anyhow::bail!(
+                "the deployment owner did not end in time and was killed; a module that it had \
+                 not stopped may still run"
+            ),
+        }
     }
 
     fn revoke(&self) -> Result<()> {
@@ -736,15 +780,16 @@ fn prevent_stdio_inheritance() -> Result<()> {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let limit = if self.accepted && !self.reaped {
-            self.stop_limit()
-        } else {
-            Duration::ZERO
-        };
-        if !self.reaped
-            && let Err(error) = self.reap(limit)
-        {
-            err!("owner cleanup: {error:#}");
+        if !self.reaped {
+            // One that was never accepted has no modules to stop.
+            let ended = if self.accepted {
+                self.reap(self.stop_limit())
+            } else {
+                self.terminate()
+            };
+            if let Err(error) = ended {
+                err!("owner cleanup: {error:#}");
+            }
         }
         if !self.prepared_path.as_os_str().is_empty()
             && self.prepared_path.exists()
@@ -870,8 +915,10 @@ mod tests {
         let root = tempfile::tempdir()?;
         let mut owner = owner(root.path(), 0)?;
 
-        stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default())?;
+        let ended = stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default());
 
+        let why = format!("{:#}", ended.err().context("an owner that was killed")?);
+        assert!(why.contains("did not end in time"), "{why}");
         assert!(!finished(root.path()));
         Ok(())
     }
@@ -910,7 +957,10 @@ mod tests {
         owner.child.start_kill()?;
         let asked = Instant::now();
 
-        stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default())?;
+        let ended = stop_and_reap(Ok(()), None, Some(&mut owner), &Control::default());
+
+        let why = format!("{:#}", ended.err().context("an owner that was killed")?);
+        assert!(why.contains("ended with"), "{why}");
 
         assert!(asked.elapsed() < Duration::from_secs(5));
         Ok(())

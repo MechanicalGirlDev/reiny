@@ -7,6 +7,9 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[cfg(unix)]
+mod full_pipe;
+
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,6 +146,18 @@ fn reiny_into(
     replay: reiny::bindings::Replay,
     stdout: Stdio,
 ) -> Output {
+    reiny_run(args, buffer, replay, |mut command| {
+        command.stdout(stdout).output().expect("spawn reiny")
+    })
+}
+
+/// `reiny` as `run` starts it and waits for it.
+fn reiny_run(
+    args: &[&str],
+    buffer: reiny::bindings::ReceiveBuffer,
+    replay: reiny::bindings::Replay,
+    run: impl FnOnce(Command) -> Output,
+) -> Output {
     let bindings =
         std::env::temp_dir().join(format!("reiny-topic-bindings-{}.json", std::process::id()));
     let mut contract: reiny::bindings::ModuleBindings = serde_yaml::from_str(
@@ -167,7 +182,8 @@ fn reiny_into(
     }
     let report = bindings.with_extension("report.json");
     std::fs::write(&bindings, serde_json::to_vec(&contract).unwrap()).unwrap();
-    let output = Command::new(BIN)
+    let mut command = Command::new(BIN);
+    command
         .args(args)
         .env("REINY_MODULE_REPORT", &report)
         .args(["--name", "sim"])
@@ -180,10 +196,8 @@ fn reiny_into(
             endpoint(),
             "--zenoh-mode",
             "client",
-        ])
-        .stdout(stdout)
-        .output()
-        .expect("spawn reiny");
+        ]);
+    let output = run(command);
     std::fs::remove_file(bindings).unwrap();
     if data && output.status.success() {
         let actual: reiny::bindings::ModuleReport =
@@ -476,6 +490,45 @@ fn topic_node_service_against_live_launch() {
             let called = said.contains("the service was called");
             assert_eq!(called, args[1] == "call", "{args:?}: {said}");
         }
+    }
+
+    // With an output that takes nothing and is not closed, Ctrl+C ends them all the same.
+    #[cfg(unix)]
+    for command in ["echo", "hz", "bw"] {
+        let args = ["topic", command, "Probe"];
+        let buffer = reiny::bindings::ReceiveBuffer::Fifo;
+        let output = reiny_run(
+            &args,
+            buffer,
+            reiny::bindings::Replay::Live,
+            |mut it: Command| {
+                let (_reader, writer) = full_pipe::full_pipe().unwrap();
+                let mut child = it
+                    .stdout(writer)
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn");
+                std::thread::sleep(Duration::from_secs(4));
+                assert!(
+                    child.try_wait().expect("status").is_none(),
+                    "{command} ended"
+                );
+                let kill = Command::new("kill")
+                    .args(["-INT", &child.id().to_string()])
+                    .status();
+                assert!(kill.expect("kill").success());
+                let began = std::time::Instant::now();
+                while child.try_wait().expect("status").is_none() {
+                    if began.elapsed() > Duration::from_secs(10) {
+                        child.kill().expect("kill");
+                        panic!("{command} does not answer Ctrl+C");
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                child.wait_with_output().expect("output")
+            },
+        );
+        assert_eq!(output.status.code(), Some(0), "{command}");
     }
 
     // The SDK, not a CLI-specific queue, implements latest buffering and retained replay.

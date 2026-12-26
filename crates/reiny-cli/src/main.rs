@@ -14,9 +14,9 @@ mod control;
 mod data;
 mod flowart;
 mod modulecmd;
-mod ownerlog;
 mod preparecmd;
 mod project;
+mod signals;
 
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -169,22 +169,36 @@ enum Command {
 }
 
 fn main() -> std::process::ExitCode {
-    let code = match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            ownerlog::say(&format!("{error:#}"));
-            if matches!(
-                error.downcast_ref::<reiny_launch::PrepareError>(),
-                Some(reiny_launch::PrepareError::Cancelled)
-            ) {
-                std::process::ExitCode::from(130)
-            } else {
-                std::process::ExitCode::FAILURE
+    let mut cancelled = false;
+    let code = {
+        // Also when unwinding: the lines handed over are still to be written.
+        let _written = Written;
+        match run() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                output::last(&format!("{error:#}"));
+                if applycmd::is_cancellation(&error) {
+                    cancelled = true;
+                    std::process::ExitCode::from(130)
+                } else {
+                    std::process::ExitCode::FAILURE
+                }
             }
         }
     };
-    ownerlog::finish();
-    code
+    // Only now: the deployment is cleaned up and everything is said.
+    match signals::noted_end() {
+        Some(signal) if cancelled => signals::end_by(signal),
+        _ => code,
+    }
+}
+
+struct Written;
+
+impl Drop for Written {
+    fn drop(&mut self) {
+        output::finish();
+    }
 }
 
 fn run() -> Result<()> {
@@ -257,14 +271,13 @@ fn dispatch(command: Command) -> Result<()> {
             applycmd::apply_args(args)
         }
         Command::Status { path, json } => modulecmd::status(&path, json),
-        // The record is printed as JSON with `--json` or without.
-        Command::Stop { path, json: _ } => {
+        Command::Stop { path, json } => {
             init_tracing("info");
-            modulecmd::stop(&path)
+            modulecmd::stop(&path, json)
         }
         Command::Supervise { prepared } => {
-            let log = ownerlog::start().context("starting the log thread")?;
-            init_tracing_into("info", move || log.clone());
+            output::owner_log().context("starting the log thread")?;
+            init_tracing("info");
             modulecmd::supervise(&prepared)
         }
         Command::Bundle {
@@ -363,17 +376,10 @@ fn positional_module(argv: &[String]) -> Option<PathBuf> {
 }
 
 fn init_tracing(level: &str) {
-    init_tracing_into(level, std::io::stderr);
-}
-
-fn init_tracing_into<W>(level: &str, writer: W)
-where
-    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
-{
     let level = tracing::Level::from_str(level).unwrap_or(tracing::Level::INFO);
     if let Err(error) = tracing_subscriber::fmt()
         .with_max_level(level)
-        .with_writer(writer)
+        .with_writer(|| output::Log)
         // A line that cannot be written is lost. `tracing` would say so with `eprintln!`,
         // which panics when standard error is what takes no writes.
         .log_internal_errors(false)

@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+### SIGTERM and SIGHUP end `run` and `apply` as Ctrl+C does
+
+- `docker stop` on a container whose PID 1 was `reiny run` or `reiny apply` killed
+  every module without its cleanup, with and without `--init`.
+- A closed terminal or `kill` now stops what the command had started and says what
+  it left running, as Ctrl+C does. The command ends by the same signal
+  (exit 143 or 129), so a systemd unit counts as stopped, not failed.
+- **Changed:** a first `apply --detach` (or `run --detach`) that gets SIGTERM or
+  SIGHUP while it starts now stops what it has started. Until now the deployment
+  went on starting. Do not wrap such a command in `timeout` where it should go on:
+  `--ready-timeout` limits the wait. Over a connection that can drop, use `nohup`.
+- **Changed:** a failure stays one, also with Ctrl+C. A signal that comes while
+  `apply` or `run` cleans up after a failure, and a cleanup that cannot finish (the
+  owner was killed or ended with an error), give the reason and exit status 1. 0.12.1
+  called both a cancellation (exit 130).
+- The 15 s that 0.12.1 advised for `docker stop -t` and `TimeoutStopSec` were too
+  short: give 25 s.
+- A signal to an `apply --prepared` that reads a pipe says what stays running, or
+  that it cannot be told.
+- The notice of a slow stop no longer says that `kill` ends `apply`: it names
+  `kill -KILL`.
+- `apply --prepared` that waits for a pipe to give the file ends at a signal too, 1 s after
+  it.
+- This lifts the known limit of 0.12.1 that `docker stop` and a service manager give no
+  cleanup: `--stop-signal SIGINT` and `KillSignal=SIGINT` are no longer needed.
+
+### An output that takes nothing no longer holds the CLI
+
+- While nobody read a full pipe, Ctrl+C did not stop a foreground `run`, `apply
+  --detach` and `stop` did not end although their work was done, and `echo`, `hz` and
+  `bw` could not be ended with Ctrl+C. Log lines and what `apply`, `run` and `stop`
+  print are now written on a thread of their own and never waited for.
+- **Changed:** lines beyond 4 MiB waiting, and those not out within 500 ms as a
+  command ends, are dropped, also with a reader that is only slow. A line says how
+  many were dropped, if the output takes it within that time. The error that a command ends with comes before the rest.
+- **Changed:** results, `--events` and `--ready-json` still wait for their reader,
+  but only for 500 ms once the command was asked to stop.
+- **Changed:** the record of `reiny stop --json` is a result: it waits for its
+  reader, and `stop` exits with 1 if it cannot be written, although the deployment
+  has stopped. Without `--json`
+  it is not waited for: what a reader has not taken 500 ms after the command ends is
+  lost.
+- `bag record --ready-json` records while nobody reads its `bag_ready`; it waited
+  before the first message.
+- This lifts two of the known limits of 0.12.1: `apply` / `run` on a full pipe, and
+  `bag record --ready-json` on a full pipe.
+
 ### Nothing is started beside what is left of the process before
 
 On Unix the deployment owner starts a module or a component host only when nothing of

@@ -526,6 +526,15 @@ fn an_interrupt_ends_an_apply_that_waits_at_the_gate() -> Result<()> {
     );
     let output = apply.wait_with_output()?;
 
+    println!(
+        "DBG took {:?} code={:?} said={} LOG={}",
+        asked.elapsed(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).replace('\n', " | "),
+        std::fs::read_to_string(deployment.root.path().join(".reiny/owner.log"))
+            .unwrap_or_default()
+            .replace('\n', " | ")
+    );
     assert!(
         asked.elapsed() < Duration::from_secs(4),
         "{:?}",
@@ -555,5 +564,99 @@ fn what_is_left_after_a_stop_refuses_the_next_apply_as_a_whole() -> Result<()> {
     assert!(said.contains(&format!("pid {left} ")), "{said}");
     assert!(runs(left), "what is left was killed");
     assert_eq!(deployment.starts().len(), 1);
+    Ok(())
+}
+
+/// A second module beside the first, so that a refusal leaves the deployment degraded.
+fn with_another(deployment: &Deployment) -> Result<()> {
+    let root = deployment.root.path();
+    let mut main: Value = serde_yaml::from_str(&std::fs::read_to_string(root.join("main.yaml"))?)?;
+    main["modules"]["lingers"] = json!({ "source": "lingers" });
+    std::fs::write(root.join("main.yaml"), serde_yaml::to_string(&main)?)?;
+    let manifest = std::fs::read_to_string(root.join(deployment.mode).join("main.yaml"))?;
+    std::fs::create_dir(root.join("lingers"))?;
+    std::fs::write(
+        root.join("lingers/main.yaml"),
+        manifest.replace("mode=keeps", "mode=lingers"),
+    )?;
+    Ok(())
+}
+
+/// A refusal is not a failure of the owner: what ends the foreground `apply` afterwards
+/// ends it as it would without one. With nothing else running it ends by itself, because
+/// the deployment has failed.
+#[test]
+fn an_owner_that_refused_a_restart_ends_well_when_it_is_stopped() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    for how in ["alone", "stop", "TERM"] {
+        let deployment = Deployment::new("keeps", "report")?;
+        if how != "alone" {
+            with_another(&deployment)?;
+        }
+        let mut apply = deployment
+            .command(&["apply", "--ready-timeout", "60"])
+            .process_group(0)
+            .spawn()?;
+        let ready = Instant::now() + PATIENCE;
+        while deployment.status().map(|status| status.phase).ok() != Some(DeploymentPhase::Ready) {
+            ensure!(
+                Instant::now() < ready && apply.try_wait()?.is_none(),
+                "not ready"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The `apply` has to have seen `Ready` itself: until then it would end here, as
+        // any `apply` does whose module is not ready.
+        std::thread::sleep(Duration::from_secs(2));
+        let first = deployment.starts().first().context("no start")?.clone();
+        ensure!(
+            Command::new("kill")
+                .args(["-KILL", &first])
+                .status()?
+                .success()
+        );
+        if how != "alone" {
+            deployment.wait_for(|module| {
+                module.phase == DeploymentPhase::Failed
+                    && module
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.starts_with("not started: "))
+            })?;
+            std::thread::sleep(Duration::from_secs(1));
+            ensure!(apply.try_wait()?.is_none(), "the apply ended by itself");
+        }
+        if how == "stop" {
+            let stop = deployment.command(&["stop"]).output()?;
+            ensure!(
+                stop.status.success(),
+                "{}",
+                String::from_utf8_lossy(&stop.stderr)
+            );
+        } else if how == "TERM" {
+            let sent = Command::new("kill")
+                .args(["-TERM", &apply.id().to_string()])
+                .status()?;
+            ensure!(sent.success(), "kill");
+        }
+        let output = apply.wait_with_output()?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        println!(
+            "OBS {how} after a refused restart: {} {said:.600}",
+            output.status
+        );
+
+        assert!(!said.contains("the deployment owner"), "{how}: {said}");
+        match how {
+            "alone" => {
+                assert_eq!(output.status.code(), Some(1), "{said}");
+                assert!(said.contains("not started: "), "{said}");
+            }
+            "stop" => assert!(output.status.success(), "{}: {said}", output.status),
+            _ => assert_eq!(output.status.signal(), Some(libc::SIGTERM), "{said}"),
+        }
+        assert!(runs(deployment.left()?), "what is left was killed");
+    }
     Ok(())
 }
