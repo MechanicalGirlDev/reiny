@@ -191,3 +191,42 @@ fn what_is_read_comes_whole_and_in_order() -> Result<()> {
     assert!(said.ends_with("}\n"), "cut: {said}");
     Ok(())
 }
+
+/// With `--json` the record is the result of `stop`: it waits for its reader, comes whole, and
+/// one that cannot be written is a failure, after the deployment has stopped all the same.
+#[test]
+fn the_record_of_stop_json_is_a_result() -> Result<()> {
+    use std::io::Read as _;
+
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let apply = ["apply", "--detach", "--ready-timeout", READY];
+    ensure!(
+        Sink::Gone.code(deployment.command(&apply))? == Some(0),
+        "apply"
+    );
+
+    let (mut reader, writer) = full_pipe()?;
+    let mut stop = deployment.command(&["stop", "--json"]);
+    stop.stdout(writer).stderr(Stdio::null());
+    let mut child = Running(stop.spawn()?);
+    drop(stop);
+    // Longer than the stop itself takes and than lines are waited for as a command ends.
+    std::thread::sleep(Duration::from_secs(8));
+    ensure!(child.0.try_wait()?.is_none(), "ended without its reader");
+    let mut said = String::new();
+    reader.read_to_string(&mut said)?;
+    assert_eq!(ended(&mut child, "stop --json")?.code(), Some(0));
+    let record: serde_json::Value = serde_json::from_str(said.trim_start_matches('x'))?;
+    assert_eq!(record["phase"], "stopped", "{record}");
+
+    ensure!(
+        Sink::Gone.code(deployment.command(&apply))? == Some(0),
+        "apply again"
+    );
+    let pid = deployment.pid(&deployment.status()?, "healthy")?;
+    let mut stop = deployment.command(&["stop", "--json"]);
+    stop.stdout(std::fs::File::options().write(true).open("/dev/full")?);
+    assert_eq!(stop.stderr(Stdio::null()).status()?.code(), Some(1));
+    wait_gone(pid)
+}
