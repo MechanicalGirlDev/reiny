@@ -194,7 +194,7 @@ fn reaped(net: &Net, deployment: &Deployment, real: &[&str], components: &[&str]
         ensure!(
             status["component_hosts"][host]["pid"].is_null()
                 && status["component_hosts"][host]["outcome"]["kind"] == "stopped",
-            "{host} did not stop in order: {status}"
+            "{host} did not end cleanly: {status}"
         );
     }
     wait("component stop reports", || {
