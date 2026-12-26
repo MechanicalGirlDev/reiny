@@ -4,7 +4,7 @@ Status: decided (2026-12-24). (c), below, is implemented; (b) follows. Unix only
 it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 
 ```
- owner ── holds W, the only write end of one pipe; never writes to it
+ owner ── holds W, the only write end of one pipe per module; never writes to it
    │ spawn: descriptor R + env REINY_OWNER_LEASE=<fd>:<dev>:<inode>
    ├──R──▶ SDK module ──R (handed on)──▶ owned child
    └──R──▶ module without the SDK: ignores it
@@ -20,8 +20,15 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 ## (c) A module notices by itself
 
 - The only signal is EOF on the inherited pipe. No heartbeat, no liveliness, no
-  timeout: only the end of the owner process closes `W`. It is close-on-exec, the
-  owner creates it once and drops it only when it ends itself.
+  timeout for the loss of the owner: the end of the owner process closes `W`. It is
+  close-on-exec; the owner creates one pipe for each module process it starts and
+  holds `W` until it ends itself, also after that process has gone, as long as
+  anything still reads the pipe.
+- The owner also closes `W` of one module when it is stopping that module and the
+  stop request got no answer, from the thread that made the request, so that nothing
+  else the owner does can delay it: the module then shuts down the same way, so that a bus
+  that hangs does not cost its cleanup. A pipe per module, so that no other module is
+  touched. Owned children inherit their parent module's pipe.
 - The SDK (`run_with` and `ModuleContext::open`, so every language) uses the
   descriptor only if it is a pipe with the named device and inode, and looks again
   at its end of file, before anything is stopped. Anything else is left alone, with

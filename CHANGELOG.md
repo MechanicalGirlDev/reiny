@@ -8,6 +8,44 @@
   `run` that saw it and returned be reported as `UnexpectedExit` ("run returned before
   shutdown"): the host ended as `failed` with exit status 1. It now stops as told.
 
+### A deployment owner is no longer held up by the bus
+
+- A bus call that does not return no longer blocks the owner. A readiness query is
+  given up after 3 s (the module counts as not ready until the bus answers), a stop
+  request after 2 s, the opening of a session after 30 s. A stop cuts a hanging open
+  short after 1 s.
+- When a stop request gets no answer, the owner ends the lease of that one module. A
+  module built on the SDK then shuts down with its own cleanup, so a bus that hangs
+  does not cost it. Each module now has a lease pipe of its own.
+- With such a bus `reiny stop` takes up to about 4 s, and up to about 8 s while failed
+  modules are still being stopped. A stop does not wait for a readiness answer that is
+  under way: a round of the owner then waits about 250 ms for a silent bus, and under 0.5 s
+  at worst, whatever the number of modules.
+- The owner no longer closes its bus sessions when it ends, so a peer that does not
+  answer cannot delay its exit.
+- A module's answer to a stop request now reaches the owner at once, also while
+  another holder of the key does not answer.
+- When the owner gives up before `apply` has heard from it, `apply` says why.
+- A stop request says when the owner asked for it. A process that the same owner has
+  started since ignores it, so that a request that was slow on its way does not stop
+  the module that has replaced the one it was meant for.
+- While a module is being stopped, the owner asks about the others beside its loop.
+- While the bus does not answer, the owner concludes nothing new about a module that was
+  `Ready`: a fault that it marks is acted on once the bus answers, and `reiny stop` works
+  meanwhile. A withdrawal that the bus had borne out goes on counting, and a module that has
+  not been found ready by its start deadline has not started.
+- **Changed:** an `Err` of `ModuleObserver::ready` that is a `std::io::Error` of kind
+  `TimedOut` now says that no answer came; until now it ended the owner.
+- **Update the CLI and the modules together.** A module built with reiny 0.12.0 does not
+  look at the time of a request: with a bus that is slow towards it, the module that
+  replaces another one can be stopped by the request for the old one, also where 0.12.0
+  did not do that: with a delay of 4 s the new CLI with an old module does worse than the old
+  CLI with it. On Windows every request is obeyed, as before.
+- What stays: a module that has closed one of its contexts keeps the mark of a withdrawal,
+  so a link to it that is cut for 2 s or more still stops it, as before.
+- What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
+  more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
+
 ### A connection that has not authenticated to the owner is held to 1 MiB
 
 - A connection to a component host session that announces a first message of more
