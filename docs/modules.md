@@ -1372,12 +1372,13 @@ returned by itself counts as one of these: a stop that comes then records it as
 of a healthy deployment. None of this waits for the disk.
 
 This holds for the reports that the owner has seen. As such a stop begins, it
-asks about the modules once more, for at most 100 ms together, so a fault reported
-since it last looked counts, also one from while it replaced modules for an
-`apply`, if the bus says within that time that the module is not ready. A report
-that it does not hear of then, or one made later, at the very moment of the stop
-or while the owner waits for a faulty module (up to about 4 s), is asked together
-with the others and can lose its driver.
+asks about the modules once more, for at most 100 ms together. One that it then
+finds to have withdrawn since it last looked, also while it replaced modules for
+an `apply`, is asked first as well, but is not recorded as `Failed`: a module
+that was signalled along with the owner withdraws as it ends. `owner.log` names
+it. A report that the owner does not hear of then, or one made later, at the very
+moment of the stop or while the owner waits for a faulty module (up to about 4 s),
+is asked together with the others and can lose its driver.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, and for a process that publishes its report without

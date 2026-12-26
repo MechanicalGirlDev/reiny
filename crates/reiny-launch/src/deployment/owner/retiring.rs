@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::Scope;
 
 use super::super::lease::OwnerLease;
-use super::asking::Heard;
+use super::asking::meaning;
 use super::readiness::WITHDREW;
 use super::{
     BTreeMap, Context, DeploymentPhase, Duration, FailurePolicy, Instant, ModuleObserver,
@@ -333,9 +333,10 @@ impl<'a> Owner<'a> {
     /// being stopped for a fault end first, as they may need the healthy ones to come to
     /// rest. Nothing is started meanwhile, and the record says `Stopping`.
     pub(super) fn retire_before_stop(&mut self) -> Result<()> {
-        self.look_for_reports();
+        let withdrawing = self.look_for_reports();
         let reported = |it: &OwnedProcess| it.has_withdrawn();
-        if !self.retiring.busy() && !self.children.values().any(reported) {
+        if !self.retiring.busy() && withdrawing.is_empty() && !self.children.values().any(reported)
+        {
             return Ok(());
         }
         self.status.phase = DeploymentPhase::Stopping;
@@ -344,33 +345,44 @@ impl<'a> Owner<'a> {
         let noted = self.note();
         // While everyone is being suspended, a module's fault gives the deployment no reason.
         self.retiring.suspension = Some(Suspension::Everyone);
-        let reported = self.stop_the_reported();
+        let mut first = self.stop_the_reported();
+        // Without a reason: they end as in any other stop.
+        for name in withdrawing {
+            tracing::info!(
+                module = name,
+                "withdrew its readiness as the stop began: asked before the others"
+            );
+            first = first.and(self.begin_stopping(&name, None, Holds::Nothing));
+        }
         // A suspension would ask the healthy modules after one grace.
         self.retiring.suspension = None;
-        noted.and(reported).and(self.finish_retiring())
+        noted.and(first).and(self.finish_retiring())
     }
 
-    /// Ask about the modules once more: one that reported its fault since the last observation
-    /// would be asked together with those it needs. Its mark counts only if the bus says that
-    /// it is not ready, and without an answer in time nothing is concluded.
-    pub(super) fn look_for_reports(&mut self) {
+    /// The modules that have withdrawn since the last observation, which would be asked
+    /// together with those they need. This decides the order only, not what is recorded of
+    /// them: one that was signalled along with the owner withdraws as it ends, without a fault.
+    /// Without an answer in time nothing is concluded.
+    pub(super) fn look_for_reports(&mut self) -> Vec<String> {
         let asked: Vec<_> = self
             .children
             .iter()
+            .filter(|(name, it)| !self.retiring.contains(name) && !it.has_withdrawn())
             .filter_map(|(name, it)| {
                 let report = it.module_readiness().ok()?.0.to_owned();
                 Some((name.clone(), (self.ask)(name.clone(), report)))
             })
             .collect();
         let until = Instant::now() + LAST_LOOK;
-        for (name, answers) in asked {
-            let left = until.saturating_duration_since(Instant::now());
-            if let Ok(Ok(Heard::NotReady { marked: true })) = answers.recv_timeout(left)
-                && let Some(process) = self.children.get_mut(&name)
-            {
-                process.withdrawn_for(true);
-            }
-        }
+        asked
+            .into_iter()
+            .filter(|(_, answers)| {
+                let left = until.saturating_duration_since(Instant::now());
+                let heard = answers.recv_timeout(left);
+                heard.is_ok_and(|it| it.is_ok_and(|heard| meaning(Some(heard), false, false).1))
+            })
+            .map(|(name, _)| name)
+            .collect()
     }
 
     /// A module that reported a fault and has not ended is faulty too. It is asked with the

@@ -123,7 +123,8 @@ healthy ones by 2 s where they were asked at once before. The healthy modules
 are asked at the same moment. `reiny stop`, a signal and every other end of the
 deployment also wait for the faulty modules before they ask the others, those
 that have just reported a fault themselves included (the stop asks about the
-modules once more as it begins, for at most 100 ms together), so such a stop can take up
+modules once more as it begins, for at most 100 ms together; what only this look
+finds is asked first but not recorded as `Failed`), so such a stop can take up
 to 4 s longer. See `docs/modules.md`, "CLI lifecycle". An `apply` started
 while the deployment is being suspended can be refused; apply again.
 
