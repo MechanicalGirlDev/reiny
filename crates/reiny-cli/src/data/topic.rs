@@ -215,7 +215,7 @@ fn publish(args: &PubArgs) -> Result<()> {
             std::thread::sleep(remaining.min(Duration::from_millis(50)));
         }
     }
-    println!("{key}: sent {sent} ({})", codec.full_name());
+    out!("{key}: sent {sent} ({})", codec.full_name());
     Ok(())
 }
 
@@ -295,7 +295,10 @@ fn echo(args: &EchoArgs) -> Result<()> {
                     .get(&key)
                     .context("sample came from an undeclared source")?;
                 let text = echo_text(codec, &sample.payload, sample.schema, args.raw)?;
-                println!("{}:{}  {text}", sample.source, sample.source_port);
+                let (source, port) = (&sample.source, &sample.source_port);
+                if !crate::output::follow(format_args!("{source}:{port}  {text}"))? {
+                    break;
+                }
                 shown += 1;
             }
             Ok(None) => break,
@@ -378,7 +381,7 @@ fn list(args: &ListArgs) -> Result<()> {
         |r| &mut r.srvs,
     );
     if rows.is_empty() {
-        println!("(no live publishers, subscribers or servers in domain {domain})");
+        result!("(no live publishers, subscribers or servers in domain {domain})");
         return Ok(());
     }
 
@@ -396,14 +399,19 @@ fn list(args: &ListArgs) -> Result<()> {
     let w_pub = width(|r| &r.pubs, 3);
     let w_listen = width(|r| &r.subs, 3);
     if show_domain {
-        println!(
+        result!(
             "{:<w_dom$}  {:<w_ty$}  {:<w_pub$}  {:<w_listen$}  SRV",
-            "DOMAIN", "TYPE_NAME", "PUB", "SUB"
+            "DOMAIN",
+            "TYPE_NAME",
+            "PUB",
+            "SUB"
         );
     } else {
-        println!(
+        result!(
             "{:<w_ty$}  {:<w_pub$}  {:<w_listen$}  SRV",
-            "TYPE_NAME", "PUB", "SUB"
+            "TYPE_NAME",
+            "PUB",
+            "SUB"
         );
     }
     for ((d, t), roles) in &rows {
@@ -413,9 +421,9 @@ fn list(args: &ListArgs) -> Result<()> {
             Roles::cell(&roles.srvs),
         );
         if show_domain {
-            println!("{d:<w_dom$}  {t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
+            result!("{d:<w_dom$}  {t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
         } else {
-            println!("{t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
+            result!("{t:<w_ty$}  {p:<w_pub$}  {s:<w_listen$}  {v}");
         }
     }
     Ok(())
@@ -513,59 +521,69 @@ fn rate(args: &RateArgs, mode: Mode) -> Result<()> {
             Err(_) => {}
         }
         if last_print.elapsed() >= Duration::from_secs(1) {
-            print_rates(&series, mode, &args.ty);
+            if !print_rates(&series, mode, &args.ty)? {
+                return Ok(());
+            }
             last_print = Instant::now();
         }
     }
-    print_rates(&series, mode, &args.ty);
+    print_rates(&series, mode, &args.ty)?;
     Ok(())
 }
 
-fn print_rates(series: &BTreeMap<String, Series>, mode: Mode, ty: &str) {
+fn print_rates(series: &BTreeMap<String, Series>, mode: Mode, ty: &str) -> Result<bool> {
+    use std::fmt::Write as _;
+
     if series.is_empty() {
-        println!("{ty}: no messages yet");
-        return;
+        return crate::output::follow(format_args!("{ty}: no messages yet"));
     }
+    let mut table = String::new();
     let w_src = series.keys().map(String::len).max().unwrap_or(0).max(6);
     match mode {
         Mode::Hz => {
-            println!(
+            writeln!(
+                table,
                 "{:<w_src$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>6}",
                 "source", "rate", "min", "max", "std dev", "window"
-            );
+            )?;
             for (source, s) in series {
-                match s.hz() {
-                    Some(h) => println!(
+                if let Some(h) = s.hz() {
+                    writeln!(
+                        table,
                         "{source:<w_src$}  {:>10}  {:>10}  {:>10}  {:>10}  {:>6}",
                         format!("{:.1} Hz", h.rate),
                         fmt_dur(h.min),
                         fmt_dur(h.max),
                         fmt_dur(h.std_dev),
                         s.len()
-                    ),
-                    None => println!("{source:<w_src$}  (need 2+ messages)"),
+                    )?;
+                } else {
+                    writeln!(table, "{source:<w_src$}  (need 2+ messages)")?;
                 }
             }
         }
         Mode::Bw => {
-            println!(
+            writeln!(
+                table,
                 "{:<w_src$}  {:>12}  {:>10}  {:>6}",
                 "source", "rate", "mean msg", "window"
-            );
+            )?;
             for (source, s) in series {
-                match s.bw() {
-                    Some(b) => println!(
+                if let Some(b) = s.bw() {
+                    writeln!(
+                        table,
                         "{source:<w_src$}  {:>12}  {:>10}  {:>6}",
                         format!("{}/s", fmt_bytes(b.bytes_per_sec)),
                         fmt_bytes(b.mean_size),
                         s.len()
-                    ),
-                    None => println!("{source:<w_src$}  (need 2+ messages)"),
+                    )?;
+                } else {
+                    writeln!(table, "{source:<w_src$}  (need 2+ messages)")?;
                 }
             }
         }
     }
-    println!();
+    crate::output::follow(format_args!("{table}"))
 }
 
 /// One source's receive history (only what is inside the window).
@@ -714,10 +732,10 @@ fn node_list(args: &ListArgs) -> Result<()> {
         }
     }
     if ids.is_empty() {
-        println!("(no live launches in domain {domain})");
+        result!("(no live launches in domain {domain})");
     }
     for id in ids {
-        println!("{id}");
+        result!("{id}");
     }
     Ok(())
 }
@@ -750,12 +768,12 @@ fn node_info(id: &str, bus: &BusArgs) -> Result<()> {
     let subs = chunked(SUB_CHUNK)?;
     let srvs = chunked(SERVICE_CHUNK)?;
     if !alive && pubs.is_empty() && subs.is_empty() && srvs.is_empty() {
-        println!("{id}: not found in domain {domain}");
+        result!("{id}: not found in domain {domain}");
         return Ok(());
     }
-    println!("{id}{}", if alive { "" } else { "  (no @launch token)" });
+    result!("{id}{}", if alive { "" } else { "  (no @launch token)" });
     for (label, types) in [("pub", &pubs), ("sub", &subs), ("srv", &srvs)] {
-        println!("{label} : {}", Roles::cell(types));
+        result!("{label} : {}", Roles::cell(types));
     }
     Ok(())
 }

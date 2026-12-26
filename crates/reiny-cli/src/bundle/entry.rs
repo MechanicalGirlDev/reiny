@@ -93,7 +93,7 @@ pub(crate) fn bundle_with_control(
     }
     // A target directory may hold run-time files too, so say what is missing.
     for directory in &left_out {
-        eprintln!("left out of the bundle: {}", directory.display());
+        err!("left out of the bundle: {}", directory.display());
     }
     control.check()?;
     let providers = bundle_nodes(
@@ -108,6 +108,6 @@ pub(crate) fn bundle_with_control(
     control.check()?;
     finalize_bundle(&plan, &out, launcher_name, include_system)?;
     control.check()?;
-    println!("bundled {} into {}", plan.deployment, out.display());
+    out!("bundled {} into {}", plan.deployment, out.display());
     Ok(())
 }

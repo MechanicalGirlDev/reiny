@@ -12,6 +12,6 @@ pub(super) fn full_restart(prepared: &PreparedDeployment) {
     if let Some(reason) =
         running.and_then(|running| reiny_launch::restarts_every_component_host(&running, prepared))
     {
-        eprintln!("apply restarts every component host: {reason}");
+        err!("apply restarts every component host: {reason}");
     }
 }

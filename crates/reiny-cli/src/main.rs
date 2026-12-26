@@ -1,5 +1,10 @@
 //! Module deployment, typed bus inspection and build-time schema tools.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
+#[macro_use]
+mod output;
+
 mod applycmd;
 mod bridgecmd;
 mod bundle;
@@ -13,7 +18,6 @@ mod ownerlog;
 mod preparecmd;
 mod project;
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -253,9 +257,10 @@ fn dispatch(command: Command) -> Result<()> {
             applycmd::apply_args(args)
         }
         Command::Status { path, json } => modulecmd::status(&path, json),
-        Command::Stop { path, json } => {
+        // The record is printed as JSON with `--json` or without.
+        Command::Stop { path, json: _ } => {
             init_tracing("info");
-            modulecmd::stop(&path, json)
+            modulecmd::stop(&path)
         }
         Command::Supervise { prepared } => {
             let log = ownerlog::start().context("starting the log thread")?;
@@ -319,9 +324,9 @@ fn capabilities(json: bool) -> Result<()> {
         controlled_apply: true,
     };
     if json {
-        println!("{}", serde_json::to_string(&capabilities)?);
+        result!("{}", serde_json::to_string(&capabilities)?);
     } else {
-        println!("{}", serde_json::to_string_pretty(&capabilities)?);
+        result!("{}", serde_json::to_string_pretty(&capabilities)?);
     }
     Ok(())
 }
@@ -357,12 +362,6 @@ fn positional_module(argv: &[String]) -> Option<PathBuf> {
     (!first.starts_with('-') && !COMMANDS.contains(&first.as_str())).then(|| PathBuf::from(first))
 }
 
-/// A line for standard error that may be lost. `eprintln!` panics when it cannot be
-/// written, and nothing on the way to a stop may fail for that.
-pub(crate) fn warn(line: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
 fn init_tracing(level: &str) {
     init_tracing_into(level, std::io::stderr);
 }
@@ -380,7 +379,7 @@ where
         .log_internal_errors(false)
         .try_init()
     {
-        eprintln!("tracing already initialized: {error}");
+        err!("tracing already initialized: {error}");
     }
 }
 

@@ -29,6 +29,8 @@
 //! - Features an engine lacks are declared through [`Caps`]. reiny turns a missing feature into a
 //!   build-time error (never a silent downgrade). The exception is attachments: without them a
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod contract;
