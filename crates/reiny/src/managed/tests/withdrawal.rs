@@ -822,3 +822,155 @@ async fn a_mark_removed_for_a_ready_that_fails_is_made_again_at_once() {
         "nobody is ready, and no mark tells the owner"
     );
 }
+
+/// A mark that landed beside a newer report is removed, and the SDK knows that it is gone: a
+/// later withdrawal on a disk that hangs still ends the module.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_late_mark_was_removed_a_later_withdrawal_still_ends_the_module() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    let before_report = gate(&module);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready());
+        std::thread::sleep(Duration::from_millis(200));
+        let before_mark = gate(&module);
+        withdraw(&module.cloudy);
+        drop(before_report);
+        writing.join().expect("join").expect("second ready");
+        drop(before_mark);
+    });
+    disk_idle(&module);
+    assert!(!module.directory.0.join(MARK).exists(), "not removed");
+    mark_hangs(&module);
+
+    withdraw(&second);
+    std::thread::sleep(PAST_THE_END);
+
+    let ended = ended(&module);
+    let _reader = mark_answers(&module);
+    assert!(ended, "lives on with nobody ready");
+}
+
+/// A context is made anew on a disk that does not come back: the old one is asked at 2 s all
+/// the same, so that its cleanup has 2 s before the end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ready_that_waits_for_a_hanging_disk_does_not_put_off_the_request() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let _first_output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("first ready");
+    mark_hangs(&module);
+    withdraw(&module.cloudy);
+    std::thread::scope(|scope| {
+        let writing = scope.spawn(|| second.ready().is_ok());
+        std::thread::sleep(Duration::from_secs(3));
+        let asked = module.cloudy.shutdown.is_triggered();
+        let early = ended(&module);
+        std::thread::sleep(Duration::from_secs(2));
+        let ended = ended(&module);
+        let _reader = mark_answers(&module);
+        writing.join().expect("join");
+        assert!(asked, "not asked at 2 s");
+        assert!(!early, "ended early");
+        assert!(ended, "not ended at 4 s");
+    });
+}
+
+/// Ending waits for a child that is being started. Meanwhile others release what they hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_end_that_hangs_holds_up_no_other_release() {
+    let hung = module(&["outgoing"]).await;
+    let other = module(&["outgoing"]).await;
+    let first = open(&hung.cloudy);
+    let second = open(&other.cloudy);
+    hung.cloudy.ready().expect("ready");
+    other.cloudy.ready().expect("ready");
+    let (held, holding) = std::sync::mpsc::channel::<()>();
+    let mark = hung.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    super::super::unmarked::HELD
+        .lock()
+        .expect("held")
+        .insert(mark, holding);
+    drop(first);
+    std::thread::sleep(PAST_THE_END);
+    assert!(ended(&hung), "not ended");
+
+    let released = drop_aside(second).recv_timeout(Duration::from_secs(2));
+    drop(held);
+
+    assert!(released.is_ok(), "the release waits for the end of another");
+}
+
+/// From now on no thread can be started for the file of `module`; with `hung`, the start does
+/// not even return until that sender goes.
+fn no_more_threads(module: &Module, hung: Option<std::sync::mpsc::Receiver<()>>) {
+    super::super::files::NO_THREADS
+        .lock()
+        .expect("threads")
+        .insert(module.directory.0.join(MARK), hung);
+}
+
+/// The thread of a mark is there since `ready`: ending it while idle would leave a driver
+/// that ignores the shutdown running, unmarked, where no thread can be started any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_is_marked_where_no_thread_can_be_started_any_more() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    no_more_threads(&module, None);
+
+    drop(output);
+
+    assert!(module.directory.0.join(MARK).exists(), "not marked");
+}
+
+/// Nor does a release wait for the start of a thread, which can hang: the motor stays on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_does_not_wait_for_a_thread_to_be_started() {
+    let module = module(&["outgoing"]).await;
+    let second = second_context(&module).await;
+    let output = open(&module.cloudy);
+    let _second_output = open(&second);
+    module.cloudy.ready().expect("ready");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (hung, holding) = std::sync::mpsc::channel::<()>();
+    no_more_threads(&module, Some(holding));
+
+    let released = drop_aside(output).recv_timeout(Duration::from_secs(2));
+    drop(hung);
+
+    assert!(released.is_ok(), "the release waits for a thread");
+    assert!(module.directory.0.join(MARK).exists(), "not marked");
+}
+
+/// Decided to end, and a context is ready before it is carried out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_context_ready_before_the_end_is_carried_out_keeps_the_process() {
+    let module = module(&["outgoing"]).await;
+    let output = open(&module.cloudy);
+    module.cloudy.ready().expect("ready");
+    let mark = module.directory.0.join(MARK);
+    std::fs::create_dir(&mark).expect("obstacle");
+    super::super::unmarked::READY_BEFORE_END
+        .lock()
+        .expect("marks")
+        .push(mark.clone());
+
+    drop(output);
+    std::thread::sleep(PAST_THE_END);
+
+    let waiting = super::super::unmarked::READY_BEFORE_END
+        .lock()
+        .expect("marks")
+        .contains(&mark);
+    assert!(!waiting, "the end was never decided");
+    assert!(!ended(&module), "ended although a context is ready");
+}
