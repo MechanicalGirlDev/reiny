@@ -105,7 +105,12 @@ impl Owner<'_> {
             &mut self.staged,
         )?;
         self.observe()?;
-        self.publish()?;
+        let missed = self.not_started(&keep);
+        if missed.is_empty() {
+            self.publish()?;
+        } else {
+            self.answer_unstarted(&missed, Ok(()))?;
+        }
         Ok(true)
     }
 }

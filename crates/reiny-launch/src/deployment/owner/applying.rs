@@ -264,6 +264,7 @@ fn verify(
 
 #[cfg(test)]
 mod tests {
+    use crate::deployment::io::held;
     use std::collections::BTreeMap;
     use std::io::Read;
     use std::net::TcpListener;
@@ -506,13 +507,22 @@ mod tests {
         Ok(())
     }
 
-    /// A plan of one component host, which is never started.
+    /// A plan of one component host, whose executable is `host`.
     fn hosted_plan(root: &std::path::Path) -> Result<PreparedDeployment> {
+        hosted_plan_of(root, b"host bytes")
+    }
+
+    fn hosted_plan_of(root: &std::path::Path, bytes: &[u8]) -> Result<PreparedDeployment> {
         for directory in ["bin", "app"] {
             std::fs::create_dir(root.join(directory))?;
         }
         let host = format!("host{}", std::env::consts::EXE_SUFFIX);
-        std::fs::write(root.join("bin").join(host), "host bytes")?;
+        std::fs::write(root.join("bin").join(&host), bytes)?;
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            root.join("bin").join(&host),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )?;
         std::fs::write(
             root.join("app/main.yaml"),
             "version: 4\ncomponent: {factory: unit, factory_revision: '1'}\n",
@@ -643,6 +653,145 @@ mod tests {
         let error = answer(&mut client)?;
         assert!(error.contains(STOPPED), "{error}");
         assert_eq!(record(&owner)?, before);
+        Ok(())
+    }
+
+    /// A write that had failed before this `apply` is no failure of it: the `apply` is
+    /// refused before anything is stopped.
+    #[test]
+    fn an_old_write_error_refuses_the_apply() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let plan = hosted_plan(root.path())?;
+        let mut owner = recorded(&plan)?;
+        let next = owner.desired.clone();
+        let staged = owner.stage_plan(&next).recv()??;
+        owner.writer.write(owner.cache.join("old"), |_| {
+            Err(anyhow::anyhow!("disk full"))
+        });
+        drain(&owner)?;
+        let since = Since {
+            interrupted: &|| false,
+            failed: false,
+        };
+
+        let adopted = owner.adopt(next, &staged, &since);
+
+        let error = format!("{:#}", adopted.err().context("adopted")?);
+        assert!(error.contains("nothing was changed"), "{error}");
+        assert!(!owner.launcher.directory(1).exists(), "a host was started");
+        Ok(())
+    }
+
+    /// Hosts that are stopped for a plan of process modules count as stopped: the record is
+    /// waited for, and a failure there is one.
+    #[cfg(unix)]
+    #[test]
+    fn hosts_stopped_for_a_plan_of_processes_count_as_stopped() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let plan = hosted_plan_of(root.path(), b"#!/bin/sh\nexec sleep 60\n")?;
+        let mut owner = recorded(&plan)?;
+        owner.start_hosted()?;
+        assert!(
+            owner
+                .hosted
+                .as_ref()
+                .is_some_and(hosted::Hosted::has_children)
+        );
+        let mut next = owner.desired.clone();
+        next.components.clear();
+        next.component_hosts.clear();
+        let staged = owner.stage_plan(&next).recv()??;
+        let _refused = held::refuse(&owner.cache.join("prepared.rename"));
+        let since = Since {
+            interrupted: &|| false,
+            failed: false,
+        };
+
+        let adopted = owner.adopt(next, &staged, &since);
+
+        let error = format!("{:#}", adopted.err().context("adopted")?);
+        assert!(error.contains("cannot be recorded"), "{error}");
+        assert!(
+            !owner
+                .hosted
+                .as_ref()
+                .is_some_and(hosted::Hosted::has_children)
+        );
+        Ok(())
+    }
+
+    /// The waits for the disk have a limit of their own: the watch over the hosts does not
+    /// take them for a hang of the loop.
+    #[test]
+    fn a_wait_for_the_disk_is_no_hang_of_the_loop() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = Owner::new(empty(root.path())?, &NoProcesses, BTreeMap::new())?;
+        let staged = owner.stage_plan(&owner.desired).recv()??;
+        for state in [false, true] {
+            owner.lifelines.answering();
+            owner.lifelines.watch()?;
+            // What the loop did before the wait.
+            std::thread::sleep(Duration::from_secs(5));
+            let file = if state {
+                "state.json"
+            } else {
+                "prepared.rename"
+            };
+            let hang = held::hold(&owner.cache.join(file));
+            let waited = if state {
+                owner
+                    .write_present_state(&|| false)?
+                    .context("a stop was seen")?
+            } else {
+                owner.commit_plan(&staged, &|| false)
+            };
+            drop(hang);
+            assert!(waited.is_err(), "the disk answered");
+            owner.lifelines.check()?;
+            drain(&owner)?;
+        }
+        Ok(())
+    }
+
+    /// An `apply` that ends without its plan leaves nothing staged behind.
+    #[test]
+    fn an_apply_that_fails_removes_the_staged_plan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = recorded(&empty(root.path())?)?;
+        let next = owner.desired.clone();
+        let (mut client, _verification) = verifying(&mut owner, CancelToken::default())?;
+        let apply = owner.applies.pop_front().context("queued apply")?;
+        let staged = owner.stage_plan(&next).recv()??;
+        let since = Since {
+            interrupted: &|| true,
+            failed: false,
+        };
+
+        owner.conclude(apply.stream, next, &staged, &since);
+        drain(&owner)?;
+
+        assert!(answer(&mut client)?.contains(STOPPED));
+        assert!(!owner.cache.join("prepared.json.next").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_apply_removes_the_staged_plan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut owner = recorded(&empty(root.path())?)?;
+        let next = owner.desired.clone();
+        let (mut client, _verification) = verifying(&mut owner, CancelToken::default())?;
+        let mut apply = owner.applies.pop_front().context("queued apply")?;
+        let staging = owner.stage_hosts(&next, Vec::new())?;
+        drain(&owner)?;
+        assert!(owner.cache.join("prepared.json.next").exists());
+        apply.plan = Plan::Staging(Box::new(next), staging);
+
+        owner.refuse(apply, "refused");
+        drain(&owner)?;
+
+        assert!(answer(&mut client)?.contains("refused"));
+        assert!(!owner.cache.join("prepared.json.next").exists());
         Ok(())
     }
 

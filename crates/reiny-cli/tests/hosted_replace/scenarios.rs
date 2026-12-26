@@ -812,10 +812,12 @@ pub(super) fn a_disk_that_hangs_on_a_new_host_stops_nothing() -> Result<()> {
 /// Holds the owner at a place while the file of that place exists: `$STUCK` for `waitpid`,
 /// as the reaping of a process that does not end would; `$STUCK.spawn` for every start of a
 /// process but the first, whose PID goes to `$STUCK.first`; `$STUCK.record` for a write of
-/// the plan, on whatever thread; `$STUCK.rename` for the rename of the staged plan.
+/// the plan, on whatever thread; `$STUCK.rename` for the rename of the staged plan. While
+/// `$STUCK.nostart` exists, no process starts.
 const STUCK: &str = r#"
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -864,8 +866,14 @@ static void note(pid_t pid) {
   close(fd);
 }
 
+static int no_start(void) {
+  char path[4096];
+  return file_of(".nostart", path, sizeof path) && !access(path, F_OK);
+}
+
 int execvp(const char *file, char *const argv[]) {
   REAL(execvp);
+  if (no_start()) { errno = ENOENT; return -1; }
   if (first_start()) note(getpid());
   return real(file, argv);
 }
@@ -873,6 +881,7 @@ int execvp(const char *file, char *const argv[]) {
 int posix_spawnp(pid_t *pid, const char *file, const posix_spawn_file_actions_t *actions,
                  const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
   REAL(posix_spawnp);
+  if (no_start()) return ENOENT;
   int first = first_start();
   int result = real(pid, file, actions, attributes, argv, envp);
   if (first && result == 0) note(*pid);
@@ -1232,5 +1241,41 @@ fn replace_without_a_record((hangs, suspend, all): (bool, bool, bool)) -> Result
         outcome?;
     }
     drop(main.stop());
+    Ok(())
+}
+
+/// A host of a replacement that cannot be started is no success of the `apply`; the others
+/// run on.
+pub(super) fn a_host_that_does_not_start_in_a_replacement_fails_the_apply() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let (shim, held) = stuck(&main)?;
+    let mut layout = Layout::new(&HOSTS, false);
+    main.prepare(&net, &layout)?;
+    main.apply_under(&[("LD_PRELOAD", &shim), ("STUCK", &held)])?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    layout.part("source").settings.revision += 1;
+    main.prepare(&net, &layout)?;
+    let nostart = place(&held, ".nostart");
+    std::fs::write(&nostart, "")?;
+
+    let applied = main.apply();
+
+    std::fs::remove_file(&nostart)?;
+    refused(applied, "did not start")?;
+    ensure!(
+        before
+            .iter()
+            .filter(|(name, _)| name.as_str() != PRODUCER)
+            .all(|(_, process)| running(process.0)),
+        "a host that stays was stopped"
+    );
+    drop(main.stop());
+    println!("a host that does not start in a replacement fails the apply: passed");
     Ok(())
 }

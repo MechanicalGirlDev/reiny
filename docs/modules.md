@@ -1490,9 +1490,18 @@ or does not answer holds back neither a stop nor failure handling.
   - With component hosts the rename is not waited for. The new hosts start at
     once; if it fails, the owner logs `the plan on record is not the one that
     runs` in `.reiny/owner.log`, and `apply` does not say so.
-  - With process modules, a rename that fails or is not answered within 10 s stops
-    everything, and `apply` says why. The same happens when a new module cannot be
-    started and the state cannot be written either.
+  - `apply` gives everything up only when it has stopped something itself. With
+    process modules, if it has: a rename that fails or is not answered within
+    10 s stops everything, and `apply` says why. So does a new module that cannot
+    be started while the state cannot be written either. Otherwise what runs goes
+    on. A state that cannot be written still ends the owner once it changes.
+  - An `apply` that could not start something it was to start fails and names it,
+    also where what runs goes on.
+  - A staging that fails may leave a half-written `prepared.json.next`; nothing
+    reads it. While the owner waits for a rename, it notices no process that
+    ends, lets no deadline run out and answers no `status`, for up to 10 s.
+  - After a `reiny stop` on a disk that never answers, `reiny status` may show
+    the state from before, such as `starting`.
 - Where the owner runs inside a longer-lived process and ends while the disk still
   holds a write, the deployment's lock is kept until that write has returned: it
   would otherwise land on the state of a new owner.

@@ -89,9 +89,14 @@ as before, but `status` now answers meanwhile: read right after, it can still sh
   stops anything, and only renames it afterwards. When the plan could not be
   written, `apply` failed after the modules or hosts to be replaced had been
   stopped, and they stayed stopped. It is now refused before anything stops.
-- For process modules: if the rename fails, or a disk does not answer it within
-  10 s, everything is stopped with its cleanup and `apply` says why. So it is when
-  a new module cannot be started and the state cannot be written.
+- For process modules of which the `apply` has stopped some: if the rename fails,
+  or a disk does not answer it within 10 s, everything is stopped with its cleanup
+  and `apply` says why. So it is when a new module cannot be started and the state
+  cannot be written. An `apply` that has stopped nothing waits for no rename and
+  never stops the deployment itself.
+- An `apply` of which a start fails answers with an error that names what did not
+  start, instead of success. A write that failed before and then went through
+  stops nothing.
 - Component hosts do not wait for the rename: a failure is logged, and the hosts
   are replaced all the same.
 - Neither the write nor the rename runs on the owner's loop: a disk that does not

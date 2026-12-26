@@ -764,12 +764,233 @@ fn a_start_that_fails_on_a_disk_that_takes_the_state_stops_nothing_else() -> Res
     let plan = replacing(&served)?;
     refuse_starts(&served)?;
 
-    let status = served.client.apply(&plan)?;
+    let answer = served.client.apply(&plan);
 
+    let error = format!("{:#}", answer.err().context("answered with success")?);
+    assert!(error.contains("did not start"), "{error}");
     let new = format!("{}/three", served.prepared.deployment);
+    let status = served.client.status()?;
     assert_eq!(status.modules[&new].phase, DeploymentPhase::Failed);
     ensure!(alive(served.pids[0]), "the module that stays was stopped");
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// The same plan again.
+    Same,
+    /// The same plan and one more module.
+    OneMore,
+    /// The same plan, with a module that had failed before.
+    FailedBefore,
+}
+
+/// `apply` of `change`, during which the record cannot be renamed (or its rename hangs), a
+/// start fails and the state cannot be written, as asked. It stops nothing, so it never gives
+/// the deployment up.
+fn driver_survives(change: Change, hangs: bool, start_fails: bool, unwritable: bool) -> Result<()> {
+    let mut served = Served::start(|run| {
+        if change == Change::FailedBefore {
+            run.restart = RestartPolicy::Manual;
+        }
+    })?;
+    let mut plan = served.prepared.clone();
+    if change == Change::OneMore {
+        add_modules(&mut plan, &[("three", &reporting("exec sleep 600")?)]);
+    }
+    if change == Change::FailedBefore {
+        let failed = format!("{}/two", served.prepared.deployment);
+        ensure!(
+            std::process::Command::new("kill")
+                .args(["-9", &served.pids[2].to_string()])
+                .status()?
+                .success(),
+            "kill"
+        );
+        let deadline = Instant::now() + PATIENCE;
+        while served.client.status()?.modules[&failed].phase != DeploymentPhase::Failed {
+            ensure!(Instant::now() < deadline, "the module did not fail");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let staging = hold(&served.staged());
+    let applied = served.apply_in_background(plan)?;
+    std::thread::sleep(Duration::from_millis(500));
+    // After the probe of the state, before the plan is taken over.
+    if start_fails {
+        refuse_starts(&served)?;
+    }
+    let state = served.prepared.root.join(".reiny/state.json");
+    let refused = unwritable.then(|| refuse(&state));
+    let rename = if hangs {
+        (Some(hold(&served.rename())), None)
+    } else {
+        (None, Some(refuse(&served.rename())))
+    };
+    drop(staging);
+
+    let answer = applied.recv_timeout(PATIENCE).context("apply")?;
+    std::thread::sleep(Duration::from_secs(1));
+    let driver = alive(served.pids[0]);
+    drop((rename, refused));
+    // A state that changes and cannot be written ends the owner, as it does without an
+    // `apply`. The same plan changes nothing; with another one, only what `apply` itself
+    // does is looked at.
+    ensure!(
+        !start_fails || change == Change::Same || answer.is_err(),
+        "answered with success"
+    );
+    if unwritable && change != Change::Same {
+        let said = answer.map_or_else(|error| format!("{error:#}"), |_| String::new());
+        ensure!(!said.contains("cannot be"), "apply gave up: {said}");
+        return Ok(());
+    }
+    ensure!(
+        driver,
+        "the driver was stopped; apply said {:?}",
+        answer.map(|status| status.phase)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_apply_that_stops_nothing_leaves_the_driver_whatever_fails() -> Result<()> {
+    let mut stopped = Vec::new();
+    for change in [Change::Same, Change::OneMore, Change::FailedBefore] {
+        for hangs in [false, true] {
+            for start_fails in [false, true] {
+                for unwritable in [false, true] {
+                    // A hanging rename holds the state too.
+                    if hangs && unwritable {
+                        continue;
+                    }
+                    let case = (change, hangs, start_fails, unwritable);
+                    if let Err(error) = driver_survives(change, hangs, start_fails, unwritable) {
+                        stopped.push(format!(
+                            "\n(change, hangs, start fails, unwritable) {case:?}: {error:#}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    ensure!(stopped.is_empty(), "{}", stopped.concat());
+    Ok(())
+}
+
+/// A start has failed and the disk takes the state no more: while the owner waits for it, a
+/// stop ends what runs.
+#[test]
+fn a_stop_is_carried_out_while_an_apply_waits_for_the_state() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.held = Some(hold(&served.rename()));
+    let applied = served.apply_in_background(replacing(&served)?)?;
+    gone(&served.pids[1..], USUAL)?;
+    refuse_starts(&served)?;
+    // The plan is recorded, and the next state is not.
+    let state = hold(&served.prepared.root.join(".reiny/state.json"));
+    served.held = None;
+    std::thread::sleep(Duration::from_secs(1));
+    ensure!(applied.try_recv().is_err(), "the owner does not wait");
+
+    let stopped = served.stop_in_background()?;
+    let ended = gone(&served.pids, Duration::from_secs(5));
+
+    drop(state);
+    drop(stopped.recv_timeout(PATIENCE).context("stop")?);
+    ended?;
+    let refused = applied.recv_timeout(PATIENCE).context("apply")?;
+    ensure!(refused.is_err(), "apply was accepted over a stop");
+    Ok(())
+}
+
+/// Something has stopped, and the only start that fails is that of a module which had failed
+/// before: it is no failure of this `apply`, also while the state cannot be written.
+#[test]
+fn a_module_that_had_failed_before_stops_nothing() -> Result<()> {
+    let served = Served::start(|run| run.restart = RestartPolicy::Manual)?;
+    let failed = format!("{}/two", served.prepared.deployment);
+    ensure!(
+        std::process::Command::new("kill")
+            .args(["-9", &served.pids[2].to_string()])
+            .status()?
+            .success(),
+        "kill"
+    );
+    let deadline = Instant::now() + PATIENCE;
+    while served.client.status()?.modules[&failed].phase != DeploymentPhase::Failed {
+        ensure!(Instant::now() < deadline, "the module did not fail");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut plan = served.prepared.clone();
+    plan.nodes.remove(1);
+    let staging = hold(&served.staged());
+    let applied = served.apply_in_background(plan)?;
+    std::thread::sleep(Duration::from_millis(500));
+    refuse_starts(&served)?;
+    // The state is refused once the old module has ended and its end is written.
+    let rename = hold(&served.rename());
+    drop(staging);
+    gone(&served.pids[1..2], USUAL)?;
+    let refused = refuse(&served.prepared.root.join(".reiny/state.json"));
+    drop(rename);
+
+    let answer = applied.recv_timeout(PATIENCE).context("apply")?;
+    std::thread::sleep(Duration::from_secs(1));
+    let driver = alive(served.pids[0]);
+    drop(refused);
+    ensure!(driver, "the driver was stopped");
+    let error = format!("{:#}", answer.err().context("answered with success")?);
+    ensure!(!error.contains("cannot be started"), "{error}");
+    ensure!(error.contains("did not start"), "{error}");
+    Ok(())
+}
+
+/// One write of the state fails during the `apply`, and the disk is healthy again when a
+/// start fails: the module that was not changed keeps its process.
+#[test]
+fn a_write_that_failed_once_stops_nothing() -> Result<()> {
+    let served = Served::start(|_| {})?;
+    let staging = hold(&served.staged());
+    let applied = served.apply_in_background(replacing(&served)?)?;
+    std::thread::sleep(Duration::from_millis(500));
+    refuse_starts(&served)?;
+    let refused = refuse(&served.prepared.root.join(".reiny/state.json"));
+    let rename = hold(&served.rename());
+    drop(staging);
+    gone(&served.pids[1..], USUAL)?;
+    drop(refused);
+    drop(rename);
+
+    let answer = applied.recv_timeout(PATIENCE).context("apply")?;
+
+    std::thread::sleep(Duration::from_secs(1));
+    ensure!(alive(served.pids[0]), "the module that stays was stopped");
+    let error = format!("{:#}", answer.err().context("answered with success")?);
+    assert!(error.contains("did not start"), "{error}");
+    assert!(error.contains("no storage space"), "{error}");
+    Ok(())
+}
+
+/// As `a_disk_that_takes_neither_a_start_nor_the_state_stops_everything`, with a disk that
+/// does not answer in place of one that refuses.
+#[test]
+fn a_start_that_fails_on_a_disk_that_does_not_answer_stops_everything() -> Result<()> {
+    let mut served = Served::start(|_| {})?;
+    served.held = Some(hold(&served.rename()));
+    let applied = served.apply_in_background(replacing(&served)?)?;
+    gone(&served.pids[1..], USUAL)?;
+    refuse_starts(&served)?;
+    let state = hold(&served.prepared.root.join(".reiny/state.json"));
+    served.held = None;
+
+    let refused = applied.recv_timeout(PATIENCE).context("apply");
+    let ended = gone(&served.pids, USUAL);
+    drop(state);
+
+    let error = format!("{:#}", refused?.err().context("answered with success")?);
+    assert!(error.contains("cannot be started"), "{error}");
+    ended
 }
 
 #[test]

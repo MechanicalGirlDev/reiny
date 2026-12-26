@@ -129,11 +129,6 @@ pub(super) fn write_staged(staged: &Path, plan: &PreparedDeployment) -> Result<(
     file.write_all(&bytes)?;
     // A full disk may say so only here.
     file.sync_all()?;
-    ensure!(
-        std::fs::read(staged)? == bytes,
-        "{} does not read back as written",
-        staged.display()
-    );
     Ok(())
 }
 
