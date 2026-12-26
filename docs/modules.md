@@ -376,6 +376,8 @@ not add step execution to manifests or provide remote process supervision.
 - `reiny stop` is no emergency stop: the hardware needs one of its own. All
   hosts are asked at once: a driver lets go as soon as its own stop hook is
   through, also while a controller in another host is still parking.
+- A `reiny stop` while a host starts can leave `status` at `unresponsive` although the
+  cleanup is complete (0.12.0 as well).
 - Send no command in `prepare`. It reaches a driver that stays, even when the
   `apply` is then refused.
 - Put `on_failure: suspend_deployment` on every host. Once the hosts are running,
@@ -636,7 +638,7 @@ host that stops reading. Zenoh then closes that link and the put returns `Ok`.
 Even a small `command` put blocks when `sensor` streams have filled the queue.
 Meanwhile the publishing task reaches nobody, not even a reader on the same
 host, and a cleanup or `stop()` that waits for that task can be lost when the
-owner kills the process. So release the motors before waiting for anything that
+owner kills the process. So release the motors (or bring the robot to its safe pose where a release would let it fall) before waiting for anything that
 publishes, or release them on a thread that does not publish, and do not rely on
 `stop()` alone. An RPC reply can block in the same way.
 
@@ -853,7 +855,7 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
   token. `apply` waits for it.
 - A `@stop` request makes the module begin to stop at once, and is acknowledged on
   the side. Dropping the `ModuleContext` waits at most 100 ms for that reply, so
-  keep the context until the cleanup is done: release the motors first, then drop
+  keep the context until the cleanup is done: release the motors first (or bring the robot to its safe pose where a release would let it fall), then drop
   the context. With a standard output that hangs, dropping it also waits up to
   500 ms for the last warnings, so keep that order: motor, then log, then context.
   A log pipe that hangs holds that drop up; a motor released before it is not
@@ -1268,7 +1270,7 @@ stops it and does not restart it; the SDK ends it 5 s later if the owner has not
 Limits. The program's own file operations and log lines are its own, and so is the
 `tracing` subscriber that `run_with` installs: it writes to stdout on the thread
 that logs, so a line in the cleanup, also one of zenoh, stands as long as the disk
-does. Release the motors before you
+does. Release the motors (or bring the robot to its safe pose where a release would let it fall) before you
 log and before you drop the context. If the disk that the log goes to hangs, a
 cleanup that logs first, and the drop of the context, stand still, and the SDK
 ends the process after about 4 s without the rest of the cleanup. The module's own
@@ -1300,7 +1302,7 @@ How long it takes, measured with real processes, from the withdrawal:
   has no upper limit.
 
 This holds right after the start too, once the module has been ready; before that
-only the 30 s limit applies. **So release the motors first, before any cleanup
+only the 30 s limit applies. **So release the motors first (or bring the robot to its safe pose where a release would let it fall), before any cleanup
 that takes long:** a module that needs more than 2 s after a fault, or a task that
 needs more than 2 s to return after it dropped its context, ends up `Failed`
 without a restart. A module that drops its context or a port to set itself up
@@ -1317,7 +1319,7 @@ task that leaves because `is_shutdown()` is true, exit with 0. An older `reiny` 
 create no file beside the report (a read-only or deleted directory, no free
 inode). The rule above applies: a cleanup that takes more than
 2 s ends the module `Failed` without a restart, and about 4 s after the fault it
-is killed. Release the motors first. A network that is only lost for a while does
+is killed. Release the motors first (or bring the robot to its safe pose where a release would let it fall). A network that is only lost for a while does
 not do this: the module stays `Degraded`.
 
 Why is said by the name of a second, empty file,
@@ -1598,7 +1600,12 @@ applied, whether anything is running, and how to see and stop the deployment.
   service, set both `KillMode=mixed` and `KillSignal=SIGINT`: only `apply` is signalled, and
   the owner stops the modules in its order. `KillMode=mixed` alone gives no cleanup at all,
   and the default, `control-group`, signals a driver together with what needs it. The
-  default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s.
+  default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s. Add
+  `SuccessExitStatus=130`: `apply` exits 130 when it is stopped, and without the line the unit
+  ends as `failed` after `systemctl stop`.
+- The 15 s are not generous: with a silent bus and a hung disk a stop took 14.1 s, with a hung
+  disk alone up to 12.9 s, and with `docker stop -t 10` the disk case ends in SIGKILL. Do not
+  set it lower, in `docker stop -t` or in `TimeoutStopSec`.
 - The cleanup is cut off 2 s (real time) after the request or the end of the lease. A module
   that cannot run meanwhile (memory exhausted, swapping, `SIGSTOP`) does not finish it, and
   the times given for a stop (`docker stop -t 15`) hold only on a host that is not in that
@@ -1667,6 +1674,11 @@ modules then notice by themselves: each inherits the read end of a pipe of its o
 whose only write end the owner holds. Its end of file means that the owner process
 has ended, or that the owner is stopping this module and its request over the bus
 got no answer. A stopped or slow owner and a network fault alone end nothing.
+
+**Do not `apply` at once after an owner has died.** For about 2 to 3 s the old modules still
+run, so there are two drivers (0.12.0 as well); with component hosts on a fixed port the early
+`apply` fails with `ContextOpen` and everything stays stopped. Wait until the old processes are
+gone, at least 4 s.
 
 - A module built on the SDK, in any language, requests shutdown, and its process
   exits two seconds later if it is still there, without running destructors or

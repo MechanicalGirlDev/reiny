@@ -1,15 +1,17 @@
 # Changelog
 
-## 0.12.1 - RELEASE-DATE
+## 0.12.1 - 2026-12-26
 
 The deployment owner and the modules keep working, and stop, where a bus, a disk or a log
 does not. A few things behave otherwise than in 0.12.0.
 
 ### Before you update
 
-1. **Stop every deployment with the CLI of 0.12.0, before you install the new one:**
-   `reiny stop <directory>`. A deployment owner that runs stays the 0.12.0 program, and
-   none of the fixes in the owner work until it has been started anew.
+1. **Bring the robot to a safe state and stop every deployment:** `reiny stop <directory>`,
+   with the old or the new CLI. A deployment that 0.12.0 started keeps its 0.12.0 owner until
+   then: `apply` and `stop` behave as in 0.12.0 (in a component deployment a change restarts
+   every host), nothing tells you so, and none of the fixes in the owner is in effect. Then
+   `apply` again.
 2. **Update the CLI and the modules together, and build every module again,** the library of
    the Python and C bindings included; regenerate the UniFFI bindings with it. With an older
    launcher or an older module:
@@ -449,9 +451,27 @@ program among them now stops when the owner is gone, unless the wrapper runs
 
 ### Known limits
 
-- What stays: a module that has closed one of its contexts keeps the mark of a withdrawal,
+- After an owner has died (`kill -9`, a crash), **do not `apply` at once:** the old modules run
+  on for 2 to 3 s, so there are two drivers (the same on 0.12.0); with component hosts on a
+  fixed port the early `apply` fails with `ContextOpen` and everything stays stopped. Wait until
+  the old processes are gone, at least 4 s.
+- An owner that hangs in a file call (Unix) answers nothing: `reiny stop` gives up with exit 1
+  and has stopped nothing. To stop at once, run `kill -KILL` on the `owner_pid` in
+  `.reiny/state.json`; SDK modules then stop by their lease, end the others by hand or cut the
+  power. (In a replacement of component hosts such an owner lets go of them by itself after
+  10 s.)
+- `docker stop` and a service manager send SIGTERM to `run` / `apply`, which gives no cleanup.
+  In a container use `--stop-signal SIGINT` and `docker stop -t 15`; under systemd set both
+  `KillMode=mixed` and `KillSignal=SIGINT`.
+- A `reiny apply` or `run` whose stdout or stderr is a full pipe that nobody reads can hang, and
+  Ctrl+C has no effect. `reiny stop` still stops the deployment, and the command ends once the
+  pipe is read. Read it, or send it to a file.
+- A `reiny bag record --ready-json` whose stdout is a full pipe that nobody reads records no
+  further than its input buffer holds (256 samples) and can end with none of them: in one check
+  it exited 1 with nothing of 600 in the file. Read its output.
+- A module that has closed one of its contexts keeps the mark of a withdrawal,
   so a link to it that is cut for 2 s or more still stops it, as before.
-- What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
+- A `reiny stop` that never reached the owner makes a later `apply` whose sessions take
   more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 - The `tracing` subscriber that `run_with` installs still writes on the thread that
   logs.
