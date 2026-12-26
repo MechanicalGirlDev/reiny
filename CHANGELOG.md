@@ -8,7 +8,6 @@
   `run` that saw it and returned be reported as `UnexpectedExit` ("run returned before
   shutdown"): the host ended as `failed` with exit status 1. It now stops as told.
 
-
 ### The bindings tell how many samples a subscription dropped
 
 - A subscription of the Python, Kotlin, Swift and Ruby bindings, of C++, C#,
