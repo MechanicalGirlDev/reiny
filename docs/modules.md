@@ -1602,16 +1602,8 @@ applied, whether anything is running, and how to see and stop the deployment.
   command started, as under `nohup`, stays ignored.
 - Windows: untested. A console sends Ctrl+C to every process attached to it,
   which can include an owner detached from an earlier command there.
-- In a container, `docker stop` sends SIGTERM, which gives no cleanup, with `run` as with
-  `apply`: start it with `--stop-signal SIGINT` (or an entry point that calls `reiny stop`
-  on TERM) and stop it with `docker stop -t 15`.
-- Under systemd, with the foreground `reiny apply` that starts the deployment as the
-  service, set both `KillMode=mixed` and `KillSignal=SIGINT`: only `apply` is signalled, and
-  the owner stops the modules in its order. `KillMode=mixed` alone gives no cleanup at all,
-  and the default, `control-group`, signals a driver together with what needs it. The
-  default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s. Add
-  `SuccessExitStatus=130`: `apply` exits 130 when it is stopped, and without the line the unit
-  ends as `failed` after `systemctl stop`.
+- In a container and under systemd, see
+  [In a container and under systemd](#in-a-container-and-under-systemd).
 - The 15 s are not generous: with a silent bus and a hung disk a stop took 14.1 s, with a hung
   disk alone up to 12.9 s, and with `docker stop -t 10` the disk case ends in SIGKILL. Do not
   set it lower, in `docker stop -t` or in `TimeoutStopSec`.
@@ -1679,14 +1671,31 @@ plan needs. An answer that comes later is ignored.
 ### In a container and under systemd
 
 In a container, run the deployment in the foreground as PID 1 (exec form), with or
-without `--init`. `docker stop` then stops the modules with their cleanup:
+without `--init`. `docker stop` then stops the modules with their cleanup. Give it
+`-t 15`: its default of 10 s can end in SIGKILL.
 
 ```dockerfile
 CMD ["reiny", "run", "/app/main.yaml"]
 ```
 
-Under systemd, let `reiny stop` stop the modules; `systemctl stop` then sends its
-signal only to what is left:
+Under systemd, give the service that runs `reiny run` or `reiny apply` in the
+foreground `KillMode=mixed`:
+
+```ini
+ExecStart=/usr/bin/reiny run /app/main.yaml
+KillMode=mixed
+```
+
+`systemctl stop` then signals that command only, and the owner stops the modules.
+With the default, `control-group`, systemd signals every process at once: a module
+built on the SDK still cleans up, but a process that a module started, such as a
+vendor's tool, is ended before the module can use it, and a module that handles no
+SIGTERM ends without cleanup. The default `TimeoutStopSec` of 90 s is enough; do not
+set it below 15 s. `KillSignal=SIGINT` is not needed; a unit that has it needs
+`SuccessExitStatus=130` too, or it ends as `failed`.
+
+Or let `reiny stop` stop the modules; `systemctl stop` then sends its signal only to
+what is left:
 
 ```ini
 Type=oneshot
@@ -1695,14 +1704,14 @@ ExecStart=/usr/bin/reiny apply --detach /app/main.yaml
 ExecStop=/usr/bin/reiny stop /app/main.yaml
 ```
 
-Such a unit stays `active` when the deployment stops later by itself. A unit with
-`ExecStart=/usr/bin/reiny run /app/main.yaml` follows the deployment; give it
-`KillMode=mixed`, as by default systemd signals every module at once, so none can
-use another while it cleans up.
+Such a unit stays `active` when the deployment stops later by itself.
 
-reiny 0.12.0 and earlier do not handle SIGTERM in `run` and `apply`, and in a
-container the modules are killed without cleanup. There, set
-`STOPSIGNAL SIGINT`; under systemd use the `oneshot` unit above.
+None of this gives the modules an order: the healthy modules are asked at the same
+moment, so a cleanup must not count on another module still being there.
+
+reiny 0.12.1 and earlier do not handle SIGTERM in `run` and `apply`, and in a
+container the modules are killed without cleanup. There, set `STOPSIGNAL SIGINT`;
+under systemd set `KillMode=mixed`, `KillSignal=SIGINT` and `SuccessExitStatus=130`.
 
 ### When the owner is gone
 
