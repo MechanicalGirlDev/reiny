@@ -225,4 +225,27 @@ mod tests {
         assert_eq!(envelope.body, OwnerMessage::Commit {});
         Ok(())
     }
+
+    /// The limit is for a connection that nothing is known of, not for the host.
+    #[test]
+    fn a_host_that_is_in_may_send_more_than_a_proof() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut host = TcpStream::connect(listener.local_addr()?)?;
+        let identity = SessionIdentity {
+            owner_generation: OwnerGeneration(1),
+            graph_generation: GraphGeneration(1),
+            host_id: HostId("channel-test".into()),
+            host_generation: HostGeneration(1),
+            graph_digest: PreparedDigest("a".repeat(64)),
+            bundle_digest: PreparedDigest("b".repeat(64)),
+        };
+        let mut channel = Channel::new(listener.accept()?.0, identity)?;
+        host.write_all(&reiny_core::host_protocol::frame_header(&vec![
+            b' ';
+            2 << 20
+        ])?)?;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(channel.next()?.is_none());
+        Ok(())
+    }
 }

@@ -101,7 +101,7 @@ mod tests {
 
     use reiny_core::host_protocol::{
         Authenticate, Compatibility, GraphGeneration, HostGeneration, HostId, OwnerGeneration,
-        PreparedDigest, ProtocolVersion, Sequence,
+        PreparedDigest, ProtocolVersion, Sequence, frame_header,
     };
 
     use super::super::codec;
@@ -195,9 +195,9 @@ mod tests {
         let (mut door, address, identity, proof) = door()?;
         let mut host = TcpStream::connect(address)?;
         assert!(!admitted(&mut door, &identity, SEEN)?);
+        let _held = crowd(&mut door, &identity, address, UNPROVEN - 1)?;
         host.write_all(&proof)?;
-        let strangers = (0..UNPROVEN).map(|_| TcpStream::connect(address));
-        let _strangers = strangers.collect::<std::io::Result<Vec<_>>>()?;
+        let _one_more = TcpStream::connect(address)?;
         assert!(admitted(&mut door, &identity, SEEN)?);
         Ok(())
     }
@@ -244,6 +244,85 @@ mod tests {
         assert!(!admitted(&mut door, &identity, SEEN)?);
         let why = door.turned_away().unwrap_or_default();
         assert!(why.contains("to make room"), "{why:?}");
+        Ok(())
+    }
+
+    /// Why the door turned the connection away that sent `bytes`, if it did.
+    fn told(door: &mut Door, identity: &SessionIdentity, bytes: &[u8]) -> Result<Option<String>> {
+        let mut peer = TcpStream::connect(door.listener.local_addr()?)?;
+        peer.write_all(bytes)?;
+        assert!(!admitted(door, identity, SEEN)?);
+        Ok(door.turned_away())
+    }
+
+    /// The length is all it takes: nothing of such a message is read or held.
+    #[test]
+    fn a_stranger_is_turned_away_as_it_announces_more_than_a_proof_can_be() -> Result<()> {
+        let (mut door, _, identity, _) = door()?;
+        let within = frame_header(&vec![b' '; 1 << 20])?;
+        assert_eq!(told(&mut door, &identity, &within)?, None);
+        let beyond = frame_header(&vec![b' '; (1 << 20) + 1])?;
+        let why = told(&mut door, &identity, &beyond)?.unwrap_or_default();
+        assert!(
+            why.contains("1048577 bytes before authentication"),
+            "{why:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_message_that_stops_half_way_is_given_up() -> Result<()> {
+        let (mut door, address, identity, proof) = door()?;
+        let mut host = TcpStream::connect(address)?;
+        host.write_all(&proof[..7])?;
+        assert!(!admitted(&mut door, &identity, PAUSE)?);
+        let why = door.turned_away().unwrap_or_default();
+        assert!(why.contains("partial frame timed out"), "{why:?}");
+        Ok(())
+    }
+
+    /// What is told says that it happened, not that it is why the start failed.
+    #[test]
+    fn what_was_turned_away_is_told_as_a_further_fact_in_one_sentence() -> Result<()> {
+        let (mut door, address, identity, _) = door()?;
+        let why = told(&mut door, &identity, &[0xff; 8])?.unwrap_or_default();
+        let also = "also, a connection was turned away before it authenticated: ";
+        assert!(why.starts_with(also), "{why:?}");
+        let _host = TcpStream::connect(address)?;
+        assert!(!admitted(&mut door, &identity, SEEN)?);
+        let _strangers = crowd(&mut door, &identity, address, UNPROVEN)?;
+        assert_eq!(
+            door.turned_away().unwrap_or_default(),
+            "also, 1 connection that had not authenticated was dropped to make room for newer ones"
+        );
+        Ok(())
+    }
+
+    /// The watch over an owner that hangs lets go of everybody who is connected to it.
+    #[test]
+    fn a_stranger_and_a_host_on_its_way_are_let_go_when_the_owner_hangs() -> Result<()> {
+        use std::io::Read as _;
+
+        let (mut door, address, identity, proof) = door()?;
+        let lifelines = Lifelines::default();
+        let stranger = TcpStream::connect(address)?;
+        let mut host = TcpStream::connect(address)?;
+        host.write_all(&proof[..7])?;
+        std::thread::sleep(SEEN);
+        assert!(
+            door.admit(&identity, &Nonce::new([7; 32]), &lifelines)?
+                .is_none()
+        );
+        lifelines.let_go();
+        for mut peer in [stranger, host] {
+            peer.set_read_timeout(Some(IO_TIMEOUT))?;
+            let read = peer.read(&mut [0]);
+            let ended = match &read {
+                Ok(count) => *count == 0,
+                Err(error) => error.kind() == ErrorKind::ConnectionReset,
+            };
+            assert!(ended, "still held: {read:?}");
+        }
         Ok(())
     }
 }
