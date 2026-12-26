@@ -5,11 +5,15 @@ use std::process::Child;
 
 use super::{
     BIN, Command, Context, Deployment, DeploymentPhase, Duration, Instant, ModuleContext, PATIENCE,
-    Path, PathBuf, Result, Sample, alive, ensure,
+    Path, PathBuf, Result, Sample, alive, ensure, hand_over,
 };
 
-/// What the controller needs after it is asked, well inside the grace of a stop.
-const PARKING: Duration = Duration::from_millis(1500);
+/// How long the controller goes on once the record says `Stopping`: a driver that is asked
+/// with the stop shows within it.
+const WATCH: Duration = Duration::from_millis(500);
+/// The longest parking, inside the grace of a stop. A machine that stands still for a second
+/// leaves the controller room to finish: it needs `WATCH` after the stop has arrived.
+const LIMIT: Duration = Duration::from_millis(1700);
 const WITH: &str = "with its driver";
 
 /// A controller that fails, and then comes to rest through its driver. It writes down whether
@@ -29,14 +33,33 @@ pub(super) async fn controller(cloudy: ModuleContext, root: PathBuf) -> reiny::R
     }
     cloudy.shutdown().await;
     std::fs::write(root.join("parking"), "")?;
+    hand_over(&root.join("parked"), park(&root).await)?;
+    Ok(())
+}
+
+/// Park until the driver has been asked, or the record has said `Stopping` for `WATCH`.
+async fn park(root: &Path) -> String {
     let asked = root.join("drives.asked");
-    let until = tokio::time::Instant::now() + PARKING;
-    while tokio::time::Instant::now() < until && !asked.exists() {
+    let began = Instant::now();
+    let mut stopping = None;
+    loop {
+        let parked = began.elapsed().as_millis();
+        if asked.exists() {
+            return format!("driver first: it was asked {parked} ms into the parking");
+        }
+        let record = reiny_launch::last_status(root).ok().flatten();
+        if record.is_some_and(|status| status.phase == DeploymentPhase::Stopping) {
+            stopping.get_or_insert_with(Instant::now);
+        }
+        if stopping.is_some_and(|since: Instant| since.elapsed() >= WATCH) {
+            return format!("{WITH}: parked {parked} ms");
+        }
+        if began.elapsed() >= LIMIT {
+            let seen = if stopping.is_some() { "late" } else { "not" };
+            return format!("no verdict: the stop was {seen} on record after {parked} ms");
+        }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let outcome = if asked.exists() { "without" } else { WITH };
-    std::fs::write(root.join("parked"), outcome)?;
-    Ok(())
 }
 
 pub(super) async fn driver(cloudy: ModuleContext, root: PathBuf) -> reiny::Result<()> {
@@ -62,16 +85,33 @@ fn send(signal: &str, target: &str) -> Result<()> {
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Result<()> {
-    let deadline = Instant::now() + PATIENCE;
+    let began = Instant::now();
     while !done() {
-        ensure!(Instant::now() < deadline, "gave up waiting for {what}");
+        let waited = began.elapsed();
+        ensure!(
+            waited < PATIENCE,
+            "gave up waiting for {what} after {waited:?}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(())
 }
 
-fn parked(root: &Path) -> Result<String> {
-    std::fs::read_to_string(root.join("parked")).context("the controller did not finish parking")
+/// What the controller found at the end of its parking; `since` is when it was stopped.
+fn parked(root: &Path, since: Instant) -> Result<String> {
+    let pid = std::fs::read_to_string(root.join("parks.pid"))?.parse()?;
+    wait_until("the end of the parking", || {
+        root.join("parked").exists() || !alive(pid).unwrap_or(true)
+    })?;
+    std::fs::read_to_string(root.join("parked")).with_context(|| {
+        let after = since.elapsed();
+        format!("did not finish parking: the controller was ended, {after:?} after the stop")
+    })
+}
+
+#[track_caller]
+fn assert_with_its_driver(found: &str) {
+    assert!(found.starts_with(WITH), "{found}");
 }
 
 fn stderr(apply: &mut Child) -> Result<String> {
@@ -118,6 +158,7 @@ fn stop_while_parking(how: How, on_failure: &str, fault: Fault) -> Result<()> {
         })?;
     }
     let mut stop = None;
+    let sent = Instant::now();
     match how {
         How::Stop => stop = Some(Command::new(BIN).arg("stop").arg(&root).spawn()?),
         How::Terminate => send("-TERM", &owner.to_string())?,
@@ -125,20 +166,7 @@ fn stop_while_parking(how: How, on_failure: &str, fault: Fault) -> Result<()> {
         How::CtrlC => send("-INT", &format!("-{}", apply.id()))?,
     }
 
-    // The record says at once that the deployment is stopping.
-    let mut shown = false;
-    wait_until("the end of the parking", || {
-        shown |= reiny_launch::last_status(&root)
-            .ok()
-            .flatten()
-            .is_some_and(|status| status.phase == DeploymentPhase::Stopping);
-        root.join("parked").exists()
-    })?;
-    assert_eq!(parked(&root)?, WITH);
-    assert!(
-        shown,
-        "the record did not show the stop while it was under way"
-    );
+    assert_with_its_driver(&parked(&root, sent)?);
     if let Some(mut stop) = stop {
         ensure!(stop.wait()?.success(), "stop failed");
     }
@@ -192,6 +220,7 @@ fn an_interrupt_leaves_a_controller_that_reported_its_fault_its_driver() -> Resu
 /// The `apply` that fails stops the deployment itself.
 #[test]
 fn a_failed_first_apply_leaves_a_parking_controller_its_driver() -> Result<()> {
+    let began = Instant::now();
     let (deployment, apply) =
         Deployment::launch(&["parks", "drives", "late"], "report", true, |root| {
             std::fs::write(root.join("fail"), "")?;
@@ -200,6 +229,6 @@ fn a_failed_first_apply_leaves_a_parking_controller_its_driver() -> Result<()> {
     let applied = apply.wait_with_output()?;
 
     ensure!(!applied.status.success(), "the apply succeeded");
-    assert_eq!(parked(deployment.root.path())?, WITH);
+    assert_with_its_driver(&parked(deployment.root.path(), began)?);
     Ok(())
 }

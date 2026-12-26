@@ -1334,3 +1334,110 @@ fn threads_that_a_round_does_not_ask_are_let_go() -> Result<()> {
     assert_eq!(wanted(), 0);
     deployment.owner.stop_all()
 }
+
+/// Answers beside the loop, a moment after the question: not ready and marked for `withdrawn`,
+/// ready for the others.
+fn answering_later(deployment: &mut Deployment, withdrawn: Vec<String>) {
+    deployment.owner.ask = Box::new(move |name, _| {
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        let heard = if withdrawn.contains(&name) {
+            super::super::asking::Heard::NotReady { marked: true }
+        } else {
+            super::super::asking::Heard::Ready
+        };
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = answer.send(Ok(heard));
+        });
+        answers
+    });
+}
+
+/// A report made at the same moment as a stop is one the owner has not observed yet. It gives
+/// the module its place in the order, and nothing else.
+#[test]
+fn a_stop_asks_a_module_that_has_just_withdrawn_first_and_does_not_fail_it() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let logger = deployment.sibling("a-logger");
+    answering_later(&mut deployment, vec![logger.clone()]);
+    deployment.owner.stop_all()?;
+    let logger_asked = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger_asked);
+    assert!(
+        waited >= STOP_GRACE,
+        "asked {waited:?} after the faulty one"
+    );
+    assert_eq!(status(&deployment, "a-logger").error, None);
+    assert_eq!(phase_of(&deployment, &logger), DeploymentPhase::Stopped);
+    Ok(())
+}
+
+/// Signalled all at once, every module withdraws as it ends: none of them has failed.
+#[test]
+fn modules_that_all_withdraw_as_the_stop_begins_are_not_failed() -> Result<()> {
+    let (mut deployment, _observer) = running(&["a-logger", "driver"], &[])?;
+    let names = ["module", "a-logger", "driver"].map(|name| deployment.sibling(name));
+    answering_later(&mut deployment, names.to_vec());
+    deployment.owner.stop_all()?;
+    for name in &names {
+        let module = &deployment.owner.status.modules[name];
+        assert_eq!(module.error, None, "{name}");
+        assert_eq!(module.phase, DeploymentPhase::Stopped, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fault_seen_before_the_stop_is_still_a_failure() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let logger = deployment.sibling("a-logger");
+    report_fault(&mut deployment, observer, "a-logger")?;
+    answering_later(&mut deployment, vec![logger.clone()]);
+    deployment.owner.stop_all()?;
+    assert_eq!(
+        status(&deployment, "a-logger").error.as_deref(),
+        Some(WITHDREW)
+    );
+    assert_eq!(phase_of(&deployment, &logger), DeploymentPhase::Failed);
+    Ok(())
+}
+
+/// Never more than the one deadline, however many modules there are and however many of them
+/// the bus says nothing about.
+#[test]
+fn the_last_look_waits_once_for_all_modules() -> Result<()> {
+    let (mut deployment, observer) = running(&EIGHTEEN, &[])?;
+    let beside = never_answered(&mut deployment);
+    let began = Instant::now();
+    deployment.owner.look_for_reports();
+    let took = began.elapsed();
+    let asked = beside.lock().unwrap_or_else(PoisonError::into_inner).len();
+    assert_eq!(asked, EIGHTEEN.len() + 1);
+    // 100 ms; one wait for each would be 1.8 s.
+    assert!(took < Duration::from_secs(1), "the look took {took:?}");
+    deployment.owner.ask = super::super::asking::in_place(observer);
+    deployment.owner.stop_all()
+}
+
+/// One process, two contexts: the closed one has left its mark, the other is ready. The bus
+/// says ready, so the mark says nothing.
+#[test]
+fn a_stop_does_not_take_a_healthy_module_with_a_mark_for_faulty() -> Result<()> {
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let logger = deployment.sibling("a-logger");
+    std::fs::write(mark_of(&mut deployment, &logger), "")?;
+    deployment.owner.stop_all()?;
+    let logger_asked = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let apart = driver
+        .saturating_duration_since(logger_asked)
+        .max(logger_asked.saturating_duration_since(driver));
+    assert!(apart < STOP_GRACE / 2, "asked {apart:?} apart");
+    assert_ne!(
+        status(&deployment, "a-logger").error.as_deref(),
+        Some(WITHDREW)
+    );
+    assert_ne!(phase_of(&deployment, &logger), DeploymentPhase::Failed);
+    Ok(())
+}

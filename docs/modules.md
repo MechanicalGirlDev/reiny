@@ -1372,10 +1372,14 @@ returned by itself counts as one of these: a stop that comes then records it as
 `Failed`, and can take up to 2 s longer. Such a stop takes up to 4 s longer than the stop
 of a healthy deployment. None of this waits for the disk.
 
-This holds for the reports that the owner has seen. While it replaces modules for
-an `apply`, or is already waiting in such a stop for a faulty module, it reads
-none, for up to about 4 s each: a module that reports a fault then is asked
-together with the others and can lose its driver.
+This holds for the reports that the owner has seen. As such a stop begins, it
+asks about the modules once more, for at most 100 ms together. One that it then
+finds to have withdrawn since it last looked, also while it replaced modules for
+an `apply`, is asked first as well, but is not recorded as `Failed`: a module
+that was signalled along with the owner withdraws as it ends. `owner.log` names
+it. A report that the owner does not hear of then, or one made later, at the very
+moment of the stop or while the owner waits for a faulty module (up to about 4 s),
+is asked together with the others and can lose its driver.
 
 Without a mark a loss counts as a lost connection. This is so for a module built
 with an SDK older than 0.12.0, and for a process that publishes its report without
@@ -1560,6 +1564,15 @@ applied, whether anything is running, and how to see and stop the deployment.
 - In a container, `docker stop` sends SIGTERM, which gives no cleanup, with `run` as with
   `apply`: start it with `--stop-signal SIGINT` (or an entry point that calls `reiny stop`
   on TERM) and stop it with `docker stop -t 15`.
+- Under systemd, with the foreground `reiny apply` that starts the deployment as the
+  service, set both `KillMode=mixed` and `KillSignal=SIGINT`: only `apply` is signalled, and
+  the owner stops the modules in its order. `KillMode=mixed` alone gives no cleanup at all,
+  and the default, `control-group`, signals a driver together with what needs it. The
+  default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s.
+- The cleanup is cut off 2 s (real time) after the request or the end of the lease. A module
+  that cannot run meanwhile (memory exhausted, swapping, `SIGSTOP`) does not finish it, and
+  the times given for a stop (`docker stop -t 15`) hold only on a host that is not in that
+  state. Release the motors first, and do everything slow after that.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
