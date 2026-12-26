@@ -90,7 +90,7 @@ impl PrepareObserver for Observer {
     fn event(&self, event: &PrepareEvent) {
         // The materializer never waits for a pipe reader or filesystem logger.
         if let Err(error) = self.0.send(event.clone()) {
-            eprintln!("preparation event receiver closed: {error}");
+            err!("preparation event receiver closed: {error}");
         }
     }
 }
@@ -112,7 +112,7 @@ pub(crate) fn materialize(
         .tempfile_in(logs)?
         .keep()
         .context("retaining preparation log")?;
-    eprintln!("preparation log: {}", log_path.display());
+    err!("preparation log: {}", log_path.display());
     std::thread::scope(|scope| {
         let (sender, receiver) = mpsc::channel();
         let observer = Observer(sender);
@@ -126,7 +126,7 @@ pub(crate) fn materialize(
                         PrepareEvent::Started | PrepareEvent::Finished { .. } => {}
                         PrepareEvent::Diagnostic { group, level, text } => {
                             if !protocol.enabled() {
-                                eprintln!("{text}");
+                                err!("{text}");
                             }
                             let mut start = text.len().saturating_sub(16 * 1024);
                             while !text.is_char_boundary(start) {

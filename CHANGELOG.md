@@ -12,6 +12,35 @@
   Nothing is printed by itself.
 - Rebuild the native library and regenerate the UniFFI bindings together.
 
+### The CLI no longer panics when what it prints cannot be written
+
+- With standard output or standard error closed (`reiny run | head -1`) or on a
+  full disk, `apply`, `run`, `stop`, `status` and other commands panicked and ended
+  with code 101, also after they had done their work. Such lines are now lost:
+  what happens to the deployment and the exit code are those of the command
+  itself, and a foreground `run` goes on until it is stopped.
+- A command whose output is its result (`status`, `plan`, `check`,
+  `capabilities`, the `list` and `info` commands, `service call`, `bag info`)
+  keeps its code when the reader has gone, and exits with 1 and the reason if the
+  output cannot be written for another reason, so that a cut file is not taken
+  for a success. `apply`, `run` and `stop` drop what they cannot write.
+- `reiny topic echo`, `hz` and `bw` end quietly with code 0 once nobody reads
+  their output, and fail with code 1 if it cannot be written for another reason.
+- The event streams that another program reads (`--events`, `--ready-json`) fail
+  as before when they cannot be written: when the reader of `--events` goes away,
+  a first `apply` stops the whole deployment at its next event, with its cleanup.
+
+### The end of a module that cannot mark its withdrawal
+
+- The process is ended no sooner than 2 s after the program was asked to stop. Where a
+  mark stood and was removed late, the request came at 4 s or later and the end 0.1 s
+  after it; that end now comes up to about 2 s later. Releasing a port of a ready module
+  requests shutdown at once, so most programs can begin their cleanup then: the 2 s help
+  only a program that begins it at the later request.
+- A context that becomes ready after the end has been decided, and before the SDK
+  begins to exit, keeps the process. One that becomes ready while the exit waits for an
+  owned child that is being started is still ended with it.
+
 ### The Kotlin binding compiles
 
 - The generated Kotlin did not compile: the field of its error was called

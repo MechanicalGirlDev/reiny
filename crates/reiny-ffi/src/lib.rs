@@ -1,6 +1,8 @@
 //! Foreign-language handles for prepared, named module endpoints.
 //! Synchronous methods run on ordinary threads; endpoint handles retain the session.
 
+#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::print_stderr))]
+
 use reiny::{DeclaredPublisher, ModuleContext, RawEnvelope, RawSubscriber, RuntimeOptions};
 use std::future::Future;
 use std::sync::Arc;
