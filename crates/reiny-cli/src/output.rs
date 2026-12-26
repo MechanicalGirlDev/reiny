@@ -369,6 +369,7 @@ mod tests {
     use super::*;
 
     const SOON: Duration = Duration::from_secs(5);
+    const ALMOST: Duration = Duration::from_secs(4);
 
     /// Told when a write is under way, which then waits for the sender to be dropped.
     type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
@@ -533,11 +534,7 @@ mod tests {
         let began = Instant::now();
         let ending = [Arc::clone(&held), Arc::clone(&errors)];
         let ended = std::thread::spawn(move || {
-            finish_all(
-                &[&ending[0], &ending[1]],
-                began + SOON,
-                SOON - Duration::from_secs(1),
-            );
+            finish_all(&[&ending[0], &ending[1]], began + SOON, ALMOST);
         });
         while errors.state().waiting.len() > 1 {
             std::thread::sleep(Duration::from_millis(10));
@@ -547,10 +544,7 @@ mod tests {
         ended
             .join()
             .map_err(|_| anyhow::anyhow!("the end panicked"))?;
-        assert!(
-            cut < SOON - Duration::from_secs(1),
-            "cut down only after {cut:?}"
-        );
+        assert!(cut < ALMOST, "cut down only after {cut:?}");
         Ok(())
     }
 }
