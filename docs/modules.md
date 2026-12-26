@@ -898,6 +898,13 @@ publisher or subscriber, so keep every port for as long as the module runs.
 configured server. `cloudy.rpc_server::<Request>("calculate")?` implements an RPC
 output. Both request and response types need compiled schema fingerprints.
 
+The order in which `apply` starts modules is not guaranteed, and `ready()` does not wait
+for anyone else's. A call made right after the start can therefore find no server and
+fail with `NoReply`. The SDK has no call that waits for a server, so send the first call
+again after a short delay while it answers `NoReply`, and give up when shutdown is
+requested. `NoReply` also means that a server dropped the request without answering:
+repeat only a request that may run twice, or ask with a harmless one first.
+
 For an `owned_children` entry, resolve the helper with
 `cloudy.artifact("worker")?`, build a `tokio::process::Command`, and pass it to
 `cloudy.spawn_owned_child("worker", &mut command, runtime_directory)?`.
@@ -1580,6 +1587,9 @@ applied, whether anything is running, and how to see and stop the deployment.
   killed this way leaves the owner running.
 - Windows: untested. A console sends Ctrl+C to every process attached to it,
   which can include an owner detached from an earlier command there.
+- In a container, `docker stop` sends SIGTERM, which gives no cleanup, with `run` as with
+  `apply`: start it with `--stop-signal SIGINT` (or an entry point that calls `reiny stop`
+  on TERM) and stop it with `docker stop -t 15`.
 
 Deployment state is global per deployment namespace. Only the authenticated
 local owner controls it, a second owner is never created for the same
@@ -1591,12 +1601,57 @@ On Unix, SIGINT, SIGTERM or SIGHUP sent to the owner process stops the
 deployment as `reiny stop` does. A SIGHUP that was ignored when the owner
 started, as under `nohup`, stays ignored by it and by its modules.
 
+### When the bus does not answer the owner
+
+The owner asks for readiness and for a cooperative stop over the bus, and waits for each
+answer only so long: 3 s for readiness, 2 s for a stop, 30 s for each session that a
+plan needs. An answer that comes later is ignored.
+
+- The first query without an answer holds the owner for those 3 s; `status` and a stop wait
+  as long. It is the only wait of that round, whatever the number of modules.
+- While the bus does not answer, a module that was `Ready` is `Degraded` and keeps
+  running; it is `Ready` again with the next answer. The owner concludes nothing new without
+  an answer about a module that was `Ready`: a mark alone may be of one closed context of a
+  healthy module, so a fault that its SDK marks meanwhile is acted on once the bus answers;
+  `reiny stop` works meanwhile. A withdrawal that the bus had already borne out goes on
+  counting. A module that has not been found ready by its start deadline has not started, with
+  or without an answer. `owner.log` says when the bus stopped answering and when it answered again;
+  `status` shows only that readiness was lost.
+- When a stop request gets no answer, the owner ends that module's lease (see [When the
+  owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
+  its own cleanup, within the usual two seconds. The lease ends 2 s after the request whatever
+  else the owner is doing. A module that does not end is killed 4 s after the request.
+  Other modules, and all modules on Windows, are killed after them, as before.
+- While a module is being stopped, the owner asks about each other module from a thread of
+  its own, so that nothing holds it up when the kill is due.
+- With a bus that answers nothing, an owned child gets the end of its lease when its parent
+  does, so a cleanup of the parent that needs the child can lose it.
+- `reiny stop` on a bus that answers nothing therefore takes up to about 4 s, and up to about
+  8 s while failed modules are still being stopped, as those go first. A stop does not wait
+  for a readiness answer that is late: it gives the query up 0.3 s after it was made, so
+  that a bus that has only just fallen silent adds no more than that.
+- During an `apply` that needs new sessions, `status` is not answered until they are
+  open, 30 s at most for each. A stop cuts that wait short after 1 s.
+- A stop request that the owner gave up on may still leave it later, when the bus moves
+  again, and it names the module, not the process. It says when the owner asked for it, and a
+  process that the same owner has started since ignores it, with one line in its log. Update
+  the CLI and the modules together: a module built with reiny 0.12.0 obeys such a request,
+  and because the lease of its predecessor now ends early, it can get one that was not meant
+  for it in cases where with 0.12.0 it did not. On Windows every request is obeyed, as before.
+- At most 8 stop requests of one module are left hanging. A further one is not sent, and
+  that module's lease ends at once.
+- A `reiny stop` whose request never reached the living owner leaves its note behind. Every
+  later `apply` whose sessions take more than 1 s to open then fails with `a stop was asked
+  for`, and modules that it had already replaced stay `Stopped`. Run `reiny stop`, then
+  `apply`.
+
 ### When the owner is gone
 
 SIGKILL cannot be handled, SIGQUIT is not, and an owner can crash. On Unix the
-modules then notice by themselves: each inherits the read end of a pipe whose
-only write end the owner holds, and its end of file can only mean that the owner
-process has ended. A stopped or slow owner and a network fault end nothing.
+modules then notice by themselves: each inherits the read end of a pipe of its own,
+whose only write end the owner holds. Its end of file means that the owner process
+has ended, or that the owner is stopping this module and its request over the bus
+got no answer. A stopped or slow owner and a network fault alone end nothing.
 
 - A module built on the SDK, in any language, requests shutdown, and its process
   exits two seconds later if it is still there, without running destructors or

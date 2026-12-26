@@ -167,7 +167,7 @@ impl SshTarget {
         }
         write!(
             script,
-            "cd {}; printf 'REINY_VERIFIED\\n'; unset REINY_CONFIG_DIR REINY_MODULE_REPORT; export REINY_BUNDLE_DIR={}; exec {} 1>&2",
+            "cd {}; printf 'REINY_VERIFIED\\n'; unset REINY_CONFIG_DIR REINY_MODULE_REPORT REINY_SPAWNED; export REINY_BUNDLE_DIR={}; exec {} 1>&2",
             path(&self.working_directory)?,
             path(&self.bundle)?,
             path(&self.executable)?

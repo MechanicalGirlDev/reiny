@@ -61,7 +61,14 @@ pub trait ModuleObserver: Sync {
         Ok(())
     }
 
-    /// Whether this namespace currently declares application readiness.
+    /// The `owner_generation` of the owner that observes through this, told before it
+    /// configures.
+    #[doc(hidden)]
+    fn owned_by(&self, _owner_generation: &str) {}
+
+    /// Whether this namespace currently declares application readiness. An `Err` that is a
+    /// [`std::io::Error`] of [`std::io::ErrorKind::TimedOut`] says that no answer came: the
+    /// owner concludes nothing new from it. Any other `Err` ends the owner.
     fn ready(&self, namespace: &str) -> Result<bool>;
     /// Request cooperative application shutdown.
     fn request_stop(&self, namespace: &str) -> Result<()>;

@@ -85,6 +85,13 @@ struct Owner<'a> {
     /// Hosts whose start needs nothing more from the disk, and whose plan is recorded.
     staged: BTreeMap<String, hosted::Staged>,
     retiring: retiring::Retiring<'a>,
+    /// Asks for readiness while something is being stopped, and what is being asked.
+    ask: asking::Ask<'a>,
+    askers: BTreeMap<PathBuf, asking::Answers>,
+    /// Those of them that this round of the loop asked.
+    asked_beside: std::collections::BTreeSet<PathBuf>,
+    /// Until when this round of the loop waits for an answer.
+    wait_until: Instant,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
 }
@@ -173,6 +180,10 @@ impl<'a> Owner<'a> {
             staged: BTreeMap::new(),
             lifelines: Lifelines::default(),
             retiring: retiring::Retiring::new(observer),
+            ask: asking::in_place(observer),
+            askers: BTreeMap::new(),
+            asked_beside: std::collections::BTreeSet::new(),
+            wait_until: Instant::now(),
             applies: VecDeque::new(),
         };
         owner.install_desired_status();
@@ -297,6 +308,8 @@ impl Owner<'_> {
         stop: &AtomicBool,
         on_listening: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        // Handed over, not read back: the directory may hold the record of an earlier owner.
+        self.observer.owned_by(&self.status.owner_generation);
         // A stop from here on means that nothing is started.
         let stops = StopNotice::watch(&self.desired.root);
         let mut result = (|| {
@@ -894,11 +907,8 @@ impl Owner<'_> {
         std::thread::scope(|scope| {
             for name in names {
                 if self.children.contains_key(name) {
-                    scope.spawn(move || {
-                        if let Err(error) = observer.request_stop(name) {
-                            tracing::warn!(%name, %error, "cooperative stop unavailable; enforcing owned-process deadline");
-                        }
-                    });
+                    let lease = self.launcher.lease(name);
+                    scope.spawn(move || retiring::request(observer, name, lease.as_ref()));
                 }
             }
         });
@@ -1045,7 +1055,11 @@ impl Owner<'_> {
     }
 
     fn spawn(&mut self, node: &PreparedModule) -> Result<()> {
-        let (generation, process) = self.launcher.launch_module(node, &self.desired.domain)?;
+        let (generation, process) = self.launcher.launch_module(
+            node,
+            &self.desired.domain,
+            &self.status.owner_generation,
+        )?;
         let pid = process.id().context("spawned child has no process ID")?;
         self.children.insert(node.namespace.clone(), process);
         let status = self
@@ -1089,12 +1103,14 @@ impl Owner<'_> {
             return Ok(());
         }
         let names: Vec<_> = self.children.keys().cloned().collect();
+        self.start_round();
         for name in names {
             // What is being stopped is no longer observed.
             if !self.retiring.contains(&name) {
                 self.observe_process(&name)?;
             }
         }
+        self.end_round();
         // A start writes files: while the disk does not even take the state, it could hold
         // the loop for good.
         let disk_answers = !self.writer.behind();
@@ -1228,9 +1244,20 @@ impl Owner<'_> {
             let why = if closed { "the transport closed; " } else { "" };
             return self.failed(name, &format!("{why}process exited: {exit}"), restart);
         }
+        match self.judge_readiness(name)? {
+            Some(reason) => self.stop_failed(name, &reason),
+            None => Ok(()),
+        }
+    }
+
+    /// Record what the running process of `name` reports and whether it is ready, and say
+    /// why it has to be stopped, if it has to.
+    fn judge_readiness(&mut self, name: &str) -> Result<Option<String>> {
+        let process = self.children.get(name);
+        let process = process.context("missing owned process")?;
         let (path, started) = process.module_readiness()?;
-        let ready = self.observer.ready(name)?;
-        let withdrawn = !ready && readiness::withdrawn(path);
+        let path = &path.to_owned();
+        let (ready, withdrawn) = self.readiness(name, path)?;
         let node = self
             .desired
             .nodes
@@ -1260,18 +1287,17 @@ impl Owner<'_> {
                     attempts.report_accepted();
                 }
             }
-            Some(Err(error)) => return self.stop_failed(name, &format!("{error:#}")),
+            Some(Err(error)) => return Ok(Some(format!("{error:#}"))),
             // The accepted report stands when its file has gone since.
             None if was_ready => self.record_readiness(name, ready),
             None if overdue => {
-                return self.stop_failed(name, "application readiness report timed out");
+                return Ok(Some("application readiness report timed out".into()));
             }
             None => {}
         }
-        let Some(error) = self.readiness_failure(name, overdue, withdrawn)? else {
-            return Ok(());
-        };
-        self.stop_failed(name, error)
+        // A start is judged without an answer too: a check may make starting harder.
+        let failure = self.readiness_failure(name, overdue, withdrawn)?;
+        Ok(failure.map(str::to_owned))
     }
 
     /// Record that the process of `name`, which is gone, failed.
@@ -1362,6 +1388,7 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
 
 mod ahead;
 mod applying;
+mod asking;
 mod attempts;
 mod connections;
 mod plan_record;

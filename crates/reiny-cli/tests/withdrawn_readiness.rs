@@ -8,6 +8,8 @@
 
 #[path = "withdrawn_readiness/owner_log.rs"]
 mod owner_log;
+#[path = "withdrawn_readiness/stale_stop.rs"]
+mod stale_stop;
 #[path = "withdrawn_readiness/stop_order.rs"]
 mod stop_order;
 #[path = "withdrawn_readiness/unmarked.rs"]
@@ -281,7 +283,7 @@ struct Deployment {
     root: tempfile::TempDir,
     name: String,
     /// The router every module and the owner connect to.
-    _router: zenoh::Session,
+    router: zenoh::Session,
     /// Set where the test holds the owner's log.
     log: Option<owner_log::Log>,
 }
@@ -413,6 +415,8 @@ impl Deployment {
         } else {
             std::os::unix::process::CommandExt::process_group(&mut apply, 0);
         }
+        // As from inside a module of another deployment: no process may be given this.
+        apply.env("REINY_SPAWNED", "outer:18446744073709551615");
         let apply = apply
             .arg(root.path())
             .stdin(Stdio::null())
@@ -422,7 +426,7 @@ impl Deployment {
         let deployment = Self {
             root,
             name,
-            _router: router,
+            router,
             log,
         };
         Ok((deployment, apply))

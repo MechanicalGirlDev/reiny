@@ -1,6 +1,6 @@
 //! Foreground owner lifetime, including bootstrap and its authenticated lease.
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -31,7 +31,7 @@ use crate::preparecmd::{self, BuildOptions, Protocol};
 const STOP_DEADLINE: Duration = Duration::from_secs(30);
 /// Added to `STOP_DEADLINE` for every module. An owner whose modules miss their start
 /// deadline stops them one after another and answers nobody until it has: for each, up to
-/// 2 s for the stop request, 2 s of grace, then the kill.
+/// 3 s for the stop request (2 s unless the bus hangs), 2 s of grace, then the kill.
 const STOP_PER_MODULE: Duration = Duration::from_secs(5);
 /// A stop that takes longer than this says what it is waiting for.
 const STOP_NOTICE: Duration = Duration::from_secs(5);
@@ -531,6 +531,8 @@ impl Owner {
             .create(true)
             .append(true)
             .open(prepared.root.join(".reiny/owner.log"))?;
+        // Where this owner's lines begin.
+        let written = log.metadata()?.len();
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
         command
             .arg("__supervise")
@@ -599,7 +601,7 @@ impl Owner {
                     })?;
                     Ok::<_, anyhow::Error>(stream)
                 }) => ready.context("owner bootstrap timed out")?,
-                exited = owner.child.inner_mut().inner_mut().wait() => Err(anyhow::anyhow!("owner exited before bootstrap: {}", exited?)),
+                exited = owner.child.inner_mut().inner_mut().wait() => Err(exited_early(exited?, &prepared.root, written)),
             }
         }).with_context(|| format!("owner log: {}", prepared.root.join(".reiny/owner.log").display()))?;
         owner.accepted = true;
@@ -750,6 +752,28 @@ impl Drop for Owner {
         {
             err!("bootstrap file cleanup: {error}");
         }
+    }
+}
+
+/// An owner that ended before it said that it is there. With the `Error:` it ended with, if
+/// its own lines in `owner.log`, from `from` on, have one.
+fn exited_early(status: std::process::ExitStatus, root: &Path, from: u64) -> anyhow::Error {
+    /// The end of what it wrote, which is where the error stands.
+    const TAIL: u64 = 8192;
+    let read = || {
+        let mut file = std::fs::File::open(root.join(".reiny/owner.log")).ok()?;
+        let length = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(from.max(length.saturating_sub(TAIL))))
+            .ok()?;
+        let mut bytes = Vec::new();
+        file.take(TAIL).read_to_end(&mut bytes).ok()?;
+        let text = format!("\n{}", String::from_utf8_lossy(&bytes));
+        let (_, error) = text.rsplit_once("\nError: ")?;
+        Some(error.trim_end().to_owned())
+    };
+    match read() {
+        Some(why) => anyhow::anyhow!("owner exited before bootstrap: {status}: {why}"),
+        None => anyhow::anyhow!("owner exited before bootstrap: {status}"),
     }
 }
 

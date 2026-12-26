@@ -31,6 +31,7 @@ mod decision;
 mod files;
 mod ports;
 mod report;
+mod stop_request;
 mod unmarked;
 pub use owned::OwnedChild;
 #[cfg(test)]
@@ -432,11 +433,16 @@ impl ModuleContext {
             responder: Arc::clone(&state),
             loss: loss.clone(),
         };
+        let spawned = std::env::var(stop_request::SPAWNED_ENV).ok();
         let guard = self.engine.respond(
             &key,
             Box::new(move |query| {
                 let _reachable = &reachable;
                 let thread = std::thread::Builder::new().name("reiny-stop-ack".into());
+                if stop_request::is_for_an_earlier_process(spawned.as_deref(), query.payload()) {
+                    stop_request::ignore(thread, query, reply_key.clone());
+                    return;
+                }
                 answers.stop(thread, &shutdown, query, reply_key.clone());
             }),
         )?;

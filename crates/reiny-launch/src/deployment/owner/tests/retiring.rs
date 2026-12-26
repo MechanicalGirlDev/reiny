@@ -24,6 +24,12 @@ struct Recorded {
     made: Condvar,
     /// The state is made unwritable at the next query of a module that is not ready.
     breaks: Mutex<Option<std::path::PathBuf>>,
+    /// No query is answered.
+    mute: std::sync::atomic::AtomicBool,
+    /// How long a readiness question takes.
+    takes: Mutex<Duration>,
+    /// Readiness questions so far.
+    questions: std::sync::atomic::AtomicUsize,
 }
 
 impl Recorded {
@@ -35,6 +41,12 @@ impl Recorded {
 
 impl ModuleObserver for Recorded {
     fn ready(&self, namespace: &str) -> Result<bool> {
+        let takes = *self.takes.lock().unwrap_or_else(PoisonError::into_inner);
+        std::thread::sleep(takes);
+        self.questions.fetch_add(1, Ordering::SeqCst);
+        if self.mute.load(Ordering::SeqCst) {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
         let unreadable = self
             .unreadable
             .lock()
@@ -176,7 +188,7 @@ type Requests = Rc<RefCell<Vec<(String, Sender<()>)>>>;
 fn hold_requests(deployment: &mut Deployment) -> Requests {
     let requests = Requests::default();
     let held = Rc::clone(&requests);
-    deployment.owner.retiring.ask = Box::new(move |name, answered| {
+    deployment.owner.retiring.ask = Box::new(move |name, _, answered| {
         let name = name.rsplit('/').next().unwrap_or_default().to_owned();
         held.borrow_mut().push((name, answered));
     });
@@ -818,7 +830,7 @@ fn stop_all_in_a_suspension_waits_for_a_faulty_module_past_the_grace() -> Result
     let asked = Rc::new(RefCell::new(Vec::new()));
     let held = Rc::clone(&asked);
     // Never answered: the faulty module has until the limit of its request.
-    deployment.owner.retiring.ask = Box::new(move |name, answered| {
+    deployment.owner.retiring.ask = Box::new(move |name, _, answered| {
         held.borrow_mut().push((name, Instant::now(), answered));
     });
     stop_failed(&mut deployment, "a-logger")?;
@@ -1003,4 +1015,323 @@ fn a_waiting_client_is_not_given_a_module_as_the_reason_of_a_stop() -> Result<()
     );
     assert_eq!(deployment.owner.status.error, None);
     Ok(())
+}
+
+fn mark_of(deployment: &mut Deployment, namespace: &str) -> std::path::PathBuf {
+    let generation = deployment.owner.status.modules[namespace].generation;
+    let directory = deployment.owner.launcher.directory(generation);
+    directory.join("report.json.withdrawn")
+}
+
+fn set_unready(observer: &Recorded, namespace: &str, unready: bool) {
+    let mut set = observer
+        .unready
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if unready {
+        set.insert(namespace.to_owned());
+    } else {
+        set.remove(namespace);
+    }
+}
+
+fn phase_of(deployment: &Deployment, namespace: &str) -> DeploymentPhase {
+    deployment.owner.status.modules[namespace].phase
+}
+
+/// The bus says ready beside the mark for longer than any link is slow, as when the module's
+/// messages are late; then it says not ready. Also a mark left empty by a full disk.
+#[test]
+fn a_withdrawal_heard_late_stops_the_module() -> Result<()> {
+    let (mut deployment, observer) = running(&["driver"], &["module"])?;
+    let controller = deployment.sibling("module");
+    std::fs::write(mark_of(&mut deployment, &controller), "")?;
+    for _ in 0..3 {
+        deployment.owner.observe()?;
+        assert_eq!(phase_of(&deployment, &controller), DeploymentPhase::Ready);
+        std::thread::sleep(Duration::from_millis(600));
+    }
+    set_unready(observer, &controller, true);
+    deployment.owner.observe()?;
+    deployment.age_of(&controller, STOP_GRACE)?;
+    until_suspended(&mut deployment)?;
+    assert_eq!(phase_of(&deployment, &controller), DeploymentPhase::Failed);
+    Ok(())
+}
+
+/// A module that withdrew while another one is being stopped, and became ready again.
+#[test]
+fn a_module_that_recovers_during_a_stop_is_ready_again() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let module = deployment.sibling("module");
+    let mark = mark_of(&mut deployment, &module);
+    std::fs::write(&mark, "")?;
+    set_unready(observer, &module, true);
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Degraded);
+    let _requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    deployment.owner.observe()?;
+    std::fs::remove_file(mark)?;
+    set_unready(observer, &module, false);
+    deployment.owner.observe()?;
+    deployment.age_of(&module, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Ready);
+    deployment.owner.stop_all()
+}
+
+/// It is heard, and judged, while the other one is still being stopped.
+#[test]
+fn a_withdrawal_during_a_stop_is_acted_on_within_its_grace() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let module = deployment.sibling("module");
+    let _requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    deployment.owner.observe()?;
+    report_fault(&mut deployment, observer, "module")?;
+    deployment.age_of(&module, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Stopping);
+    deployment.owner.stop_all()
+}
+
+#[test]
+fn a_withdrawal_the_bus_has_borne_out_counts_without_further_answers() -> Result<()> {
+    let (mut deployment, observer) = running(&[], &[])?;
+    let module = deployment.sibling("module");
+    report_fault(&mut deployment, observer, "module")?;
+    observer.mute.store(true, Ordering::SeqCst);
+    deployment.age_of(&module, STOP_GRACE)?;
+    deployment.owner.observe()?;
+    assert_eq!(phase_of(&deployment, &module), DeploymentPhase::Stopping);
+    deployment.owner.stop_all()
+}
+
+/// As a bus or a disk that hangs: the thread that asks does not come back.
+#[test]
+fn a_question_that_hangs_holds_neither_the_loop_nor_a_stop() -> Result<()> {
+    let (mut deployment, observer) = running(&["camera"], &[])?;
+    let healthy = deployment.sibling("module");
+    let mut unanswered = Vec::new();
+    deployment.owner.ask = Box::new(move |_, _| {
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        unanswered.push(answer);
+        answers
+    });
+    let _requests = hold_requests(&mut deployment);
+    withdraw(&mut deployment, observer, &["camera"])?;
+    let begun = Instant::now();
+    for _ in 0..5 {
+        deployment.owner.observe()?;
+    }
+    assert!(
+        begun.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert_eq!(phase_of(&deployment, &healthy), DeploymentPhase::Ready);
+    deployment.owner.stop_all()
+}
+
+/// The threads answer again and again, and end when their answers are dropped.
+#[test]
+fn a_thread_beside_the_loop_asks_until_its_answers_are_dropped() -> Result<()> {
+    let observer = Recorded::default();
+    std::thread::scope(|scope| {
+        let mut ask = super::super::asking::beside(scope, &observer);
+        let answers = ask("module".into(), "report.json".into());
+        for _ in 0..3 {
+            let answer = answers.recv_timeout(Duration::from_secs(10))?;
+            ensure!(matches!(answer?, super::super::asking::Heard::Ready));
+        }
+        Ok(())
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    AnswersReady,
+    AnswersNotReady,
+    GivesNoAnswer,
+    /// A question is under way; only beside the loop, else it is like none.
+    StaysUnderWay,
+    MarkComesOrGoes,
+    StopBeginsOrEnds,
+    GracePasses,
+}
+
+const EVENTS: [Event; 7] = [
+    Event::AnswersReady,
+    Event::AnswersNotReady,
+    Event::GivesNoAnswer,
+    Event::StaysUnderWay,
+    Event::MarkComesOrGoes,
+    Event::StopBeginsOrEnds,
+    Event::GracePasses,
+];
+
+/// Every order of five events. A module is to be stopped exactly while the last thing the bus
+/// said of it is "not ready" beside a mark and a grace has passed since it first said so:
+/// whatever else happens, one that the bus has not borne out is never stopped.
+#[test]
+fn every_order_of_answers_marks_and_stops_judges_as_stated() -> Result<()> {
+    let (mut deployment, observer) = running(&[], &[])?;
+    let module = deployment.sibling("module");
+    let mark = mark_of(&mut deployment, &module);
+    for order in 0..EVENTS.len().pow(5) {
+        let status = deployment.owner.status.modules.get_mut(&module);
+        status.context("module")?.phase = DeploymentPhase::Ready;
+        let process = deployment.owner.children.get_mut(&module);
+        process.context("process")?.withdrawn_for(false);
+        deployment.owner.retiring.hold_busy(false);
+        std::fs::remove_file(&mark).ok();
+
+        let mut answers = Event::AnswersReady;
+        let (mut marked, mut busy) = (false, false);
+        // What is expected: borne out, the graces since, and the phase.
+        let (mut withdrawn, mut graces) = (false, 0);
+        let mut phase = DeploymentPhase::Ready;
+        let mut seen = Vec::new();
+        for step in 0..5 {
+            let event = EVENTS[order / EVENTS.len().pow(step) % EVENTS.len()];
+            seen.push(event);
+            match event {
+                Event::MarkComesOrGoes => {
+                    marked = !marked;
+                    if marked {
+                        std::fs::write(&mark, "")?;
+                    } else {
+                        std::fs::remove_file(&mark)?;
+                    }
+                }
+                Event::StopBeginsOrEnds => busy = !busy,
+                Event::GracePasses => {
+                    deployment.age_of(&module, STOP_GRACE)?;
+                    graces += u32::from(withdrawn);
+                }
+                answer => answers = answer,
+            }
+            set_unready(observer, &module, matches!(answers, Event::AnswersNotReady));
+            let under_way = busy && matches!(answers, Event::StaysUnderWay);
+            observer.mute.store(
+                matches!(answers, Event::GivesNoAnswer | Event::StaysUnderWay),
+                Ordering::SeqCst,
+            );
+            deployment.owner.retiring.hold_busy(busy);
+            // Every step starts afresh: answers that arrive later are not modelled here, but in
+            // the tests of the round and of the threads beside the loop.
+            deployment.owner.askers.clear();
+            deployment.owner.start_round();
+            deployment.owner.ask = if under_way {
+                let mut unanswered = Vec::new();
+                Box::new(move |_, _| {
+                    let (answer, answers) = std::sync::mpsc::sync_channel(1);
+                    unanswered.push(answer);
+                    answers
+                })
+            } else {
+                super::super::asking::in_place(observer)
+            };
+            let failure = deployment.owner.judge_readiness(&module)?;
+
+            match answers {
+                Event::AnswersReady => {
+                    (withdrawn, phase) = (false, DeploymentPhase::Ready);
+                }
+                Event::AnswersNotReady => {
+                    (withdrawn, phase) = (marked, DeploymentPhase::Degraded);
+                }
+                _ if under_way => {}
+                _ => phase = DeploymentPhase::Degraded,
+            }
+            if !withdrawn {
+                graces = 0;
+            }
+            assert_eq!(failure.is_some(), withdrawn && graces > 0, "{seen:?}");
+            assert_eq!(phase_of(&deployment, &module), phase, "{seen:?}");
+        }
+    }
+    observer.mute.store(false, Ordering::SeqCst);
+    deployment.owner.retiring.hold_busy(false);
+    deployment.owner.stop_all()
+}
+
+/// Asks beside the loop that are never answered; the senders say which are still wanted.
+type Unanswered =
+    std::sync::Arc<Mutex<Vec<std::sync::mpsc::SyncSender<Result<super::super::asking::Heard>>>>>;
+
+fn never_answered(deployment: &mut Deployment) -> Unanswered {
+    let asked = Unanswered::default();
+    let senders = std::sync::Arc::clone(&asked);
+    deployment.owner.ask = Box::new(move |_, _| {
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        senders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(answer);
+        answers
+    });
+    asked
+}
+
+const EIGHTEEN: [&str; 17] = [
+    "m01", "m02", "m03", "m04", "m05", "m06", "m07", "m08", "m09", "m10", "m11", "m12", "m13",
+    "m14", "m15", "m16", "m17",
+];
+
+/// A round waits once, however many modules there are: for a question that takes long, and for
+/// one that is given up at once because an earlier one of its module is still under way.
+#[test]
+fn a_round_waits_for_one_question_that_does_not_come_back() -> Result<()> {
+    let (mut deployment, observer) = running(&EIGHTEEN, &[])?;
+    let beside = never_answered(&mut deployment);
+    let in_place = || observer.questions.load(Ordering::SeqCst);
+    for takes in [Duration::from_millis(300), Duration::ZERO] {
+        *observer
+            .takes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = takes;
+        observer.mute.store(true, Ordering::SeqCst);
+        deployment.owner.askers.clear();
+        beside
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        let before = in_place();
+        let begun = Instant::now();
+        deployment.owner.observe()?;
+        assert!(
+            begun.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert_eq!(in_place() - before, 1, "{takes:?}");
+        let others = beside.lock().unwrap_or_else(PoisonError::into_inner).len();
+        assert_eq!(others, EIGHTEEN.len(), "{takes:?}");
+    }
+    observer.mute.store(false, Ordering::SeqCst);
+    deployment.owner.stop_all()
+}
+
+/// An answer that waited while the loop asked itself would be old when next taken.
+#[test]
+fn threads_that_a_round_does_not_ask_are_let_go() -> Result<()> {
+    let (mut deployment, _observer) = running(&["camera"], &[])?;
+    let beside = never_answered(&mut deployment);
+    deployment.owner.retiring.hold_busy(true);
+    deployment.owner.observe_modules()?;
+    let wanted = || {
+        let senders = beside.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = senders.iter().filter(|it| {
+            let sent = it.try_send(Ok(super::super::asking::Heard::Nothing));
+            !matches!(sent, Err(std::sync::mpsc::TrySendError::Disconnected(_)))
+        });
+        held.count()
+    };
+    assert_eq!(wanted(), 2);
+    deployment.owner.retiring.hold_busy(false);
+    deployment.owner.observe_modules()?;
+    assert_eq!(wanted(), 0);
+    deployment.owner.stop_all()
 }
