@@ -102,8 +102,13 @@ pub(crate) fn finish() {
     let patience = Duration::from_millis(AT_THE_END.load(Ordering::SeqCst));
     let deadline = Instant::now() + patience;
     if let Some([out, err]) = QUEUES.get() {
-        out.finish(deadline);
-        err.finish(deadline);
+        finish_all(&[out, err], deadline, FOR_THE_LAST);
+    }
+}
+
+fn finish_all(queues: &[&Queue], deadline: Instant, for_the_last: Duration) {
+    for queue in queues {
+        queue.finish(deadline, for_the_last);
     }
 }
 
@@ -284,11 +289,9 @@ impl Queue {
     }
 
     /// Until `deadline`, for all of it; then the last error alone has what is left.
-    fn finish(&self, deadline: Instant) {
-        let state = self.wait_until_written(
-            self.state(),
-            deadline.checked_sub(FOR_THE_LAST).unwrap_or(deadline),
-        );
+    fn finish(&self, deadline: Instant, for_the_last: Duration) {
+        let early = deadline.checked_sub(for_the_last).unwrap_or(deadline);
+        let state = self.wait_until_written(self.state(), early);
         let mut state = state;
         if state.writing || !state.waiting.is_empty() {
             state.waiting.retain(|entry| entry.last);
@@ -414,7 +417,7 @@ mod tests {
     }
 
     fn drain(queue: &Queue) {
-        queue.finish(Instant::now() + SOON);
+        finish_all(&[queue], Instant::now() + SOON, FOR_THE_LAST);
     }
 
     /// What `call` returns, which it has to do soon.
@@ -496,13 +499,52 @@ mod tests {
         let ending = Arc::clone(&queue);
         let waited = soon(move || {
             let began = Instant::now();
-            ending.finish(began + PATIENCE);
+            finish_all(&[&ending], began + PATIENCE, FOR_THE_LAST);
             began.elapsed()
         })?;
         assert!(waited >= PATIENCE, "{waited:?}");
         drop(release);
         drain(&queue);
         assert_eq!(sink.text(), "held\nwhy\n");
+        Ok(())
+    }
+
+    /// An output that hangs must not use up the time in which the other one is cut down to the
+    /// error.
+    #[test]
+    fn an_output_that_hangs_leaves_the_other_its_time_for_the_last_error() -> Result<()> {
+        let (out, err) = (Sink::default(), Sink::default());
+        let (out_taken, out_release) = out.hold();
+        let (err_taken, err_release) = err.hold();
+        let (held, errors) = (out.queue(64), err.queue(64));
+        put(&held, "record");
+        put(&errors, "log");
+        out_taken.recv_timeout(SOON)?;
+        err_taken.recv_timeout(SOON)?;
+        put(&errors, "more log");
+        errors.hand_over(Stream::Err, b"why\n".to_vec(), true);
+
+        let began = Instant::now();
+        let ending = [Arc::clone(&held), Arc::clone(&errors)];
+        let ended = std::thread::spawn(move || {
+            finish_all(
+                &[&ending[0], &ending[1]],
+                began + SOON,
+                SOON - Duration::from_secs(1),
+            );
+        });
+        while errors.state().waiting.len() > 1 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cut = began.elapsed();
+        drop((err_release, out_release));
+        ended
+            .join()
+            .map_err(|_| anyhow::anyhow!("the end panicked"))?;
+        assert!(
+            cut < SOON - Duration::from_secs(1),
+            "cut down only after {cut:?}"
+        );
         Ok(())
     }
 }
