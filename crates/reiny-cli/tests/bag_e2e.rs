@@ -292,6 +292,31 @@ fn record_info_play_round_trip_and_live_guard() {
         .declare_subscriber("reiny/v3/replay/**/@out/*/*")
         .wait()
         .expect("replay sub");
+    // Its second message is older than its first: it is played at once.
+    let disordered = bag.with_extension("disordered.mcap");
+    make_second_message_older(&bag, &disordered);
+    let mut play = Player(
+        Command::new(BIN)
+            .args(["bag", "play"])
+            .arg(&disordered)
+            .args(play_args("disordered"))
+            .spawn()
+            .expect("spawn play"),
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let played = loop {
+        if let Some(status) = play.0.try_wait().expect("play status") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "still playing after 20 s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::fs::remove_file(&disordered).expect("remove the disordered bag");
+    assert!(played.success(), "play of a disordered bag: {played}");
+
     // Looped, so that the player is still up while its messages arrive.
     let player = Player(
         Command::new(BIN)
@@ -386,4 +411,21 @@ fn record_info_play_round_trip_and_live_guard() {
     drop(probe_pub);
     let _ = std::fs::remove_file(&bag);
     std::fs::remove_file(bindings_path).unwrap();
+}
+
+/// `bag`, with the time of its second message put a second before that of the first.
+fn make_second_message_older(bag: &std::path::Path, out: &std::path::Path) {
+    let bytes = std::fs::read(bag).expect("read bag");
+    let file = std::fs::File::create(out).expect("create bag");
+    let mut writer = mcap::Writer::new(std::io::BufWriter::new(file)).expect("writer");
+    let mut first = None;
+    for (index, message) in mcap::MessageStream::new(&bytes).expect("bag").enumerate() {
+        let mut message = message.expect("message");
+        let first = *first.get_or_insert(message.log_time);
+        if index == 1 {
+            message.log_time = first - 1_000_000_000;
+        }
+        writer.write(&message).expect("write");
+    }
+    writer.finish().expect("finish");
 }

@@ -1690,4 +1690,37 @@ mod tests {
         // A leap day: 2024-02-29 00:00:00 UTC = 1709164800
         assert_eq!(civil(1_709_164_800), (2024, 2, 29, 0, 0, 0));
     }
+
+    /// A bag with one message per time, in that order.
+    fn bag_of(times_s: &[u64]) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        let mut writer = mcap::Writer::new(&mut bytes).unwrap();
+        let channel = writer
+            .add_channel(0, "key", "protobuf", &BTreeMap::new())
+            .unwrap();
+        for (sequence, time) in (0..).zip(times_s) {
+            let header = mcap::records::MessageHeader {
+                channel_id: channel,
+                sequence,
+                log_time: time * 1_000_000_000,
+                publish_time: 0,
+            };
+            writer.write_to_known_channel(&header, &[]).unwrap();
+        }
+        writer.finish().unwrap();
+        drop(writer);
+        bytes.into_inner()
+    }
+
+    /// One stamp far ahead does not cut off what follows it.
+    #[test]
+    fn a_duration_does_not_end_at_a_message_far_ahead() {
+        let bag = bag_of(&[10, 11, 1000, 12, 8]);
+        let times: Vec<u64> = replay_order(&bag, None, Some(5.0))
+            .unwrap()
+            .into_iter()
+            .map(|(time, ..)| time / 1_000_000_000)
+            .collect();
+        assert_eq!(times, [10, 11, 12, 8]);
+    }
 }
