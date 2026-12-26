@@ -8,6 +8,22 @@
   `run` that saw it and returned be reported as `UnexpectedExit` ("run returned before
   shutdown"): the host ended as `failed` with exit status 1. It now stops as told.
 
+### A connection that has not authenticated to the owner is held to 1 MiB
+
+- A connection to a component host session that announces a first message of more
+  than 1 MiB is turned away before anything of it is held (the protocol allows 8 MiB
+  once the host is in). A start that fails names what was turned away as a further
+  fact, not as its cause.
+
+### A stray connection no longer fails the start of a component host
+
+- The owner took the first connection on the host's loopback port for the host. A
+  port that had been used before can still be dialled by whoever had it, such as a
+  Zenoh peer that retries a router which is gone, and then the host, also one that
+  replaces a running driver host, did not start. The owner now takes the connection
+  that authenticates with the session's nonce and drops any other. Hosts that are
+  built already work unchanged.
+
 ### `bag play` no longer fails on a message older than the first
 
 - A bag need not be in time order: several inputs are stamped before they are

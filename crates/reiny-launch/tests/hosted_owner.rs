@@ -10,9 +10,15 @@ mod support;
 #[path = "hosted_owner/verification.rs"]
 mod verification;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, Debug)]
 #[serde(rename_all = "snake_case")]
 enum Fault {
+    /// A connection that sends something else reaches the owner before the host does.
+    BinaryStranger,
+    /// One that says nothing.
+    SilentStranger,
+    /// Five: binary, silent, and one that authenticates without knowing the nonce.
+    Strangers,
     Nonce,
     Digest,
     Generation,
@@ -155,7 +161,7 @@ fn main() -> Result<()> {
     }
     verification::a_failure_is_handled_meanwhile()?;
     verification::a_stop_cancels_it()?;
-    graph_schema_abort()
+    strangers().and_then(|()| graph_schema_abort())
 }
 
 fn graph_schema_abort() -> Result<()> {
@@ -205,5 +211,21 @@ fn graph_schema_abort() -> Result<()> {
     harness.stop()?;
     assert!(harness.events().all(|event| event.kind != EventKind::Run));
     println!("owner retains admission cancellation without false cleanup failure: passed");
+    Ok(())
+}
+
+/// A port used before can still be dialled by whoever had it: the host is admitted all the same.
+fn strangers() -> Result<()> {
+    for fault in [
+        Fault::BinaryStranger,
+        Fault::SilentStranger,
+        Fault::Strangers,
+    ] {
+        let mut harness = support::Harness::start(fault, false)?;
+        harness.client.wait_ready(support::DEADLINE)?;
+        harness.event("failing", EventKind::Run)?;
+        harness.stop()?;
+        println!("a host is admitted after {fault:?}: passed");
+    }
     Ok(())
 }
