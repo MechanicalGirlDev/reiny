@@ -57,3 +57,10 @@ overrides. Register all declared ports, then call `ready()` before sending.
 Publisher discovery is not exposed by this managed facade.
 Received messages expose `source` (namespace) and `sourcePort` (output name);
 same-type outputs retain distinct identities.
+
+## Dropped samples
+
+A full receive buffer drops its oldest sample and prints nothing. `subscription.stats()`
+tells: `received` is every live sample that reached the subscription's receive buffer, those
+dropped later included, and `dropped` is the received samples that a full buffer threw
+away before they could be read; a retained value of `replay: last` is in neither.

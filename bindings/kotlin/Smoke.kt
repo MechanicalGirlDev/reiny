@@ -19,6 +19,16 @@ fun main(args: Array<String>) {
                         check(message.source == "sender")
                         check(message.sourcePort == "out")
                         check(message.schema == 42uL)
+                        // A buffer nobody reads keeps the newest 256 samples and counts the rest.
+                        val before = subscriber.stats()
+                        check(before.dropped == 0uL)
+                        repeat(300) { publisher.send(payload) }
+                        val deadline = System.nanoTime() + 5_000_000_000
+                        while (subscriber.stats().received < before.received + 300uL || subscriber.stats().dropped < 44uL) {
+                            check(System.nanoTime() < deadline)
+                        }
+                        val after = subscriber.stats()
+                        check(after.received == before.received + 300uL && after.dropped == 44uL)
                         receiver.shutdown()
                         check(subscriber.receive(1000uL) == null)
                     }

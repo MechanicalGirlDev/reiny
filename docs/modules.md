@@ -857,8 +857,9 @@ Only control-plane launch/readiness/stop routes retain the original namespaces.
   the context. With a standard output that hangs, dropping it also waits up to
   500 ms for the last warnings, so keep that order: motor, then log, then context.
   A log pipe that hangs holds that drop up; a motor released before it is not
-  affected. In a `select!` loop, write `biased;` and put shutdown first, or an
-  input that is always ready can win against it again and again:
+  affected. In a `select!` loop, write `biased;` and put shutdown first. Without
+  it tokio chooses among the ready branches at random, so next to an input that is
+  always ready the shutdown may be seen some rounds later:
 
   ```rust,ignore
   loop {

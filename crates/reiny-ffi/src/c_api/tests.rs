@@ -104,3 +104,110 @@ fn panic_is_an_error() {
         assert_eq!(CStr::from_ptr(reiny_last_error()).to_bytes(), b"");
     }
 }
+
+/// A buffer nobody reads gives up its oldest samples and says so, also while a receive waits,
+/// after a shutdown, and never on a handle that is gone.
+#[test]
+#[allow(clippy::similar_names)]
+fn subscription_stats_count_a_real_drop() {
+    const SENT: u64 = 300; // the default fifo holds 256
+    let fixture = |name: &str| {
+        let path = format!(
+            "{}/../../bindings/fixtures/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        CString::new(path).unwrap()
+    };
+    let text = |value: &str| CString::new(value).unwrap();
+    // SAFETY: all pointers refer to live aligned local values or NUL-terminated strings.
+    unsafe {
+        let (mut bus, mut sender, mut receiver, mut publisher, mut subscription) = (0, 0, 0, 0, 0);
+        assert_eq!(reiny_local_bus_new(&raw mut bus), 0);
+        for (id, out) in [("sender", &raw mut sender), ("receiver", &raw mut receiver)] {
+            let (name, domain, path) = (text(id), text("stats"), fixture(id));
+            let status =
+                reiny_local_bus_connect(bus, name.as_ptr(), domain.as_ptr(), path.as_ptr(), out);
+            assert_eq!(status, 0);
+        }
+        let (input, output, ty) = (text("in"), text("out"), text("Binary"));
+        let status = reiny_session_subscriber(
+            receiver,
+            input.as_ptr(),
+            ty.as_ptr(),
+            42,
+            &raw mut subscription,
+        );
+        assert_eq!(status, 0);
+        let status =
+            reiny_session_publisher(sender, output.as_ptr(), ty.as_ptr(), 42, &raw mut publisher);
+        assert_eq!(status, 0);
+        assert_eq!(reiny_session_ready(sender), 0);
+        assert_eq!(reiny_session_ready(receiver), 0);
+        let stats = || {
+            let (mut received, mut dropped) = (99, 99);
+            let status =
+                reiny_subscription_stats(subscription, &raw mut received, &raw mut dropped);
+            assert_eq!(status, 0);
+            (received, dropped)
+        };
+        assert_eq!(stats(), (0, 0));
+
+        for _ in 0..SENT {
+            assert_eq!(reiny_publisher_send(publisher, [1].as_ptr(), 1), 0);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stats() != (SENT, SENT - 256) {
+            assert!(std::time::Instant::now() < deadline, "{:?}", stats());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(stats(), (SENT, SENT - 256));
+        let mut read = 0;
+        loop {
+            let mut message = 0;
+            assert_eq!(
+                reiny_subscription_receive(subscription, 100, &raw mut message),
+                0
+            );
+            if message == 0 {
+                break;
+            }
+            assert_eq!(reiny_release(message), 0);
+            read += 1;
+        }
+        assert_eq!(read, 256);
+        assert_eq!(stats(), (SENT, SENT - 256), "reading changes neither");
+
+        let waiting = std::thread::spawn(move || {
+            let mut message = 0;
+            reiny_subscription_receive(subscription, 10_000, &raw mut message)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let began = std::time::Instant::now();
+        assert_eq!(stats(), (SENT, SENT - 256));
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!waiting.is_finished(), "the receive is still waiting");
+        assert_eq!(reiny_session_shutdown(receiver), 0);
+        assert_eq!(waiting.join().unwrap(), 0);
+        assert_eq!(stats(), (SENT, SENT - 256), "after a shutdown");
+
+        let (mut received, mut dropped) = (7, 7);
+        for status in [
+            reiny_subscription_stats(subscription, std::ptr::null_mut(), &raw mut dropped),
+            reiny_subscription_stats(subscription, &raw mut received, std::ptr::null_mut()),
+            reiny_subscription_stats(bus, &raw mut received, &raw mut dropped),
+        ] {
+            assert_eq!(status, -1);
+        }
+        assert_eq!(reiny_release(subscription), 0);
+        let status = reiny_subscription_stats(subscription, &raw mut received, &raw mut dropped);
+        assert_eq!(status, -1);
+        assert_eq!(
+            (received, dropped),
+            (7, 7),
+            "outputs change only on success"
+        );
+        for handle in [publisher, sender, receiver, bus] {
+            assert_eq!(reiny_release(handle), 0);
+        }
+    }
+}

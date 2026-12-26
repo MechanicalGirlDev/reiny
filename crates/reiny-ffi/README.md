@@ -222,6 +222,22 @@ after `ready()` requests a shutdown too, so keep them for as long as the module
 runs. It is cooperative shutdown,
 not forced disposal; it does not revoke publisher handles or remove presence.
 
+Nothing is printed when samples are dropped. Ask the subscription:
+
+```python
+stats = subscription.stats()
+if stats.dropped:
+    print(f"{stats.dropped} of {stats.received} samples were dropped")
+```
+
+`received` is every live sample that reached the subscription's receive buffer, those
+dropped later included, and `dropped` is the received samples that a full buffer threw
+away before they could be read; a retained value of `replay: last` is in neither.
+In one result `dropped` is never larger than `received`.
+The call does not wait for a `receive` in progress and works after a shutdown. It is
+`stats()` in Python, Kotlin, Swift, Ruby, C++, JavaScript and TypeScript, `Stats()` in
+C#, `reiny_subscription_stats` in C, and `stats()` of the Rust subscribers.
+
 ## Checks
 
 ```sh
