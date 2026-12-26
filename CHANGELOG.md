@@ -40,6 +40,21 @@
 - What stays: a `reiny stop` that never reached the owner makes a later `apply` whose sessions take
   more than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
 
+### `bag play` no longer fails on a message older than the first
+
+- A bag need not be in time order: several inputs are stamped before they are
+  queued, and the wall clock of the recorder can be set back. A message older than
+  the first one panicked a debug build of `bag play` and made a release build wait
+  practically for ever. One up to 100 ms older than what was played before it is
+  now sent at once.
+- **Changed:** one that is older by more means a clock that was set back. The
+  replay goes on from there with the pauses of the recording, and warns once for
+  each time it was set back;
+  until now what lay between the two times was sent in one burst.
+- **Changed:** `--start` and `--duration` count seconds of the replay, which in a
+  bag in time order is the same as before.
+- `--rate nan` and `--rate inf` are refused; they sent everything without pauses.
+
 ### The bindings tell how many samples a subscription dropped
 
 - A subscription of the Python, Kotlin, Swift and Ruby bindings, of C++, C#,
