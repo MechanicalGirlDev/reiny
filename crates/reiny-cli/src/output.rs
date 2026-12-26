@@ -193,6 +193,10 @@ fn write_to(stream: Stream, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+fn write_through(sink: &Mutex<Writes>, to: Stream, bytes: &[u8]) -> io::Result<()> {
+    (sink.lock().unwrap_or_else(PoisonError::into_inner))(to, bytes)
+}
+
 struct Entry {
     stream: Stream,
     bytes: Vec<u8>,
@@ -212,7 +216,11 @@ struct State {
     stuck: bool,
 }
 
+type Writes = Box<dyn FnMut(Stream, &[u8]) -> io::Result<()> + Send>;
+
 struct Queue {
+    /// Set where the thread of this queue did not start: whoever has a line writes it.
+    direct: OnceLock<Arc<Mutex<Writes>>>,
     state: Mutex<State>,
     changed: Condvar,
     capacity: usize,
@@ -223,17 +231,35 @@ impl Queue {
         capacity: usize,
         sink: impl FnMut(Stream, &[u8]) -> io::Result<()> + Send + 'static,
     ) -> Arc<Self> {
+        Self::start_on(capacity, sink, |work| {
+            std::thread::Builder::new()
+                .name("reiny-output".into())
+                .spawn(work)
+                .map(drop)
+        })
+    }
+
+    fn start_on(
+        capacity: usize,
+        sink: impl FnMut(Stream, &[u8]) -> io::Result<()> + Send + 'static,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) -> Arc<Self> {
         let queue = Arc::new(Self {
+            direct: OnceLock::new(),
             state: Mutex::default(),
             changed: Condvar::new(),
             capacity,
         });
         let writer = Arc::clone(&queue);
-        let started = std::thread::Builder::new()
-            .name("reiny-output".into())
-            .spawn(move || writer.write_all(sink));
-        // Without the thread every line is lost, and every wait ends at the first signal.
-        drop(started);
+        let sink: Arc<Mutex<Writes>> = Arc::new(Mutex::new(Box::new(sink)));
+        let threads = Arc::clone(&sink);
+        let started = spawn(Box::new(move || {
+            writer.write_all(|to, bytes| write_through(&threads, to, bytes));
+        }));
+        if started.is_err() {
+            // As before there was a thread: an output that takes nothing then holds the caller.
+            drop(queue.direct.set(sink));
+        }
         queue
     }
 
@@ -248,6 +274,11 @@ impl Queue {
     }
 
     fn hand_over(&self, stream: Stream, bytes: Vec<u8>, last: bool) {
+        if let Some(sink) = self.direct.get() {
+            // As a line of the queue, this one may be lost.
+            drop(write_through(sink, stream, &bytes));
+            return;
+        }
         let mut state = self.state();
         // One line longer than the capacity still goes out when nothing else waits.
         if !last && state.bytes > 0 && state.bytes + bytes.len() > self.capacity {
@@ -272,6 +303,9 @@ impl Queue {
         bytes: Vec<u8>,
         interrupted: &AtomicBool,
     ) -> io::Result<bool> {
+        if let Some(sink) = self.direct.get() {
+            return write_through(sink, stream, &bytes).map(|()| true);
+        }
         let (done, written) = sync_channel(1);
         let (done, last) = (Some(done), false);
         self.push(
@@ -522,6 +556,26 @@ mod tests {
         drop(release);
         drain(&queue);
         assert_eq!(sink.text(), "held\nwhy\n");
+        Ok(())
+    }
+
+    /// As where the system gives no further thread.
+    #[test]
+    fn without_its_thread_a_queue_writes_where_it_is_called() -> Result<()> {
+        let sink = Sink::default();
+        let taken = sink.clone();
+        let queue = Queue::start_on(
+            64,
+            move |_, bytes| taken.write(bytes),
+            |_| Err(ErrorKind::WouldBlock.into()),
+        );
+        put(&queue, "line");
+        let writer = Arc::clone(&queue);
+        let delivered = soon(move || {
+            writer.deliver(Stream::Out, b"result\n".to_vec(), &AtomicBool::new(false))
+        })??;
+        assert!(delivered);
+        assert_eq!(sink.text(), "line\nresult\n");
         Ok(())
     }
 
