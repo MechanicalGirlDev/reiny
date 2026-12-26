@@ -14,6 +14,37 @@
 - **Changed:** results, `--events` and `--ready-json` still wait for their reader,
   but only for 500 ms once the command was asked to stop.
 
+### A connection that has not authenticated to the owner is held to 1 MiB
+
+- A connection to a component host session that announces a first message of more
+  than 1 MiB is turned away before anything of it is held (the protocol allows 8 MiB
+  once the host is in). A start that fails names what was turned away as a further
+  fact, not as its cause.
+
+### A stray connection no longer fails the start of a component host
+
+- The owner took the first connection on the host's loopback port for the host. A
+  port that had been used before can still be dialled by whoever had it, such as a
+  Zenoh peer that retries a router which is gone, and then the host, also one that
+  replaces a running driver host, did not start. The owner now takes the connection
+  that authenticates with the session's nonce and drops any other. Hosts that are
+  built already work unchanged.
+
+### `bag play` no longer fails on a message older than the first
+
+- A bag need not be in time order: several inputs are stamped before they are
+  queued, and the wall clock of the recorder can be set back. A message older than
+  the first one panicked a debug build of `bag play` and made a release build wait
+  practically for ever. One up to 100 ms older than what was played before it is
+  now sent at once.
+- **Changed:** one that is older by more means a clock that was set back. The
+  replay goes on from there with the pauses of the recording, and warns once for
+  each time it was set back;
+  until now what lay between the two times was sent in one burst.
+- **Changed:** `--start` and `--duration` count seconds of the replay, which in a
+  bag in time order is the same as before.
+- `--rate nan` and `--rate inf` are refused; they sent everything without pauses.
+
 ### The bindings tell how many samples a subscription dropped
 
 - A subscription of the Python, Kotlin, Swift and Ruby bindings, of C++, C#,

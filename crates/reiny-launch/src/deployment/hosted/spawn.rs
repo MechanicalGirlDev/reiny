@@ -192,7 +192,7 @@ impl Hosted {
         gate: Option<super::super::remote::Gate>,
     ) -> Session {
         Session {
-            listener: Some(listener),
+            door: Some(super::door::Door::new(listener)),
             channel: None,
             identity,
             nonce: Some(nonce),

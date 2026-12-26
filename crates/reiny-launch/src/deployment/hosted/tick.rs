@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::path::Path;
 
 use super::super::PreparedDeployment;
@@ -8,7 +7,7 @@ use reiny_core::bindings::{ReportEntry, validate_graph};
 
 use super::{
     Admission, Context, DeploymentPhase, DeploymentStatus, Hosted, Instant, OwnerMessage, Phase,
-    Result, Session, channel, ensure, replace, shutdown,
+    Result, Session, ensure, replace, shutdown,
 };
 
 impl Hosted {
@@ -197,18 +196,13 @@ impl Session {
         {
             gate.poll()?;
         }
-        if let Some(listener) = &self.listener {
-            match listener.accept() {
-                Ok((stream, address)) => {
-                    ensure!(address.ip().is_loopback(), "non-loopback host connection");
-                    let channel = channel::Channel::new(stream, self.identity.clone())?;
-                    lifelines.hold_stream(channel.socket());
-                    self.channel = Some(channel);
-                    self.listener = None;
-                }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error.into()),
-            }
+        if let (Some(door), Some(nonce)) = (&mut self.door, &self.nonce)
+            && let Some((mut channel, first)) = door.admit(&self.identity, nonce, lifelines)?
+        {
+            self.door = None;
+            let first = channel.believe(first);
+            self.channel = Some(channel);
+            self.message(root, deployment, first?)?;
         }
         if self.phase == Phase::Terminal {
             return Ok(());
