@@ -25,7 +25,9 @@ impl Running {
             let owner = DeploymentClient::find(root).ok().flatten()?;
             match owner.begin_apply() {
                 Ok(status) => Some((Some(status.revision), status)),
-                // An older owner, or one that has just gone.
+                // No answer to the question: an older owner closes the connection, but a
+                // time limit, a refused connection or an owner that has just gone end
+                // here too. Such an `apply` is judged by `check` alone.
                 Err(error) => {
                     tracing::debug!(%error, "the owner cannot be told what this apply saw");
                     owner.status().ok().map(|status| (None, status))

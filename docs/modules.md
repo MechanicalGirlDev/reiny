@@ -1502,7 +1502,10 @@ deployment has stopped or failed by the time the new plan is handed to the owner
 for whatever reason: a signal to the owner, a `stop` of an older reiny, a
 `suspend_deployment` failure. It fails with the reason, and the next `apply` works.
 The owner itself decides this for a suspension or a failure, also when another `apply`
-has started the deployment again meanwhile. An owner or a `reiny` of 0.12.2 or before
+has started the deployment again meanwhile. What counts is the state that the owner gives
+as the `apply` begins: once it is `suspended` or `failed`, the `apply` starts the
+deployment anew; one that begins while the suspension is still under way is refused. An
+owner or a `reiny` of 0.12.2 or before
 leaves it to what `apply` sees just before it sends the plan.
 This does not concern a first `apply`, a deployment that had stopped or failed
 before the `apply` began, or one whose tasks ended normally.
