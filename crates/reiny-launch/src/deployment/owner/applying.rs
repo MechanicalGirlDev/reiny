@@ -563,6 +563,10 @@ mod tests {
         let reply = answered(&mut owner, &mut again)?;
         assert!(reply.contains(r#""error":null"#), "{reply}");
         assert_eq!(owner.failure(), None);
+        // One that overcomes nothing does not take the mark away.
+        let mut healthy = sent(&mut owner, &prepared, None)?;
+        let reply = answered(&mut owner, &mut healthy)?;
+        assert!(reply.contains(r#""error":null"#), "{reply}");
 
         let mut old = sent(&mut owner, &prepared, Some(before))?;
         let reply = answered(&mut owner, &mut old)?;

@@ -42,22 +42,31 @@ struct Owner {
     knows: bool,
     /// Whether its deployment is suspended once the `apply` has seen it running.
     suspends: bool,
+    /// Whether another owner, whose tasks have completed, has taken its place by then.
+    succeeded: bool,
 }
 
 /// An owner of a running deployment that refuses every plan.
-fn owner(root: &Path, Owner { knows, suspends }: Owner) -> Result<Requests> {
+fn owner(root: &Path, stand_in: Owner) -> Result<Requests> {
+    let Owner {
+        knows,
+        suspends,
+        succeeded,
+    } = stand_in;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     std::fs::create_dir(root.join(".reiny"))?;
-    std::fs::write(
-        root.join(".reiny/control.json"),
+    let control = root.join(".reiny/control.json");
+    let address = listener.local_addr()?;
+    let named = move |generation: &str| {
         json!({
             "version": 1,
-            "address": listener.local_addr()?,
+            "address": address,
             "token": "token",
-            "owner_generation": "stand-in",
+            "owner_generation": generation,
         })
-        .to_string(),
-    )?;
+        .to_string()
+    };
+    std::fs::write(&control, named("stand-in"))?;
     let status = json!({
         "version": 2, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "stand-in", "owner_pid": std::process::id(),
@@ -68,6 +77,9 @@ fn owner(root: &Path, Owner { knows, suspends }: Owner) -> Result<Requests> {
     let seen = Arc::clone(&requests);
     let mut suspended = status.clone();
     suspended["phase"] = json!("suspended");
+    let mut successor = status.clone();
+    successor["owner_generation"] = json!("successor");
+    successor["phase"] = json!("completed");
     std::thread::spawn(move || {
         // How many states are still shown as running once the question has arrived: an
         // owner that does not know it is asked for its state instead.
@@ -77,6 +89,7 @@ fn owner(root: &Path, Owner { knows, suspends }: Owner) -> Result<Requests> {
                 continue;
             };
             let action = request["action"].clone();
+            let second = request["owner_generation"] == "successor";
             let operation = action["operation"].as_str().unwrap_or_default().to_owned();
             if let Ok(mut seen) = seen.lock() {
                 seen.push(action);
@@ -90,7 +103,14 @@ fn owner(root: &Path, Owner { knows, suspends }: Owner) -> Result<Requests> {
             if operation == "status" {
                 after.store(left.saturating_sub(1), Ordering::SeqCst);
             }
+            if succeeded
+                && operation == "begin_apply"
+                && let Err(error) = std::fs::write(&control, named("successor"))
+            {
+                eprintln!("stand-in owner: {error}");
+            }
             let response = match operation.as_str() {
+                "status" if second => json!({"status": successor, "error": null}),
                 "status" if gone => json!({"status": suspended, "error": null}),
                 "status" | "stop" => json!({"status": status, "error": null}),
                 "begin_apply" if knows => json!({"status": status, "error": null}),
@@ -151,6 +171,7 @@ fn the_plan_says_at_which_revision_the_deployment_was_seen_running() -> Result<(
     let stand_in = Owner {
         knows: true,
         suspends: false,
+        succeeded: false,
     };
     let sent = plans_sent(stand_in, "refused by the stand-in")?;
 
@@ -165,6 +186,7 @@ fn an_owner_that_does_not_know_the_question_is_sent_the_plan_as_before() -> Resu
     let stand_in = Owner {
         knows: false,
         suspends: false,
+        succeeded: false,
     };
     let sent = plans_sent(stand_in, "refused by the stand-in")?;
 
@@ -182,10 +204,27 @@ fn a_suspension_that_apply_sees_keeps_the_plan_from_being_sent() -> Result<()> {
         let stand_in = Owner {
             knows,
             suspends: true,
+            succeeded: false,
         };
         let sent = plans_sent(stand_in, "was suspended while this apply was preparing")?;
 
         assert!(sent.is_empty(), "knows={knows}: {sent:?}");
     }
+    Ok(())
+}
+
+/// A revision means nothing to an owner other than the one that gave it. `apply` refuses
+/// a deployment that another owner runs, but not one whose tasks have completed.
+#[test]
+fn another_owner_is_not_told_the_revision() -> Result<()> {
+    let stand_in = Owner {
+        knows: true,
+        suspends: false,
+        succeeded: true,
+    };
+    let sent = plans_sent(stand_in, "refused by the stand-in")?;
+
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["operation"], "apply");
     Ok(())
 }
