@@ -26,6 +26,9 @@ pub(super) struct Since<'a> {
     pub(super) interrupted: &'a dyn Fn() -> bool,
     /// Whether the deployment had already failed when the request arrived.
     pub(super) failed: bool,
+    /// The revision at which the sender saw the deployment run as its `apply` began, if it
+    /// says so.
+    pub(super) ran_at: Option<u64>,
 }
 
 pub(super) struct Apply {
@@ -33,6 +36,8 @@ pub(super) struct Apply {
     stops: StopNotice,
     /// Whether the deployment had already failed when the request arrived.
     failed: bool,
+    /// See [`Since::ran_at`].
+    ran_at: Option<u64>,
     cancel: CancelToken,
     plan: Plan,
 }
@@ -54,11 +59,17 @@ impl Apply {
 }
 
 impl Owner<'_> {
-    pub(super) fn queue_apply(&mut self, stream: TcpStream, prepared: Box<PreparedDeployment>) {
+    pub(super) fn queue_apply(
+        &mut self,
+        stream: TcpStream,
+        prepared: Box<PreparedDeployment>,
+        ran_at: Option<u64>,
+    ) {
         self.applies.push_back(Apply {
             stream,
             stops: StopNotice::watch(&self.desired.root),
             failed: self.failure().is_some(),
+            ran_at,
             cancel: CancelToken::default(),
             plan: Plan::Queued(prepared),
         });
@@ -95,10 +106,20 @@ impl Owner<'_> {
         if (since.interrupted)() {
             return Some(STOPPED);
         }
-        match self.failure() {
-            Some(DeploymentPhase::Suspended) if !since.failed => Some(SUSPENDED),
-            Some(_) if !since.failed => Some(FAILED),
-            _ => None,
+        // What had failed when the request arrived is what its sender asks to start anew,
+        // unless it says that it saw the deployment run.
+        let now = self
+            .failure()
+            .filter(|_| !since.failed || since.ran_at.is_some());
+        // Another `apply` may have started it again meanwhile.
+        let overcome = self
+            .overcome
+            .filter(|(at, _)| since.ran_at.is_some_and(|ran_at| *at >= ran_at))
+            .map(|(_, how)| how);
+        match now.or(overcome) {
+            Some(DeploymentPhase::Suspended) => Some(SUSPENDED),
+            Some(_) => Some(FAILED),
+            None => None,
         }
     }
 
@@ -111,6 +132,7 @@ impl Owner<'_> {
         let since = Since {
             interrupted: &interrupted,
             failed: apply.failed,
+            ran_at: apply.ran_at,
         };
         if let Some(reason) = self.overtaken(&since) {
             return self.refuse(apply, reason);
@@ -199,6 +221,7 @@ impl Owner<'_> {
         let since = Since {
             interrupted: &interrupted,
             failed: apply.failed,
+            ran_at: apply.ran_at,
         };
         self.conclude(apply.stream, prepared, &staged, &since);
     }
@@ -211,9 +234,13 @@ impl Owner<'_> {
         staged: &StagedPlan,
         since: &Since,
     ) {
+        let failed = self.failure().map(|how| (self.status.revision, how));
         let result = self
             .adopt(prepared, staged, since)
             .map(|()| self.status.clone());
+        if self.failure().is_none() {
+            self.overcome = failed.or(self.overcome);
+        }
         self.staged.clear();
         self.discard_plan();
         // The one place that puts the record back: an `apply` that failed may have renamed
@@ -324,6 +351,7 @@ mod tests {
             stream: listener.accept()?.0,
             stops: StopNotice::watch(&owner.desired.root),
             failed: false,
+            ran_at: None,
             cancel,
             plan: Plan::Verifying(receiver),
         });
@@ -449,9 +477,120 @@ mod tests {
         let _client = TcpStream::connect(listener.local_addr()?)?;
         owner.suspend("module", "broken");
 
-        owner.queue_apply(listener.accept()?.0, Box::new(prepared));
+        owner.queue_apply(listener.accept()?.0, Box::new(prepared), None);
 
         assert!(owner.applies.iter().all(|apply| apply.failed));
+        Ok(())
+    }
+
+    /// Send an `apply` of `prepared` as the CLI does, with its verification left to the test.
+    fn sent(
+        owner: &mut Owner<'_>,
+        prepared: &PreparedDeployment,
+        ran_at: Option<u64>,
+    ) -> Result<TcpStream> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let client = TcpStream::connect(listener.local_addr()?)?;
+        client.set_read_timeout(Some(IO_TIMEOUT))?;
+        owner.queue_apply(listener.accept()?.0, Box::new(prepared.clone()), ran_at);
+        Ok(client)
+    }
+
+    /// Take every `apply` to its answer.
+    fn answered(owner: &mut Owner<'_>, client: &mut TcpStream) -> Result<String> {
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + IO_TIMEOUT;
+        while !owner.applies.is_empty() {
+            anyhow::ensure!(Instant::now() < deadline, "the apply is never answered");
+            owner.advance_apply(&stop);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        answer(client)
+    }
+
+    /// The failure comes before the request: the sender says that it saw the deployment run.
+    #[test]
+    fn an_apply_of_a_running_deployment_that_arrives_after_it_failed_is_refused() -> Result<()> {
+        for (phase, said) in [
+            (
+                DeploymentPhase::Suspended,
+                "was suspended during this apply",
+            ),
+            (DeploymentPhase::Failed, "failed during this apply"),
+        ] {
+            let root = tempfile::tempdir()?;
+            let prepared = empty(root.path())?;
+            let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+            let ran_at = owner.status.revision;
+            owner.status.phase = phase;
+
+            let mut client = sent(&mut owner, &prepared, Some(ran_at))?;
+
+            let reply = answered(&mut owner, &mut client)?;
+            assert!(reply.contains(said), "{reply}");
+            assert_eq!(owner.status.phase, phase);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_apply_of_a_running_deployment_that_arrives_while_it_suspends_is_refused() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let ran_at = owner.status.revision;
+        owner.suspend("module", "broken");
+
+        let mut client = sent(&mut owner, &prepared, Some(ran_at))?;
+
+        let reply = answered(&mut owner, &mut client)?;
+        assert!(reply.contains("was suspended"), "{reply}");
+        Ok(())
+    }
+
+    /// Another `apply` has started a failed deployment again before this one arrives. This
+    /// one began while it ran the first time; one that begins afterwards is not concerned.
+    #[test]
+    fn a_failure_that_another_apply_has_overcome_still_refuses_what_began_before_it() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        owner.status.revision = 5;
+        let before = owner.status.revision;
+        owner.status.phase = DeploymentPhase::Suspended;
+        let mut again = sent(&mut owner, &prepared, None)?;
+        let reply = answered(&mut owner, &mut again)?;
+        assert!(reply.contains(r#""error":null"#), "{reply}");
+        assert_eq!(owner.failure(), None);
+        // One that overcomes nothing does not take the mark away.
+        let mut healthy = sent(&mut owner, &prepared, None)?;
+        let reply = answered(&mut owner, &mut healthy)?;
+        assert!(reply.contains(r#""error":null"#), "{reply}");
+
+        let mut old = sent(&mut owner, &prepared, Some(before))?;
+        let reply = answered(&mut owner, &mut old)?;
+        assert!(reply.contains("was suspended during this apply"), "{reply}");
+
+        let after = owner.status.revision;
+        let mut new = sent(&mut owner, &prepared, Some(after))?;
+        let reply = answered(&mut owner, &mut new)?;
+        assert!(reply.contains(r#""error":null"#), "{reply}");
+        Ok(())
+    }
+
+    /// An `apply` that fails nothing and overcomes nothing leaves no mark behind.
+    #[test]
+    fn an_apply_of_a_healthy_deployment_does_not_refuse_the_next_one() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prepared = empty(root.path())?;
+        let mut owner = Owner::new(prepared.clone(), &NoProcesses, BTreeMap::new())?;
+        let ran_at = owner.status.revision;
+        for _ in 0..2 {
+            let mut client = sent(&mut owner, &prepared, Some(ran_at))?;
+            let reply = answered(&mut owner, &mut client)?;
+            assert!(reply.contains(r#""error":null"#), "{reply}");
+        }
         Ok(())
     }
 
@@ -498,6 +637,7 @@ mod tests {
         let since = Since {
             interrupted: &|| false,
             failed: false,
+            ran_at: None,
         };
 
         let staged = owner.stage_plan(&prepared).recv()??;
@@ -606,6 +746,7 @@ mod tests {
         let since = Since {
             interrupted: &|| true,
             failed: false,
+            ran_at: None,
         };
 
         let adopted = owner.adopt(next, &staged, &since);
@@ -646,6 +787,7 @@ mod tests {
         let since = Since {
             interrupted: &|| asked.replace(asked.get() + 1) > 0,
             failed: false,
+            ran_at: None,
         };
 
         owner.conclude(apply.stream, next, &staged, &since);
@@ -718,6 +860,7 @@ mod tests {
         let since = Since {
             interrupted: &|| false,
             failed: false,
+            ran_at: None,
         };
 
         let adopted = owner.adopt(next, &staged, &since);
@@ -756,6 +899,7 @@ mod tests {
         let since = Since {
             interrupted: &|| false,
             failed: false,
+            ran_at: None,
         };
 
         let adopted = owner.adopt(next, &staged, &since);
@@ -810,6 +954,7 @@ mod tests {
         let since = Since {
             interrupted: &|| true,
             failed: false,
+            ran_at: None,
         };
 
         owner.conclude(apply.stream, next, &staged, &since);

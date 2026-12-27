@@ -17,6 +17,9 @@ mod fixture;
 #[path = "hosted_peer_loss/gate.rs"]
 mod gate;
 #[cfg(target_os = "linux")]
+#[path = "hosted_peer_loss/overtaken.rs"]
+mod overtaken;
+#[cfg(target_os = "linux")]
 #[path = "hosted_peer_loss/peer.rs"]
 mod peer;
 #[cfg(target_os = "linux")]
@@ -37,6 +40,7 @@ fn main() -> anyhow::Result<()> {
         return peer::run();
     }
     gate::a_killed_owner_and_a_held_lock()?;
+    overtaken::an_apply_that_arrives_after_a_suspension()?;
     scenarios::one_owner_loses_a_host()?;
     scenarios::either_side_starts_and_stops_first()
 }

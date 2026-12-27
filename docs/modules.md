@@ -1501,6 +1501,12 @@ An `apply` that began while the deployment was running starts nothing if that
 deployment has stopped or failed by the time the new plan is handed to the owner,
 for whatever reason: a signal to the owner, a `stop` of an older reiny, a
 `suspend_deployment` failure. It fails with the reason, and the next `apply` works.
+The owner itself decides this for a suspension or a failure, also when another `apply`
+has started the deployment again meanwhile. What counts is the state that the owner gives
+as the `apply` begins: once it is `suspended` or `failed`, the `apply` starts the
+deployment anew; one that begins while the suspension is still under way is refused. An
+owner or a `reiny` of 0.12.2 or before
+leaves it to what `apply` sees just before it sends the plan.
 This does not concern a first `apply`, a deployment that had stopped or failed
 before the `apply` began, or one whose tasks ended normally.
 
@@ -1701,11 +1707,13 @@ KillMode=mixed
 
 `systemctl stop` then signals that command only, and the owner stops the modules.
 With the default, `control-group`, systemd signals every process at once: a module
-built on the SDK still cleans up, but a process that a module started, such as a
-vendor's tool, is ended before the module can use it, and a module that handles no
-SIGTERM ends without cleanup. The default `TimeoutStopSec` of 90 s is enough; do not
-set it below 25 s. `KillSignal=SIGINT` is not needed; a unit that has it needs
-`SuccessExitStatus=130` too, or it ends as `failed`.
+built on the SDK still cleans up, but a component host does not. It handles no SIGTERM
+by itself and ends without calling the `stop()` of its components, so a deployment with
+component hosts needs `KillMode=mixed`. With the default, a process that a module
+started, such as a vendor's tool, is also ended before the module can use it, and a
+module that handles no SIGTERM ends without cleanup. The default `TimeoutStopSec` of
+90 s is enough; do not set it below 25 s. `KillSignal=SIGINT` is not needed; a unit that
+has it needs `SuccessExitStatus=130` too, or it ends as `failed`.
 
 Or let `reiny stop` stop the modules; `systemctl stop` then sends its signal only to
 what is left:

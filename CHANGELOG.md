@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### An `apply` starts nothing over a suspension that came while it was on its way
+
+- An `apply` of a running deployment could start everything again although the
+  deployment had been suspended, or had failed, after the command last looked at it
+  and before its plan reached the owner. The owner now refuses that plan, also when
+  another `apply` has started the deployment again in between. This lifts the known
+  limit of 0.12.2 that an `apply` whose plan reaches the owner just after a failure
+  under `suspend_deployment` starts everything again.
+- What counts is the state that the owner gives as the `apply` begins. Once it is
+  `suspended` or `failed`, the `apply` starts the deployment anew as before. One that
+  begins while the suspension is still under way is refused.
+- Both `reiny` and the running owner have to be 0.12.3. With an older one on either
+  side, `apply` behaves as it did.
+
 ## 0.12.2 - 2026-12-27
 
 `run` and `apply` clean up on SIGTERM and SIGHUP, an output that takes nothing no longer

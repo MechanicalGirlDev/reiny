@@ -46,7 +46,7 @@ fn requested(owner: &mut Owner<'_>, plan: PreparedDeployment) -> Result<String> 
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let mut client = TcpStream::connect(listener.local_addr()?)?;
     client.set_read_timeout(Some(IO_TIMEOUT))?;
-    owner.queue_apply(listener.accept()?.0, Box::new(plan));
+    owner.queue_apply(listener.accept()?.0, Box::new(plan), None);
     let stop = AtomicBool::new(false);
     let deadline = Instant::now() + IO_TIMEOUT;
     while !owner.applies.is_empty() {

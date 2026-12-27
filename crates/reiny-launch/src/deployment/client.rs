@@ -106,6 +106,33 @@ impl DeploymentClient {
         )
     }
 
+    /// [`Self::status`], asked as an `apply` of a running deployment begins. Only an owner
+    /// that answers it may be sent [`Self::apply_since`]; those of 0.12.2 and before close
+    /// the connection instead.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    pub fn begin_apply(&self) -> Result<DeploymentStatus> {
+        self.request(Action::BeginApply, Some(IO_TIMEOUT))
+    }
+
+    /// [`Self::apply`] that starts nothing if the deployment has been suspended or has
+    /// failed since [`Self::begin_apply`] showed it running at `revision`.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    pub fn apply_since(
+        &self,
+        prepared: &PreparedDeployment,
+        revision: u64,
+    ) -> Result<DeploymentStatus> {
+        self.request(
+            Action::ApplySince {
+                prepared: Box::new(prepared.clone()),
+                revision,
+            },
+            Some(START_GRACE),
+        )
+    }
+
     /// Stop all owned process trees; returns only after they have been reaped. An `apply`
     /// that is preparing the deployment is cancelled too, unless the owner's latest answer
     /// to this client was `Completed`: ending the owner of finished tasks is not a stop.
