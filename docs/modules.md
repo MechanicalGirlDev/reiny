@@ -1793,12 +1793,13 @@ without a cooperative shutdown.
 
 On Unix an owner starts a module or a component host only when nothing of the process
 of that name before it is left: after an owner that was killed, on the restart of a
-module, and where an `apply` replaces one. It waits up to 8 seconds, then it does not
-start and says why. It signals nothing. `reiny stop` ends the wait at once,
+module, and where an `apply` replaces one. It waits up to 8 seconds (about 10 when the
+disk does not answer), then it does not start and says why. It signals nothing. `reiny stop` ends the wait at once,
 and so does Ctrl+C, SIGTERM or SIGHUP at the foreground `run` or `apply` that started the
 deployment. Such a signal at another `apply` that replaces component hosts is answered
 only after the wait, up to 8 s: the `apply` is cancelled, and the deployment goes on and
-takes the new plan.
+takes the new plan. While a replacement of component hosts waits, the owner does not
+answer `status`.
 
 ```text
  owner ── locks <name>.lock, hands the descriptor to the one child it starts
@@ -1831,7 +1832,8 @@ takes the new plan.
   otherwise `lsof` of the named file shows it), then run `reiny apply` again.
   `reiny stop` does not end it.
 - **A lock file that cannot be opened**, on a disk that does not answer or with too low a
-  `ulimit -n`: nothing is started.
+  `ulimit -n`: a new owner starts nothing at all, a running owner only does not start
+  that module or host.
 - **The files** are in `.reiny/alive/` and beside the deployment's global owner lock.
   reiny never removes them: a file that is unlinked while a process holds it would
   look free. Each holds a few hundred bytes; delete them only when nothing of the

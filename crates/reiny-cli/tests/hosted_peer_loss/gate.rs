@@ -59,6 +59,7 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
     main.prepare(&net, &layout)?;
     main.apply()?;
     let root = main.root().canonicalize()?;
+    a_running_host_holds_its_lock(&main, &root)?;
     for run in 1..=runs {
         let owner = main.status()?["owner_pid"].as_u64().context("owner")?;
         signal(owner, "-KILL")?;
@@ -125,6 +126,48 @@ pub(super) fn a_killed_owner_and_a_held_lock() -> Result<()> {
     a_refusal_names_the_host_that_is_blocked(&net, &main, &root)
 }
 
+/// Whether the lock of `host` can be taken, so that a second one would be started.
+fn free(root: &Path, host: &str) -> Result<bool> {
+    let mut found = false;
+    for entry in std::fs::read_dir(root.join(".reiny/alive"))? {
+        let path = entry?.path();
+        if path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(&format!("{host}-")))
+        {
+            found = true;
+            let file = std::fs::File::options().read(true).write(true).open(path)?;
+            // SAFETY: `flock` on an open descriptor, which closing lets go again.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(true);
+            }
+        }
+    }
+    ensure!(found, "{host} has no lock file");
+    Ok(false)
+}
+
+/// Every running host has its lock, after a first start and after a replacement.
+fn a_running_host_holds_its_lock(main: &Deployment, root: &Path) -> Result<()> {
+    for host in HOSTS {
+        ensure!(!free(root, host)?, "{host} was started without its lock");
+    }
+    let kept = [pid(main, CONSUMER)?, pid(main, STEADY)?];
+    signal(pid(main, PRODUCER)?.context("producer")?, "-KILL")?;
+    wait("the owner to see the crash", || {
+        Ok(pid(main, PRODUCER)?.is_none())
+    })?;
+    main.apply()?;
+    ensure!(
+        [pid(main, CONSUMER)?, pid(main, STEADY)?] == kept,
+        "not a replacement of one host"
+    );
+    for host in HOSTS {
+        ensure!(!free(root, host)?, "{host} was replaced without its lock");
+    }
+    Ok(())
+}
+
 /// A host that stays ends the deployment during the wait: nothing is waited for then.
 fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) -> Result<()> {
     let mut layout = Layout::new(&HOSTS, false);
@@ -144,20 +187,36 @@ fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) 
     let took = std::thread::scope(|scope| {
         let apply = scope.spawn(|| {
             let asked = Instant::now();
-            (main.apply().is_err(), asked.elapsed())
+            (
+                main.apply().err().map(|error| format!("{error:#}")),
+                asked.elapsed(),
+            )
         });
-        std::thread::sleep(Duration::from_secs(2));
+        // The owner answers nothing meanwhile: its record says where it is.
+        let state = root.join(".reiny/state.json");
+        wait("the replacement to wait at the gate", || {
+            let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state)?)?;
+            Ok(state["phase"] == "starting")
+        })?;
+        std::thread::sleep(Duration::from_millis(500));
+        ensure!(!apply.is_finished(), "did not wait");
         signal(steady, "-KILL")?;
-        let (refused, took) = apply
+        let killed = Instant::now();
+        let (refused, _) = apply
             .join()
             .map_err(|_| anyhow::anyhow!("apply panicked"))?;
-        ensure!(refused, "the apply succeeded");
-        Ok::<_, anyhow::Error>(took)
+        let why = refused.context("the apply succeeded")?;
+        ensure!(
+            why.contains("stopped while its hosts were being replaced"),
+            "{why}"
+        );
+        Ok::<_, anyhow::Error>(killed.elapsed())
     })?;
     ensure!(took < Duration::from_secs(6), "waited {took:?}");
     wait("the suspension", || {
         Ok(main.status()?["phase"] == "suspended")
-    })?;
+    })
+    .with_context(|| format!("{:#}", main.status().unwrap_or_default()))?;
     drop(held);
     // The wait that ended early has left nothing behind that takes the lock now: an
     // owner that lives on would hold it itself.
