@@ -8,20 +8,52 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
 
-/// The owner of the deployment that was running when this `apply` began.
-pub(super) struct Running(Option<String>);
+/// The deployment that was running when this `apply` began.
+pub(super) struct Running(Option<Began>);
+
+struct Began {
+    /// The `owner_generation` of its owner.
+    owner: String,
+    /// The revision it was seen at, if that owner can be told.
+    revision: Option<u64>,
+}
 
 impl Running {
     /// What this `apply` finds at `root` as it begins.
     pub(super) fn at(root: Option<&Path>) -> Self {
-        let status =
-            root.and_then(|root| DeploymentClient::find(root).ok().flatten()?.status().ok());
-        Self(status.and_then(began))
+        let seen = root.and_then(|root| {
+            let owner = DeploymentClient::find(root).ok().flatten()?;
+            match owner.begin_apply() {
+                Ok(status) => Some((Some(status.revision), status)),
+                // An older owner, or one that has just gone.
+                Err(error) => {
+                    tracing::debug!(%error, "the owner cannot be told what this apply saw");
+                    owner.status().ok().map(|status| (None, status))
+                }
+            }
+        });
+        Self(
+            seen.and_then(|(revision, status)| {
+                began(status).map(|owner| Began { owner, revision })
+            }),
+        )
+    }
+
+    /// The revision to tell `owner` with the plan, so that it starts nothing if the
+    /// deployment has been suspended or has failed by the time the plan arrives.
+    pub(super) fn revision(&self, owner: &DeploymentClient) -> Option<u64> {
+        let began = self.0.as_ref()?;
+        began
+            .revision
+            .filter(|_| began.owner == owner.owner_generation())
     }
 
     /// Fail if that deployment has ended; asked before the plan is handed over to `owner`.
     pub(super) fn check(&self, root: &Path, owner: Option<&DeploymentClient>) -> Result<()> {
-        let Some(generation) = &self.0 else {
+        let Some(Began {
+            owner: generation, ..
+        }) = &self.0
+        else {
             return Ok(());
         };
         let status = match owner {

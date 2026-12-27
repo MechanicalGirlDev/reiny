@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### An `apply` starts nothing over a suspension that came while it was on its way
+
+- An `apply` of a running deployment could start everything again although the
+  deployment had been suspended, or had failed, after the command last looked at it
+  and before its plan reached the owner. The owner now refuses that plan, also when
+  another `apply` has started the deployment again in between.
+- An `apply` that begins after the suspension or the failure starts it anew as before.
+- Both `reiny` and the running owner have to be 0.12.3. With an older one on either
+  side, `apply` behaves as it did.
+
 ### SIGTERM and SIGHUP end `run` and `apply` as Ctrl+C does
 
 - `docker stop` on a container whose PID 1 was `reiny run` or `reiny apply` killed

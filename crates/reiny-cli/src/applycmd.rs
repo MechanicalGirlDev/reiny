@@ -180,7 +180,12 @@ fn apply(
         running.check(&prepared.root, existing.as_ref())?;
         client = existing;
         if let Some(existing) = &client {
-            send_plan(existing, prepared, &mut plan, &runtime, control, protocol)?;
+            let ran_at = running.revision(existing);
+            let send = || match ran_at {
+                Some(revision) => existing.apply_since(prepared, revision),
+                None => existing.apply(prepared),
+            };
+            send_plan(existing, send, &mut plan, &runtime, control, protocol)?;
         } else {
             owner = Some(Owner::start(prepared, !detach, timeout, control, protocol)?);
             // Not abandoned on cancellation: without this endpoint the owner could only
@@ -258,7 +263,7 @@ fn apply(
 /// Have a running owner take over `prepared`, noting what became of it in `plan`.
 fn send_plan(
     existing: &DeploymentClient,
-    prepared: &PreparedDeployment,
+    send: impl FnOnce() -> Result<DeploymentStatus> + Send,
     plan: &mut Plan,
     runtime: &tokio::runtime::Runtime,
     control: &Control,
@@ -271,7 +276,7 @@ fn send_plan(
         std::thread::Builder::new()
             .name("reiny-apply".into())
             .spawn_scoped(scope, move || {
-                if sender.send(existing.apply(prepared)).is_err() {
+                if sender.send(send()).is_err() {
                     tracing::debug!("apply reply was not awaited");
                 }
             })?;

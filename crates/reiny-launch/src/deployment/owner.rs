@@ -105,6 +105,8 @@ struct Owner<'a> {
     wait_until: Instant,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
+    /// The last failure that an `apply` has overcome: the revision and the phase then.
+    overcome: Option<(u64, DeploymentPhase)>,
 }
 
 impl Drop for Owner<'_> {
@@ -204,6 +206,7 @@ impl<'a> Owner<'a> {
             asked_beside: std::collections::BTreeSet::new(),
             wait_until: Instant::now(),
             applies: VecDeque::new(),
+            overcome: None,
         };
         owner.install_desired_status();
         // Nothing runs yet, so a slow disk may take its time here.
@@ -456,8 +459,14 @@ impl Owner<'_> {
                         }
                         match request.action {
                             Action::Status => reply(connection.stream, Ok(self.status.clone())),
+                            Action::BeginApply => {
+                                reply(connection.stream, Ok(self.status.clone()));
+                            }
                             Action::Apply { prepared } => {
-                                self.queue_apply(connection.stream, prepared);
+                                self.queue_apply(connection.stream, prepared, None);
+                            }
+                            Action::ApplySince { prepared, revision } => {
+                                self.queue_apply(connection.stream, prepared, Some(revision));
                             }
                             Action::Stop => {
                                 if let Err(error) = self.stop_all() {
@@ -595,7 +604,11 @@ impl Owner<'_> {
                 return Some(Ok(self.status.clone()));
             }
             Action::WaitRevision { .. } | Action::WaitStopped | Action::WaitTerminal => {}
-            Action::Status | Action::Apply { .. } | Action::Stop => {
+            Action::Status
+            | Action::BeginApply
+            | Action::Apply { .. }
+            | Action::ApplySince { .. }
+            | Action::Stop => {
                 return Some(Err(anyhow::anyhow!("invalid wait request")));
             }
         }
@@ -657,6 +670,7 @@ impl Owner<'_> {
         let since = applying::Since {
             interrupted: &|| false,
             failed: self.failure().is_some(),
+            ran_at: None,
         };
         self.adopt(prepared, &staged, &since)
     }

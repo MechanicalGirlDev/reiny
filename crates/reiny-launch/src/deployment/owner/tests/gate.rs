@@ -281,6 +281,7 @@ fn a_wait_at_the_gate_that_fails_leaves_no_check_behind() -> Result<()> {
     let since = Since {
         interrupted: &|| false,
         failed: false,
+        ran_at: None,
     };
 
     let waited = owner.wait_at_the_gate(std::slice::from_ref(&first), &since);

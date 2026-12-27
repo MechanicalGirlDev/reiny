@@ -95,12 +95,28 @@ struct Request {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Status,
-    Apply { prepared: Box<PreparedDeployment> },
+    Apply {
+        prepared: Box<PreparedDeployment>,
+    },
+    /// [`Self::Status`], asked as an `apply` begins while the deployment runs. An owner that
+    /// does not know it closes the connection, and is then sent a plain [`Self::Apply`].
+    BeginApply,
+    /// [`Self::Apply`] of an `apply` that saw the deployment run at `revision`. A field
+    /// of [`Self::Apply`] would be refused by the owners that do not know it.
+    ApplySince {
+        prepared: Box<PreparedDeployment>,
+        revision: u64,
+    },
     Stop,
     WaitStopped,
     WaitTerminal,
-    WaitReady { timeout_ms: u64 },
-    WaitRevision { revision: u64, timeout_ms: u64 },
+    WaitReady {
+        timeout_ms: u64,
+    },
+    WaitRevision {
+        revision: u64,
+        timeout_ms: u64,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
