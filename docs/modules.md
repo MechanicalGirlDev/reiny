@@ -1788,3 +1788,57 @@ gone, at least 4 s.
 The process the owner started is the one that is watched; `reiny stop` of a live
 owner is unchanged. On Windows the job object ends the modules with the owner,
 without a cooperative shutdown.
+
+### Nothing is started beside what is left
+
+On Unix an owner starts a module or a component host only when nothing of the process
+of that name before it is left: after an owner that was killed, on the restart of a
+module, and where an `apply` replaces one. It waits up to 8 seconds (about 10 when the
+disk does not answer), then it does not start and says why. It signals nothing. `reiny stop` ends the wait at once,
+and so does Ctrl+C, SIGTERM or SIGHUP at the foreground `run` or `apply` that started the
+deployment. Such a signal at another `apply` that replaces component hosts is answered
+only after the wait, up to 8 s: the `apply` is cancelled, and the deployment goes on and
+takes the new plan. While a replacement of component hosts waits, the owner does not
+answer `status`.
+
+```text
+ owner ── locks <name>.lock, hands the descriptor to the one child it starts
+                 │
+ process ── holds it ── and what it starts inherits it
+                 │
+ before the next start of <name>:  lock free?  and, on Linux, is the process group empty?
+        yes ─▶ start            no ─▶ wait ≤ 8 s ─▶ refused: nothing is started
+```
+
+- **What counts as left:** a process that still has the descriptor open, and on Linux
+  one that is still in the process group of the earlier process. A program that was
+  left running on purpose counts too.
+- **A program that closed the descriptor and left the process group is not seen, and
+  a second one is started beside it:** Python's `subprocess` with
+  `start_new_session=True` and its default `close_fds` does both. On macOS only the
+  descriptor counts.
+- **A running owner looks only at the name it starts:** a renamed module starts although
+  a child of the old name still holds its lock.
+- **Containers with different pid namespaces** that share the directory see the lock
+  only, not the process group.
+- **Every new owner looks at everything first,** also after a normal `reiny stop`: if
+  anything is left, `apply` starts nothing at all (`nothing was started`). A daemon that
+  a task or a module starts and leaves running does this: start such a program outside
+  of the deployment, as a service of its own.
+- **While the owner runs,** a refused restart or replacement leaves that module or host
+  failed, `on_failure: suspend_deployment` acts as for any failed one, and an `apply`
+  ends with the reason. Nothing starts by itself once the way is free.
+- **What to do:** end the process that the message names (on Linux by its pid,
+  otherwise `lsof` of the named file shows it), then run `reiny apply` again.
+  `reiny stop` does not end it.
+- **A lock file that cannot be opened**, on a disk that does not answer or with too low a
+  `ulimit -n`: a new owner starts nothing at all, a running owner only does not start
+  that module or host.
+- **The files** are in `.reiny/alive/` and beside the deployment's global owner lock.
+  reiny never removes them: a file that is unlinked while a process holds it would
+  look free. Each holds a few hundred bytes; delete them only when nothing of the
+  deployment runs.
+- **Not covered:** processes started by an earlier reiny (the first start after the
+  update), hosts over SSH (an unresolved remote run refuses the start already), a
+  container that shares neither directory, and Windows, where the job object ends the
+  modules with their owner. On file systems without `flock` semantics this is untried.

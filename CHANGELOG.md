@@ -49,6 +49,33 @@
 - This lifts two of the known limits of 0.12.1: `apply` / `run` on a full pipe, and
   `bag record --ready-json` on a full pipe.
 
+### Nothing is started beside what is left of the process before
+
+On Unix the deployment owner starts a module or a component host only when nothing of
+the earlier process of that name is left. It waits up to 8 seconds, then does not
+start and names the process. It sends no signal. Before this an `apply` right after a
+`kill -9` of the owner ran two drivers at once, and with component hosts on fixed
+ports it failed and left everything stopped. See `docs/modules.md`, "Nothing is
+started beside what is left".
+
+**What works today and will be refused:**
+
+- `apply` while a program that a module or a task left running still holds its
+  descriptors or (Linux) its process group, **also after a normal `reiny stop`**: every
+  new owner looks at everything and starts nothing at all, not only not that module. A
+  daemon that a task or a module starts is such a program: start it outside of the
+  deployment, as a service of its own;
+- a restart or a replacement of a module beside such a program, a helper that a wrapper
+  puts into the background for example;
+- a start while a lock file cannot be opened (a disk that does not answer, too low a
+  `ulimit -n`).
+
+End the named process and run `reiny apply` again; `reiny stop` does not end it.
+
+A program that closed the descriptor and left the process group is still not seen.
+Processes that an earlier reiny started are not seen either, so the first start after
+the update is unprotected.
+
 ## 0.12.1 - 2026-12-26
 
 The deployment owner and the modules keep working, and stop, where a bus, a disk or a log

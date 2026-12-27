@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::process::Stdio;
 
+use super::gate::Locks;
 use super::lease::OwnerLease;
 use super::{
     Arc, BTreeMap, ChildWrapper, Command, CommandWrap, Context, Duration, Instant, PathBuf,
@@ -75,6 +76,7 @@ impl ProcessLauncher {
         node: &PreparedModule,
         domain: &str,
         owner: &str,
+        locks: &Locks,
     ) -> Result<(u64, OwnedProcess)> {
         let generation = self
             .next_generation()
@@ -120,6 +122,7 @@ impl ProcessLauncher {
             None => command.env_remove(SPAWNED_ENV),
         };
         let (lease, _read_end) = OwnerLease::hand_to(&mut command)?;
+        locks.hand_to(&node.namespace, &mut command);
         let process = self
             .spawn(
                 command,

@@ -166,6 +166,7 @@ impl<'a> Owner<'a> {
             self.retiring.suspension = Some(Suspension::Faulty(None));
             self.status.error = Some(format!("{name}: {error}"));
             self.retries.clear();
+            self.drop_held();
         }
     }
 

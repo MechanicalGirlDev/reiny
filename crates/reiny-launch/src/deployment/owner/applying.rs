@@ -703,7 +703,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         let plan = hosted_plan_of(root.path(), b"#!/bin/sh\nexec sleep 60\n")?;
         let mut owner = recorded(&plan)?;
-        owner.start_hosted()?;
+        owner.start_hosted(&crate::deployment::gate::Locks::default())?;
         assert!(
             owner
                 .hosted
@@ -848,7 +848,7 @@ mod tests {
         let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
         owner.lifelines.let_go();
 
-        let started = owner.start_hosted();
+        let started = owner.start_hosted(&crate::deployment::gate::Locks::default());
 
         let error = format!("{:#}", started.err().context("a host was started")?);
         assert!(error.contains("let go of all of them"), "{error}");

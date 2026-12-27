@@ -75,6 +75,15 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 - An owner older than this leaves no record, and an older CLI ignores one. Both
   start a second copy as today. A newer SDK under an older owner sees no variable.
 
+## The gate before a start
+
+Implemented on its own (2026-12-26): before a module or component host is started, the
+owner takes a `flock` that the earlier process of that name and what it started still
+hold, and on Linux looks for members of its process group, which the child wrote into
+the lock file between `fork` and `exec`. It waits up to 8 s and then refuses; it never
+signals. See `docs/modules.md`, "Nothing is started beside what is left". It tells
+whether to start; the records of (b) would tell who is left and end it safely.
+
 ## Modules that now stop although they went on running
 
 1. SDK modules whose owner was killed or crashed, within 2 s.

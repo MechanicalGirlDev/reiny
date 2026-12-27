@@ -158,8 +158,16 @@ impl Deployment {
         let due = self.owner.retries.get_mut(&self.name).context("no retry")?;
         *due = Instant::now();
         self.owner.writer.wait(Duration::from_secs(10));
-        let observed = Instant::now();
+        let mut observed = Instant::now();
         self.owner.observe()?;
+        // Held for a moment where a child that another test starts still has a copy.
+        let deadline = Instant::now() + EXIT_PATIENCE;
+        while self.owner.held.contains_key(&self.name) {
+            ensure!(Instant::now() < deadline, "the module stays held back");
+            std::thread::sleep(Duration::from_millis(5));
+            observed = Instant::now();
+            self.owner.observe()?;
+        }
         Ok(self.retry_delay_since(observed))
     }
 
