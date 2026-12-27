@@ -1707,11 +1707,13 @@ KillMode=mixed
 
 `systemctl stop` then signals that command only, and the owner stops the modules.
 With the default, `control-group`, systemd signals every process at once: a module
-built on the SDK still cleans up, but a process that a module started, such as a
-vendor's tool, is ended before the module can use it, and a module that handles no
-SIGTERM ends without cleanup. The default `TimeoutStopSec` of 90 s is enough; do not
-set it below 25 s. `KillSignal=SIGINT` is not needed; a unit that has it needs
-`SuccessExitStatus=130` too, or it ends as `failed`.
+built on the SDK still cleans up, but a component host does not. It handles no SIGTERM
+by itself and ends without calling the `stop()` of its components, so a deployment with
+component hosts needs `KillMode=mixed`. With the default, a process that a module
+started, such as a vendor's tool, is also ended before the module can use it, and a
+module that handles no SIGTERM ends without cleanup. The default `TimeoutStopSec` of
+90 s is enough; do not set it below 25 s. `KillSignal=SIGINT` is not needed; a unit that
+has it needs `SuccessExitStatus=130` too, or it ends as `failed`.
 
 Or let `reiny stop` stop the modules; `systemctl stop` then sends its signal only to
 what is left:
