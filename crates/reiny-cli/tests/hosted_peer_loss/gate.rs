@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use reiny_launch::{DeploymentClient, PreparedDeployment};
 
 use super::fixture::{CONSUMER, Deployment, HOSTS, Layout, Net, PRODUCER, STEADY, signal, wait};
 
@@ -169,7 +170,18 @@ fn a_running_host_holds_its_lock(main: &Deployment, root: &Path) -> Result<()> {
 }
 
 /// A host that stays ends the deployment during the wait: nothing is waited for then.
+///
+/// Where no host is left when the failed `reiny apply` reads the status, it stops the
+/// owner as well. A plan sent without the CLI leaves the owner alone, so that it lives on.
 fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) -> Result<()> {
+    for by_cli in [true, false] {
+        kept_host_fails(net, main, root, by_cli)
+            .with_context(|| format!("applied by the CLI: {by_cli}"))?;
+    }
+    Ok(())
+}
+
+fn kept_host_fails(net: &Net, main: &Deployment, root: &Path, by_cli: bool) -> Result<()> {
     let mut layout = Layout::new(&HOSTS, false);
     layout.suspend = vec![STEADY];
     for part in &mut layout.parts {
@@ -184,11 +196,18 @@ fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) 
     let held = hold(root, PRODUCER)?;
     // Asked before: the owner answers nothing while it replaces hosts.
     let steady = pid(main, STEADY)?.context("steady")?;
+    let client = DeploymentClient::find(root)?.context("no live owner")?;
+    let plan = PreparedDeployment::from_slice(&std::fs::read(root.join("prepared.json"))?)?;
     let took = std::thread::scope(|scope| {
         let apply = scope.spawn(|| {
             let asked = Instant::now();
+            let applied = if by_cli {
+                main.apply().map(drop)
+            } else {
+                client.apply(&plan).map(drop)
+            };
             (
-                main.apply().err().map(|error| format!("{error:#}")),
+                applied.err().map(|error| format!("{error:#}")),
                 asked.elapsed(),
             )
         });
@@ -213,16 +232,34 @@ fn a_kept_host_fails_during_the_wait(net: &Net, main: &Deployment, root: &Path) 
         Ok::<_, anyhow::Error>(killed.elapsed())
     })?;
     ensure!(took < Duration::from_secs(6), "waited {took:?}");
+    // `suspended` while the owner lives, `stopped` once the `apply` has ended it.
+    let mut status = serde_json::Value::Null;
     wait("the suspension", || {
-        Ok(main.status()?["phase"] == "suspended")
+        status = main.status()?;
+        let ended = match status["phase"].as_str() {
+            Some("suspended") => status["owner_alive"] == true,
+            Some("stopped") => status["owner_alive"] == false,
+            _ => false,
+        };
+        Ok(ended && hosts_running(root) == 0)
     })
-    .with_context(|| format!("{:#}", main.status().unwrap_or_default()))?;
+    .with_context(|| format!("{status:#}"))?;
+    ensure!(
+        status["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with(&format!("{STEADY}: "))),
+        "{status:#}"
+    );
+    let lives = status["owner_alive"] == true;
+    ensure!(lives || by_cli, "nobody asked the owner to end: {status:#}");
     drop(held);
     // The wait that ended early has left nothing behind that takes the lock now: an
     // owner that lives on would hold it itself.
     std::thread::sleep(Duration::from_secs(1));
     drop(hold(root, PRODUCER)?);
-    main.stop()?;
+    if lives {
+        main.stop()?;
+    }
     Ok(())
 }
 
