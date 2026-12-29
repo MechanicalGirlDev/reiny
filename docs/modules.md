@@ -1599,8 +1599,12 @@ says that this cannot be told.
   says that the plan may be partly applied.
 - An owner that does not answer cannot be reached by `reiny stop` either; its
   modules may still be running. If it does not answer before `apply` has reached
-  it, `apply` prints only `cancelled`: the new plan was not sent. It can wait up
-  to 30 s for that owner without printing anything.
+  it, `apply` prints only `cancelled`: the new plan was not sent. Before that, it
+  asks the owner up to three times and waits up to 30 s each time without printing
+  anything. Ctrl+C ends these waits at once; the cancelled `apply` then asks for its
+  report and waits at most 5 s for an owner that does not answer. A question to an
+  owner that had answered until then is not cut short, so with one that stops
+  answering midway this can take up to 20 s.
 - Ctrl+C before that, for instance during a build, leaves the plan unapplied.
 - A second Ctrl+C never changes the outcome.
 - A failure stays one. A signal that comes while `apply` or `run` cleans up after a

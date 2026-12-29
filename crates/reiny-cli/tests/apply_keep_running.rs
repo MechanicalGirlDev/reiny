@@ -695,8 +695,9 @@ fn ctrl_c_with_an_unanswering_owner_does_not_advise_stop() -> Result<()> {
     deployment.stop_leaves_nothing(healthy)
 }
 
-/// Every wait for an owner that does not answer ends with Ctrl+C. `apply` asks such an
-/// owner twice, 30 s each: when it begins and again with the plan.
+/// Every wait for an owner that does not answer ends with Ctrl+C. `apply` looks for such an
+/// owner up to three times, 30 s each: as it begins, to announce a full restart, and to
+/// send the plan. A cancelled one looks once more, for its report.
 #[test]
 fn ctrl_c_ends_an_apply_at_once_although_the_owner_does_not_answer() -> Result<()> {
     for asking in [Duration::from_secs(1), Duration::from_secs(33)] {
