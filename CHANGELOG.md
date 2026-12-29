@@ -9,6 +9,15 @@
   `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
+- A directory stands for its `deployment.yaml` if it has one, and for its `main.yaml`
+  otherwise. **A directory with a `deployment.yaml` that is no deployment root, or with two
+  files that both declare a `deployment`, is now refused** by `apply`, `plan`, `prepare`,
+  `build` and, on the way up, `check`; name the file instead. `stop` and `status` read
+  neither. `bundle` leaves a `deployment.yaml` of the root directory out of its output.
+- The status version is now 4, and 5 for a hosted deployment. `stop` and `status` still
+  serve a deployment that 0.12 runs; `apply` refuses it and changes nothing: stop it first.
+  A 0.12 CLI stops a newer deployment too, but reports a failure, and cannot read its status
+  or apply to it, so update the CLI before you use it on such a deployment.
 
 ## 0.12.3 - 2026-12-30
 
