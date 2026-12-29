@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed: a stop right after a fault, on a bus that loses answers, ends the driver last
+
+As a stop begins, the owner now waits up to 250 ms to hear of a fault it has not
+seen yet, instead of 100 ms. One readiness question takes up to 200 ms, so on a
+bus that loses only the answers the owner did not hear of the fault, asked the
+driver together with the faulty controller, and the driver could end before the
+controller had parked: 14 of 36 stops right after the fault in one measurement,
+0 of 36 with this change. A stop on a healthy bus takes as long as before; on a
+bus that loses the answers or is silent it takes about 0.1 s longer (medians of
+2.39 s before, 2.47 s and 2.49 s after). Only `reiny` itself changes.
+
 ## 0.12.4 - 2026-12-30
 
 A component in a component host can no longer send before its `run`, Ctrl+C ends an `apply`
