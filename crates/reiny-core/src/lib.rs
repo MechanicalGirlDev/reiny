@@ -25,6 +25,9 @@ pub mod bindings;
 #[cfg(feature = "bindings")]
 pub mod host_protocol;
 
+#[cfg(feature = "source-root")]
+pub mod source_root;
+
 mod qos;
 
 pub use qos::{CongestionControl, Durability, History, Priority, Qos};

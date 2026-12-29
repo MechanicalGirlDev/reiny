@@ -229,6 +229,59 @@ fn editing_an_imported_proto_rebuilds() {
     assert_ne!(before, project.succeed("run"), "the old schema was kept");
 }
 
+/// `REINY_SOURCE_ROOT` bounds the build script's search, and setting it runs the script again.
+#[test]
+fn a_real_build_stops_its_search_at_the_source_root() {
+    let project = Project::new("source-root");
+    project.package(
+        "checkout",
+        "codegen-source-root",
+        "
+[workspace]
+",
+        "",
+    );
+    std::fs::copy(
+        project.root.join("Cargo.lock"),
+        project.root.join("checkout/Cargo.lock"),
+    )
+    .unwrap();
+    project.file("checkout/src/lib.rs", "");
+    project.file(
+        "schema.yaml",
+        "version: 3
+schema:
+  project: {name: app}
+",
+    );
+    let run = |source_root: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO"));
+        command
+            .args(["build", "--quiet", "--offline"])
+            .current_dir(project.root.join("checkout"))
+            .env_remove("REINY_SOURCE_ROOT")
+            .env(
+                "CARGO_TARGET_DIR",
+                Path::new(env!("CARGO_TARGET_TMPDIR")).join("codegen-target"),
+            );
+        if let Some(root) = source_root {
+            command.env("REINY_SOURCE_ROOT", root);
+        }
+        let output = command.output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (built, stderr) = run(None);
+    assert!(built, "{stderr}");
+    let (built, stderr) = run(Some(&project.root.join("checkout")));
+    assert!(
+        !built && stderr.contains("inside the Git checkout"),
+        "{stderr}"
+    );
+}
+
 /// prost gives both messages the struct `ImuData`, so the build cannot succeed and
 /// `describe` (`reiny check`) has to say so too.
 #[test]

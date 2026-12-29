@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
+  names, for packages inside it. Nothing of reiny sets the variable yet.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its
