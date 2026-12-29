@@ -142,6 +142,7 @@ impl Lifecycle {
                 return Err(Interrupted::Stop(StopReason::Requested));
             }
             monitor.activation().await?;
+            context.inner.release_sends();
             phase(&self.status, id, ComponentPhase::Running);
             monitor
                 .during(guarded(

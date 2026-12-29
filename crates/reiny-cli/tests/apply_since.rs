@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use reiny_launch::PreparedDeployment;
@@ -128,14 +129,64 @@ fn owner(root: &Path, stand_in: Owner) -> Result<Requests> {
     Ok(requests)
 }
 
-/// Run `reiny apply` against the stand-in, expecting it to fail with `said`, and give back
-/// the requests that carried a plan.
-fn plans_sent(stand_in: Owner, said: &str) -> Result<Vec<Value>> {
-    let directory = tempfile::tempdir()?;
-    let root = std::fs::canonicalize(directory.path())?;
+/// An owner that answers until `apply` looks for it a last time before sending the plan,
+/// leaves that unanswered, and answers again, after a moment, what comes later. It tells
+/// when it has the question that it leaves unanswered.
+fn owner_silent_before_the_plan(root: &Path) -> Result<(Requests, mpsc::Receiver<()>)> {
+    // As it begins: the look for the owner and `begin_apply`. To announce a full restart:
+    // the look and the state.
+    const ANSWERED: usize = 4;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    std::fs::create_dir(root.join(".reiny"))?;
+    let control = json!({
+        "version": 1, "address": listener.local_addr()?,
+        "token": "token", "owner_generation": "stand-in",
+    });
+    std::fs::write(root.join(".reiny/control.json"), control.to_string())?;
+    let status = json!({
+        "version": 2, "root": root, "deployment": "d", "domain": "d",
+        "owner_generation": "stand-in", "owner_pid": std::process::id(),
+        "owner_alive": true, "revision": REVISION, "phase": "ready",
+        "modules": {}, "resources": {}, "error": null,
+    });
+    let requests = Requests::default();
+    let seen = Arc::clone(&requests);
+    let (asked, unanswered) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        let mut count = 0;
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let Ok(request) = frame(&mut stream) else {
+                continue;
+            };
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(request["action"].clone());
+            }
+            count += 1;
+            if count == ANSWERED + 1 {
+                held.push(stream);
+                if asked.send(()).is_err() {
+                    return;
+                }
+                continue;
+            }
+            if count > ANSWERED {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            // The one who asked may have gone.
+            if let Err(error) = answer(&mut stream, &json!({"status": status, "error": null})) {
+                eprintln!("stand-in owner: {error:#}");
+            }
+        }
+    });
+    Ok((requests, unanswered))
+}
+
+/// A plan file for a deployment of `root` with nothing in it.
+fn empty_plan(root: &Path) -> Result<PathBuf> {
     let plan = root.join("plan.json");
     PreparedDeployment {
-        root: root.clone(),
+        root: root.to_owned(),
         deployment: "d".into(),
         domain: "d".into(),
         nodes: Vec::new(),
@@ -144,6 +195,15 @@ fn plans_sent(stand_in: Owner, said: &str) -> Result<Vec<Value>> {
         resources: BTreeMap::new(),
     }
     .write_file(&plan)?;
+    Ok(plan)
+}
+
+/// Run `reiny apply` against the stand-in, expecting it to fail with `said`, and give back
+/// the requests that carried a plan.
+fn plans_sent(stand_in: Owner, said: &str) -> Result<Vec<Value>> {
+    let directory = tempfile::tempdir()?;
+    let root = std::fs::canonicalize(directory.path())?;
+    let plan = empty_plan(&root)?;
     let requests = owner(&root, stand_in)?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_reiny"))
@@ -155,6 +215,12 @@ fn plans_sent(stand_in: Owner, said: &str) -> Result<Vec<Value>> {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(said), "{stderr}");
+    // Only an owner that does not answer the question is warned about.
+    assert_eq!(
+        stderr.contains("everything may be started again"),
+        !stand_in.knows,
+        "{stderr}"
+    );
     let requests = requests.lock().ok().context("requests")?.clone();
     Ok(requests
         .into_iter()
@@ -226,5 +292,52 @@ fn another_owner_is_not_told_the_revision() -> Result<()> {
 
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["operation"], "apply");
+    Ok(())
+}
+
+/// The wait for the owner just before the plan is sent ends with Ctrl+C, and the report
+/// of the cancelled `apply` still waits for an owner that is slow to answer.
+#[test]
+fn ctrl_c_ends_the_wait_before_the_plan_and_the_report_waits_for_a_slow_owner() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = std::fs::canonicalize(directory.path())?;
+    let plan = empty_plan(&root)?;
+    let (requests, unanswered) = owner_silent_before_the_plan(&root)?;
+    let apply = Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .args(["apply", "--detach", "--prepared"])
+        .arg(&plan)
+        .env("TMPDIR", &root)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    unanswered.recv_timeout(Duration::from_secs(20))?;
+    let interrupted = Instant::now();
+    let pid = apply.id().to_string();
+    anyhow::ensure!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()?
+            .success()
+    );
+    let output = apply.wait_with_output()?;
+    let took = interrupted.elapsed();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(130), "{stderr}");
+    assert!(
+        took < Duration::from_secs(15),
+        "Ctrl+C took {took:?}: {stderr}"
+    );
+    assert!(stderr.contains("the new plan was not applied"), "{stderr}");
+    let requests = requests.lock().ok().context("requests")?.clone();
+    let asked: Vec<_> = requests
+        .iter()
+        .take(5)
+        .filter_map(|action| action["operation"].as_str())
+        .collect();
+    assert_eq!(
+        asked,
+        ["status", "begin_apply", "status", "status", "status"]
+    );
     Ok(())
 }

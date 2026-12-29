@@ -4,9 +4,42 @@
 
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
+
+use crate::control::Control;
+
+/// How often a wait for the owner looks whether to give up.
+const POLL: Duration = Duration::from_millis(50);
+
+/// `DeploymentClient::find`, which waits up to 30 s for an owner that does not answer,
+/// given up as soon as `give_up` says so: there is no owner to use then.
+pub(super) fn find_owner(
+    root: &Path,
+    give_up: impl Fn() -> bool,
+) -> Result<Option<DeploymentClient>> {
+    let (sender, receiver) = sync_channel(1);
+    let root = root.to_owned();
+    std::thread::Builder::new()
+        .name("reiny-find".into())
+        .spawn(move || {
+            if sender.send(DeploymentClient::find(&root)).is_err() {
+                tracing::debug!("nobody waited for the owner any longer");
+            }
+        })
+        .context("looking for the owner")?;
+    loop {
+        match receiver.recv_timeout(POLL) {
+            Ok(found) => return found,
+            Err(RecvTimeoutError::Timeout) if !give_up() => {}
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => bail!("looking for the owner panicked"),
+        }
+    }
+}
 
 /// The deployment that was running when this `apply` began.
 pub(super) struct Running(Option<Began>);
@@ -29,16 +62,22 @@ struct Began {
 
 impl Running {
     /// What this `apply` finds at `root` as it begins.
-    pub(super) fn at(root: Option<&Path>) -> Self {
+    pub(super) fn at(root: Option<&Path>, control: &Control) -> Self {
+        let cancelled = || control.check().is_err();
         let seen = root.and_then(|root| {
-            let owner = DeploymentClient::find(root).ok().flatten()?;
+            let owner = find_owner(root, cancelled).ok().flatten()?;
             match owner.begin_apply() {
                 Ok(status) => Some((Some(status.revision), status)),
                 // No answer to the question: an older owner closes the connection, but a
                 // time limit, a refused connection or an owner that has just gone end
                 // here too. Such an `apply` is judged by `check` alone.
                 Err(error) => {
-                    tracing::debug!(%error, "the owner cannot be told what this apply saw");
+                    tracing::warn!(
+                        %error,
+                        "the running owner did not answer the question this apply begins with \
+                         (an owner of reiny 0.12.2 or before never does): if the deployment \
+                         fails while this apply is under way, everything may be started again"
+                    );
                     owner.status().ok().map(|status| (None, status))
                 }
             }
@@ -166,6 +205,16 @@ mod tests {
             "pid": null, "generation": 1, "phase": "stopped", "error": null, "report": null,
         }))?;
         status.modules.insert("d/n".into(), other);
+
+        assert_eq!(ended("g", &status, false), Some("was stopped"));
+        Ok(())
+    }
+
+    /// A component deployment lists no modules. None of them left to complete says nothing.
+    #[test]
+    fn a_stopped_component_deployment_counts_as_stopped() -> Result<()> {
+        let mut status = status("stopped", "completed")?;
+        status.modules.clear();
 
         assert_eq!(ended("g", &status, false), Some("was stopped"));
         Ok(())

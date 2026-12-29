@@ -159,6 +159,10 @@ impl DeploymentClient {
     /// Stop all owned process trees; returns only after they have been reaped. An `apply`
     /// that is preparing the deployment is cancelled too, unless the owner's latest answer
     /// to this client was `Completed`: ending the owner of finished tasks is not a stop.
+    ///
+    /// The client does not ask again before it decides that. If the owner may have been
+    /// given new work since that answer, an `apply` prepared by someone else can go on
+    /// and start the deployment again: use [`crate::stop`], which notes every stop.
     pub fn stop(&self) -> Result<DeploymentStatus> {
         let sent = self.open(Action::Stop, Some(START_GRACE));
         // An owner that refuses the connection is gone, and a note for it would only cancel
@@ -322,6 +326,11 @@ fn current(version: u32) -> Result<()> {
 }
 
 /// Whether nothing listens where the request was to go.
+///
+/// Windows also refuses a connection while the queue of the listener is full (see its
+/// `listen`). An owner that has not taken 128 connections would count as gone there, and
+/// `DeploymentClient::stop` would leave no note; it still says that the deployment may be
+/// running, and `reiny stop` notes every stop. Read, not tried.
 fn refused(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
@@ -494,6 +503,36 @@ mod tests {
 
         assert!(root_is_owned(root.path())?);
         owner.unlock()?;
+        Ok(())
+    }
+
+    /// Only a refused connection says that an owner is gone. Any other failure to reach it
+    /// may leave it running, and an `apply` that is being prepared has to hear of the stop.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_is_noted_unless_the_owner_refuses_the_connection() -> Result<()> {
+        // Nothing listens on the first. The second cannot be connected to at all: TCP has
+        // no route to the broadcast address of the loopback network.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let unreachable = std::net::SocketAddr::from(([127, 255, 255, 255], closed.port()));
+        for (address, noted) in [(closed, false), (unreachable, true)] {
+            let root = tempfile::tempdir()?;
+            std::fs::create_dir(root.path().join(".reiny"))?;
+            std::fs::write(
+                root.path().join(".reiny/control.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "version": 1, "address": address, "token": "t", "owner_generation": "g",
+                }))?,
+            )?;
+            let client = DeploymentClient::endpoint(root.path())?.context("no endpoint")?;
+            let notice = crate::StopNotice::watch(root.path());
+
+            let stopped = client.stop();
+
+            let error = format!("{:#}", stopped.err().context("stopped")?);
+            assert!(error.contains("may still be running"), "{address}: {error}");
+            assert_eq!(notice.arrived(), noted, "{address}: {error}");
+        }
         Ok(())
     }
 }
