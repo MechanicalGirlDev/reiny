@@ -1,6 +1,7 @@
 # Deployment manifest v5 (design proposal)
 
-> **The v5 syntax is not implemented.** None of the v5 YAML, generated APIs or CLI flags below work with
+> **The v5 syntax is not implemented**, except that reiny-build generates the typed Rust ports of a leaf
+> (section 7). The launcher reads no v5 file, and none of the other v5 YAML, APIs or CLI flags below work with
 > today's reiny. Every new name is a **proposal** (section 10). The baseline is reiny `716355d`;
 > `file:line` references point at that revision.
 
