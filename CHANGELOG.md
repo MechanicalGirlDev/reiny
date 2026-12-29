@@ -22,7 +22,7 @@ unchanged.
   up: all engines of a process together wait at most 500 ms (each at least
   50 ms), a limit that is whole again after 2 s. A callback that drops the engine
   itself does not wait. Nothing more is delivered once the engine is being
-  dropped.
+  dropped. The wait comes out of the 2 s that a module has to stop.
 
 ## 0.12.3 - 2026-12-30
 
