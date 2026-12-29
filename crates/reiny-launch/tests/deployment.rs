@@ -1,5 +1,8 @@
 //! Process and authenticated-control integration tests; no bus engine is linked.
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -281,6 +284,9 @@ impl Harness {
                 let (stream, _) = listener.accept().context("fixture accept")?;
                 if should_stop.load(Ordering::Acquire) {
                     break;
+                }
+                if !accepting::begins(&stream, accepting::text) {
+                    continue;
                 }
                 stream.set_read_timeout(Some(DEADLINE))?;
                 stream.set_write_timeout(Some(DEADLINE))?;

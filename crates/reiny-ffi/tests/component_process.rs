@@ -2,6 +2,9 @@
 #![cfg(target_os = "linux")]
 #![cfg(not(all(miri, feature = "component-ffi-skip-miri")))]
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -107,7 +110,7 @@ async fn exercise(client: &std::path::Path, premature_run: bool) -> anyhow::Resu
     stdin.write_all(&protocol::frame_header(&payload)?).await?;
     stdin.write_all(&payload).await?;
     drop(stdin);
-    let (stream, _) = tokio::time::timeout(BUDGET, listener.accept()).await??;
+    let (stream, _) = tokio::time::timeout(BUDGET, accepting::host(&listener)).await??;
     let mut owner = Owner {
         stream,
         identity,

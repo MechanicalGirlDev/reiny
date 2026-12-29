@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use super::peer::Settings;
 
 pub(crate) const DEADLINE: Duration = Duration::from_secs(60);
+/// Longer than any command of these tests takes: an `apply` waits 40 s for readiness.
+const COMMAND_DEADLINE: Duration = Duration::from_secs(120);
 pub(crate) const PRODUCER: &str = "producer";
 pub(crate) const CONSUMER: &str = "consumer";
 pub(crate) const STEADY: &str = "steady";
@@ -156,6 +158,20 @@ pub(crate) fn wait(what: &str, mut done: impl FnMut() -> Result<bool>) -> Result
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+/// Runs `command` to its end. One that does not return fails the test with its name: without
+/// this a run stood still for 20 minutes and said nothing.
+pub(crate) fn run(command: &mut Command) -> Result<Output> {
+    let child = command.spawn()?;
+    let pid = child.id();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || drop(sender.send(child.wait_with_output())));
+    let Ok(output) = receiver.recv_timeout(COMMAND_DEADLINE) else {
+        let killed = signal(pid.into(), "-KILL");
+        bail!("{command:?} did not end within {COMMAND_DEADLINE:?} (kill: {killed:?})");
+    };
+    Ok(output?)
 }
 
 /// A loopback address of one `Net`'s own; Linux routes all of 127.0.0.0/8 to loopback.
@@ -526,27 +542,31 @@ impl Deployment {
     /// [`Self::apply`] with `variables`, which an owner that it starts inherits.
     #[allow(dead_code, reason = "not every test that uses this fixture needs it")]
     pub(crate) fn apply_under(&self, variables: &[(&str, &Path)]) -> Result<()> {
-        let status = Command::new(env!("CARGO_BIN_EXE_reiny"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_reiny"));
+        command
             .args(["apply", "--detach", "--ready-timeout", "40", "--prepared"])
             .arg(self.root.join("prepared.json"))
             .env("TMPDIR", self.root.join("tmp"))
             .envs(variables.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
+            .stderr(Stdio::null());
+        let status = run(&mut command)?.status;
         ensure!(status.success(), "reiny apply: {status}");
         Ok(())
     }
 
     fn cli(&self, arguments: &[&std::ffi::OsStr]) -> Result<Output> {
-        let output = Command::new(env!("CARGO_BIN_EXE_reiny"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_reiny"));
+        command
             .args(arguments)
             // The owner lock of a deployment name is per temporary directory. Separate ones
             // let two deployments of one graph run side by side, like two machines.
             .env("TMPDIR", self.root.join("tmp"))
             .stdin(Stdio::null())
-            .output()?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = run(&mut command)?;
         if !output.status.success() {
             bail!(
                 "reiny {arguments:?}: {}: {}",

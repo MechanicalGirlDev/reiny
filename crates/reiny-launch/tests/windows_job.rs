@@ -1,6 +1,9 @@
 //! Native process handles prove that closed pipes do not imply tree completion.
 #![cfg(windows)]
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -70,7 +73,9 @@ struct Peer {
 
 impl Peer {
     async fn accept(listener: &tokio::net::TcpListener) -> Result<Self> {
-        let (socket, _) = tokio::time::timeout(DEADLINE, listener.accept()).await??;
+        let (socket, _) =
+            tokio::time::timeout(DEADLINE, accepting::accept_tokio(listener, accepting::text))
+                .await??;
         let mut socket = BufReader::new(socket);
         let mut line = String::new();
         tokio::time::timeout(DEADLINE, socket.read_line(&mut line)).await??;

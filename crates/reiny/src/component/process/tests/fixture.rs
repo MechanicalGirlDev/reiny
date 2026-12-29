@@ -89,7 +89,7 @@ impl Fixture {
                 None,
             )
         });
-        let (stream, _) = timeout(BUDGET, listener.accept()).await??;
+        let (stream, _) = timeout(BUDGET, crate::test_accepting::host(&listener)).await??;
         let stream = stream.into_std()?;
         let close = stream.try_clone()?;
         Ok(Self {

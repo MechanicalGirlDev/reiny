@@ -359,6 +359,114 @@ fn ping_pong_fanout_becomes_the_same_plan() {
     assert_eq!(found, pointers.into_iter().collect());
 }
 
+/// Load `old`, then `new` over it in the same directory, and expect the same plan.
+fn assert_same_plan(old: &[(&str, &str)], new: &[(&str, &str)]) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    for (name, text) in old {
+        write(path, name, text);
+    }
+    let before = serde_json::to_value(DeploymentPlan::load(path, false).unwrap()).unwrap();
+    for (name, text) in new {
+        write(path, name, text);
+    }
+    let after = serde_json::to_value(load(path).unwrap().plan).unwrap();
+    let mut found = BTreeSet::new();
+    differences(&before, &after, "", &mut found);
+    assert_eq!(found, BTreeSet::new());
+}
+
+/// Every setting of a call with a value that is not its default, so that losing one shows.
+#[test]
+fn settings_of_a_call_that_are_not_the_default_become_the_same_plan() {
+    assert_same_plan(
+        &[
+            ("a/c.toml", ""),
+            ("a/asset.txt", ""),
+            (
+                "main.yaml",
+                "version: 3\ndeployment: d\nproviders: {p: {type: process, bin_dir: bin}}\n\
+                 modules: {a: {source: a}, b: {source: b}}\n",
+            ),
+            (
+                "a/main.yaml",
+                "version: 3\nrun: {provider: p, bin: a, kind: task, args: [--fast], \
+                 config: c.toml, config_assets: [asset.txt], on_failure: suspend_deployment}\n",
+            ),
+            (
+                "b/main.yaml",
+                "version: 3\nrun: {provider: p, bin: b, restart: always}\n",
+            ),
+        ],
+        &[
+            (
+                "main.yaml",
+                "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+                 modules:\n  a: {source: a, kind: task, args: [--fast], config: a/c.toml, \
+                 config_assets: [asset.txt], on_failure: suspend_deployment}\n  \
+                 b: {source: b, restart: always}\n",
+            ),
+            ("a/main.yaml", "version: 5\nimpl: {bin: a}\n"),
+            ("b/main.yaml", "version: 5\nimpl: {bin: b}\n"),
+        ],
+    );
+}
+
+#[test]
+fn the_failure_policy_of_a_host_becomes_the_same_plan() {
+    assert_same_plan(
+        &[
+            (
+                "main.yaml",
+                "version: 4\ndeployment: d\nproviders: {p: {type: process, bin_dir: bin}}\n\
+                 component_hosts: {h: {provider: p, bin: h, on_failure: suspend_deployment}}\n\
+                 placement: {d/c: h}\nmodules: {c: {source: c}}\n",
+            ),
+            (
+                "c/main.yaml",
+                "version: 4\ncomponent: {factory: c, factory_revision: \"1\"}\n",
+            ),
+        ],
+        &[
+            (
+                "main.yaml",
+                "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+                 hosts: {h: {bin: h, on_failure: suspend_deployment}}\n\
+                 modules: {c: {source: c, host: h}}\n",
+            ),
+            ("c/main.yaml", COMPONENT),
+        ],
+    );
+}
+
+/// Who only replaces `run` by `impl` would lose what is named here, without an error.
+#[test]
+fn an_older_definition_says_which_of_its_keys_move_to_the_root() {
+    for (leaf, moved) in [
+        (
+            "version: 3\nrun: {provider: p, bin: a, on_failure: suspend_deployment, restart: always}\n",
+            "move `provider`, `restart`, `on_failure`",
+        ),
+        (
+            "version: 4\ncomponent: {factory: c, factory_revision: \"1\", config: c.toml}\n",
+            "move `config`",
+        ),
+        (
+            "version: 3\nmodules: {x: {source: ../b, args: [a], providers: {x: y}}}\n",
+            "move `providers`, `args`",
+        ),
+    ] {
+        let error = refused(ROOT, leaf);
+        assert!(error.contains(moved), "{moved}: {error}");
+        assert!(
+            error.contains("to the call in the root") && error.contains("composite"),
+            "{error}"
+        );
+    }
+    let error = refused(ROOT, "version: 3\nrun: {bin: a}\n");
+    assert!(!error.contains("to the call in the root"), "{error}");
+}
+
 const ROOT: &str = "version: 5\ndeployment: d\nengine: zenoh\n\
     providers: {p: {bin_dir: bin}}\nmodules: {a: {source: a}}\n";
 const BIN: &str = "version: 5\nimpl: {bin: a}\n";
