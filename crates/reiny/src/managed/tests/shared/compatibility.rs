@@ -49,6 +49,10 @@ impl RawReplies for ByteReplies {
 }
 
 impl Engine for ByteOnly {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
     fn caps(&self) -> Caps {
         self.0.caps()
     }

@@ -527,7 +527,7 @@ fn project_infos(manifest: &Manifest) -> Vec<ProjectInfo> {
 
 mod discovery;
 mod names;
-use discovery::{find_manifest, parse_manifest, parse_yaml};
+use discovery::{find_manifest, keep_in_checkout, parse_manifest, parse_yaml, source_root};
 mod ports;
 pub use ports::compile_ports;
 #[cfg(feature = "compile")]
@@ -550,6 +550,11 @@ fn resolve_per_project(manifest: &Manifest, root: &Path) -> Result<Vec<Entry>> {
         ensure_rust_ident(dep_name, "dependency key", "[dependencies]")?;
         let dep_dir = resolve_relative(root, &dep.path);
         let dep_manifest_path = dep_dir.join("schema.yaml");
+        // A missing file is left to the parse below, which says so.
+        if dep_manifest_path.is_file() {
+            keep_in_checkout(source_root().as_deref(), root, &dep_manifest_path)
+                .with_context(|| format!("dependency '{dep_name}'"))?;
+        }
         let dep_manifest = parse_manifest(&dep_manifest_path).with_context(|| {
             format!(
                 "dependency '{}' schema.yaml at {}",

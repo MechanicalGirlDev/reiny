@@ -61,6 +61,8 @@ pub struct RuntimeOptions {
     pub extra_args: Vec<String>,
     argument_errors: Vec<String>,
     bindings_requested: bool,
+    /// `--engine`: the engine the deployment configures.
+    pub(crate) configured_engine: Option<String>,
 }
 
 impl RuntimeOptions {
@@ -160,19 +162,24 @@ impl RuntimeOptions {
             extra_args: Vec::new(),
             argument_errors: Vec::new(),
             bindings_requested: false,
+            configured_engine: None,
         }
     }
 
     /// Build from the process arguments. The path `#[reiny::main]` takes.
     ///
     /// The only ones interpreted are `--id` / `--name` / `--log-level` / `--config` / `--domain` /
-    /// `--module-bindings`. A source then takes its transport flags from the rest. A value the
+    /// `--module-bindings` / `--engine`. A source then takes its transport flags from the rest. A value the
     /// program set on the source wins over the flag for it.
     /// A built engine takes none.
     /// One of these flags, or of the source's, without its value is an error, as is an
     /// unreadable `--log-level`: the launch then fails to open.
     /// reiny's flags and the source's are read everywhere, also behind a `--`: the launcher
     /// appends its flags behind a module's own arguments, which may hold a wrapper's `--`.
+    /// `--engine <id>` names the engine the deployment configures: a launch on another one
+    /// (see [`Engine::id`](crate::engine::Engine::id)) fails before it opens its engine or a
+    /// port. `--engine-config` belongs to the source; with `--engine`, a source that leaves it
+    /// is an error.
     /// `--log-level off` turns reiny's logging off.
     /// **An unknown argument is not an error**; it
     /// lands in [`RuntimeOptions::extra_args`] — reiny cannot know a launch's own arguments, and being
@@ -195,13 +202,19 @@ impl RuntimeOptions {
             // not take what stood behind it as its value.
             if matches!(
                 arg.as_str(),
-                "--id" | "--name" | "--domain" | "--config" | "--module-bindings" | "--log-level"
+                "--id"
+                    | "--name"
+                    | "--domain"
+                    | "--config"
+                    | "--module-bindings"
+                    | "--log-level"
+                    | "--engine"
             ) {
                 opts.extra_args.push(TAKEN.to_owned());
             }
             match arg.as_str() {
                 // The launcher passes an instance id (numbered, e.g. pong-2). `--name` means the same.
-                "--id" | "--name" | "--domain" | "--config" | "--module-bindings" => {
+                "--id" | "--name" | "--domain" | "--config" | "--module-bindings" | "--engine" => {
                     if arg == "--module-bindings" {
                         if opts.bindings_requested {
                             opts.argument_errors
@@ -214,6 +227,7 @@ impl RuntimeOptions {
                             "--id" | "--name" => opts.id = value,
                             "--domain" => opts.domain = value,
                             "--config" => opts.config_path = Some(PathBuf::from(value)),
+                            "--engine" => opts.configured_engine = Some(value),
                             // The enclosing match limits this arm to --module-bindings.
                             _ => opts.module_bindings_path = Some(PathBuf::from(value)),
                         },
@@ -242,8 +256,24 @@ impl RuntimeOptions {
         {
             opts.argument_errors.push(error.to_string());
         }
+        // A source that leaves the settings it was given would open its defaults instead.
+        if matches!(opts.engine, EngineChoice::Source(_))
+            && opts.configured_engine.is_some()
+            && opts.extra_args.iter().any(|arg| arg == "--engine-config")
+        {
+            let error = format!("the engine `{}` takes no --engine-config", opts.engine_id());
+            opts.argument_errors.push(error);
+        }
         opts.extra_args.retain(|arg| arg != TAKEN);
         opts
+    }
+
+    /// The [`Engine::id`](crate::engine::Engine::id) of what this launch runs on.
+    fn engine_id(&self) -> &str {
+        match &self.engine {
+            EngineChoice::Source(source) => source.engine_id(),
+            EngineChoice::Built(engine) => engine.id(),
+        }
     }
 
     fn max_level(&self) -> LevelFilter {
@@ -260,6 +290,28 @@ impl RuntimeOptions {
             EngineChoice::Built(_) => Ok(None),
         }
     }
+}
+
+/// Refuse a deployment that configures another engine than the one this binary runs on.
+fn check_engine(built: &str, configured: &str) -> Result<()> {
+    anyhow::ensure!(
+        built == configured,
+        "engine mismatch: this binary was built with `{built}`, the deployment configures `{configured}`"
+    );
+    Ok(())
+}
+
+/// [`check_engine`] for a component host, whose arguments are not read into options.
+pub(crate) fn check_host_engine(args: impl IntoIterator<Item = String>, built: &str) -> Result<()> {
+    let mut args = args.into_iter().peekable();
+    let mut configured = None;
+    while let Some(arg) = args.next() {
+        if arg == "--engine" {
+            let value = args.next_if(|value| !value.starts_with("--"));
+            configured = Some(value.ok_or_else(|| anyhow::anyhow!("--engine requires a value"))?);
+        }
+    }
+    configured.map_or(Ok(()), |configured| check_engine(built, &configured))
 }
 
 /// How long [`run_with`] waits for owned children after the user's main has ended: their one

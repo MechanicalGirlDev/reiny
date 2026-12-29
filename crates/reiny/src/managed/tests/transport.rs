@@ -36,6 +36,10 @@ struct NoResponder {
 }
 
 impl Engine for NoResponder {
+    fn id(&self) -> &str {
+        self.local.id()
+    }
+
     fn caps(&self) -> Caps {
         self.local.caps()
     }

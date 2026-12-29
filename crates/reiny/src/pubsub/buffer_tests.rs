@@ -239,6 +239,10 @@ impl Inline {
 }
 
 impl Engine for Inline {
+    fn id(&self) -> &str {
+        self.bus.id()
+    }
+
     fn caps(&self) -> Caps {
         self.bus.caps()
     }

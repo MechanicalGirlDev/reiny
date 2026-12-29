@@ -185,6 +185,10 @@ struct Observed {
 }
 
 impl Engine for Observed {
+    fn id(&self) -> &str {
+        self.zenoh.id()
+    }
+
     fn caps(&self) -> Caps {
         self.zenoh.caps()
     }

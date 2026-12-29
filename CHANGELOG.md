@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+**Breaking for code that implements an engine:** `Engine::id` and `EngineSource::engine_id`
+are new required methods.
+
+- A binary given `--engine <id>` refuses to start when it runs on another engine, before it
+  opens the engine or a port; a component host refuses before it connects to its owner. The
+  ids are `zenoh`, `link`, `iceoryx2` and `local`. The launcher does not pass the flag yet.
+- `--engine-config <path>` is taken by the zenoh engine like `--zenoh-config`; giving both is
+  an error. An owned child of a module that was given `--engine` receives `--engine` and
+  `--engine-config` instead of `--zenoh-config`, so build it with this release as well: a
+  child built with 0.12 ignores both and opens zenoh with its **default settings**. An
+  `EngineSource` of your own has to take `--engine-config` if its modules own children.
+- A program can no longer use `--engine` as a flag of its own, nor `--engine-config` with the
+  zenoh engine.
 - `reiny-build` generates typed ports from version 5 leaves: the `main.yaml` of a package
   if it has `impl`, or the files listed in `[package.metadata.reiny] leaves`. They appear
   as `crate::ports::<bin or component>::{input,output}::<port>`. The launcher does not
@@ -9,6 +22,9 @@
   `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
+- `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
+  names, for packages inside it, and refuses a `dependencies.<name>.path` of such a package
+  that leads out of it. Nothing of reiny sets the variable yet.
 - A directory stands for its `deployment.yaml` if it has one, and for its `main.yaml`
   otherwise. **A directory with a `deployment.yaml` that is no deployment root, or with two
   files that both declare a `deployment`, is now refused** by `apply`, `plan`, `prepare`,

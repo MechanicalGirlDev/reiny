@@ -8,6 +8,8 @@
 mod acquire;
 mod apply_progress;
 mod artifacts;
+mod bins;
+mod checkout;
 mod deployment;
 mod file_lock;
 mod materialize;

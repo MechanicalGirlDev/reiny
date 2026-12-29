@@ -17,6 +17,10 @@ struct SecondReady {
 }
 
 impl Engine for SecondReady {
+    fn id(&self) -> &str {
+        self.local.id()
+    }
+
     fn caps(&self) -> Caps {
         self.local.caps()
     }

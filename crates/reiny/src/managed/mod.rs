@@ -51,6 +51,8 @@ pub(crate) struct ModuleRuntime {
     pub(crate) bundle_dir: Option<PathBuf>,
     pub(crate) config_dir: Option<PathBuf>,
     pub(crate) child_engine_config: Option<ChildEngineConfig>,
+    /// The `--engine` this module was started with, for its owned children.
+    pub(crate) configured_engine: Option<String>,
     ports: Arc<Mutex<Ports>>,
     stop: Option<StopPort>,
     stop_answers: StopAnswers,

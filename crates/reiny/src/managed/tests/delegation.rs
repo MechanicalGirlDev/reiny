@@ -177,6 +177,36 @@ async fn owned_child_receives_the_engine_source_configuration() {
 }
 
 #[tokio::test]
+async fn a_host_given_engine_passes_both_engine_arguments_to_owned_children() {
+    // Given a host that its launcher started with --engine.
+    let directory = Directory::new();
+    let binding = host_bindings();
+    let mut options = RuntimeOptions::new(&binding.namespace, FakeSource);
+    options.domain = DOMAIN.to_string();
+    options.module_bindings = Some(binding);
+    options.module_report_path = None;
+    options.configured_engine = Some("local".into());
+    let mut host = ModuleContext::open(options).await.expect("host");
+
+    let (mut child, _stdin, command) = spawn_helper(&mut host, &directory);
+
+    // Then the child is given the id, and the configuration under the engine-neutral flag.
+    let path = directory.0.join("driver/fake.conf");
+    let args: Vec<_> = command.as_std().get_args().collect();
+    let value = |flag: &str| {
+        let at = args.iter().position(|arg| *arg == flag);
+        at.and_then(|at| args.get(at + 1).copied())
+    };
+    assert_eq!(value("--engine"), Some("local".as_ref()));
+    assert_eq!(value("--engine-config"), Some(path.as_os_str()));
+    assert_eq!(value("--fake-config"), None);
+    timeout(PATIENCE, child.kill())
+        .await
+        .expect("reap")
+        .expect("status");
+}
+
+#[tokio::test]
 async fn delegation_is_exclusive_and_child_runtime_identity_is_distinct() {
     let bus = Arc::new(Local::new());
     let binding = host_bindings();

@@ -14,6 +14,10 @@ struct AdmissionEngine {
 }
 
 impl Engine for AdmissionEngine {
+    fn id(&self) -> &str {
+        self.local.id()
+    }
+
     fn caps(&self) -> Caps {
         Caps {
             liveliness: self.liveliness,
