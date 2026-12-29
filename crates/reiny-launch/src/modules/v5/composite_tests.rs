@@ -384,6 +384,48 @@ fn a_git_source_is_pinned_and_its_instances_know_their_checkout() {
     assert!(deployment.path().join("lock.yaml").is_file());
 }
 
+/// Whatever is wrong in a fetched file, the way to put it right is the same.
+#[test]
+fn a_later_error_of_a_fetched_file_says_where_to_change_it() {
+    for (pipeline, expected) in [
+        (
+            "version: 5\nmodules: {a: {source: ../leaf, on_failure: suspend_deployment}}\n",
+            "on_failure",
+        ),
+        (
+            "version: 5\nmodules: {a: {source: ../leaf}}\nout: {y: a.gone}\n",
+            "a.gone",
+        ),
+        ("version: 3\nrun: {provider: p, bin: a}\n", "version 3"),
+    ] {
+        let repository = tempfile::tempdir().unwrap();
+        let deployment = tempfile::tempdir().unwrap();
+        fetched(repository.path(), deployment.path());
+        files(
+            repository.path(),
+            &[
+                ("pipeline/main.yaml", pipeline),
+                ("leaf/main.yaml", LEAF_OUT),
+            ],
+        );
+        commit(repository.path());
+
+        let error = refused(deployment.path());
+
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(error.matches("`reiny update`").count(), 1, "{error}");
+        assert_eq!(error.matches("pipeline/main.yaml").count(), 1, "{error}");
+    }
+    // What is wrong in the root is not put right in the repository.
+    let repository = tempfile::tempdir().unwrap();
+    let deployment = tempfile::tempdir().unwrap();
+    fetched(repository.path(), deployment.path());
+    write(repository.path(), "pipeline/main.yaml", LEAF_IN);
+    commit(repository.path());
+    let error = refused(deployment.path());
+    assert!(!error.contains("`reiny update`"), "{error}");
+}
+
 #[test]
 fn what_a_checkout_names_stays_inside_it() {
     let cases: [(&str, &str); 4] = [

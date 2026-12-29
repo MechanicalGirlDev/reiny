@@ -370,7 +370,7 @@ fn assert_same_plan(old: &[(&str, &str)], new: &[(&str, &str)]) {
     for (name, text) in new {
         write(path, name, text);
     }
-    let after = serde_json::to_value(load(path).unwrap().plan).unwrap();
+    let after = serde_json::to_value(load(path, false).unwrap().plan).unwrap();
     let mut found = BTreeSet::new();
     differences(&before, &after, "", &mut found);
     assert_eq!(found, BTreeSet::new());

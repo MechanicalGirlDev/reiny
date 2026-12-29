@@ -89,14 +89,30 @@ pub(crate) fn load(path: &Path, update: bool) -> Result<Loaded, ModuleError> {
     let mut resolver = SourceResolver::open(&root, update)?;
     resolver.manifest = Some(path.clone());
     let mut translation = Translation::new(&root, &path, &declared, resolver)?;
-    for (name, call) in &declared.modules {
-        let call = translation.call(name, call)?;
-        translation.calls.insert(name.clone(), call);
+    let called = translation.declare();
+    let checkouts = translation.checkouts.clone();
+    called
+        .and_then(|()| translation.finish(&path, domain, engine))
+        .map_err(|error| fetched_hint(error, &checkouts))
+}
+
+/// A file in a fetched repository is not put right where it has been read.
+fn fetched_hint(error: ModuleError, checkouts: &BTreeMap<String, PathBuf>) -> ModuleError {
+    const HINT: &str = "; a fetched file is changed in its repository, and `reiny update` \
+                        then moves the pin";
+    let fetched = |file: &Path| checkouts.values().any(|root| file.starts_with(root));
+    match error {
+        ModuleError::Invalid { module, message } if fetched(Path::new(&module)) => {
+            ModuleError::Invalid {
+                module,
+                message: message + HINT,
+            }
+        }
+        ModuleError::Yaml { path, source } if fetched(&path) => {
+            invalid(path.display().to_string(), format!("{source}{HINT}"))
+        }
+        error => error,
     }
-    for (name, host) in &declared.hosts {
-        translation.host(name, host)?;
-    }
-    translation.finish(&path, domain, engine)
 }
 
 struct Translation<'a> {
@@ -109,7 +125,6 @@ struct Translation<'a> {
     /// The file that defines each instance.
     files: BTreeMap<String, PathBuf>,
     checkouts: BTreeMap<String, PathBuf>,
-    binaries: usize,
     providers: BTreeMap<String, ProviderSpec>,
     cargo_profiles: BTreeMap<String, String>,
     instances: BTreeMap<String, Instance>,
@@ -168,7 +183,6 @@ impl<'a> Translation<'a> {
             open: vec![file.to_path_buf()],
             files: BTreeMap::from([(declared.deployment.clone(), file.to_path_buf())]),
             checkouts: BTreeMap::new(),
-            binaries: 0,
             providers,
             cargo_profiles,
             instances: BTreeMap::new(),
@@ -178,6 +192,19 @@ impl<'a> Translation<'a> {
             node_engine_configs: BTreeMap::new(),
             host_engine_configs: BTreeMap::new(),
         })
+    }
+
+    /// Read all that the root says.
+    fn declare(&mut self) -> Result<(), ModuleError> {
+        let declared = self.declared;
+        for (name, call) in &declared.modules {
+            let call = self.call(name, call)?;
+            self.calls.insert(name.clone(), call);
+        }
+        for (name, host) in &declared.hosts {
+            self.host(name, host)?;
+        }
+        Ok(())
     }
 
     /// An error in the file that is being read.

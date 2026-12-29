@@ -37,20 +37,12 @@ impl Translation<'_> {
                 path.display()
             )));
         }
-        let definition = read_definition(&path).map_err(|error| match checkout {
-            Some(_) => invalid(
-                path.display().to_string(),
-                format!(
-                    "{error}; a fetched file is changed in its repository, and \
-                     `reiny update` then moves the pin"
-                ),
-            ),
-            None => error,
-        })?;
-        self.files.insert(namespace.clone(), path.clone());
+        // Before the file is read, so that its errors are known to be of a fetched one.
         if let Some(checkout) = &checkout {
             self.checkouts.insert(namespace.clone(), checkout.clone());
         }
+        let definition = read_definition(&path)?;
+        self.files.insert(namespace.clone(), path.clone());
         let source = ModuleSource::Local(dir.clone());
         match definition {
             Definition::Leaf(leaf) => {
@@ -136,7 +128,6 @@ impl Translation<'_> {
         }
         let namespace = scope.namespace.clone();
         let (dir, path) = (scope.dir.clone(), scope.file.clone());
-        let binaries = self.binaries;
         self.open.push(path.clone());
         let outer = std::mem::replace(&mut self.scope, scope);
         let mut manifest = manifest(3);
@@ -151,11 +142,6 @@ impl Translation<'_> {
         }
         self.scope = outer;
         self.open.pop();
-        if of_root && call.provider.is_some() && self.binaries == binaries {
-            return Err(self.error(format!(
-                "{at}.provider: there is no binary below this call; remove `provider`"
-            )));
-        }
         self.insert(namespace, dir, manifest, &path)
     }
 
@@ -246,7 +232,6 @@ impl Translation<'_> {
             } => {
                 manifest.owned_children = owned_children;
                 let run = self.run(at, &namespace, call, leaf_path)?;
-                self.binaries += 1;
                 manifest.run = Some(RunSpec {
                     bin,
                     companions,
