@@ -100,6 +100,10 @@ impl RawQuery for FaultyQuery {
 }
 
 impl Engine for Faulty {
+    fn id(&self) -> &str {
+        self.bus.id()
+    }
+
     fn caps(&self) -> Caps {
         self.bus.caps()
     }

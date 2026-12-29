@@ -20,12 +20,17 @@ struct LaunchInputs {
     bindings: ModuleBindings,
     report_path: Option<PathBuf>,
     child_engine_config: Option<ChildEngineConfig>,
+    configured_engine: Option<String>,
 }
 
 impl RuntimeOptions {
     async fn resolve(mut self) -> Result<LaunchInputs> {
         managed_config::validate_namespace(&self.id)?;
         validate_segment("--domain", &self.domain)?;
+        // Before the other checks, and before anything of the engine is asked for.
+        if let Some(configured) = &self.configured_engine {
+            super::check_engine(self.engine_id(), configured)?;
+        }
         self.validate_arguments()?;
         let bindings = self.take_resolved_bindings()?;
         managed_config::validate_bindings(&bindings, &self.id)?;
@@ -59,6 +64,7 @@ impl RuntimeOptions {
             bindings,
             report_path: self.module_report_path,
             child_engine_config,
+            configured_engine: self.configured_engine,
         })
     }
 }
@@ -99,6 +105,7 @@ impl ModuleContext {
         .await?;
         cloudy.configure_module(Some(inputs.bindings), inputs.report_path)?;
         cloudy.module.child_engine_config = inputs.child_engine_config;
+        cloudy.module.configured_engine = inputs.configured_engine;
         // The owner may have died before or while the engine opened: the program must not go
         // on and enable its hardware.
         #[cfg(unix)]

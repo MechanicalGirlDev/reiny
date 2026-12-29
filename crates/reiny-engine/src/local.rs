@@ -74,6 +74,10 @@ fn next_id() -> u64 {
 }
 
 impl Engine for Local {
+    fn id(&self) -> &'static str {
+        "local"
+    }
+
     fn caps(&self) -> Caps {
         Caps {
             congestion_control: false,

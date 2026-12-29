@@ -111,6 +111,10 @@ impl Routed {
 }
 
 impl Engine for Routed {
+    fn id(&self) -> &str {
+        self.remote.id()
+    }
+
     fn caps(&self) -> Caps {
         let a = self.local.caps();
         let b = self.remote.caps();

@@ -60,6 +60,10 @@ impl MainEngine for Zenoh {
 }
 
 impl Engine for Zenoh {
+    fn id(&self) -> &'static str {
+        "zenoh"
+    }
+
     fn caps(&self) -> Caps {
         Caps::ALL
     }
