@@ -3,7 +3,8 @@
 ## Unreleased
 
 - `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
-  names, for packages inside it. Nothing of reiny sets the variable yet.
+  names, for packages inside it, and refuses a `dependencies.<name>.path` of such a package
+  that leads out of it. Nothing of reiny sets the variable yet.
 
 ## 0.12.3 - 2026-12-30
 

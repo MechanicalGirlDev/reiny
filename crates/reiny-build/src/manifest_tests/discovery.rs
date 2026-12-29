@@ -138,3 +138,12 @@ fn a_catalog_that_links_out_of_the_checkout_is_refused() {
 }
 
 const CATALOG: &str = "version: 3\nschema: {shared_types: {}, projects: {}}\n";
+
+#[cfg(feature = "descriptors")]
+#[test]
+fn the_source_root_name_is_the_shared_one() {
+    assert_eq!(
+        crate::discovery::SOURCE_ROOT_ENV,
+        reiny_core::SOURCE_ROOT_ENV
+    );
+}
