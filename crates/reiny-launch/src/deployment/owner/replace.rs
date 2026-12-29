@@ -1,5 +1,6 @@
 //! A changed `apply` of a component deployment that leaves some hosts running.
 
+use super::super::gate::{Answer, Locks, Refusal};
 use super::applying::{STOPPED, Since};
 use super::plan_record::StagedPlan;
 use super::{Context, DeploymentPhase, Owner, PreparedDeployment, Result, TICK, digest, hosted};
@@ -45,6 +46,10 @@ impl Owner<'_> {
             self.note()?;
             std::thread::park_timeout(TICK);
         }
+        // What the old hosts started may still be there.
+        let mut starting = self.local_hosts(prepared);
+        starting.retain(|name| !keep.contains(name));
+        let gate = self.wait_at_the_gate(&starting, since)?;
         // Retiring takes a while, in which a stop may arrive or a kept host may end the
         // deployment.
         let stopped = (since.interrupted)();
@@ -90,22 +95,85 @@ impl Owner<'_> {
             .graph_generation
             .checked_add(1)
             .context("graph generation exhausted")?;
+        self.hosted
+            .as_mut()
+            .context("missing hosted owner state")?
+            .adopt(
+                &self.desired,
+                &mut self.status,
+                self.graph_generation,
+                digest,
+            );
+        self.spawn_replacements(&starting, gate)?;
+        self.observe()?;
+        self.publish()?;
+        Ok(true)
+    }
+
+    /// Wait until the hosts `starting` may be started, watching those that stay. A stop
+    /// ends the wait and is left to the caller.
+    pub(super) fn wait_at_the_gate(
+        &mut self,
+        starting: &[String],
+        since: &Since,
+    ) -> Result<std::result::Result<Locks, Refusal>> {
+        let waited = self.ask_while_waiting(starting, since);
+        // However the wait ended: a check whose answer nobody takes keeps its locks, and
+        // the owner lives on after an `apply` that failed.
+        self.gate.clear();
+        waited
+    }
+
+    fn ask_while_waiting(
+        &mut self,
+        starting: &[String],
+        since: &Since,
+    ) -> Result<std::result::Result<Locks, Refusal>> {
+        // A host that stays may end the deployment, after which nothing is started.
+        while !(since.interrupted)() && !self.hosted.as_ref().is_some_and(hosted::Hosted::abandoned)
+        {
+            match self.gate.ask(starting, false) {
+                Answer::Free(locks) => return Ok(Ok(locks)),
+                Answer::Refused(refusal) => return Ok(Err(refusal)),
+                Answer::Wait => {}
+            }
+            self.observe_hosted()?;
+            self.note()?;
+            std::thread::park_timeout(TICK);
+        }
+        Ok(Ok(Locks::default()))
+    }
+
+    /// Start the hosts `starting` of the adopted plan, or record on the one that is in the
+    /// way why none is.
+    fn spawn_replacements(
+        &mut self,
+        starting: &[String],
+        gate: std::result::Result<Locks, Refusal>,
+    ) -> Result<()> {
         let running = self.hosted.as_mut().context("missing hosted owner state")?;
-        running.adopt(
-            &self.desired,
-            &mut self.status,
-            self.graph_generation,
-            digest,
-        );
+        let locks = match gate {
+            Ok(locks) => locks,
+            Err(refusal) => {
+                let why = format!("not started: {}", refusal.why);
+                let name = refusal
+                    .name
+                    .as_ref()
+                    .or_else(|| starting.first())
+                    .context("a refusal without a host to start")?;
+                tracing::error!(host = %name, "{why}");
+                self.staged.clear();
+                return running.fail(&self.desired, &mut self.status, name, &why);
+            }
+        };
+        // The locks are dropped on return: from then on only the hosts hold theirs.
         running.spawn(
             &self.desired,
             &mut self.status,
             &self.remote,
             &mut self.launcher,
             &mut self.staged,
-        )?;
-        self.observe()?;
-        self.publish()?;
-        Ok(true)
+            &locks,
+        )
     }
 }

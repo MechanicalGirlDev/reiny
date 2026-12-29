@@ -574,8 +574,7 @@ fn replaced_without_a_record(
             Ok(live.net.events.stopped("source"))
         })?;
         std::thread::sleep(std::time::Duration::from_millis(300));
-        std::fs::remove_file(&state)?;
-        std::fs::create_dir(&state)?;
+        block(&state)?;
         if mended {
             wait("the old producer to end", || Ok(!exists(old)))?;
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -670,11 +669,19 @@ struct Struck {
     in_time: bool,
 }
 
-/// A directory in the place of a file, which can then not be written.
+/// A directory in the place of a file, which can then not be written. The owner may write
+/// the file again between the two steps; they are then taken again.
 fn block(path: &std::path::Path) -> Result<()> {
-    std::fs::remove_file(path)?;
-    std::fs::create_dir(path)?;
-    Ok(())
+    let mut tries = 100;
+    loop {
+        std::fs::remove_file(path)?;
+        match std::fs::create_dir(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && tries > 1 => {
+                tries -= 1;
+            }
+            made => return Ok(made?),
+        }
+    }
 }
 
 /// Neither a stop nor a suspension is told as the error of the disk that does not take the
@@ -1241,8 +1248,7 @@ fn replace_without_a_record((hangs, suspend, all): (bool, bool, bool)) -> Result
     if hangs {
         std::fs::write(&rename, "")?;
     } else {
-        std::fs::remove_file(&record)?;
-        std::fs::create_dir(&record)?;
+        block(&record)?;
     }
     if all {
         layout.parts.push(sink());

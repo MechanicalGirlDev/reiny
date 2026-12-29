@@ -133,9 +133,9 @@ fn record(args: &RecordArgs) -> Result<()> {
         .with_context(|| format!("creating {}", out.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
     // As soon as there is a file, so that no signal leaves it unfinished.
-    stop_on_signals(&runtime, {
+    crate::signals::on_stop({
         let stop = Arc::clone(&stop);
-        move || stop.store(true, Ordering::SeqCst)
+        move |_| stop.store(true, Ordering::SeqCst)
     })?;
     let file = std::io::BufWriter::new(file);
     let writer = mcap::Writer::with_options(
@@ -261,57 +261,9 @@ fn ensure_whole(ending: &Ending, out: &str) -> Result<()> {
     bail!("{ending}: {out}")
 }
 
-/// Ctrl+C, SIGTERM and SIGHUP end a recording the same way, so that `kill`, `systemctl stop` and
-/// a closed terminal leave a complete file. A SIGTERM or SIGHUP that whoever started the recorder
-/// ignores stays ignored (`nohup`). A further signal changes nothing: [`queue::LIMITS`] ends the
-/// recorder.
-fn stop_on_signals(
-    runtime: &tokio::runtime::Runtime,
-    stop: impl Fn() + Clone + Send + 'static,
-) -> Result<()> {
-    ctrlc::set_handler({
-        let stop = stop.clone();
-        move || stop()
-    })
-    .context("installing Ctrl+C handler")?;
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let _inside = runtime.enter();
-        for kind in [SignalKind::terminate(), SignalKind::hangup()] {
-            if ignored(kind.as_raw_value()) {
-                continue;
-            }
-            let mut arrivals =
-                signal(kind).context("installing the SIGTERM and SIGHUP handlers")?;
-            let stop = stop.clone();
-            runtime.spawn(async move {
-                while arrivals.recv().await.is_some() {
-                    stop();
-                }
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = runtime;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn ignored(signal: libc::c_int) -> bool {
-    // SAFETY: with no new action `sigaction` only writes the one in place into `old`, a plain C
-    // struct for which all zeroes is a value.
-    unsafe {
-        let mut old: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(signal, std::ptr::null(), &raw mut old) == 0
-            && old.sa_sigaction == libc::SIG_IGN
-    }
-}
-
 /// Print a line; one that cannot be written must not end the recorder another way.
 fn say(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stdout(), "{line}");
+    out!("{line}");
 }
 
 /// What becomes of a file that is not complete by its deadline. An owner kills 2 s after its
@@ -361,7 +313,6 @@ const OUTLASTS_THE_KILL: Duration = Duration::from_secs(5);
 /// Say that the file is incomplete and end the process after `stay`: the thread that writes it
 /// does not return. If it does after all, the file is completed and the process ends before that.
 fn give_up(out: &str, written: u64, stay: Duration) -> ! {
-    use std::io::Write;
     let line = format!(
         "{out} — incomplete file: the disk did not take the rest in time ({written} messages \
          handed to the file, of which fewer may be readable)"
@@ -369,9 +320,8 @@ fn give_up(out: &str, written: u64, stay: Duration) -> ! {
     aside(move || say(&line));
     std::thread::sleep(stay);
     let error = format!("incomplete file: {out}");
-    aside(move || {
-        let _ = writeln!(std::io::stderr(), "{error}");
-    });
+    err!("{error}");
+    crate::output::finish();
     std::process::exit(1)
 }
 
@@ -443,12 +393,14 @@ enum RecordEvent<'a> {
 }
 
 fn record_event(event: &RecordEvent<'_>) -> Result<()> {
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(&mut stdout, event)?;
-    writeln!(stdout)?;
-    stdout.flush()?;
+    crate::output::deliver(event_line(event)?)?;
     Ok(())
+}
+
+fn event_line(event: &RecordEvent<'_>) -> Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(event)?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 enum PendingRecord {
@@ -475,9 +427,10 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let untold = stop.clone();
     let runtime = tokio::runtime::Runtime::new()?;
     let interrupt = stop.clone();
-    stop_on_signals(&runtime, move || {
+    crate::signals::on_stop(move |_| {
         interrupt.send_replace(true);
     })?;
     let (session, _) = args.bus.open()?;
@@ -499,15 +452,23 @@ fn record_registered(args: &RecordArgs) -> Result<()> {
     };
     let mut registered = register_record(engine, bindings, contracts, domain, stop)?;
     anyhow::ensure!(!*stopping.borrow(), "bag registration cancelled");
-    record_event(&RecordEvent::BagReady {
+    let ready = event_line(&RecordEvent::BagReady {
         v: 1,
         domain: &registered.domain,
         inputs: registered.bindings.inputs.len(),
         sources: registered.contracts.len(),
     })?;
+    // Waited for beside the recording, which a reader that is slow must not hold.
+    let told = std::thread::spawn(move || {
+        crate::output::deliver(ready).inspect_err(|_| {
+            untold.send_replace(true);
+        })
+    });
     let result = runtime.block_on(registered.record_pending(args, &mut state, &mut stopping));
     // Even a rejected sample leaves an inspectable finalized file, but never a success sentinel.
     state.writer.finish().map_err(anyhow::Error::msg)?;
+    told.join()
+        .map_err(|_| anyhow::anyhow!("writing `bag_ready` panicked"))??;
     let count = result?;
     record_event(&RecordEvent::BagFinished {
         v: 1,
@@ -568,6 +529,8 @@ fn register_record(
     guards.push(engine.respond(
         &stop_key,
         Box::new(move |query| {
+            // As a signal does: nothing waits for an output without end from here on.
+            crate::output::interrupt();
             stop.send_replace(true);
             let _ = query.reply(&reply_key, b"ack".to_vec(), None);
         }),

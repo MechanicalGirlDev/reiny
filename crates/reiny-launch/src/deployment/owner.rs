@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use attempts::{Attempts, FAILED_START_LIMIT};
 
 use super::contracts::validate_report;
+use super::gate::Gate;
 use super::lifelines::Lifelines;
 use super::state_writer::StateWriter;
 use super::{
@@ -56,6 +57,9 @@ pub fn serve_remote(
     Owner::new(prepared, observer, targets)?.serve(stop, on_listening)
 }
 
+/// Before the reason of a start that the gate has refused.
+const NOT_STARTED: &str = "not started: ";
+
 struct Owner<'a> {
     desired: PreparedDeployment,
     observer: &'a dyn ModuleObserver,
@@ -69,6 +73,13 @@ struct Owner<'a> {
     locks: Vec<FileLock>,
     children: BTreeMap<String, OwnedProcess>,
     retries: BTreeMap<String, Instant>,
+    /// Modules that the gate holds back, with whether a failed start of one is retried.
+    held: BTreeMap<String, bool>,
+    /// Whether the component hosts wait at the gate.
+    hosts_held: bool,
+    /// Whether nothing at all of the generation before was left when this owner started.
+    cleared: bool,
+    gate: Gate,
     attempts: BTreeMap<String, Attempts>,
     /// The fingerprint each module had when it last had a report and every input passed.
     proven_fingerprints: BTreeMap<String, String>,
@@ -94,6 +105,8 @@ struct Owner<'a> {
     wait_until: Instant,
     /// `apply` requests that have no answer yet; the first one is being verified.
     applies: VecDeque<applying::Apply>,
+    /// The last failure that an `apply` has overcome: the revision and the phase then.
+    overcome: Option<(u64, DeploymentPhase)>,
 }
 
 impl Drop for Owner<'_> {
@@ -130,6 +143,10 @@ impl<'a> Owner<'a> {
             &desired.deployment,
         ))?);
         let global_lock = lock_file(&global.join(format!("{identity}.lock")))?;
+        let gate = Gate::new([
+            cache.join("alive"),
+            global.join(format!("{identity}.alive")),
+        ]);
         let generation = nonce()?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
@@ -169,6 +186,10 @@ impl<'a> Owner<'a> {
             locks: vec![root_lock, global_lock],
             children: BTreeMap::new(),
             retries: BTreeMap::new(),
+            held: BTreeMap::new(),
+            hosts_held: false,
+            cleared: false,
+            gate,
             attempts: BTreeMap::new(),
             proven_fingerprints: BTreeMap::new(),
             kept_by_apply: None,
@@ -185,6 +206,7 @@ impl<'a> Owner<'a> {
             asked_beside: std::collections::BTreeSet::new(),
             wait_until: Instant::now(),
             applies: VecDeque::new(),
+            overcome: None,
         };
         owner.install_desired_status();
         // Nothing runs yet, so a slow disk may take its time here.
@@ -437,8 +459,14 @@ impl Owner<'_> {
                         }
                         match request.action {
                             Action::Status => reply(connection.stream, Ok(self.status.clone())),
+                            Action::BeginApply => {
+                                reply(connection.stream, Ok(self.status.clone()));
+                            }
                             Action::Apply { prepared } => {
-                                self.queue_apply(connection.stream, prepared);
+                                self.queue_apply(connection.stream, prepared, None);
+                            }
+                            Action::ApplySince { prepared, revision } => {
+                                self.queue_apply(connection.stream, prepared, Some(revision));
                             }
                             Action::Stop => {
                                 if let Err(error) = self.stop_all() {
@@ -514,6 +542,15 @@ impl Owner<'_> {
         }
     }
 
+    /// The first module that the gate has refused, with the reason.
+    fn not_started(&self) -> Option<String> {
+        self.status.modules.iter().find_map(|(name, module)| {
+            let error = module.error.as_deref()?;
+            (module.phase == DeploymentPhase::Failed && error.starts_with(NOT_STARTED))
+                .then(|| format!("{name}: {error}"))
+        })
+    }
+
     fn wait_outcome(&self, waiter: &Waiter) -> Option<Result<DeploymentStatus>> {
         match waiter.action {
             // A module being stopped for a fault fails a wait for `Ready` at once.
@@ -521,6 +558,12 @@ impl Owner<'_> {
                 return self.retiring.fault().map(|fault| {
                     let phase = self.status.phase;
                     Err(anyhow::anyhow!("deployment {phase:?}: {fault}"))
+                });
+            }
+            Action::WaitReady { .. } if self.not_started().is_some() => {
+                return self.not_started().map(|why| {
+                    let phase = self.status.phase;
+                    Err(anyhow::anyhow!("deployment {phase:?}: {why}"))
                 });
             }
             Action::WaitReady { .. } => match self.status.phase {
@@ -561,7 +604,11 @@ impl Owner<'_> {
                 return Some(Ok(self.status.clone()));
             }
             Action::WaitRevision { .. } | Action::WaitStopped | Action::WaitTerminal => {}
-            Action::Status | Action::Apply { .. } | Action::Stop => {
+            Action::Status
+            | Action::BeginApply
+            | Action::Apply { .. }
+            | Action::ApplySince { .. }
+            | Action::Stop => {
                 return Some(Err(anyhow::anyhow!("invalid wait request")));
             }
         }
@@ -623,6 +670,7 @@ impl Owner<'_> {
         let since = applying::Since {
             interrupted: &|| false,
             failed: self.failure().is_some(),
+            ran_at: None,
         };
         self.adopt(prepared, &staged, &since)
     }
@@ -722,6 +770,7 @@ impl Owner<'_> {
         self.install_desired_status();
         self.keep_proven_modules();
         self.retries.clear();
+        self.drop_held();
         self.attempts.clear();
         self.status.error = None;
         self.status.phase = DeploymentPhase::Starting;
@@ -834,36 +883,6 @@ impl Owner<'_> {
         if self.status.phase == DeploymentPhase::Stopping {
             self.status.phase = DeploymentPhase::Starting;
         }
-    }
-
-    fn reconcile(&mut self) -> Result<()> {
-        if !self.desired.components.is_empty() {
-            return self.start_hosted();
-        }
-        // Clone the small desired descriptions so spawning can mutate ownership.
-        let missing: Vec<_> = self
-            .desired
-            .nodes
-            .iter()
-            .filter(|node| {
-                !self.children.contains_key(&node.namespace)
-                    && !self
-                        .status
-                        .modules
-                        .get(&node.namespace)
-                        .is_some_and(|status| status.phase == DeploymentPhase::Completed)
-            })
-            .cloned()
-            .collect();
-        for node in missing {
-            if let Err(error) = self.spawn(&node) {
-                self.failed(&node.namespace, &format!("{error:#}"), false)?;
-                if self.retiring.suspending() {
-                    break;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Stop the processes of `names` and show the deployment as `Stopping` meanwhile.
@@ -981,6 +1000,8 @@ impl Owner<'_> {
     }
 
     fn stop_all(&mut self) -> Result<()> {
+        // First: a check that nobody asks about any more would keep its locks.
+        self.drop_held();
         if self.hosted.is_some() {
             return self.stop_hosted();
         }
@@ -990,26 +1011,6 @@ impl Owner<'_> {
         let names: Vec<_> = self.children.keys().cloned().collect();
         let stopped = self.stop_names(&names);
         finished.and(stopped)
-    }
-
-    fn start_hosted(&mut self) -> Result<()> {
-        self.graph_generation = self
-            .graph_generation
-            .checked_add(1)
-            .context("graph generation exhausted")?;
-        let mut hosted = hosted::Hosted::new(
-            &self.desired,
-            self.graph_generation,
-            Arc::clone(&self.writer),
-        )?;
-        hosted.lifelines = self.lifelines.clone();
-        self.hosted.insert(hosted).spawn(
-            &self.desired,
-            &mut self.status,
-            &self.remote,
-            &mut self.launcher,
-            &mut self.staged,
-        )
     }
 
     fn observe_hosted(&mut self) -> Result<()> {
@@ -1057,28 +1058,6 @@ impl Owner<'_> {
                 .is_some_and(|hosted| hosted.matches(&digest)))
     }
 
-    fn spawn(&mut self, node: &PreparedModule) -> Result<()> {
-        let (generation, process) = self.launcher.launch_module(
-            node,
-            &self.desired.domain,
-            &self.status.owner_generation,
-        )?;
-        let pid = process.id().context("spawned child has no process ID")?;
-        self.children.insert(node.namespace.clone(), process);
-        let status = self
-            .status
-            .modules
-            .get_mut(&node.namespace)
-            .context("missing desired module status")?;
-        status.pid = Some(pid);
-        status.generation = generation;
-        status.actual_fingerprint = Some(node.fingerprint.clone());
-        status.phase = DeploymentPhase::Starting;
-        status.error = None;
-        status.report = None;
-        Ok(())
-    }
-
     fn observe(&mut self) -> Result<()> {
         self.observe_modules()?;
         let stopping = self.retiring.busy();
@@ -1099,6 +1078,13 @@ impl Owner<'_> {
     }
 
     fn observe_modules(&mut self) -> Result<()> {
+        // Nothing has been started yet: ask the gate again.
+        if !self.cleared || self.hosts_held {
+            if self.watching() {
+                self.reconcile()?;
+            }
+            return Ok(());
+        }
         if self.hosted.is_some() {
             return self.observe_hosted();
         }
@@ -1117,6 +1103,13 @@ impl Owner<'_> {
         // A start writes files: while the disk does not even take the state, it could hold
         // the loop for good.
         let disk_answers = !self.writer.behind();
+        let held: Vec<_> = self.held.clone().into_iter().collect();
+        for (name, restart) in held {
+            if disk_answers && !self.retiring.suspending() {
+                let node = self.node(&name)?;
+                self.start(&node, restart)?;
+            }
+        }
         let due: Vec<_> = self
             .retries
             .iter()
@@ -1124,17 +1117,12 @@ impl Owner<'_> {
             .map(|(name, _)| name.clone())
             .collect();
         for name in due {
-            self.retries.remove(&name);
-            let node = self
-                .desired
-                .nodes
-                .iter()
-                .find(|node| node.namespace == name)
-                .context("missing restart module")?
-                .clone();
-            if let Err(error) = self.spawn(&node) {
-                self.failed(&name, &format!("{error:#}"), true)?;
+            if self.retiring.suspending() {
+                break;
             }
+            self.retries.remove(&name);
+            let node = self.node(&name)?;
+            self.start(&node, true)?;
         }
         // A suspension starts nothing and keeps its reason as the deployment's error.
         if self.retiring.suspending() {
@@ -1398,5 +1386,6 @@ mod plan_record;
 mod readiness;
 mod replace;
 mod retiring;
+mod starting;
 #[cfg(test)]
 mod tests;

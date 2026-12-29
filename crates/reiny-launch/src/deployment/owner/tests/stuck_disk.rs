@@ -617,6 +617,7 @@ fn an_interrupted_apply_whose_record_fails_tells_no_waiter_that_it_stopped() -> 
     let since = applying::Since {
         interrupted: &|| true,
         failed: false,
+        ran_at: None,
     };
     let adopted = owner.adopt(owner.desired.clone(), &staged, &since);
     // As the loop does right after it.

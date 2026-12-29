@@ -2,9 +2,163 @@
 
 ## Unreleased
 
-- Once a stop request has been kept for its 2 s for nothing, the next ones end the module's
-  lease along with the request. A stop that first waits for a faulty module on a silent bus
-  so reaches the healthy ones 2 s sooner.
+### An `apply` starts nothing over a suspension that came while it was on its way
+
+- An `apply` of a running deployment could start everything again although the
+  deployment had been suspended, or had failed, after the command last looked at it
+  and before its plan reached the owner. The owner now refuses that plan, also when
+  another `apply` has started the deployment again in between. This lifts the known
+  limit of 0.12.2 that an `apply` whose plan reaches the owner just after a failure
+  under `suspend_deployment` starts everything again.
+- What counts is the state that the owner gives as the `apply` begins. Once it is
+  `suspended` or `failed`, the `apply` starts the deployment anew as before. One that
+  begins while the suspension is still under way is refused.
+- Both `reiny` and the running owner have to be 0.12.3. With an older one on either
+  side, `apply` behaves as it did.
+
+### A stop on a silent bus reaches the healthy modules sooner
+
+- A stop that first waits for a faulty module kept each request to stop for 2 s when the
+  bus did not answer, one after the other. Once a request has waited its 2 s in vain, the
+  next ones end the module's lease along with the request, until one is answered again.
+  The healthy modules so begin their cleanup about 2 s sooner.
+
+## 0.12.2 - 2026-12-27
+
+`run` and `apply` clean up on SIGTERM and SIGHUP, an output that takes nothing no longer
+holds the CLI, and nothing is started beside what is left of the process before. Only
+`reiny-cli` and `reiny-launch` have code changes.
+
+### Before you update
+
+1. **Bring the robot to a safe state and stop every deployment:** `reiny stop <directory>`,
+   with the old or the new CLI. A deployment that 0.12.1 started keeps its 0.12.1 owner until
+   then, and starts processes as 0.12.1 did. Then make sure that no module is still running:
+   what an earlier reiny started is not seen, so the first start after the update is
+   unprotected.
+2. **Look for programs that a module or a task leaves running,** a daemon or a helper that a
+   wrapper puts into the background. reiny now refuses to start beside them.
+3. **Give `docker stop` 25 s** (`-t 25`), and do not set `TimeoutStopSec` below 25 s.
+4. Look at scripts that wrap `apply --detach` in `timeout`, and at those that read the exit
+   status of `run`, `apply` or `stop --json`.
+
+### What changes behaviour
+
+**If a machine moves under reiny, read this list before you update.**
+
+**Refused now, although it worked before** (Unix):
+
+- `apply` or `run` that starts a new owner starts **nothing at all** while a program that a
+  module or a task left running still holds its lock or (Linux) stays in its process group,
+  **also after a normal `reiny stop`**.
+- A restart or a replacement of a module or component host beside such a program of its own
+  is not done.
+- A start whose lock files cannot be opened (a disk that does not answer, too low a
+  `ulimit -n`) is not done either.
+
+**`docker stop` needs `-t 25`.** Its default of 10 s can end in SIGKILL. The 15 s that 0.12.1
+advised, for `TimeoutStopSec` too, were too short.
+
+**Changed:**
+
+- A first `apply --detach` (or `run --detach`) that gets SIGTERM or SIGHUP while it starts
+  stops what it has started; until now the deployment went on starting. Do not wrap such a
+  command in `timeout` where it should go on: `--ready-timeout` limits the wait. Over a
+  connection that can drop, use `nohup`.
+- A failure stays one. A signal, Ctrl+C included, that comes while `apply` or `run` cleans up
+  after a failure, and a cleanup that cannot finish (the owner had to be killed or ended with
+  an error), give the reason and exit status 1. 0.12.1 called a failure with Ctrl+C a
+  cancellation (exit 130).
+- Log lines and what `apply`, `run` and `stop` print can be dropped, also with a reader that
+  is only slow: those beyond 4 MiB waiting, and those not out within 500 ms as a command ends
+  (1 s for the log of the owner).
+- Results, `--events` and `--ready-json` still wait for their reader, but only for 500 ms once
+  the command was asked to stop, so an event stream can have a gap in `seq`.
+- The record of `reiny stop --json` is a result: `stop` exits with 1 if it cannot be written,
+  although the deployment has stopped. A reader that has gone does not change the exit status.
+
+A module has 2 s of real time to clean up. First make the robot safe: release the motors, or,
+where a release would let it fall, bring it to its safe pose. Do everything slow after that.
+
+### SIGTERM and SIGHUP end `run` and `apply` as Ctrl+C does
+
+- `docker stop` on a container whose PID 1 was `reiny run` or `reiny apply` killed every module
+  without its cleanup, with and without `--init`. Now the modules are stopped with it.
+- A closed terminal or `kill` stops what the command had started and says what it left running,
+  as Ctrl+C does. The command then ends by the same signal (exit 143 or 129 where the kernel
+  does not allow that, as for PID 1 of a container), so a systemd service counts as stopped,
+  not failed (a `Type=oneshot` one: see the known limits).
+- This lifts the known limit of 0.12.1 that `docker stop` and a service manager give no
+  cleanup: `--stop-signal SIGINT` and `KillSignal=SIGINT` are no longer needed. Under systemd
+  keep `KillMode=mixed`; a unit that keeps `KillSignal=SIGINT` needs `SuccessExitStatus=130`.
+  See `docs/modules.md`, "In a container and under systemd".
+- The notice of a slow stop no longer says that `kill` ends `apply`: it names `kill -KILL`.
+- A signal to an `apply --prepared` that reads a pipe says what stays running, or that it
+  cannot be told. One that waits for the pipe to give the file ends too, 1 s after the signal.
+
+### An output that takes nothing no longer holds the CLI
+
+- While nobody read a full pipe, Ctrl+C did not stop a foreground `run`, `apply --detach` and
+  `stop` did not end although their work was done, and `reiny topic echo`, `hz` and `bw` could
+  not be ended with Ctrl+C. The CLI now writes on threads of its own and does not wait without
+  end for a reader after a signal.
+- Where lines were dropped, a later line says how many, if the output takes it in time. The
+  error that a command ends with is kept ahead of the other lines that are still waiting.
+- `bag record --ready-json` records while nobody reads its `bag_ready`; it waited before the
+  first message.
+- This lifts two of the known limits of 0.12.1: `apply` / `run` on a full pipe, and
+  `bag record --ready-json` on a full pipe.
+
+### Nothing is started beside what is left of the process before
+
+On Unix the deployment owner starts a module or a component host only when nothing of the
+earlier process of that name is left. It waits up to 8 seconds (about 10 when the disk does not
+answer), then does not start and says why. It sends no signal. Before this an `apply` right
+after a `kill -9` of the owner ran two drivers at once, and with component hosts on fixed ports
+it failed and left everything stopped.
+
+- End the process that the message names (on Linux by its pid; otherwise `lsof` of the named
+  file shows it), then run `reiny apply` again. `reiny stop` does not end it.
+- A daemon that a task or a module starts is such a program: start it outside of the
+  deployment, as a service of its own.
+- A program that closed the descriptor and left the process group is still not seen, and on
+  macOS closing the descriptor is enough. Processes that an earlier reiny started are not seen.
+  A running owner looks only at the name it starts, so a renamed module is not held back.
+- Windows is unchanged: the job object ends the modules with their owner.
+- See `docs/modules.md`, "Nothing is started beside what is left".
+
+### Known limits
+
+- **An `apply` whose plan reaches the owner just after a failure under
+  `suspend_deployment` starts everything again.** The owner refuses an `apply` only if the
+  deployment fails after the plan has reached it. Keep people away from the robot during
+  `apply`. Planned for 0.12.3.
+- Where the bus does not answer and a stop comes within a moment of a fault, the owner has not
+  learned of the fault yet and asks all modules at once, so a driver can end before its faulty
+  controller has parked (as in 0.12.1).
+- With a `Type=oneshot` unit, a `systemctl stop` right after the start, while `ExecStart` still
+  runs, may be recorded as failed: `reiny apply` stops what it has started and ends by SIGTERM,
+  which systemd does not count as success for a oneshot service.
+- A signal to an `apply` that replaces component hosts in a running deployment and waits for
+  what is left of the old ones is answered only after that wait, up to 8 s; the deployment goes
+  on and takes the new plan.
+- A disk that stops answering between the check of the lock files and the start of the process
+  can still hold the owner's loop.
+- A `reiny stop` does not end the wait of a foreground `run` or `apply` for the reader of its
+  `--events`.
+- An owner that hangs in a file call (Unix) answers nothing: `reiny stop` gives up with exit 1
+  and has stopped nothing. To stop at once, run `kill -KILL` on the `owner_pid` in
+  `.reiny/state.json`; SDK modules then stop by their lease, end the others by hand or cut the
+  power. (In a replacement of component hosts such an owner lets go of them by itself after
+  10 s.)
+- A module that has closed one of its contexts keeps the mark of a withdrawal, so a link to it
+  that is cut for 2 s or more still stops it.
+- A `reiny stop` that never reached the owner makes a later `apply` whose sessions take more
+  than 1 s to open fail; `reiny stop`, then `apply`, gets out of it.
+- The `tracing` subscriber that `run_with` installs still writes on the thread that logs.
+- While the owner waits for the new plan to be renamed, or for the state after a failed start,
+  it notices no process that ends, lets no deadline run out and answers no `status`: up to 10 s
+  each, about 20 s together.
 
 ## 0.12.1 - 2026-12-26
 

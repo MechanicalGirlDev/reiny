@@ -82,7 +82,7 @@ impl Hosted {
         Ok(())
     }
 
-    pub(super) fn fail(
+    pub(in crate::deployment) fn fail(
         &mut self,
         desired: &PreparedDeployment,
         deployment: &mut DeploymentStatus,

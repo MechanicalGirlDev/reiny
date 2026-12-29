@@ -780,6 +780,7 @@ fn an_apply_during_the_stop_of_a_fault_starts_the_module_again() -> Result<()> {
     let since = applying::Since {
         interrupted: &|| false,
         failed: false,
+        ran_at: None,
     };
     deployment.owner.adopt(prepared, &staged, &since)?;
     let after = status(&deployment, "camera");

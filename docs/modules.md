@@ -551,7 +551,7 @@ values instead of inferring support from the version string alone.
 For this CLI, `reiny capabilities --json` returns:
 
 ```json
-{"reiny_version":"0.12.1","prepare_protocol":1,"prepared_file":1,"apply_protocol":1,"build_kinds":["cargo","command"],"controlled_apply":true}
+{"reiny_version":"0.12.2","prepare_protocol":1,"prepared_file":1,"apply_protocol":1,"build_kinds":["cargo","command"],"controlled_apply":true}
 ```
 
 The prepared output must be new; Reiny does not replace an existing file.
@@ -1142,8 +1142,19 @@ result (`status`, `plan`, `check`, `list`, `info`, `call`, `echo` and the like) 
 with 1 and the reason on standard error, unless its code is not 0 anyway; `apply`,
 `run` and `stop` drop what they cannot write. The event stream of `--events` is read
 by a program and is not dropped: when that reader goes away, a first `apply` stops
-the whole deployment at its next event, with its cleanup. While nobody reads the
-output (a full pipe), Ctrl+C has no effect: use `reiny stop`.
+the whole deployment at its next event, with its cleanup.
+
+An output that is there and takes nothing (a full pipe that nobody reads, a disk
+that does not answer) holds no signal and no stop. Log lines and what `apply`, `run`
+and `stop` print are never waited for: beyond 4 MiB waiting they are dropped, a later
+line says how many, and the command waits at most 500 ms for them as it ends. Results,
+`--events` and `--ready-json` wait for their reader (`bag record` goes on recording
+meanwhile); the record of `stop --json` is such a result too, so it exits with 1 if it
+cannot be written, although the deployment has stopped. After Ctrl+C or a `cancel` on
+`--control-stdin`, for `run`, `apply` and `bag record` also after SIGTERM or SIGHUP, and
+for `bag record` after a stop of its module, they are waited for 500 ms more, and then what is not taken is lost, so the
+event stream can have a gap in `seq`. A `reiny stop` does not end the wait of a
+foreground `run` or `apply` for the reader of its events.
 
 | Command | Effect |
 | --- | --- |
@@ -1490,6 +1501,12 @@ An `apply` that began while the deployment was running starts nothing if that
 deployment has stopped or failed by the time the new plan is handed to the owner,
 for whatever reason: a signal to the owner, a `stop` of an older reiny, a
 `suspend_deployment` failure. It fails with the reason, and the next `apply` works.
+The owner itself decides this for a suspension or a failure, also when another `apply`
+has started the deployment again meanwhile. What counts is the state that the owner gives
+as the `apply` begins: once it is `suspended` or `failed`, the `apply` starts the
+deployment anew; one that begins while the suspension is still under way is refused. An
+owner or a `reiny` of 0.12.2 or before
+leaves it to what `apply` sees just before it sends the plan.
 This does not concern a first `apply`, a deployment that had stopped or failed
 before the `apply` began, or one whose tasks ended normally.
 
@@ -1572,7 +1589,9 @@ reach them.
 Ctrl+C during an `apply` on a deployment that was already running only stops
 waiting. Nothing is stopped: modules changed or added by this `apply` go on
 starting. The exit status is 130, and the message says whether the new plan was
-applied, whether anything is running, and how to see and stop the deployment.
+applied, whether anything is running, and how to see and stop the deployment. A
+`--prepared` file names its deployment: where a pipe had not delivered it, the message
+says that this cannot be told.
 
 - While the owner is taking over the new plan, `apply` says that it is waiting
   and waits for the answer (at most 30 s), then reads the status (at most 5 s). A
@@ -1584,31 +1603,32 @@ applied, whether anything is running, and how to see and stop the deployment.
   to 30 s for that owner without printing anything.
 - Ctrl+C before that, for instance during a build, leaves the plan unapplied.
 - A second Ctrl+C never changes the outcome.
+- A failure stays one. A signal that comes while `apply` or `run` cleans up after a
+  failure does not turn it into a cancellation, and a cleanup that cannot finish,
+  because the owner had to be killed or ended with an error, is a failure too: the
+  reason is printed and the exit status is 1.
+- While a stop takes long, `kill` does no more than Ctrl+C. `kill -KILL` of the owner
+  stops the modules built on the SDK; `kill -KILL` of `apply` leaves the owner, so a
+  hung one keeps its modules running.
 - A foreground `apply` or `run` that joined a running deployment leaves it
   running too. Use `reiny stop`.
-- SIGTERM and SIGHUP (a closed terminal) are not handled: `apply` dies without a
-  message. A running deployment stays, because its owner is not in the terminal's
-  process group. A first foreground `apply` still takes its deployment down,
-  since the owner notices that its parent is gone; a first `apply --detach`
-  killed this way leaves the owner running.
+- On Unix, SIGTERM and SIGHUP (a closed terminal) do what Ctrl+C does, in all of
+  the above. After its cleanup the command ends by the signal it got, or with exit
+  status 143 or 129 where the kernel does not allow that (PID 1 of a container).
+  Of several signals the first one counts. A SIGHUP that was ignored when the
+  command started, as under `nohup`, stays ignored.
 - Windows: untested. A console sends Ctrl+C to every process attached to it,
   which can include an owner detached from an earlier command there.
-- In a container, `docker stop` sends SIGTERM, which gives no cleanup, with `run` as with
-  `apply`: start it with `--stop-signal SIGINT` (or an entry point that calls `reiny stop`
-  on TERM) and stop it with `docker stop -t 15`.
-- Under systemd, with the foreground `reiny apply` that starts the deployment as the
-  service, set both `KillMode=mixed` and `KillSignal=SIGINT`: only `apply` is signalled, and
-  the owner stops the modules in its order. `KillMode=mixed` alone gives no cleanup at all,
-  and the default, `control-group`, signals a driver together with what needs it. The
-  default `TimeoutStopSec` of 90 s is enough; do not set it below 15 s. Add
-  `SuccessExitStatus=130`: `apply` exits 130 when it is stopped, and without the line the unit
-  ends as `failed` after `systemctl stop`.
-- The 15 s are not generous: with a silent bus and a hung disk a stop took 14.1 s, with a hung
-  disk alone up to 12.9 s, and with `docker stop -t 10` the disk case ends in SIGKILL. Do not
-  set it lower, in `docker stop -t` or in `TimeoutStopSec`.
+- In a container and under systemd, see
+  [In a container and under systemd](#in-a-container-and-under-systemd).
+- Give a stop 25 s: `docker stop -t 25`, and `TimeoutStopSec` not below 25 s. With a
+  disk that hangs, under `owner.log` too, a silent bus and a fault just before, a stop
+  took 15.2 s and up to 19.6 s. In that case the modules had ended by 8.4 s at the
+  latest; what a shorter limit loses is the message that the state could not be saved,
+  and the exit status.
 - The cleanup is cut off 2 s (real time) after the request or the end of the lease. A module
   that cannot run meanwhile (memory exhausted, swapping, `SIGSTOP`) does not finish it, and
-  the times given for a stop (`docker stop -t 15`) hold only on a host that is not in that
+  the times given for a stop (`docker stop -t 25`) hold only on a host that is not in that
   state. First make the robot safe: release the motors, or, where a release would let it
   fall, bring it to its safe pose. Do everything slow after that. All of it, making the
   robot safe included, has these 2 s.
@@ -1667,6 +1687,60 @@ plan needs. An answer that comes later is ignored.
   for`, and modules that it had already replaced stay `Stopped`. Run `reiny stop`, then
   `apply`.
 
+### In a container and under systemd
+
+In a container, run the deployment in the foreground as PID 1 (exec form), with or
+without `--init`. `docker stop` then stops the modules with their cleanup. Give it
+`-t 25`: its default of 10 s can end in SIGKILL.
+
+```dockerfile
+CMD ["reiny", "run", "/app/main.yaml"]
+```
+
+Under systemd, give the service that runs `reiny run` or `reiny apply` in the
+foreground `KillMode=mixed`:
+
+```ini
+ExecStart=/usr/bin/reiny run /app/main.yaml
+KillMode=mixed
+```
+
+`systemctl stop` then signals that command only, and the owner stops the modules.
+With the default, `control-group`, systemd signals every process at once: a module
+built on the SDK still cleans up, but a component host does not. It handles no SIGTERM
+by itself and ends without calling the `stop()` of its components, so a deployment with
+component hosts needs `KillMode=mixed`. With the default, a process that a module
+started, such as a vendor's tool, is also ended before the module can use it, and a
+module that handles no SIGTERM ends without cleanup. The default `TimeoutStopSec` of
+90 s is enough; do not set it below 25 s. `KillSignal=SIGINT` is not needed; a unit that
+has it needs `SuccessExitStatus=130` too, or it ends as `failed`.
+
+Or let `reiny stop` stop the modules; `systemctl stop` then sends its signal only to
+what is left:
+
+```ini
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/reiny apply --detach /app/main.yaml
+ExecStop=/usr/bin/reiny stop /app/main.yaml
+```
+
+Such a unit stays `active` when the deployment stops later by itself.
+
+None of this gives the modules an order: the healthy modules are asked at the same
+moment, so a cleanup must not count on another module still being there. Instead,
+keep the driver and the code that parks the robot in one module, which parks first and
+then releases. Or let the driver itself bring the robot to its safe pose within its
+2 s; that also works when the owner dies. After a stop request `Subscriber::recv`
+returns `None`, so a cleanup cannot read the joint state from a subscription.
+A known limit (0.12.1 too): where the bus does not answer and a stop comes within a
+moment of a fault, the owner has not learned of the fault yet and asks all modules at
+once, so the driver can end before the faulty controller has parked.
+
+reiny 0.12.1 and earlier do not handle SIGTERM in `run` and `apply`, and in a
+container the modules are killed without cleanup. There, set `STOPSIGNAL SIGINT`;
+under systemd set `KillMode=mixed`, `KillSignal=SIGINT` and `SuccessExitStatus=130`.
+
 ### When the owner is gone
 
 SIGKILL cannot be handled, SIGQUIT is not, and an owner can crash. On Unix the
@@ -1722,3 +1796,57 @@ gone, at least 4 s.
 The process the owner started is the one that is watched; `reiny stop` of a live
 owner is unchanged. On Windows the job object ends the modules with the owner,
 without a cooperative shutdown.
+
+### Nothing is started beside what is left
+
+On Unix an owner starts a module or a component host only when nothing of the process
+of that name before it is left: after an owner that was killed, on the restart of a
+module, and where an `apply` replaces one. It waits up to 8 seconds (about 10 when the
+disk does not answer), then it does not start and says why. It signals nothing. `reiny stop` ends the wait at once,
+and so does Ctrl+C, SIGTERM or SIGHUP at the foreground `run` or `apply` that started the
+deployment. Such a signal at another `apply` that replaces component hosts is answered
+only after the wait, up to 8 s: the `apply` is cancelled, and the deployment goes on and
+takes the new plan. While a replacement of component hosts waits, the owner does not
+answer `status`.
+
+```text
+ owner ── locks <name>.lock, hands the descriptor to the one child it starts
+                 │
+ process ── holds it ── and what it starts inherits it
+                 │
+ before the next start of <name>:  lock free?  and, on Linux, is the process group empty?
+        yes ─▶ start            no ─▶ wait ≤ 8 s ─▶ refused: nothing is started
+```
+
+- **What counts as left:** a process that still has the descriptor open, and on Linux
+  one that is still in the process group of the earlier process. A program that was
+  left running on purpose counts too.
+- **A program that closed the descriptor and left the process group is not seen, and
+  a second one is started beside it:** Python's `subprocess` with
+  `start_new_session=True` and its default `close_fds` does both. On macOS only the
+  descriptor counts.
+- **A running owner looks only at the name it starts:** a renamed module starts although
+  a child of the old name still holds its lock.
+- **Containers with different pid namespaces** that share the directory see the lock
+  only, not the process group.
+- **Every new owner looks at everything first,** also after a normal `reiny stop`: if
+  anything is left, `apply` starts nothing at all (`nothing was started`). A daemon that
+  a task or a module starts and leaves running does this: start such a program outside
+  of the deployment, as a service of its own.
+- **While the owner runs,** a refused restart or replacement leaves that module or host
+  failed, `on_failure: suspend_deployment` acts as for any failed one, and an `apply`
+  ends with the reason. Nothing starts by itself once the way is free.
+- **What to do:** end the process that the message names (on Linux by its pid,
+  otherwise `lsof` of the named file shows it), then run `reiny apply` again.
+  `reiny stop` does not end it.
+- **A lock file that cannot be opened**, on a disk that does not answer or with too low a
+  `ulimit -n`: a new owner starts nothing at all, a running owner only does not start
+  that module or host.
+- **The files** are in `.reiny/alive/` and beside the deployment's global owner lock.
+  reiny never removes them: a file that is unlinked while a process holds it would
+  look free. Each holds a few hundred bytes; delete them only when nothing of the
+  deployment runs.
+- **Not covered:** processes started by an earlier reiny (the first start after the
+  update), hosts over SSH (an unresolved remote run refuses the start already), a
+  container that shares neither directory, and Windows, where the job object ends the
+  modules with their owner. On file systems without `flock` semantics this is untried.

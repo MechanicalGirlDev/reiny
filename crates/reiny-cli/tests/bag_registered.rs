@@ -4,6 +4,12 @@ use std::io::{BufRead, Write};
 use std::process::Stdio;
 use std::time::Duration;
 
+#[cfg(unix)]
+mod full_pipe;
+
+#[cfg(unix)]
+use full_pipe::full_pipe;
+
 use anyhow::{Context, Result, ensure};
 use prost::Message;
 use reiny::{Descriptor, MessageType};
@@ -484,4 +490,99 @@ async fn bag_failed_initialization_never_reports_ready() -> Result<()> {
     .await;
     recorder.cleanup().await?;
     result
+}
+
+/// A `bag_ready` that nobody reads holds neither the recording nor its end.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_whose_events_are_not_read_records_and_ends_at_ctrl_c() -> Result<()> {
+    recorder_that_is_not_read("-INT").await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_whose_events_are_not_read_records_and_ends_at_a_termination() -> Result<()> {
+    recorder_that_is_not_read("-TERM").await
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorder_whose_events_are_not_read_records_and_ends_at_a_stop_of_its_module()
+-> Result<()> {
+    recorder_that_is_not_read("stop").await
+}
+
+#[cfg(unix)]
+async fn recorder_that_is_not_read(signal: &str) -> Result<()> {
+    const SENT: u32 = 600;
+    let directory = tempfile::tempdir()?;
+    let bindings = directory.path().join("bindings.json");
+    let bag = directory.path().join("unread.mcap");
+    recording(&bindings)?;
+    let (session, endpoint) = fabric().await?;
+    let domain = "bag-unread";
+    let key = format!("reiny/v3/{domain}/producer/@out/first/bag.Probe");
+    let schema = format!("{key}/@schema/bag.Probe");
+    let reply_key = schema.clone();
+    let _schema = session
+        .declare_queryable(schema)
+        .callback(move |query| {
+            let _ = query.reply(reply_key.clone(), DESCRIPTOR).wait();
+        })
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    let _presence = session
+        .liveliness()
+        .declare_token(key.clone())
+        .wait()
+        .map_err(anyhow::Error::msg)?;
+    let (_reader, writer) = full_pipe()?;
+    let mut recorder = tokio::process::Command::new(BIN)
+        .args(["bag", "record", "--ready-json", "--module-bindings"])
+        .arg(&bindings)
+        .args(["--domain", domain, "--connect", &endpoint])
+        .args(["--zenoh-mode", "client", "--out"])
+        .arg(&bag)
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    // Its `@sub` token is there once it has subscribed; its `bag_ready` is what is not read.
+    let token = format!("reiny/v3/{domain}/recorder/@in/sample/bag.Probe/@sub");
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let replies = session.liveliness().get(&token).await?;
+            if replies.recv_async().await.is_ok() {
+                return Ok::<_, zenoh::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+    .map_err(anyhow::Error::msg)?;
+    for seq in 0..SENT {
+        session
+            .put(key.clone(), Probe { seq }.encode_to_vec())
+            .attachment(Probe::SCHEMA_FINGERPRINT.to_le_bytes().to_vec())
+            .congestion_control(zenoh::qos::CongestionControl::Block)
+            .wait()
+            .map_err(anyhow::Error::msg)?;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid = recorder.id().context("recorder PID")?.to_string();
+    if signal == "stop" {
+        stop(&session, domain).await?;
+    } else {
+        let kill = std::process::Command::new("kill")
+            .args([signal, &pid])
+            .status()?;
+        ensure!(kill.success(), "kill {signal}");
+    }
+    let status = tokio::time::timeout(DEADLINE, recorder.wait()).await??;
+    let bytes = std::fs::read(&bag)?;
+    let messages = mcap::MessageStream::new(&bytes)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(messages.len(), usize::try_from(SENT)?, "{status}");
+    ensure!(status.success(), "{status}");
+    Ok(())
 }

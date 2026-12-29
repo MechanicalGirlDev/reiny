@@ -8,6 +8,8 @@ mod connections;
 #[cfg(unix)]
 pub(super) mod failed_starts;
 #[cfg(target_os = "linux")]
+mod gate;
+#[cfg(target_os = "linux")]
 mod lease;
 #[cfg(unix)]
 mod readiness;
