@@ -1,6 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.12.4 - 2026-12-30
+
+A component in a component host can no longer send before its `run`, Ctrl+C ends an `apply`
+sooner when its owner does not answer, and the iceoryx2 engine leaves no files behind. Code
+changes are in `reiny`, `reiny-cli` and `reiny-engine-iceoryx2`.
+
+### Before you update
+
+1. **If you use component hosts, look for a component that sends, calls or replies in
+   `prepare`** and move that to `run` (see below). Such a component now fails to start, and
+   when it replaces a running one, the old one has already stopped: a robot is then without
+   that controller until you have corrected it and applied again.
+2. Bring the robot to a safe state and stop every deployment: `reiny stop <directory>`.
+3. Coming from 0.12.1 or before, follow the steps of 0.12.2 below first.
+4. Update the CLI, build every module and host again, then `apply`.
 
 ### Breaking: a hosted component cannot send, call or reply before `run`
 
@@ -47,6 +61,10 @@ unchanged.
   `--log-level debug` showed it. An owner of 0.12.2 or before never answers, and any
   owner may be too busy or hung.
 
+
+### Known limits
+
+Those of 0.12.3 stay.
 
 ## 0.12.3 - 2026-12-30
 
