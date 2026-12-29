@@ -91,8 +91,34 @@ fn parse_error(path: &Path) -> impl Fn(serde_yaml::Error) -> ModuleError {
     }
 }
 
-/// The file as data, refused if it is of an older version, and its text.
-fn read(path: &Path, old: &str) -> Result<(Value, String), ModuleError> {
+/// What an older definition says about running it, which version 5 reads from the root.
+fn moved_to_the_root(value: &Value) -> Option<String> {
+    let calls = value.get("modules").and_then(Value::as_mapping);
+    let said: Vec<&Value> = ["run", "component"]
+        .iter()
+        .filter_map(|key| value.get(*key))
+        .chain(calls.into_iter().flat_map(serde_yaml::Mapping::values))
+        .collect();
+    let keys: Vec<String> = [
+        "provider",
+        "providers",
+        "kind",
+        "restart",
+        "on_failure",
+        "config",
+        "config_assets",
+        "args",
+    ]
+    .iter()
+    .filter(|key| said.iter().any(|said| said.get(**key).is_some()))
+    .map(|key| format!("`{key}`"))
+    .collect();
+    (!keys.is_empty()).then(|| keys.join(", "))
+}
+
+/// The file as data, refused if it is of an older version, and its text. `old` says what to
+/// write in such a file instead.
+fn read(path: &Path, old: &str, definition: bool) -> Result<(Value, String), ModuleError> {
     let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
         path: path.to_path_buf(),
         source,
@@ -108,13 +134,25 @@ fn read(path: &Path, old: &str) -> Result<(Value, String), ModuleError> {
             )),
             None => Ok((value, text)),
         },
-        Some(version @ (3 | 4)) => Err(invalid(
-            path.display().to_string(),
-            format!(
-                "this file is version {version} and a version 5 deployment reads version 5: \
-                 write `version: 5` and {old} (docs/design/manifest-v5.md, sections 5 and 9)"
-            ),
-        )),
+        Some(version @ (3 | 4)) => {
+            let moved = moved_to_the_root(&value)
+                .filter(|_| definition)
+                .map_or_else(String::new, |keys| {
+                    format!(
+                        "; move {keys} to the call in the root, or they are lost: a \
+                         definition does not say them, and a call inside a composite cannot \
+                         carry them"
+                    )
+                });
+            Err(invalid(
+                path.display().to_string(),
+                format!(
+                    "this file is version {version} and a version 5 deployment reads version \
+                     5: write `version: 5` and {old}{moved} (docs/design/manifest-v5.md, \
+                     sections 5 and 9)"
+                ),
+            ))
+        }
         _ => Err(invalid(path.display().to_string(), "write `version: 5`")),
     }
 }
@@ -147,6 +185,7 @@ pub(super) fn read_root(path: &Path) -> Result<Root, ModuleError> {
     let (value, text) = read(
         path,
         "move `run`, `in` and `out` to the leaf of each module",
+        false,
     )?;
     let file = path.display().to_string();
     if value.get("deployment").is_none() {
@@ -172,6 +211,7 @@ pub(super) fn read_leaf(path: &Path) -> Result<Leaf, ModuleError> {
         path,
         "`impl: {bin: ...}` or `impl: {component: ..., revision: ...}` in place of `run` or \
          `component`, with `in` and `out` as before but without `kind`",
+        true,
     )?;
     let file = path.display().to_string();
     if value.get("deployment").is_some() {
