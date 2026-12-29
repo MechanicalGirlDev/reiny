@@ -19,7 +19,7 @@ pub const MODULE_MANIFEST_VERSION: u32 = 3;
 /// Version of resolved runtime module bindings.
 pub const MODULE_BINDINGS_VERSION: u32 = 3;
 /// Version of compiled runtime module reports.
-pub const MODULE_REPORT_VERSION: u32 = 3;
+pub const MODULE_REPORT_VERSION: u32 = 4;
 
 /// The operation implemented by an endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +221,10 @@ pub struct OutputBinding {
 pub struct ModuleReport {
     /// Runtime report format version.
     pub version: u32,
+    /// The id of the engine the ports were opened on, from version 4 on. A report of
+    /// version 3, as reiny 0.12 writes it, has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     /// Version of the compiled schema fingerprint algorithm.
     pub fingerprint_version: u16,
     /// Canonical executable module namespace.

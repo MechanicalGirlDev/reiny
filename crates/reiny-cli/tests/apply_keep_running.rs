@@ -970,6 +970,136 @@ fn ctrl_c_during_a_first_apply_cleans_up_everything() -> Result<()> {
     Ok(())
 }
 
+/// A `stop` that comes while `apply` still waits for the first answer of the owner is as
+/// good as one that comes later, whether that answer arrives soon after or not.
+#[test]
+fn reiny_stop_while_apply_asks_a_hung_owner_starts_nothing() -> Result<()> {
+    for answers_after in [Duration::from_secs(2), Duration::from_secs(8)] {
+        let mut deployment = Deployment::new()?;
+        let healthy = deployment.start_healthy()?;
+        let owner = deployment.status()?.owner_pid;
+        signal("-STOP", &owner.to_string())?;
+        let apply = spawn(
+            &deployment,
+            &["apply", "--detach", "--ready-timeout", READY],
+        )?;
+        std::thread::sleep(Duration::from_secs(3));
+        let stop = spawn(&deployment, &["stop"])?;
+        std::thread::sleep(answers_after);
+        signal("-CONT", &owner.to_string())?;
+        let (stopped, said) = finish(stop)?;
+        assert_eq!(stopped, Some(0), "{said}");
+        let (code, message) = finish(apply)?;
+        assert_eq!(code, Some(130), "{answers_after:?}: {message}");
+        wait_gone(healthy)?;
+        wait_gone(owner)?;
+        assert!(
+            deployment.client()?.is_none(),
+            "{answers_after:?}: started again"
+        );
+    }
+    Ok(())
+}
+
+/// The plan file names the deployment, so a `stop` before it has arrived is found late.
+#[test]
+fn reiny_stop_while_apply_waits_for_its_prepared_file_starts_nothing() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    let root = deployment.root.path().to_owned();
+    let prepared = reiny_in(&deployment, &["prepare", ".", "--out", "plan.json"]).output()?;
+    ensure!(prepared.status.success(), "{}", stderr(&prepared));
+    let plan = std::fs::read(root.join("plan.json"))?;
+    let pipe = root.join("plan.pipe");
+    ensure!(
+        Command::new("mkfifo").arg(&pipe).status()?.success(),
+        "mkfifo"
+    );
+
+    // A plan file names its deployment, so `apply` takes no path beside it.
+    let apply = Running(
+        reiny_in(
+            &deployment,
+            &[
+                "apply",
+                "--detach",
+                "--prepared",
+                "plan.pipe",
+                "--ready-timeout",
+                READY,
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?,
+    );
+    // Opening to write returns once `apply` has opened the pipe to read it; an `apply` that
+    // ends before that would leave it waiting.
+    let (opened, writer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || opened.send(std::fs::OpenOptions::new().write(true).open(pipe)));
+    let Ok(writer) = writer.recv_timeout(PATIENCE) else {
+        let (code, message) = finish(apply)?;
+        anyhow::bail!("apply did not read its prepared file: {code:?} {message}");
+    };
+    let mut writer = writer?;
+    let (stopped, said) = finish(spawn(&deployment, &["stop"])?)?;
+    assert_eq!(stopped, Some(0), "{said}");
+    std::io::Write::write_all(&mut writer, &plan)?;
+    drop(writer);
+
+    let (code, message) = finish(apply)?;
+    assert_eq!(code, Some(130), "{message}");
+    wait_gone(healthy)?;
+    wait_gone(owner)?;
+    assert!(deployment.client()?.is_none(), "started again");
+    Ok(())
+}
+
+/// A clock that was set back leaves a stop request dated ahead of it, which reads as just
+/// asked for. The `apply` it refuses says so, and another `reiny stop` renews the request.
+#[test]
+fn a_stop_request_dated_later_than_now_says_how_to_renew_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.start_healthy()?;
+    let prepared = reiny_in(&deployment, &["prepare", ".", "--out", "plan.json"]).output()?;
+    ensure!(prepared.status.success(), "{}", stderr(&prepared));
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    let note = deployment.root.path().join(".reiny/stop-request");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&note)?
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
+    let apply = [
+        "apply",
+        "--detach",
+        "--prepared",
+        "plan.json",
+        "--ready-timeout",
+        READY,
+    ];
+
+    let refused = reiny_in(&deployment, &apply).output()?;
+
+    let message = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(130), "{message}");
+    assert!(
+        message.contains("dated later than now") && message.contains("`reiny stop` once more"),
+        "{message}"
+    );
+    // Nothing runs, which `stop` reports as a failure; it renews the request all the same.
+    let again = deployment.command(&["stop"]).output()?;
+    assert!(
+        stderr(&again).contains("no live owner"),
+        "{}",
+        stderr(&again)
+    );
+    let applied = reiny_in(&deployment, &apply).output()?;
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    Ok(())
+}
+
 /// The message of an `apply` that a `reiny stop` overtook.
 fn assert_cancelled_by_stop(code: Option<i32>, message: &str) {
     assert_eq!(code, Some(130), "{message}");

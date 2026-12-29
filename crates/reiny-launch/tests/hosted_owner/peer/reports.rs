@@ -12,6 +12,7 @@ pub(super) fn send(
     for assignment in assignments {
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
             namespace: match fault {
                 Fault::ReportIdentity => "foreign/instance".to_owned(),

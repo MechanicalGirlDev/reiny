@@ -69,7 +69,7 @@ fn owner(root: &Path, stand_in: Owner) -> Result<Requests> {
     };
     std::fs::write(&control, named("stand-in"))?;
     let status = json!({
-        "version": 2, "root": root, "deployment": "d", "domain": "d",
+        "version": 4, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "stand-in", "owner_pid": std::process::id(),
         "owner_alive": true, "revision": REVISION, "phase": "ready",
         "modules": {}, "resources": {}, "error": null,
@@ -144,7 +144,7 @@ fn owner_silent_before_the_plan(root: &Path) -> Result<(Requests, mpsc::Receiver
     });
     std::fs::write(root.join(".reiny/control.json"), control.to_string())?;
     let status = json!({
-        "version": 2, "root": root, "deployment": "d", "domain": "d",
+        "version": 4, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "stand-in", "owner_pid": std::process::id(),
         "owner_alive": true, "revision": REVISION, "phase": "ready",
         "modules": {}, "resources": {}, "error": null,

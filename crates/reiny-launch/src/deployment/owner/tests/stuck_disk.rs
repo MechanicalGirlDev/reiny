@@ -43,6 +43,7 @@ impl ModuleObserver for Observed {
 fn reporting(body: &str) -> Result<String> {
     let report = serde_json::to_string(&ModuleReport {
         version: MODULE_REPORT_VERSION,
+        engine: Some("zenoh".into()),
         fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
         namespace: "%s".into(),
         endpoint_namespace: "%s".into(),

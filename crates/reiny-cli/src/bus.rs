@@ -17,6 +17,7 @@ use reiny::bindings::{
     EndpointAddress, EndpointContract, MODULE_REPORT_VERSION, ModuleBindings, ModuleReport,
     PortEndpoint, PortKind, PortReport, ReceiveBuffer, Replay,
 };
+use reiny::engine::EngineSource as _;
 use reiny_engine_zenoh::ZenohOptions;
 use reiny_engine_zenoh::zenoh::{self, Wait};
 
@@ -164,6 +165,7 @@ pub(crate) fn ready_inputs(
     }
     let report = ModuleReport {
         version: MODULE_REPORT_VERSION,
+        engine: Some(ZenohOptions::default().engine_id().to_owned()),
         fingerprint_version: reiny::SCHEMA_FINGERPRINT_VERSION,
         namespace: bindings.namespace.clone(),
         endpoint_namespace: bindings.endpoint_namespace.clone(),
