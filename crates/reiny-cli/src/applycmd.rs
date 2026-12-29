@@ -20,7 +20,7 @@ mod notice;
 mod running;
 mod spare;
 mod stopped;
-use running::Running;
+use running::{Running, find_owner};
 use spare::Plan;
 use stopped::StopWatch;
 
@@ -96,7 +96,7 @@ fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
         None => stopped::root(args.path.as_deref(), None),
     };
     let watch = StopWatch::start(root.as_deref(), control)?;
-    let running = Running::at(root.as_deref());
+    let running = Running::at(root.as_deref(), control);
     let prepared = (|| {
         if let Some(bytes) = file {
             PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
@@ -127,7 +127,7 @@ fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
             return failed(&protocol, error);
         }
     };
-    notice::full_restart(&prepared);
+    notice::full_restart(&prepared, control);
     apply(
         &prepared,
         args.detach,
@@ -169,7 +169,7 @@ fn apply(
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let existing = DeploymentClient::find(&prepared.root)?;
+        let existing = find_owner(&prepared.root, || control.check().is_err())?;
         if controlled {
             anyhow::ensure!(
                 existing.is_none(),

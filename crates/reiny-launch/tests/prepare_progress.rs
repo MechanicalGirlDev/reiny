@@ -1,5 +1,8 @@
 //! Real builders, event ordering, cache identity, cancellation and byte integrity.
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -716,7 +719,7 @@ fn connect_gate(listener: TcpListener, count: usize) -> mpsc::Receiver<Result<Ve
         let result = (|| {
             let mut streams = Vec::new();
             for _ in 0..count {
-                let (mut stream, _) = listener.accept()?;
+                let (mut stream, _) = accepting::accept(&listener, accepting::text)?;
                 stream.set_read_timeout(Some(DEADLINE))?;
                 let mut line = String::new();
                 BufReader::new(&mut stream).read_line(&mut line)?;
@@ -927,7 +930,7 @@ fn bounded_jobs_run_independent_commands_but_serialize_shared_cwd() -> Result<()
         let (accepted, sockets) = mpsc::channel();
         let acceptor = std::thread::spawn(move || -> Result<()> {
             for _ in 0..count {
-                let (mut socket, _) = listener.accept()?;
+                let (mut socket, _) = accepting::accept(&listener, accepting::text)?;
                 socket.set_read_timeout(Some(DEADLINE))?;
                 let mut ready = String::new();
                 BufReader::new(&mut socket).read_line(&mut ready)?;
@@ -1011,7 +1014,7 @@ fn cancellation_reaps_a_live_git_fetch_and_does_not_publish_pins() -> Result<()>
     )?;
     let (request, incoming) = mpsc::channel();
     let acceptor = std::thread::spawn(move || -> Result<()> {
-        let (mut socket, _) = listener.accept()?;
+        let (mut socket, _) = accepting::accept(&listener, accepting::text)?;
         socket.set_read_timeout(Some(DEADLINE))?;
         let mut line = String::new();
         let mut reader = BufReader::new(&mut socket);
@@ -1196,7 +1199,7 @@ fn failed_parallel_builder_reaps_other_groups_without_cancelling_the_caller() ->
     let (accepted, incoming) = mpsc::channel();
     let acceptor = std::thread::spawn(move || -> Result<()> {
         for _ in 0..3 {
-            let (mut stream, _) = listener.accept()?;
+            let (mut stream, _) = accepting::accept(&listener, accepting::text)?;
             stream.set_read_timeout(Some(DEADLINE))?;
             let mut ready = String::new();
             BufReader::new(&mut stream).read_line(&mut ready)?;

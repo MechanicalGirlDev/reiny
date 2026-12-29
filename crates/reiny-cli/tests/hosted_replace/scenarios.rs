@@ -950,11 +950,14 @@ fn stuck(deployment: &Deployment) -> Result<(std::path::PathBuf, std::path::Path
     let root = deployment.root();
     let (source, shim) = (root.join("stuck.c"), root.join("stuck.so"));
     std::fs::write(&source, STUCK)?;
-    let built = std::process::Command::new("cc")
+    // In the scene's own directory: `ld` also looks for libraries where it is run, which for a
+    // test is the source tree, and that may lie on a file system that hangs.
+    let mut cc = std::process::Command::new("cc");
+    cc.current_dir(root)
         .args(["-shared", "-fPIC", "-o"])
         .args([&shim, &source])
-        .arg("-ldl")
-        .status()?;
+        .arg("-ldl");
+    let built = super::fixture::run(&mut cc)?.status;
     ensure!(built.success(), "cc");
     Ok((shim, root.join("stuck")))
 }
