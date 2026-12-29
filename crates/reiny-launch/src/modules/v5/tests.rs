@@ -463,6 +463,12 @@ fn an_older_definition_says_which_of_its_keys_move_to_the_root() {
             "{error}"
         );
     }
+    let composite = refused(ROOT, "version: 3\nmodules: {x: {source: ../b}}\n");
+    assert!(
+        composite.contains("keep `modules`") && composite.contains("`out: {port: child.port}`"),
+        "{composite}"
+    );
+    assert!(!composite.contains("`impl: {"), "{composite}");
     let error = refused(ROOT, "version: 3\nrun: {bin: a}\n");
     assert!(!error.contains("to the call in the root"), "{error}");
 }
