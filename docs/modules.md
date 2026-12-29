@@ -1662,7 +1662,9 @@ plan needs. An answer that comes later is ignored.
 - When a stop request gets no answer, the owner ends that module's lease (see [When the
   owner is gone](#when-the-owner-is-gone)). A module built on the SDK then shuts down with
   its own cleanup, within the usual two seconds. The lease ends 2 s after the request whatever
-  else the owner is doing. A module that does not end is killed 4 s after the request.
+  else the owner is doing. Where a stop waits for a failed module first and that one's request
+  got no answer, the leases of the others end as they are asked, without another 2 s.
+  A module that does not end is killed 4 s after the request.
   Other modules, and all modules on Windows, are killed after them, as before.
 - While a module is being stopped, the owner asks about each other module from a thread of
   its own, so that nothing holds it up when the kill is due.

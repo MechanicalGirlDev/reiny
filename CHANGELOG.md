@@ -20,8 +20,8 @@
 
 - A stop that first waits for a faulty module kept each request to stop for 2 s when the
   bus did not answer, one after the other. Once a request has waited its 2 s in vain, the
-  next ones end the module's lease along with the request, until one is answered again.
-  The healthy modules so begin their cleanup about 2 s sooner.
+  next ones of the same stop end the module's lease along with the request, unless one is
+  answered meanwhile. The healthy modules so begin their cleanup about 2 s sooner.
 
 ## 0.12.2 - 2026-12-27
 
