@@ -1,5 +1,8 @@
 //! Compiled report admission and closed, exact-address graph validation.
 
+/// The report version of reiny 0.12, which names no engine.
+const ENGINELESS_REPORT_VERSION: u32 = 3;
+
 use super::{
     EndpointAddress, EndpointContract, MODULE_REPORT_VERSION, ModuleBindings, ModuleReport,
     PortEndpoint, PortKind, PortReport, Replay, ReportEntry, ReportError, ReportErrorCode as Code,
@@ -26,6 +29,15 @@ pub fn validate_report(
     validate_ports(&entry, ReportPortSide::Output)
 }
 
+/// Also the reports of reiny 0.12, so that its binaries still start under this owner.
+fn is_known_version(report: &ModuleReport) -> bool {
+    match report.version {
+        MODULE_REPORT_VERSION => report.engine.as_ref().is_some_and(|id| !id.is_empty()),
+        ENGINELESS_REPORT_VERSION => report.engine.is_none(),
+        _ => false,
+    }
+}
+
 fn validate_identity(bindings: &ModuleBindings, report: &ModuleReport) -> Result<(), ReportError> {
     let error = |code, detail| ReportError::new(code, Some(&bindings.namespace), detail);
     bindings
@@ -33,7 +45,7 @@ fn validate_identity(bindings: &ModuleBindings, report: &ModuleReport) -> Result
         .map_err(|failure| error(Code::InvalidBindings, format!("{failure}")))?;
     for (valid, code, detail) in [
         (
-            report.version == MODULE_REPORT_VERSION,
+            is_known_version(report),
             Code::ReportVersion,
             "unsupported report version",
         ),

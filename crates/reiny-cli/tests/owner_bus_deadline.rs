@@ -186,6 +186,7 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
     let namespace = format!("{deployment}/node");
     let report = ModuleReport {
         version: MODULE_REPORT_VERSION,
+        engine: Some("zenoh".into()),
         fingerprint_version: reiny::SCHEMA_FINGERPRINT_VERSION,
         namespace: namespace.clone(),
         endpoint_namespace: namespace.clone(),
@@ -911,6 +912,7 @@ fn cleaning(directory: &Path, names: &[&str], failing: bool) -> Result<PreparedD
         node.bindings.endpoint_namespace.clone_from(&node.namespace);
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny::SCHEMA_FINGERPRINT_VERSION,
             namespace: node.namespace.clone(),
             endpoint_namespace: node.namespace.clone(),

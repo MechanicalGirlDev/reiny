@@ -71,7 +71,7 @@ array order, timestamps, freshness or actual update frequency. Authors remain
 responsible for those behaviors, and for choosing truthful contract revisions.
 Existing transport policies and step execution rules remain independent.
 
-This is an additive field in manifest versions 3/4 and bindings/report version 3,
+This is an additive field in manifest versions 3/4, bindings version 3 and report version 4,
 not a change to protobuf fingerprints or wire keys. An absent or empty map means
 unspecified and is compatible only with another empty map; one-sided semantics
 are rejected. Empty maps are omitted when serialized, preserving legacy files.

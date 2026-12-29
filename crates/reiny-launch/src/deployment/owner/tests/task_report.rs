@@ -14,6 +14,7 @@ fn observe_finished_task(
     let name = prepared.nodes[0].namespace.clone();
     let report = ModuleReport {
         version: reiny_core::bindings::MODULE_REPORT_VERSION,
+        engine: Some("zenoh".into()),
         fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
         namespace: name.clone(),
         endpoint_namespace: name.clone(),
