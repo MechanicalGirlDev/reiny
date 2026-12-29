@@ -32,6 +32,78 @@ are new required methods.
   names, for packages inside it, and refuses a `dependencies.<name>.path` of such a package
   that leads out of it. Nothing of reiny sets the variable yet.
 
+## 0.12.4 - 2026-12-30
+
+A component in a component host can no longer send before its `run`, Ctrl+C ends an `apply`
+sooner when its owner does not answer, and the iceoryx2 engine takes its files with it when
+it ends. Code changes are in `reiny`, `reiny-cli` and `reiny-engine-iceoryx2`; `reiny-ffi` has
+a clearer error text.
+
+### Before you update
+
+1. **If you use component hosts, look for a component that sends, calls or replies in
+   `prepare`** and move that to `run` (see below). This concerns Rust components; C and
+   Python components already refused these calls, and only the error text changed. A
+   component that passes the error on fails to start; one that ignores it starts, but the
+   message is lost. When a component that fails replaces a running one, the old one has
+   already stopped and `apply` fails: without `on_failure: suspend_deployment` the kept
+   components go on (a driver with its last command), with it everything is stopped.
+   Correct the component and apply again.
+2. Bring the robot to a safe state and stop every deployment: `reiny stop <directory>`.
+3. Coming from 0.12.1 or before, follow the steps of 0.12.2 below first.
+4. Update the CLI, build every module and host again, then `apply`.
+
+### Breaking: a hosted component cannot send, call or reply before `run`
+
+`Publisher::send`, `RpcClient::call`, `Request::reply` and `reply_err` of a
+hosted component, and their byte-level forms, return an error that names the
+component until its `run` is admitted, also from a thread or a clone made in
+`prepare`. Nothing is queued: a latched publisher keeps no refused value.
+Before, they went out while the component prepared, to components that already
+ran, such as a driver that a replacement keeps. Open the ports in `prepare` and
+use them from `run`. A `stop` hook of a component that never ran cannot send
+either. Ports, subscriptions, request queues, presence and `ready` are
+unchanged.
+
+### iceoryx2: an engine that is dropped takes its thread and its files with it
+
+- Dropping an `Iceoryx2` engine did not wait for its thread, so a process that
+  ended right after left files in shared memory, even when it ended normally.
+  `Drop` now waits for the thread. A callback that never returns cannot hold it
+  up: the engines of a process together wait at most about 500 ms, plus about 50 ms
+  for each further engine that is held, a limit that is whole again after 2 s. The
+  files of an engine that is left that way remain. A
+  callback that drops the engine itself does not wait. Nothing more is delivered
+  once the engine is being dropped. The wait comes out of the 2 s that a module
+  has to stop.
+- An engine that no callback holds ends in some milliseconds, or in up to about
+  0.3 s where thousands of nodes left by crashes of other programs lie in
+  `/tmp/iceoryx2`.
+
+### Ctrl+C ends an `apply` sooner when its owner does not answer
+
+- `apply` asks a running owner up to three times before it sends the plan, and each time
+  it waited up to 30 s for an owner that does not answer, Ctrl+C or not: with
+  `--prepared` the command could take 90 s to end. After Ctrl+C, SIGTERM, SIGHUP or a
+  `reiny stop` a cancelled `apply` now ends within about 5 s in most places, and within
+  about 15 s where the owner falls silent right after it has answered the first lookup:
+  the two questions that follow (5 s each) are not cut short. While the plan itself is
+  being sent, it still waits for the answer, about 33 s as before.
+- An owner that needs more than 5 s to answer a cancelled `apply` leaves only
+  `cancelled`, without the note that the deployment goes on.
+
+### `apply` says when the running owner does not answer as it begins
+
+- Such an `apply` cannot protect against a failure that comes while it is under way: it
+  may start everything again, as with 0.12.2. It now warns about that; until now only
+  `--log-level debug` showed it. An owner of 0.12.2 or before never answers, and any
+  owner may be too busy or hung.
+
+
+### Known limits
+
+Those of 0.12.3 stay.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its

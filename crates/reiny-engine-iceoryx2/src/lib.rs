@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use iceoryx2::active_request::ActiveRequest;
@@ -73,6 +74,16 @@ const INITIAL_SLICE: usize = 1024;
 const REQUESTS: usize = 4;
 /// How often presence (`Service::list`) is read = the upper bound on `watch_alive`'s lag.
 const POLL: Duration = Duration::from_millis(200);
+/// How long the drops of all engines of the process wait, in all, for their threads. A round of
+/// one is over within [`POLL`] unless a callback holds it, and a module has 2 s to stop, so this
+/// leaves the rest of them alone.
+const STOP_PATIENCE: Duration = Duration::from_millis(500);
+/// What a drop may wait even when nothing is left of that: a thread that is not held ends in it.
+const STOP_AT_LEAST: Duration = Duration::from_millis(50);
+/// The limit is whole again this long after the drop that began to use it up.
+const STOP_RENEWED_AFTER: Duration = Duration::from_secs(2);
+/// Since when drops have been waiting, and for how long in all.
+static WAITED: Mutex<Option<(Instant, Duration)>> = Mutex::new(None);
 /// The poll interval while waiting for a query's reply. `// ponytail: 1 ms poll; wait on a qev listener if a µs call is ever needed`
 const REPLY_POLL: Duration = Duration::from_millis(1);
 /// Longer query timeouts are cut to this (30 years), which an `Instant` can still hold.
@@ -218,6 +229,8 @@ pub struct Iceoryx2 {
     /// Wake the engine thread (after a registration or a removal).
     wake: Arc<Notifier<S>>,
     stop: Arc<AtomicBool>,
+    /// The engine thread, until `Drop` takes it.
+    thread: Option<JoinHandle<()>>,
     /// The per-type request-response client (so a port is not created per query).
     clients: Mutex<HashMap<String, Arc<ClientSlot>>>,
     /// A callback panicked: the engine thread is gone and the engine with it.
@@ -314,7 +327,7 @@ impl Iceoryx2 {
             stop: Arc::clone(&stop),
             wake_listener,
         };
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("reiny-engine-iceoryx2".into())
             .spawn(move || {
                 if catch_unwind(AssertUnwindSafe(move || thread.run())).is_err() {
@@ -328,6 +341,7 @@ impl Iceoryx2 {
             state,
             wake,
             stop,
+            thread: Some(handle),
             dead,
             tokens,
             clients: Mutex::new(HashMap::new()),
@@ -459,10 +473,47 @@ fn end(dead: &AtomicBool, state: &Mutex<State>, tokens: &Tokens) {
     tracing::error!("iceoryx2: a callback panicked; closing the engine");
 }
 
+/// Waits for the engine thread, so that what the engine holds in shared memory is gone when the
+/// process ends right after. A callback of the program may hold the thread for ever, so it gives
+/// up: the drops of all engines of the process wait 500 ms in all (each at least 50 ms), and the
+/// limit is whole again after 2 s. Dropped by one of its own callbacks, it does not wait.
 impl Drop for Iceoryx2 {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.wake.notify();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if thread.thread().id() == std::thread::current().id() {
+            return;
+        }
+        let began = Instant::now();
+        let allowed = match *lock(&WAITED) {
+            Some((since, spent)) if since.elapsed() < STOP_RENEWED_AFTER => {
+                STOP_PATIENCE.saturating_sub(spent).max(STOP_AT_LEAST)
+            }
+            _ => STOP_PATIENCE,
+        };
+        while !thread.is_finished() && began.elapsed() < allowed {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        match &mut *lock(&WAITED) {
+            Some((since, spent)) if since.elapsed() < STOP_RENEWED_AFTER => {
+                *spent += began.elapsed();
+            }
+            waited => *waited = Some((began, began.elapsed())),
+        }
+        if !thread.is_finished() {
+            // Aside: a log that hangs must not hold up what waited long enough already.
+            let _ = std::thread::Builder::new().spawn(|| {
+                tracing::warn!(
+                    "iceoryx2: a callback still holds the engine thread; leaving it behind"
+                );
+            });
+            return;
+        }
+        // It has ended; a panic in it was reported when it happened.
+        let _ = thread.join();
     }
 }
 
@@ -736,10 +787,10 @@ impl Thread {
                 let _ = listener.try_wait(|_| {});
                 match drain {
                     Drain::Sub(subscriber, pattern, on_sample) => {
-                        drain_subscriber(subscriber, pattern, on_sample);
+                        drain_subscriber(&self.stop, subscriber, pattern, on_sample);
                     }
                     Drain::Srv(server, key, on_query) => {
-                        drain_server(server, key, on_query);
+                        drain_server(&self.stop, server, key, on_query);
                     }
                 }
             }
@@ -783,8 +834,13 @@ impl Thread {
     }
 }
 
-fn drain_subscriber(subscriber: &Sub, pattern: &Key, on_sample: &Callback<Sample>) {
-    loop {
+fn drain_subscriber(
+    stop: &AtomicBool,
+    subscriber: &Sub,
+    pattern: &Key,
+    on_sample: &Callback<Sample>,
+) {
+    while !stop.load(Ordering::Relaxed) {
         let sample = match subscriber.receive() {
             Ok(Some(sample)) => sample,
             Ok(None) => return,
@@ -807,8 +863,8 @@ fn drain_subscriber(subscriber: &Sub, pattern: &Key, on_sample: &Callback<Sample
     }
 }
 
-fn drain_server(server: &Srv, key: &Key, on_query: &QueryCallback) {
-    loop {
+fn drain_server(stop: &AtomicBool, server: &Srv, key: &Key, on_query: &QueryCallback) {
+    while !stop.load(Ordering::Relaxed) {
         let request = match server.receive() {
             Ok(Some(request)) => request,
             Ok(None) => return,

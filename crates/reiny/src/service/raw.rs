@@ -16,6 +16,7 @@ pub(super) struct ClientCore {
     pub(super) key: Key,
     pub(super) request_schema: u64,
     pub(super) response_schema: u64,
+    pub(super) gate: Shutdown,
 }
 
 impl ClientCore {
@@ -25,6 +26,7 @@ impl ClientCore {
         timeout: Duration,
         exact_target: bool,
     ) -> std::result::Result<Sample, CallError> {
+        self.gate.sending("call").map_err(CallError::Engine)?;
         // The engine's expiry looks like NoReply, so our deadline must fire first.
         let engine_timeout = timeout.checked_add(ENGINE_TIMEOUT_MARGIN).ok_or_else(|| {
             CallError::Engine(anyhow::anyhow!(
@@ -172,6 +174,7 @@ impl ServerCore {
                 query,
                 key: self.key.clone(),
                 response_schema: self.response_schema,
+                gate: self.shutdown.clone(),
             });
         }
     }
@@ -197,9 +200,15 @@ impl DeclaredRpcClient {
                 key,
                 request_schema,
                 response_schema,
+                gate: Shutdown::default(),
             },
             _lease: lease,
         }
+    }
+
+    pub(crate) fn gated(mut self, gate: Shutdown) -> Self {
+        self.core.gate = gate;
+        self
     }
 
     /// Send opaque protobuf bytes and return a schema-checked reply from the declared source.
@@ -262,6 +271,7 @@ pub struct DeclaredRequest {
     query: Box<dyn RawQuery>,
     key: Key,
     response_schema: u64,
+    gate: Shutdown,
 }
 
 impl DeclaredRequest {
@@ -271,8 +281,15 @@ impl DeclaredRequest {
         self.query.payload().unwrap_or_default()
     }
 
+    /// The SDK's own refusal of a request that it cannot read, also before `run`.
+    pub(super) fn reject(self, message: String) -> Result<()> {
+        self.query.reply_err(message.into_bytes())
+    }
+
     /// Consume this request with one reply carrying the declared response fingerprint.
     pub async fn reply(self, payload: Vec<u8>) -> Result<()> {
+        // A refused request is dropped: its caller reads `NoReply`.
+        self.gate.sending("reply")?;
         std::future::ready(self.query.reply(
             &self.key,
             payload,
@@ -286,6 +303,7 @@ impl DeclaredRequest {
     /// Exactly `busy` is what a full queue sends, and reads as [`CallError::Busy`]; answer it
     /// only for a request you did not carry out.
     pub async fn reply_err(self, message: impl Into<String>) -> Result<()> {
+        self.gate.sending("reply")?;
         std::future::ready(self.query.reply_err(message.into().into_bytes())).await
     }
 }

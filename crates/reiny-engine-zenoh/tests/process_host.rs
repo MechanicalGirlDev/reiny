@@ -2,6 +2,9 @@
 
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

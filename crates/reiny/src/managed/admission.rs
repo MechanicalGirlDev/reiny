@@ -76,11 +76,17 @@ impl ModuleContext {
         )
         .await
         .map_err(|error| AdmissionError::Transport(error.to_string()))?;
+        context.shutdown.hold_sends(&options.bindings.namespace);
         context
             .install_stop_handler()
             .map_err(|error| AdmissionError::Transport(error.to_string()))?;
         context.module.bindings = Some(options.bindings);
         Ok(context)
+    }
+
+    /// The component's `run` is admitted: its ports may send from now on.
+    pub(crate) fn release_sends(&self) {
+        self.shutdown.release_sends();
     }
 
     pub(crate) fn attach_step_gate(&self, gate: Arc<dyn StopHook>) {

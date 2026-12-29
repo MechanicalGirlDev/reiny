@@ -28,6 +28,9 @@ struct Inner {
     flag: AtomicBool,
     transport_closed: AtomicBool,
     given_up: AtomicBool,
+    /// The component that may not send yet, and whether its `run` has been admitted since.
+    component: OnceLock<String>,
+    running: AtomicBool,
     notify: Notify,
     hosted: Option<watch::Sender<Option<HostedEvent>>>,
     stop_hook: OnceLock<Arc<dyn StopHook>>,
@@ -45,6 +48,26 @@ impl Shutdown {
                 hosted: Some(watch::channel(None).0),
                 ..Inner::default()
             }),
+        }
+    }
+
+    /// Refuse [`Self::sending`] for the component `id` until [`Self::release_sends`].
+    pub(crate) fn hold_sends(&self, id: &str) {
+        let _ = self.inner.component.set(id.to_owned());
+    }
+
+    pub(crate) fn release_sends(&self) {
+        self.inner.running.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether `verb` (`send`, `call`, `reply`) may reach other components now.
+    pub(crate) fn sending(&self, verb: &str) -> anyhow::Result<()> {
+        match self.inner.component.get() {
+            Some(id) if !self.inner.running.load(Ordering::SeqCst) => Err(anyhow::anyhow!(
+                "component '{id}' cannot {verb} before run(), and nothing is queued for later: \
+                 open the port in prepare() and {verb} from run()"
+            )),
+            _ => Ok(()),
         }
     }
 

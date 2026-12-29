@@ -51,10 +51,14 @@ async fn pair(
             engine,
         })
     };
-    Ok((
+    let (server, client) = (
         open(server_bus, server).await?,
         open(client_bus, client).await?,
-    ))
+    );
+    // As a host does once `run` is admitted.
+    client.release_sends();
+    server.release_sends();
+    Ok((server, client))
 }
 
 fn admit(

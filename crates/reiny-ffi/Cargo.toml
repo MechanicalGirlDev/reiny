@@ -37,8 +37,8 @@ path = "src/bin/bindgen.rs"
 required-features = ["bindgen"]
 
 [dependencies]
-reiny = { path = "../reiny", version = "0.12.3" }
-reiny-engine-zenoh = { path = "../reiny-engine-zenoh", version = "0.12.3", optional = true }
+reiny = { path = "../reiny", version = "0.12.4" }
+reiny-engine-zenoh = { path = "../reiny-engine-zenoh", version = "0.12.4", optional = true }
 uniffi = "=0.32.2"
 tokio.workspace = true
 thiserror.workspace = true
