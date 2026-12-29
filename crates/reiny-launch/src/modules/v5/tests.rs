@@ -296,6 +296,69 @@ fn a_list_of_sources_is_a_fan_in() {
     assert_eq!(sources, ["d/two", "d/one"]);
 }
 
+#[test]
+fn named_ports_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let request = "{type: named.Request, response: named.Value}";
+    let leaf = format!(
+        "version: 5\nimpl: {{bin: named-ports}}\n\
+         in: {{left: named.Value, right: named.Value, call_first: {request}, call_second: {request}}}\n\
+         out: {{first: named.Value, second: named.Value, rpc_first: {request}, rpc_second: {request}}}\n"
+    );
+    let (_, _, found) = convert(
+        directory.path(),
+        "named-ports",
+        &[
+            (
+                "main.yaml",
+                "version: 5\ndeployment: named-ports\nengine: zenoh\nproviders: {process: {cargo: {profile: dev}}}\n\
+                 modules:\n  proof: {source: apps/proof, in: {left: proof.first, right: proof.second, \
+                 call_first: proof.rpc_first, call_second: proof.rpc_second}}\n",
+            ),
+            ("apps/proof/main.yaml", &leaf),
+        ],
+    );
+    assert_eq!(
+        found,
+        expected(&["/nodes/0/build", "/nodes/0/provider/bin_dir"])
+    );
+}
+
+#[test]
+fn ping_pong_fanout_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, _, found) = convert(
+        directory.path(),
+        "ping-pong-fanout",
+        &[
+            (
+                "main.yaml",
+                "version: 5\ndeployment: ping-pong-fanout\nengine: zenoh\nproviders: {process: {cargo: {profile: dev}}}\n\
+                 modules:\n\
+                 \x20 pong-1: {source: pong, restart: always, in: {ping: ping.ping}}\n\
+                 \x20 pong-2: {source: pong, restart: always, in: {ping: ping.ping}}\n\
+                 \x20 pong-3: {source: pong, restart: always, in: {ping: ping.ping}}\n\
+                 \x20 ping: {source: ping, in: {pong_1: pong-1.pong, pong_2: pong-2.pong, pong_3: pong-3.pong}}\n",
+            ),
+            (
+                "ping/main.yaml",
+                "version: 5\nimpl: {bin: ping}\n\
+                 in: {pong_1: pong.Pong, pong_2: pong.Pong, pong_3: pong.Pong}\nout: {ping: ping.Ping}\n",
+            ),
+            (
+                "pong/main.yaml",
+                "version: 5\nimpl: {bin: pong}\nin: {ping: ping.Ping}\nout: {pong: pong.Pong}\n",
+            ),
+        ],
+    );
+    let pointers: Vec<_> = (0..4)
+        .flat_map(|node| {
+            ["build", "provider/bin_dir"].map(|field| format!("/nodes/{node}/{field}"))
+        })
+        .collect();
+    assert_eq!(found, pointers.into_iter().collect());
+}
+
 const ROOT: &str = "version: 5\ndeployment: d\nengine: zenoh\n\
     providers: {p: {bin_dir: bin}}\nmodules: {a: {source: a}}\n";
 const BIN: &str = "version: 5\nimpl: {bin: a}\n";
