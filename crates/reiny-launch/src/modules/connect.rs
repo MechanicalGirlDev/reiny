@@ -3,6 +3,8 @@ use super::{
     PortAddress, PortSources, ResolvedConnection, check_contract, invalid, resolve_endpoint,
 };
 
+pub(super) const FAN_IN_TWICE: &str = "duplicate endpoint in fan-in";
+
 pub(super) struct ConnectedModules {
     pub(super) nodes: Vec<ExecutableModule>,
     pub(super) components: Vec<ComponentModule>,
@@ -39,7 +41,8 @@ impl Loader {
                 if instance.manifest.run.is_some() || instance.manifest.component.is_some() {
                     terminals.insert(address, port.contract());
                 } else if let Some(from) = &port.from {
-                    edges.insert(address, self.references(namespace, from)?);
+                    let sources = self.references(namespace, &address, from)?;
+                    edges.insert(address, sources);
                 }
             }
             for (child, call) in &instance.manifest.modules {
@@ -48,14 +51,13 @@ impl Loader {
                         .from
                         .as_ref()
                         .ok_or_else(|| invalid(namespace, "missing input reference"))?;
-                    edges.insert(
-                        PortAddress {
-                            namespace: format!("{namespace}/{child}"),
-                            input: true,
-                            name: name.clone(),
-                        },
-                        self.references(namespace, from)?,
-                    );
+                    let address = PortAddress {
+                        namespace: format!("{namespace}/{child}"),
+                        input: true,
+                        name: name.clone(),
+                    };
+                    let sources = self.references(namespace, &address, from)?;
+                    edges.insert(address, sources);
                 }
             }
         }
@@ -116,10 +118,14 @@ impl Loader {
     fn references(
         &self,
         namespace: &str,
+        at: &PortAddress,
         sources: &PortSources,
     ) -> Result<Vec<PortAddress>, ModuleError> {
         if sources.references().is_empty() {
-            return Err(invalid(namespace, "fan-in requires at least one source"));
+            return Err(invalid(
+                at.to_string(),
+                "fan-in requires at least one source",
+            ));
         }
         let mut unique = BTreeSet::new();
         sources
@@ -128,7 +134,7 @@ impl Loader {
             .map(|text| {
                 let address = self.reference(namespace, text)?;
                 if !unique.insert(address.clone()) {
-                    return Err(invalid(namespace, "duplicate endpoint in fan-in"));
+                    return Err(invalid(at.to_string(), FAN_IN_TWICE));
                 }
                 Ok(address)
             })

@@ -30,6 +30,17 @@ pub(super) struct Root {
     pub(super) modules: BTreeMap<String, Call>,
 }
 
+/// A definition made of calls, closed on its inputs.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Composite {
+    #[serde(rename = "version")]
+    _version: u32,
+    pub(super) modules: BTreeMap<String, Call>,
+    #[serde(default)]
+    pub(super) out: BTreeMap<String, Value>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Provider {
@@ -167,7 +178,13 @@ pub(super) fn read_root(path: &Path) -> Result<Root, ModuleError> {
     typed(path, &text)
 }
 
-pub(super) fn read_leaf(path: &Path) -> Result<Leaf, ModuleError> {
+/// What the `main.yaml` of a `source` is.
+pub(super) enum Definition {
+    Leaf(Leaf),
+    Composite(Composite),
+}
+
+pub(super) fn read_definition(path: &Path) -> Result<Definition, ModuleError> {
     let (value, text) = read(
         path,
         "`impl: {bin: ...}` or `impl: {component: ..., revision: ...}` in place of `run` or \
@@ -177,14 +194,23 @@ pub(super) fn read_leaf(path: &Path) -> Result<Leaf, ModuleError> {
     if value.get("deployment").is_some() {
         return Err(invalid(
             file,
-            "this is a root; a `source` is a directory with a leaf",
+            "this is a root; a `source` is a directory with a leaf or a composite",
         ));
     }
-    if value.get("modules").is_some() {
+    if value.get("modules").is_none() {
+        return typed(path, &text).map(Definition::Leaf);
+    }
+    if let Some(key) = ["impl", "in"]
+        .into_iter()
+        .find(|key| value.get(*key).is_some())
+    {
         return Err(invalid(
             file,
-            "composite definitions are not read yet; call each module from the root",
+            format!(
+                "a composite, which has `modules`, has no `{key}`: connect its modules to \
+                 each other and forward their outputs with `out`"
+            ),
         ));
     }
-    typed(path, &text)
+    typed(path, &text).map(Definition::Composite)
 }

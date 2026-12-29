@@ -5,6 +5,10 @@ use super::{
     invalid, validate_name,
 };
 
+pub(super) const ONE_ENDPOINT: &str = "RPC inputs require exactly one endpoint";
+pub(super) const REPLAY_LAST: &str = "replay last requires retained output";
+pub(super) const ALIASED: &str = "multiple aliases resolve to the same publisher";
+
 impl Instance {
     pub(super) fn bindings(
         &self,
@@ -22,28 +26,19 @@ impl Instance {
             let endpoints = &resolved[&address];
             let contract = port.contract();
             if contract.kind == PortKind::Rpc && endpoints.len() != 1 {
-                return Err(invalid(
-                    namespace,
-                    "RPC inputs require exactly one endpoint",
-                ));
+                return Err(invalid(address.to_string(), ONE_ENDPOINT));
             }
             let mut sources = Vec::new();
             for route in endpoints {
                 if contract.replay == Replay::Last && route.contract.retention != Retention::Last {
-                    return Err(invalid(
-                        address.to_string(),
-                        "replay last requires retained output",
-                    ));
+                    return Err(invalid(address.to_string(), REPLAY_LAST));
                 }
                 let source = EndpointAddress {
                     namespace: route.source.namespace.clone(),
                     port: route.source.name.clone(),
                 };
                 if sources.contains(&source) {
-                    return Err(invalid(
-                        address.to_string(),
-                        "multiple aliases resolve to the same publisher",
-                    ));
+                    return Err(invalid(address.to_string(), ALIASED));
                 }
                 sources.push(source);
                 connections.push(ResolvedConnection {

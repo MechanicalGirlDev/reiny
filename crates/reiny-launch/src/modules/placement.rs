@@ -5,6 +5,9 @@ use super::{
     validate_name,
 };
 
+pub(super) const UNUSED_HOST: &str = "every component host must have at least one instance";
+pub(super) const MIXED: &str = "mixed legacy run and hosted components are unsupported";
+
 impl Loader {
     pub(super) fn component_hosts(
         &self,
@@ -90,10 +93,7 @@ impl Loader {
             used.insert(host);
         }
         if used.len() != hosts.len() {
-            return Err(invalid(
-                deployment,
-                "every component host must have at least one instance",
-            ));
+            return Err(invalid(deployment, UNUSED_HOST));
         }
         if !expected.is_empty()
             && self
@@ -101,10 +101,7 @@ impl Loader {
                 .values()
                 .any(|instance| instance.manifest.run.is_some())
         {
-            return Err(invalid(
-                deployment,
-                "mixed legacy run and hosted components are unsupported",
-            ));
+            return Err(invalid(deployment, MIXED));
         }
         Ok(placement)
     }
