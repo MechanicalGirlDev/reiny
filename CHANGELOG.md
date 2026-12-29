@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+**Breaking for code that implements an engine:** `Engine::id` and `EngineSource::engine_id`
+are new required methods.
+
+- A binary given `--engine <id>` refuses to start when it runs on another engine, before it
+  opens the engine or a port; a component host refuses before it connects to its owner. The
+  ids are `zenoh`, `link`, `iceoryx2` and `local`. The launcher does not pass the flag yet.
+- `--engine-config <path>` is taken by the zenoh engine like `--zenoh-config`; giving both is
+  an error. An owned child of a module that was given `--engine` receives `--engine` and
+  `--engine-config` instead of `--zenoh-config`, so build it with this release as well.
+- A program can no longer use `--engine` as a flag of its own, nor `--engine-config` with the
+  zenoh engine.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its
