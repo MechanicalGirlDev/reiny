@@ -187,6 +187,7 @@ out: {data: placement.Tick}
 - `name: T` expands to `name: {type: T}`. **A long form containing only `type` is an error** (one way to write it).
 - `in` may set `response`, `replay`, `buffer`; `out` may set `response`, `qos`, `retention` (the current direction checks).
 - `companions` and `owned_children` are allowed only with `bin`; with `component` they are a load error.
+- A key or list entry written without a value (`~`, or nothing after the colon) is a load error, in every v5 file: read as left out, `on_failure: ~` would drop what its author meant to say.
 - `impl.revision` is required with `component` and must not be empty (as `factory_revision` today, `modules/hosted.rs:27`).
 
 ### Composite
