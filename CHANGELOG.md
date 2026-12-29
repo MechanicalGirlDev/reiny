@@ -11,9 +11,10 @@ way, and a stop on a bus that does not answer reaches the healthy modules sooner
 1. **Bring the robot to a safe state and stop every deployment:** `reiny stop <directory>`,
    with the old or the new CLI. A deployment that an earlier reiny started keeps its old owner
    until then, and with it the defect of `apply` below.
-2. Update the CLI, then `apply` again.
-3. Coming from 0.12.1 or before, follow the steps of 0.12.2 below as well: `docker stop` needs
-   25 s, and programs that a module leaves running are refused.
+2. Coming from 0.12.1 or before, follow the steps of 0.12.2 below first: **make sure that no
+   module is still running,** look for programs that a module leaves running (they are
+   refused now), and give `docker stop` 25 s.
+3. Update the CLI, then `apply` again.
 
 ### An `apply` starts nothing over a suspension that came while it was on its way
 
@@ -36,12 +37,18 @@ way, and a stop on a bus that does not answer reaches the healthy modules sooner
   next ones of the same stop end the module's lease along with the request, unless one is
   answered meanwhile. The healthy modules so begin their cleanup about 2 s sooner.
 
+### Documentation
+
+- Under systemd a deployment with component hosts needs `KillMode=mixed`: signalled directly,
+  a component host ends without calling the `stop()` of its components.
+
 ### Known limits
 
 Those of 0.12.2 stay, except for the one of `apply` that is lifted above. In addition:
 
 - An owner that does not answer an `apply` for 5 s as it begins, but answers after that, is
-  sent the plan as by 0.12.2: a failure that comes just then can still start everything again.
+  sent the plan as by 0.12.2: a failure that comes while this `apply` is under way, its builds
+  included, can still start everything again.
 - Where only the answers of the modules are lost on the bus, a `reiny stop` within about 0.1 s
   of a fault can end a driver before its faulty controller has parked (as in 0.12.2). The same
   can happen, about 2 s sooner than in 0.12.2, to a controller whose fault stays unnoticed on a
