@@ -1,0 +1,190 @@
+//! The files of a version 5 deployment: what a root may say, and reading it and the leaves.
+//! What it means is decided by the parent module.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use reiny_core::bindings::Leaf;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_yaml::Value;
+
+use super::super::{FailurePolicy, ModuleError, RestartPolicy, RunKind, invalid};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Root {
+    #[serde(rename = "version")]
+    pub(super) _version: u32,
+    pub(super) deployment: String,
+    #[serde(default)]
+    pub(super) domain: Option<String>,
+    #[serde(default)]
+    pub(super) engine: Option<String>,
+    #[serde(default)]
+    pub(super) engine_config: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) providers: BTreeMap<String, Provider>,
+    #[serde(default)]
+    pub(super) hosts: BTreeMap<String, Host>,
+    pub(super) modules: BTreeMap<String, Call>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Provider {
+    #[serde(default)]
+    pub(super) bin_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) cargo: Option<Cargo>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Cargo {
+    #[serde(default)]
+    pub(super) profile: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Host {
+    pub(super) bin: String,
+    #[serde(default)]
+    pub(super) provider: Option<String>,
+    #[serde(default)]
+    pub(super) engine_config: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) on_failure: Option<FailurePolicy>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Call {
+    pub(super) source: Value,
+    #[serde(default)]
+    pub(super) r#in: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub(super) provider: Option<String>,
+    #[serde(default)]
+    pub(super) host: Option<String>,
+    #[serde(default)]
+    pub(super) restart: Option<RestartPolicy>,
+    #[serde(default)]
+    pub(super) on_failure: Option<FailurePolicy>,
+    #[serde(default)]
+    pub(super) kind: Option<RunKind>,
+    #[serde(default)]
+    pub(super) config: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) config_assets: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    pub(super) args: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) engine_config: Option<PathBuf>,
+}
+
+fn parse_error(path: &Path) -> impl Fn(serde_yaml::Error) -> ModuleError {
+    |source| ModuleError::Yaml {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// The file as data, refused if it is of an older version, and its text.
+fn read(path: &Path, old: &str) -> Result<(Value, String), ModuleError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // Reading a `Value` first also rejects a key written twice.
+    let value: Value = serde_yaml::from_str(&text).map_err(parse_error(path))?;
+    match value.get("version").and_then(Value::as_u64) {
+        Some(5) => match valueless(&value) {
+            // Read as left out, `on_failure: ~` would drop what its author meant to say.
+            Some(key) => Err(invalid(
+                path.display().to_string(),
+                format!("`{key}` has no value: write one or leave the key out"),
+            )),
+            None => Ok((value, text)),
+        },
+        Some(version @ (3 | 4)) => Err(invalid(
+            path.display().to_string(),
+            format!(
+                "this file is version {version} and a version 5 deployment reads version 5: \
+                 write `version: 5` and {old} (docs/design/manifest-v5.md, sections 5 and 9)"
+            ),
+        )),
+        _ => Err(invalid(path.display().to_string(), "write `version: 5`")),
+    }
+}
+
+/// The first key, or list entry, that is written without a value.
+fn valueless(value: &Value) -> Option<String> {
+    let below = |key: &str, value: &Value| {
+        if value.is_null() {
+            return Some(key.to_owned());
+        }
+        valueless(value).map(|rest| format!("{key}.{rest}"))
+    };
+    match value {
+        Value::Mapping(map) => map
+            .iter()
+            .find_map(|(key, value)| below(key.as_str().unwrap_or("?"), value)),
+        Value::Sequence(entries) => entries
+            .iter()
+            .enumerate()
+            .find_map(|(index, value)| below(&index.to_string(), value)),
+        _ => None,
+    }
+}
+
+fn typed<T: DeserializeOwned>(path: &Path, text: &str) -> Result<T, ModuleError> {
+    serde_yaml::from_str(text).map_err(parse_error(path))
+}
+
+pub(super) fn read_root(path: &Path) -> Result<Root, ModuleError> {
+    let (value, text) = read(
+        path,
+        "move `run`, `in` and `out` to the leaf of each module",
+    )?;
+    let file = path.display().to_string();
+    if value.get("deployment").is_none() {
+        return Err(invalid(file, "a root needs `deployment:`"));
+    }
+    if let Some(key) = ["impl", "in", "out"]
+        .into_iter()
+        .find(|key| value.get(*key).is_some())
+    {
+        return Err(invalid(
+            file,
+            format!(
+                "a root has no `{key}`: a root and a leaf are two files, so write it in the \
+                 main.yaml of a directory that `modules` calls"
+            ),
+        ));
+    }
+    typed(path, &text)
+}
+
+pub(super) fn read_leaf(path: &Path) -> Result<Leaf, ModuleError> {
+    let (value, text) = read(
+        path,
+        "`impl: {bin: ...}` or `impl: {component: ..., revision: ...}` in place of `run` or \
+         `component`, with `in` and `out` as before but without `kind`",
+    )?;
+    let file = path.display().to_string();
+    if value.get("deployment").is_some() {
+        return Err(invalid(
+            file,
+            "this is a root; a `source` is a directory with a leaf",
+        ));
+    }
+    if value.get("modules").is_some() {
+        return Err(invalid(
+            file,
+            "composite definitions are not read yet; call each module from the root",
+        ));
+    }
+    typed(path, &text)
+}

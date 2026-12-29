@@ -3,20 +3,23 @@
 //! mean the same plan.
 //!
 //! Read here: a root, local sources and leaves. Composites and Git sources are not yet.
+//! `grammar` reads the files; this module says what they mean.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use reiny_core::bindings::{EndpointContract, Leaf, LeafImpl};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_yaml::Value;
 
+mod grammar;
+
+use grammar::{Call, Host, Root, read_leaf, read_root};
+
 use super::{
-    ComponentHostSpec, ComponentSpec, ComponentTransport, DeploymentPlan, FailurePolicy, Instance,
-    Loader, ModuleCall, ModuleError, ModuleManifest, ModuleSource, PortConnection, PortSources,
-    PortSpec, ProviderKind, ProviderSpec, RestartPolicy, RunKind, RunSpec, SourceResolver,
-    absolute, invalid, manifest_path, validate_manifest, validate_name,
+    ComponentHostSpec, ComponentSpec, ComponentTransport, DeploymentPlan, Instance, Loader,
+    ModuleCall, ModuleError, ModuleManifest, ModuleSource, PortConnection, PortSources, PortSpec,
+    ProviderKind, ProviderSpec, RestartPolicy, RunSpec, SourceResolver, absolute, invalid,
+    manifest_path, validate_manifest, validate_name,
 };
 
 /// A version 5 deployment as far as loading takes it.
@@ -36,79 +39,6 @@ pub(crate) struct Loaded {
     pub(crate) host_engine_configs: BTreeMap<String, PathBuf>,
     /// The profile of each `cargo` provider; the other providers have a `bin_dir`.
     pub(crate) cargo_profiles: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Root {
-    #[serde(rename = "version")]
-    _version: u32,
-    deployment: String,
-    #[serde(default)]
-    domain: Option<String>,
-    #[serde(default)]
-    engine: Option<String>,
-    #[serde(default)]
-    engine_config: Option<PathBuf>,
-    #[serde(default)]
-    providers: BTreeMap<String, Provider>,
-    #[serde(default)]
-    hosts: BTreeMap<String, Host>,
-    modules: BTreeMap<String, Call>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Provider {
-    #[serde(default)]
-    bin_dir: Option<PathBuf>,
-    #[serde(default)]
-    cargo: Option<Cargo>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Cargo {
-    #[serde(default)]
-    profile: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Host {
-    bin: String,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    engine_config: Option<PathBuf>,
-    #[serde(default)]
-    on_failure: Option<FailurePolicy>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Call {
-    source: Value,
-    #[serde(default)]
-    r#in: BTreeMap<String, Value>,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    host: Option<String>,
-    #[serde(default)]
-    restart: Option<RestartPolicy>,
-    #[serde(default)]
-    on_failure: Option<FailurePolicy>,
-    #[serde(default)]
-    kind: Option<RunKind>,
-    #[serde(default)]
-    config: Option<PathBuf>,
-    #[serde(default)]
-    config_assets: Option<Vec<PathBuf>>,
-    #[serde(default)]
-    args: Option<Vec<String>>,
-    #[serde(default)]
-    engine_config: Option<PathBuf>,
 }
 
 /// Load the version 5 root at `path`, or that of the directory `path`, and its leaves.
@@ -150,111 +80,6 @@ pub(crate) fn load(path: &Path) -> Result<Loaded, ModuleError> {
         translation.host(name, host)?;
     }
     translation.finish(path, domain, engine)
-}
-
-fn parse_error(path: &Path) -> impl Fn(serde_yaml::Error) -> ModuleError {
-    |source| ModuleError::Yaml {
-        path: path.to_path_buf(),
-        source,
-    }
-}
-
-/// The file as data, refused if it is of an older version, and its text.
-fn read(path: &Path, old: &str) -> Result<(Value, String), ModuleError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    // Reading a `Value` first also rejects a key written twice.
-    let value: Value = serde_yaml::from_str(&text).map_err(parse_error(path))?;
-    match value.get("version").and_then(Value::as_u64) {
-        Some(5) => match valueless(&value) {
-            // Read as left out, `on_failure: ~` would drop what its author meant to say.
-            Some(key) => Err(invalid(
-                path.display().to_string(),
-                format!("`{key}` has no value: write one or leave the key out"),
-            )),
-            None => Ok((value, text)),
-        },
-        Some(version @ (3 | 4)) => Err(invalid(
-            path.display().to_string(),
-            format!(
-                "this file is version {version} and a version 5 deployment reads version 5: \
-                 write `version: 5` and {old} (docs/design/manifest-v5.md, sections 5 and 9)"
-            ),
-        )),
-        _ => Err(invalid(path.display().to_string(), "write `version: 5`")),
-    }
-}
-
-/// The first key, or list entry, that is written without a value.
-fn valueless(value: &Value) -> Option<String> {
-    let below = |key: &str, value: &Value| {
-        if value.is_null() {
-            return Some(key.to_owned());
-        }
-        valueless(value).map(|rest| format!("{key}.{rest}"))
-    };
-    match value {
-        Value::Mapping(map) => map
-            .iter()
-            .find_map(|(key, value)| below(key.as_str().unwrap_or("?"), value)),
-        Value::Sequence(entries) => entries
-            .iter()
-            .enumerate()
-            .find_map(|(index, value)| below(&index.to_string(), value)),
-        _ => None,
-    }
-}
-
-fn typed<T: DeserializeOwned>(path: &Path, text: &str) -> Result<T, ModuleError> {
-    serde_yaml::from_str(text).map_err(parse_error(path))
-}
-
-fn read_root(path: &Path) -> Result<Root, ModuleError> {
-    let (value, text) = read(
-        path,
-        "move `run`, `in` and `out` to the leaf of each module",
-    )?;
-    let file = path.display().to_string();
-    if value.get("deployment").is_none() {
-        return Err(invalid(file, "a root needs `deployment:`"));
-    }
-    if let Some(key) = ["impl", "in", "out"]
-        .into_iter()
-        .find(|key| value.get(*key).is_some())
-    {
-        return Err(invalid(
-            file,
-            format!(
-                "a root has no `{key}`: a root and a leaf are two files, so write it in the \
-                 main.yaml of a directory that `modules` calls"
-            ),
-        ));
-    }
-    typed(path, &text)
-}
-
-fn read_leaf(path: &Path) -> Result<Leaf, ModuleError> {
-    let (value, text) = read(
-        path,
-        "`impl: {bin: ...}` or `impl: {component: ..., revision: ...}` in place of `run` or \
-         `component`, with `in` and `out` as before but without `kind`",
-    )?;
-    let file = path.display().to_string();
-    if value.get("deployment").is_some() {
-        return Err(invalid(
-            file,
-            "this is a root; a `source` is a directory with a leaf",
-        ));
-    }
-    if value.get("modules").is_some() {
-        return Err(invalid(
-            file,
-            "composite definitions are not read yet; call each module from the root",
-        ));
-    }
-    typed(path, &text)
 }
 
 struct Translation<'a> {
