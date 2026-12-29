@@ -341,6 +341,7 @@ impl Harness {
             };
             let report = ModuleReport {
                 version: MODULE_REPORT_VERSION,
+                engine: Some("zenoh".into()),
                 fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
                 namespace: namespace.clone(),
                 endpoint_namespace: namespace.clone(),
@@ -860,6 +861,7 @@ fn connected_fixture(
         };
         let mut report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
             namespace: node.namespace.clone(),
             endpoint_namespace: node.bindings.endpoint_namespace.clone(),
@@ -1229,6 +1231,7 @@ fn incompatible_compiled_schemas_never_become_ready() -> Result<()> {
         };
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
             namespace: node.namespace.clone(),
             endpoint_namespace: node.bindings.endpoint_namespace.clone(),
@@ -1279,6 +1282,7 @@ fn mismatched_report_identity_is_terminal() -> Result<()> {
     let mut prepared = harness.prepared(1)?;
     let report = ModuleReport {
         version: MODULE_REPORT_VERSION,
+        engine: Some("zenoh".into()),
         fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
         namespace: "another/deployment".into(),
         endpoint_namespace: "another/deployment".into(),
@@ -1345,6 +1349,7 @@ fn cyclic_connections_start_without_a_readiness_dependency_order() -> Result<()>
         };
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
             namespace: node.namespace.clone(),
             endpoint_namespace: node.bindings.endpoint_namespace.clone(),

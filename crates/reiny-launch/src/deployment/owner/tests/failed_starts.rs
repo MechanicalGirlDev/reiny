@@ -101,6 +101,7 @@ impl Deployment {
         for node in &self.owner.desired.nodes {
             let report = ModuleReport {
                 version: MODULE_REPORT_VERSION,
+                engine: Some("zenoh".into()),
                 fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
                 namespace: node.bindings.namespace.clone(),
                 endpoint_namespace: node.bindings.endpoint_namespace.clone(),
@@ -176,6 +177,7 @@ impl Deployment {
         let bindings = &self.owner.desired.nodes[0].bindings;
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
             namespace: bindings.namespace.clone(),
             endpoint_namespace: bindings.endpoint_namespace.clone(),

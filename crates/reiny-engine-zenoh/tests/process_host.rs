@@ -106,7 +106,10 @@ async fn routed_host_commits_runs_and_stops() -> reiny::Result<()> {
     fixture
         .send(OwnerMessage::Prepare(request(placement())))
         .await?;
-    assert!(matches!(fixture.receive().await?, HostMessage::Report(_)));
+    let HostMessage::Report(report) = fixture.receive().await? else {
+        panic!("no report");
+    };
+    assert_eq!(report.engine.as_deref(), Some("zenoh"));
     assert_eq!(
         fixture
             .constructed
