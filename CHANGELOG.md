@@ -22,6 +22,12 @@ are new required methods.
   `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
+- The readiness report is version 4 and names the engine in its new field `engine`; nothing
+  compares it yet. **A module or component host of this release does not start under a
+  0.12 owner**, which refuses the report (a host: its compatibility), so update the CLI
+  first. A process module built with 0.12 still starts; a component host built with 0.12
+  does not. Code that builds a `ModuleReport` has to set `engine`. A 0.12 CLI cannot read
+  the status of a deployment whose modules report it, though its `stop` still stops it.
 - `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
   names, for packages inside it, and refuses a `dependencies.<name>.path` of such a package
   that leads out of it. Nothing of reiny sets the variable yet.
