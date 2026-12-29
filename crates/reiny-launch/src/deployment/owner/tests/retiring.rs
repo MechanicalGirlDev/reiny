@@ -1520,3 +1520,39 @@ fn a_request_refused_at_once_leaves_the_others_their_wait() -> Result<()> {
     assert!(!told_without_waiting(Duration::ZERO)?);
     Ok(())
 }
+
+/// With the driver told along with everyone else, a controller whose fault has not been noticed
+/// would lose it while it still parks.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_request_left_unanswered_in_an_earlier_stop_is_forgotten() -> Result<()> {
+    let observer: &'static LeftUnanswered = Box::leak(Box::default());
+    let others = [("a-logger", STAY_UP), ("driver", ENDS_WITH_ITS_LEASE)];
+    let mut deployment = Deployment::observed_beside(STAY_UP, observer, &others)?;
+    deployment.accept_reports()?;
+    *observer
+        .told_in
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = deployment.owner.desired.root.join("told");
+    let unanswered = Arc::clone(&deployment.owner.retiring.unanswered);
+
+    unanswered.store(true, Ordering::SeqCst);
+    deployment.owner.observe()?;
+    assert!(!unanswered.load(Ordering::SeqCst), "after a pass");
+
+    unanswered.store(true, Ordering::SeqCst);
+    deployment.owner.finish_retiring()?;
+    assert!(!unanswered.load(Ordering::SeqCst), "as an apply begins");
+
+    unanswered.store(true, Ordering::SeqCst);
+    deployment.owner.stop_all()?;
+    assert!(!observer.told.load(Ordering::SeqCst), "told at once");
+    Ok(())
+}
+
+#[test]
+fn an_answer_shows_that_the_bus_is_not_silent() {
+    let unanswered = std::sync::atomic::AtomicBool::new(true);
+    super::super::retiring::request(&Recorded::default(), "module", None, &unanswered);
+    assert!(!unanswered.load(Ordering::SeqCst));
+}

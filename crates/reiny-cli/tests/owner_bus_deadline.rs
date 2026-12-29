@@ -1194,7 +1194,9 @@ fn a_stop_without_answers_lets_a_reported_module_clean_up_first() -> Result<()> 
     })??;
     let cleaned = |name: &str| std::fs::metadata(root.join(name))?.modified();
     let (first, second) = (cleaned("a")?, cleaned("b")?);
-    ensure!(second >= first, "b before a");
+    let between = second.duration_since(first).context("b before a")?;
+    // The bus has kept the request to `a` for nothing: `b` does not wait another 2 s.
+    ensure!(between < Duration::from_secs(1), "{between:?} between them");
     Ok(())
 }
 
