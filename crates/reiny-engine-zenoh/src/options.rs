@@ -39,11 +39,12 @@ impl ZenohSource {
 /// A launch's zenoh options: a configuration source with overrides on top.
 ///
 /// What the program sets here wins over the launcher's flags. A flag's override is applied before
-/// the program's, and `--zenoh-config` fills `source` only while it is `None`.
+/// the program's, and `--engine-config` or `--zenoh-config` fills `source` only while it is `None`.
 #[derive(Default)]
 pub struct ZenohOptions {
     /// Where the zenoh session configuration comes from. `None` leaves it to the launcher's
-    /// `--zenoh-config`, and means [`ZenohSource::Default`] without one.
+    /// `--engine-config` / `--zenoh-config` (one of the two), and means [`ZenohSource::Default`]
+    /// without one.
     pub source: Option<ZenohSource>,
     /// The (key, json5) pairs applied with `Config::insert_json5` after `source` is assembled.
     /// The launcher's `--connect` / `--zenoh-mode` are put in front of the program's.
@@ -79,9 +80,14 @@ impl ZenohOptions {
 }
 
 impl EngineSource for ZenohOptions {
+    fn engine_id(&self) -> &'static str {
+        "zenoh"
+    }
+
     fn take_arguments(&mut self, args: &mut Vec<String>) -> Result<()> {
         let mut rest = Vec::new();
         let mut file = None;
+        let mut engine_file = None;
         let mut flags = Vec::new();
         let mut connect: Vec<String> = Vec::new();
         let mut missing = Vec::new();
@@ -89,7 +95,7 @@ impl EngineSource for ZenohOptions {
         while let Some(arg) = incoming.next() {
             if !matches!(
                 arg.as_str(),
-                "--zenoh-config" | "--connect" | "--zenoh-mode"
+                "--engine-config" | "--zenoh-config" | "--connect" | "--zenoh-mode"
             ) {
                 rest.push(arg);
                 continue;
@@ -99,6 +105,7 @@ impl EngineSource for ZenohOptions {
                 continue;
             };
             match arg.as_str() {
+                "--engine-config" => engine_file = Some(PathBuf::from(value)),
                 "--zenoh-config" => file = Some(PathBuf::from(value)),
                 "--connect" => connect.push(value),
                 // The enclosing check limits this arm to --zenoh-mode.
@@ -106,6 +113,12 @@ impl EngineSource for ZenohOptions {
             }
         }
         *args = rest;
+        if file.is_some() && engine_file.is_some() {
+            missing.push(
+                "--engine-config and --zenoh-config name the same setting: give only one".into(),
+            );
+        }
+        let file = engine_file.or(file);
         if self.source.is_none() {
             self.use_zenoh_file(file);
         }
@@ -208,6 +221,32 @@ mod tests {
         let mut args = args.iter().map(|s| (*s).to_string()).collect();
         options.take_arguments(&mut args).expect("flags");
         (options, args)
+    }
+
+    #[test]
+    fn engine_config_flag_selects_the_file_and_excludes_zenoh_config() {
+        let (options, rest) = parse(&["--engine-config", "e.json5", "--app"]);
+        assert!(matches!(&options.source, Some(ZenohSource::File(p)) if p == Path::new("e.json5")));
+        assert_eq!(rest, ["--app"]);
+
+        // Two names for one file: neither wins silently, whatever the order or the values.
+        for args in [
+            ["--engine-config", "a.json5", "--zenoh-config", "b.json5"],
+            ["--zenoh-config", "a.json5", "--engine-config", "a.json5"],
+        ] {
+            let mut args = args.map(String::from).to_vec();
+            let error = ZenohOptions::default()
+                .take_arguments(&mut args)
+                .expect_err("both flags");
+            assert_eq!(
+                error.to_string(),
+                "--engine-config and --zenoh-config name the same setting: give only one"
+            );
+        }
+        let error = ZenohOptions::default()
+            .take_arguments(&mut vec!["--engine-config".into()])
+            .expect_err("no value");
+        assert_eq!(error.to_string(), "--engine-config requires a value");
     }
 
     #[test]

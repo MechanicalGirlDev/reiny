@@ -455,6 +455,10 @@ fn drop_peer(domain: &str, state: &Mutex<State>) {
 }
 
 impl Engine for LinkEngine {
+    fn id(&self) -> &'static str {
+        "link"
+    }
+
     fn caps(&self) -> Caps {
         Caps {
             wildcard_source: true,

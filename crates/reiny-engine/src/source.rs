@@ -20,6 +20,9 @@ pub struct ChildEngineConfig {
 
 /// A transport's configuration, able to open engines from it.
 pub trait EngineSource: Send + Sync {
+    /// The [`Engine::id`] of the engines this source opens, known without opening one.
+    fn engine_id(&self) -> &str;
+
     /// Remove this transport's own flags (and their values) from a launch's arguments and apply
     /// them beneath what the program already set: a value set in code wins over a flag.
     /// Everything else stays, in order. An unusable flag (one without its value, say) is an

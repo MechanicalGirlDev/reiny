@@ -73,6 +73,10 @@ pub struct QueryParams {
 
 /// What reiny asks of the bus underneath. Five operations: publish / subscribe / liveliness (three) / queryable + get.
 pub trait Engine: Send + Sync + 'static {
+    /// The name a deployment calls this engine by. A binary given `--engine` compares it
+    /// before anything is opened. A wrapper reports the engine it wraps.
+    fn id(&self) -> &str;
+
     /// The features it has.
     fn caps(&self) -> Caps;
 

@@ -475,6 +475,10 @@ fn iceoryx_congestion(congestion: CongestionControl) -> Option<BackpressureStrat
 }
 
 impl Engine for Iceoryx2 {
+    fn id(&self) -> &'static str {
+        "iceoryx2"
+    }
+
     fn caps(&self) -> Caps {
         Caps::ALL
     }

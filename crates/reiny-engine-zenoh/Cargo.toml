@@ -38,3 +38,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[test]]
+name = "engine_check"
+harness = false
