@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use super::leaf_ports;
 use super::names::rust_path;
 use super::{
     Entry, Mode, Resolution, fingerprint, render_consumer, render_generated, rerun_if_changed,
@@ -47,7 +48,7 @@ pub fn compile_with(customize: impl FnOnce(&mut prost_build::Config)) -> Result<
 
     // A schema-consuming launch recompiles no protos and merely re-exports the schema crates.
     // Everything else compiles its share of the protos and emits the full output.
-    let generated = if let Mode::SchemaConsumer { crate_idents } = &resolution.mode {
+    let mut generated = if let Mode::SchemaConsumer { crate_idents } = &resolution.mode {
         render_consumer(crate_idents)
     } else {
         let plan = compile_plan(&resolution)?;
@@ -69,6 +70,11 @@ pub fn compile_with(customize: impl FnOnce(&mut prost_build::Config)) -> Result<
             &service_impls(&resolution, &plan.entries),
         )?
     };
+
+    let leaves = leaf_ports::find_leaves(&manifest_dir)?;
+    if let Some(ports) = leaf_ports::render(&leaves, &resolution)? {
+        generated.push_str(&ports);
+    }
 
     let generated_path = out_dir.join("reiny_generated.rs");
     std::fs::write(&generated_path, generated)
