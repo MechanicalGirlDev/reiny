@@ -13,8 +13,9 @@ fn main() {
 
 `compile()` searches upward for the nearest `schema.yaml` and reads its required
 `schema` block. It never falls back past an invalid catalog.
-Of the manifests it reads only version 5 leaves (below); runtime providers and module
-wiring are never evaluated by codegen.
+Of the manifests it uses only version 5 leaves (below). It looks into the package's
+`main.yaml` to see whether it is one; runtime providers and module wiring are never
+evaluated by codegen.
 Catalogs require `version: 3`; version 1 is rejected.
 It compiles the declared
 protos with prost, and writes `$OUT_DIR/reiny_generated.rs`. The output contains
