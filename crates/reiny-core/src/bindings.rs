@@ -8,8 +8,10 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
+mod leaf;
 mod report;
 
+pub use leaf::{Leaf, LeafImpl, is_manifest_name};
 pub use report::{validate_graph, validate_report};
 
 /// Version of reusable module definitions and invocation manifests.
