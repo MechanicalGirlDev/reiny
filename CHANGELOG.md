@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.12.4 - 2026-12-30
+
+A component in a component host can no longer send before its `run`, Ctrl+C ends an `apply`
+sooner when its owner does not answer, and the iceoryx2 engine takes its files with it when
+it ends. Code changes are in `reiny`, `reiny-cli` and `reiny-engine-iceoryx2`; `reiny-ffi` has
+a clearer error text.
+
+### Before you update
+
+1. **If you use component hosts, look for a component that sends, calls or replies in
+   `prepare`** and move that to `run` (see below). This concerns Rust components; C and
+   Python components already refused these calls, and only the error text changed. A
+   component that passes the error on fails to start; one that ignores it starts, but the
+   message is lost. When a component that fails replaces a running one, the old one has
+   already stopped and `apply` fails: without `on_failure: suspend_deployment` the kept
+   components go on (a driver with its last command), with it everything is stopped.
+   Correct the component and apply again.
+2. Bring the robot to a safe state and stop every deployment: `reiny stop <directory>`.
+3. Coming from 0.12.1 or before, follow the steps of 0.12.2 below first.
+4. Update the CLI, build every module and host again, then `apply`.
 
 ### Breaking: a hosted component cannot send, call or reply before `run`
 
@@ -19,8 +38,9 @@ unchanged.
 - Dropping an `Iceoryx2` engine did not wait for its thread, so a process that
   ended right after left files in shared memory, even when it ended normally.
   `Drop` now waits for the thread. A callback that never returns cannot hold it
-  up: the engines of a process together wait at most 500 ms, plus at least 50 ms
-  for each further engine that is held, a limit that is whole again after 2 s. A
+  up: the engines of a process together wait at most about 500 ms, plus about 50 ms
+  for each further engine that is held, a limit that is whole again after 2 s. The
+  files of an engine that is left that way remain. A
   callback that drops the engine itself does not wait. Nothing more is delivered
   once the engine is being dropped. The wait comes out of the 2 s that a module
   has to stop.
@@ -47,6 +67,10 @@ unchanged.
   `--log-level debug` showed it. An owner of 0.12.2 or before never answers, and any
   owner may be too busy or hung.
 
+
+### Known limits
+
+Those of 0.12.3 stay.
 
 ## 0.12.3 - 2026-12-30
 
