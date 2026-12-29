@@ -4,7 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use reiny_core::source_root::inside;
+
+/// `path` with symlinks and `..` resolved, or `None` if it then lies outside `root`.
+pub(crate) fn inside(root: &Path, path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let root = std::fs::canonicalize(root)?;
+    let path = std::fs::canonicalize(path)?;
+    Ok(path.starts_with(&root).then_some(path))
+}
 
 /// The directory of a local `source` written in a file of `base`, which is inside `checkout`.
 #[cfg_attr(

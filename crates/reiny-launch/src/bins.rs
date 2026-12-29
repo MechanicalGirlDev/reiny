@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use reiny_core::source_root::inside;
 use serde::Deserialize;
 
 use crate::artifacts::{self, Environment};
+use crate::checkout::inside;
 use crate::progress::CancelToken;
 use crate::runner::{self, Stream};
 

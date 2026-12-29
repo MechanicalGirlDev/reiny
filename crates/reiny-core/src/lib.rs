@@ -25,9 +25,6 @@ pub mod bindings;
 #[cfg(feature = "bindings")]
 pub mod host_protocol;
 
-#[cfg(feature = "source-root")]
-pub mod source_root;
-
 mod qos;
 
 pub use qos::{CongestionControl, Durability, History, Priority, Qos};
@@ -43,6 +40,11 @@ use prost::Message;
 /// `reiny` and `reiny_link::Host` callers get `CallError::Busy` and never compare it. It is
 /// public for firmware, which reads the text of an `Event::Error` with `Link::error_message`.
 pub const BUSY: &str = "busy";
+
+/// Set by the launcher to the root of the Git checkout it builds from.
+// Public only so that the launcher and `reiny-build` mean one name.
+#[doc(hidden)]
+pub const SOURCE_ROOT_ENV: &str = "REINY_SOURCE_ROOT";
 
 /// Version of the canonical, transitive message-schema fingerprint contract.
 pub const SCHEMA_FINGERPRINT_VERSION: u16 = 2;

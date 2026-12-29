@@ -13,8 +13,6 @@ categories = ["network-programming", "no-std", "embedded"]
 
 [features]
 bindings = ["dep:serde"]
-# The only part that needs std: the boundary rule the launcher and reiny-build share.
-source-root = []
 
 [dependencies]
 # no_std prost (alloc required). Not inherited: the workspace `prost` assumes std.
