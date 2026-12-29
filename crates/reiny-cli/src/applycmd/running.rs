@@ -11,6 +11,15 @@ use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
 /// The deployment that was running when this `apply` began.
 pub(super) struct Running(Option<Began>);
 
+/// Why the owner at `root` may not be given a plan: it is of an older reiny. Asked before
+/// anything is prepared, and again of the owner that the plan would go to.
+pub(super) fn older_owner(root: Option<&Path>) -> Result<()> {
+    match root.and_then(|root| DeploymentClient::find(root).ok().flatten()) {
+        Some(owner) => owner.require_current(),
+        None => Ok(()),
+    }
+}
+
 struct Began {
     /// The `owner_generation` of its owner.
     owner: String,

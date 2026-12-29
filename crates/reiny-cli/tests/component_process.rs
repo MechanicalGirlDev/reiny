@@ -100,7 +100,7 @@ async fn check_plan(fixture: &Fixture) -> Result<()> {
 }
 
 fn check_ready(ready: &Value) -> Result<(u64, u64)> {
-    assert_eq!(ready["version"], 3);
+    assert_eq!(ready["version"], 5);
     assert_eq!(ready["phase"], "ready");
     let producer = &ready["component_hosts"]["producer"];
     let consumer = &ready["component_hosts"]["consumer"];

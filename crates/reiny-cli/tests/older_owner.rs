@@ -1,0 +1,236 @@
+//! `stop` and `status` act on a directory whatever its files say, and `apply` leaves a
+//! deployment of an older reiny as it is.
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+
+fn reiny(root: &Path, args: &[&str]) -> Result<Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .args(args)
+        .current_dir(root)
+        .env("TMPDIR", root)
+        .stdin(Stdio::null())
+        .output()?)
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn directory() -> Result<(tempfile::TempDir, PathBuf)> {
+    let directory = tempfile::tempdir()?;
+    let root = std::fs::canonicalize(directory.path())?;
+    Ok((directory, root))
+}
+
+fn frame(stream: &mut TcpStream) -> Result<Value> {
+    let mut length = [0; 4];
+    stream.read_exact(&mut length)?;
+    let mut body = vec![0; usize::try_from(u32::from_be_bytes(length))?];
+    stream.read_exact(&mut body)?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+type Operations = Arc<Mutex<Vec<String>>>;
+
+/// An owner that answers everything with a status of `version` in `phase`.
+fn owner(root: &Path, version: u32, phase: &str) -> Result<Operations> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    std::fs::create_dir_all(root.join(".reiny"))?;
+    std::fs::write(
+        root.join(".reiny/control.json"),
+        json!({
+            "version": 1, "address": listener.local_addr()?, "token": "token",
+            "owner_generation": "older",
+        })
+        .to_string(),
+    )?;
+    let status = json!({
+        "version": version, "root": root, "deployment": "d", "domain": "d",
+        "owner_generation": "older", "owner_pid": std::process::id(),
+        "owner_alive": true, "revision": 1, "phase": phase,
+        "modules": {}, "resources": {}, "error": null,
+    });
+    let answer = json!({"status": status, "error": null}).to_string();
+    let operations = Operations::default();
+    let seen = Arc::clone(&operations);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let Ok(request) = frame(&mut stream) else {
+                continue;
+            };
+            let operation = request["action"]["operation"].as_str().unwrap_or_default();
+            if let Ok(mut seen) = seen.lock() {
+                seen.push(operation.to_owned());
+            }
+            let sent = u32::try_from(answer.len()).ok().map(|length| {
+                stream
+                    .write_all(&length.to_be_bytes())
+                    .and_then(|()| stream.write_all(answer.as_bytes()))
+            });
+            if !matches!(sent, Some(Ok(()))) {
+                eprintln!("stand-in owner: not answered");
+            }
+        }
+    });
+    Ok(operations)
+}
+
+fn sent(operations: &Operations) -> Result<Vec<String>> {
+    Ok(operations.lock().ok().context("operations")?.clone())
+}
+
+#[test]
+fn status_and_stop_serve_an_older_owner() -> Result<()> {
+    for version in [2, 3] {
+        let (_directory, root) = directory()?;
+        let operations = owner(&root, version, "ready")?;
+        for command in ["status", "stop"] {
+            let output = reiny(&root, &[command, "--json"])?;
+            ensure!(output.status.success(), "{command}: {}", said(&output));
+        }
+        assert_eq!(sent(&operations)?, ["status", "stop"]);
+    }
+    Ok(())
+}
+
+/// Also where the deployment has nothing left to run, which a failed `apply` otherwise stops.
+#[test]
+fn apply_over_an_older_owner_starts_stops_and_replaces_nothing() -> Result<()> {
+    for (version, phase) in [(2, "ready"), (3, "ready"), (2, "failed"), (2, "completed")] {
+        let (_directory, root) = directory()?;
+        std::fs::write(root.join("main.yaml"), "this is never read: [")?;
+        let operations = owner(&root, version, phase)?;
+
+        let output = reiny(&root, &["apply", "--detach"])?;
+
+        assert!(!output.status.success());
+        assert!(said(&output).contains("stop it first"), "{}", said(&output));
+        let sent = sent(&operations)?;
+        assert!(
+            sent.iter().all(|operation| operation == "status"),
+            "{phase}: {sent:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stop_and_status_go_by_the_directory_alone() -> Result<()> {
+    let root_file = "version: 3\ndeployment: d\n";
+    for files in [
+        &[("deployment.yaml", root_file), ("main.yaml", root_file)][..],
+        &[("deployment.yaml", "["), ("main.yaml", "[")],
+        &[],
+    ] {
+        let (_directory, root) = directory()?;
+        for (name, text) in files {
+            std::fs::write(root.join(name), text)?;
+        }
+        let operations = owner(&root, 4, "ready")?;
+        for command in ["status", "stop"] {
+            let output = reiny(&root, &[command, "--json"])?;
+            ensure!(output.status.success(), "{files:?}: {}", said(&output));
+        }
+        assert_eq!(sent(&operations)?, ["status", "stop"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dead_older_owner_leaves_its_record_and_nothing_to_stop() -> Result<()> {
+    let (_directory, root) = directory()?;
+    std::fs::create_dir(root.join(".reiny"))?;
+    std::fs::write(root.join(".reiny/owner.lock"), "")?;
+    // A port that nothing listens on any more.
+    let address = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?;
+    std::fs::write(
+        root.join(".reiny/control.json"),
+        json!({"version": 1, "address": address, "token": "t", "owner_generation": "older"})
+            .to_string(),
+    )?;
+    std::fs::write(
+        root.join(".reiny/state.json"),
+        json!({
+            "version": 2, "root": root, "deployment": "d", "domain": "d",
+            "owner_generation": "older", "owner_pid": 1, "owner_alive": true, "revision": 1,
+            "phase": "ready", "modules": {}, "resources": {}, "error": null,
+        })
+        .to_string(),
+    )?;
+
+    let output = reiny(&root, &["status", "--json"])?;
+    ensure!(output.status.success(), "{}", said(&output));
+    assert!(
+        said(&output).contains("\"owner_alive\": false"),
+        "{}",
+        said(&output)
+    );
+    let output = reiny(&root, &["stop"])?;
+    assert!(!output.status.success());
+    assert!(said(&output).contains("no live owner"), "{}", said(&output));
+    Ok(())
+}
+
+#[test]
+fn stop_cancels_an_apply_that_prepares_a_deployment_yaml_root() -> Result<()> {
+    let (_directory, root) = directory()?;
+    std::fs::create_dir(root.join("node"))?;
+    let building = root.join("building");
+    std::fs::write(
+        root.join("node/main.yaml"),
+        format!(
+            "version: 3\nin: {{}}\nout: {{}}\nrun: {{provider: process, bin: idle}}\n\
+             build: {{type: command, argv: [sh, -c, \"touch '{}'; exec sleep 60\"], \
+             outputs: {{idle: idle}}}}\n",
+            building.display()
+        ),
+    )?;
+    std::fs::write(
+        root.join("deployment.yaml"),
+        "version: 3\ndeployment: cancelled\nproviders:\n  process: {type: process}\n\
+         modules:\n  node: {source: node, in: {}, out: {}}\n",
+    )?;
+    let mut apply = Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .args(["apply", "--detach"])
+        .current_dir(&root)
+        .env("TMPDIR", &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !building.exists() {
+        ensure!(Instant::now() < deadline, "the build did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // There is no owner yet, so what `stop` itself says is not the point here.
+    reiny(&root, &["stop"])?;
+
+    let ended = loop {
+        if let Some(status) = apply.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            apply.kill()?;
+            apply.wait()?;
+            anyhow::bail!("`stop` did not cancel the apply");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(ended.code(), Some(130));
+    Ok(())
+}

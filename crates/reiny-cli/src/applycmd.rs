@@ -20,7 +20,7 @@ mod notice;
 mod running;
 mod spare;
 mod stopped;
-use running::Running;
+use running::{Running, older_owner};
 use spare::Plan;
 use stopped::StopWatch;
 
@@ -95,6 +95,9 @@ fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
         Some(Err(_)) => None,
         None => stopped::root(args.path.as_deref(), None),
     };
+    if let Err(error) = older_owner(root.as_deref()) {
+        return failed(&protocol, error);
+    }
     let watch = StopWatch::start(root.as_deref(), control)?;
     let running = Running::at(root.as_deref());
     let prepared = (|| {
@@ -177,6 +180,10 @@ fn apply(
             );
         }
         watch.check()?;
+        // Before it is held as `client`, so that nothing of this failure stops it.
+        if let Some(existing) = &existing {
+            existing.require_current()?;
+        }
         running.check(&prepared.root, existing.as_ref())?;
         client = existing;
         if let Some(existing) = &client {

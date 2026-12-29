@@ -1,13 +1,14 @@
 use std::fs::TryLockError;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use super::stop_notice::Note;
 use super::{
-    Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind, IO_TIMEOUT,
-    OpenOptions, Path, PathBuf, PreparedDeployment, Request, Response, Result, START_GRACE,
-    STATUS_VERSION, TcpStream, UNSAVED, bail, ensure, read_frame, write_frame,
+    Action, Context, Control, DeploymentPhase, DeploymentStatus, Duration, ErrorKind,
+    HOSTED_STATUS_VERSION, IO_TIMEOUT, OLDEST_STATUS_VERSION, OpenOptions, Path, PathBuf,
+    PreparedDeployment, Request, Response, Result, START_GRACE, STATUS_VERSION, TcpStream, UNSAVED,
+    bail, ensure, read_frame, write_frame,
 };
 
 /// An authenticated connection capability for one owner incarnation.
@@ -19,6 +20,8 @@ pub struct DeploymentClient {
     root: PathBuf,
     /// Whether the owner's latest answer was `Completed`; shared by clones.
     completed: Arc<AtomicBool>,
+    /// The status version of the owner's latest answer, 0 before the first; shared by clones.
+    version: Arc<AtomicU32>,
 }
 
 impl DeploymentClient {
@@ -70,6 +73,7 @@ impl DeploymentClient {
             control,
             root: root.to_owned(),
             completed: Arc::default(),
+            version: Arc::default(),
         }))
     }
 
@@ -93,11 +97,27 @@ impl DeploymentClient {
         &self.control.owner_generation
     }
 
+    /// Fail if the owner is of an older reiny, which can be looked at and stopped but is
+    /// sent no plan. Asks it only if it has not answered yet.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    pub fn require_current(&self) -> Result<()> {
+        let mut version = self.version.load(Ordering::Acquire);
+        if version == 0 {
+            version = self.request(Action::Status, Some(START_GRACE))?.version;
+        }
+        current(version)
+    }
+
     /// Reconcile a prepared desired state, preserving unchanged processes.
     ///
     /// A successful response confirms reconciliation, not application readiness.
     /// Use [`Self::wait_ready`] to verify application contracts.
+    ///
+    /// # Errors
+    /// Also when the owner is of an older reiny: stop it first.
     pub fn apply(&self, prepared: &PreparedDeployment) -> Result<DeploymentStatus> {
+        self.require_current()?;
         self.request(
             Action::Apply {
                 prepared: Box::new(prepared.clone()),
@@ -112,7 +132,9 @@ impl DeploymentClient {
     /// Shared with `reiny-cli`, not part of the API.
     #[doc(hidden)]
     pub fn begin_apply(&self) -> Result<DeploymentStatus> {
-        self.request(Action::BeginApply, Some(IO_TIMEOUT))
+        let status = self.request(Action::BeginApply, Some(IO_TIMEOUT))?;
+        current(status.version)?;
+        Ok(status)
     }
 
     /// [`Self::apply`] that starts nothing if the deployment has been suspended or has
@@ -124,6 +146,7 @@ impl DeploymentClient {
         prepared: &PreparedDeployment,
         revision: u64,
     ) -> Result<DeploymentStatus> {
+        self.require_current()?;
         self.request(
             Action::ApplySince {
                 prepared: Box::new(prepared.clone()),
@@ -232,6 +255,7 @@ impl DeploymentClient {
 
     /// Wait on the owner's state events, rather than polling status files.
     pub fn wait_ready(&self, timeout: Duration) -> Result<DeploymentStatus> {
+        self.require_current()?;
         self.request(
             Action::WaitReady {
                 timeout_ms: u64::try_from(timeout.as_millis())?,
@@ -259,6 +283,7 @@ impl DeploymentClient {
         let status = decode_response(&mut stream, &self.control.owner_generation)?;
         let completed = status.phase == DeploymentPhase::Completed;
         self.completed.store(completed, Ordering::Release);
+        self.version.store(status.version, Ordering::Release);
         Ok(status)
     }
 
@@ -277,6 +302,23 @@ impl DeploymentClient {
         )?;
         Ok(stream)
     }
+}
+
+fn readable(version: u32) -> Result<()> {
+    ensure!(
+        (OLDEST_STATUS_VERSION..=HOSTED_STATUS_VERSION).contains(&version),
+        "unsupported deployment status version"
+    );
+    Ok(())
+}
+
+fn current(version: u32) -> Result<()> {
+    ensure!(
+        version >= STATUS_VERSION,
+        "the running deployment belongs to an older reiny (status version {version}); stop it \
+         first with `reiny stop`, then apply again"
+    );
+    Ok(())
 }
 
 /// Whether nothing listens where the request was to go.
@@ -406,10 +448,7 @@ pub(super) fn decode_response(
         bail!("{error}");
     }
     let status = response.status.context("owner returned no status")?;
-    ensure!(
-        matches!(status.version, STATUS_VERSION | 3),
-        "unsupported deployment status version"
-    );
+    readable(status.version)?;
     ensure!(
         status.owner_generation == owner_generation,
         "owner incarnation changed"
@@ -425,10 +464,7 @@ pub fn last_status(root: &Path) -> Result<Option<DeploymentStatus>> {
         Err(error) => return Err(error.into()),
     };
     let mut status: DeploymentStatus = serde_json::from_slice(&bytes)?;
-    ensure!(
-        matches!(status.version, STATUS_VERSION | 3),
-        "unsupported deployment status version"
-    );
+    readable(status.version)?;
     status.owner_alive = false;
     Ok(Some(status))
 }
