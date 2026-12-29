@@ -87,13 +87,27 @@ fn count(counters: &Counters, key: &str, result: Result<(u64, String), String>) 
 
 type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-fn send<T>(context: &ComponentContext, port: &str, counters: Counters) -> reiny::Result<Work>
+/// Above any sequence number of a `run`.
+const EAGER: u64 = 1 << 40;
+
+async fn send<T>(
+    context: &ComponentContext,
+    port: &str,
+    eager: bool,
+    counters: Counters,
+) -> reiny::Result<Work>
 where
     T: prost::Message + MessageType + Default + From<(u64, usize)> + 'static,
 {
     let output = context.output::<T>(port)?;
     let key = format!("send:{port}");
     let padding = if port == "ack" { PADDING } else { 0 };
+    if eager {
+        let sent = output.send(T::from((EAGER, 0))).await;
+        let sent = sent.map(|()| (0, String::new()));
+        let key = format!("eager-{key}");
+        count(&counters, &key, sent.map_err(|error| format!("{error:#}")));
+    }
     Ok(Box::pin(async move {
         for sequence in 1..=u64::MAX {
             let sent = output.send(T::from((sequence, padding))).await;
@@ -116,23 +130,38 @@ where
     let key = format!("recv:{port}");
     Ok(Box::pin(async move {
         while let Some(envelope) = input.recv_envelope().await {
-            count(
-                &counters,
-                &key,
-                Ok((envelope.value.sequence(), envelope.source.clone())),
-            );
+            let sequence = envelope.value.sequence();
+            let key = if sequence >= EAGER {
+                format!("eager-{key}")
+            } else {
+                key.clone()
+            };
+            count(&counters, &key, Ok((sequence, envelope.source.clone())));
         }
         count(&counters, &key, Err("input closed".into()));
     }))
 }
 
-fn call<S>(context: &ComponentContext, port: &str, counters: Counters) -> reiny::Result<Work>
+async fn call<S>(
+    context: &ComponentContext,
+    port: &str,
+    eager: bool,
+    counters: Counters,
+) -> reiny::Result<Work>
 where
     S: Service + From<(u64, usize)> + 'static,
     S::Response: Sequenced,
 {
     let client = context.rpc_client::<S>(port)?;
     let key = format!("call:{port}");
+    if eager {
+        let reply = client
+            .call_with_timeout(S::from((EAGER, 0)), CALL_TIMEOUT)
+            .await;
+        let reply = reply.map(|_| (0, String::new()));
+        let key = format!("eager-{key}");
+        count(&counters, &key, reply.map_err(|error| error.to_string()));
+    }
     Ok(Box::pin(async move {
         for sequence in 1..=u64::MAX {
             let reply = client
@@ -160,6 +189,13 @@ where
     Ok(Box::pin(async move {
         while let Some(request) = server.recv().await {
             let sequence = request.value.sequence();
+            if sequence >= EAGER {
+                count(
+                    &counters,
+                    &format!("eager-{key}"),
+                    Ok((sequence, String::new())),
+                );
+            }
             let replied = request.reply(S::Response::from((sequence, 0))).await;
             count(
                 &counters,
@@ -211,6 +247,8 @@ pub(crate) struct Settings {
     /// Changes nothing but the component's fingerprint.
     pub(crate) revision: u32,
     pub(crate) fail_prepare: bool,
+    /// Send and call once in `prepare`, with a sequence number that no `run` reaches.
+    pub(crate) eager: bool,
     pub(crate) prepare_millis: u64,
     /// How long the component takes to stop, after it has reported that it was asked to.
     pub(crate) stop_millis: u64,
@@ -264,7 +302,7 @@ impl Node {
         Ok(())
     }
 
-    fn open(&mut self, context: &ComponentContext) -> reiny::Result<()> {
+    async fn open(&mut self, context: &ComponentContext) -> reiny::Result<()> {
         let settings = self.settings.clone();
         let other = |port: &String| settings.other.contains(port);
         for port in &settings.recv {
@@ -286,17 +324,17 @@ impl Node {
         for port in &settings.send {
             let counters = Arc::clone(&self.counters);
             self.work.push(if other(port) {
-                send::<OtherValue>(context, port, counters)?
+                send::<OtherValue>(context, port, settings.eager, counters).await?
             } else {
-                send::<Value>(context, port, counters)?
+                send::<Value>(context, port, settings.eager, counters).await?
             });
         }
         for port in &settings.call {
             let counters = Arc::clone(&self.counters);
             self.work.push(if other(port) {
-                call::<OtherAsk>(context, port, counters)?
+                call::<OtherAsk>(context, port, settings.eager, counters).await?
             } else {
-                call::<Ask>(context, port, counters)?
+                call::<Ask>(context, port, settings.eager, counters).await?
             });
         }
         Ok(())
@@ -313,6 +351,7 @@ impl Component for Node {
             }
             // The reason reaches the owner only as a code; the host log keeps the text.
             self.open(context)
+                .await
                 .inspect_err(|error| eprintln!("{}: {error:#}", context.id()))?;
             if !self.settings.events.is_empty() {
                 let events = TcpStream::connect(&self.settings.events)?;

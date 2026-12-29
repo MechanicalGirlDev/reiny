@@ -1,5 +1,8 @@
 //! Native recorder registration before a real typed SDK publisher process exists.
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use std::io::{BufRead, Write};
 use std::process::Stdio;
 use std::time::Duration;
@@ -249,7 +252,8 @@ async fn bag_ready_precedes_typed_publisher_and_preserves_first_sample() -> Resu
             child.id().context("publisher PID")?
         );
         publisher = Some(child);
-        let (mut control, _) = tokio::time::timeout(DEADLINE, listener.accept()).await??;
+        let (mut control, _) =
+            tokio::time::timeout(DEADLINE, accepting::program(&listener)).await??;
         let mut announced = [0; 32];
         let count = tokio::time::timeout(DEADLINE, control.read(&mut announced)).await??;
         ensure!(count > 0, "publisher did not announce");

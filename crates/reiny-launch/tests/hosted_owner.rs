@@ -1,5 +1,8 @@
 //! Owner-boundary fault peers. Real SDK traffic lives in the CLI placement test.
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
