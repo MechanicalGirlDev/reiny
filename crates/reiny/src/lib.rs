@@ -623,3 +623,6 @@ pub mod prelude {
         Subscriber,
     };
 }
+
+#[cfg(test)]
+mod test_accepting;

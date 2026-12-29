@@ -1,5 +1,7 @@
 //! A foreground `apply` of a component deployment fails if its stop cannot be recorded.
 
+use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -7,6 +9,21 @@ use anyhow::{Context, Result, ensure};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::fixture::{DEADLINE, Events, Fixture, Hosts};
+
+/// A directory in the place of a file, which can then not be written. The owner may write
+/// the file again between the two steps; they are then taken again.
+fn block(path: &Path) -> Result<()> {
+    let mut tries = 100;
+    loop {
+        std::fs::remove_file(path)?;
+        match std::fs::create_dir(path) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && tries > 1 => {
+                tries -= 1;
+            }
+            made => return Ok(made?),
+        }
+    }
+}
 
 pub(super) async fn foreground(hosts: &Hosts, endpoint: &str) -> Result<()> {
     let mut events = Events::listen().await?;
@@ -46,9 +63,7 @@ pub(super) async fn foreground(hosts: &Hosts, endpoint: &str) -> Result<()> {
     })
     .await
     .context("the record never caught up")??;
-    let record = fixture.path().join(".reiny/state.json");
-    std::fs::remove_file(&record)?;
-    std::fs::create_dir(&record)?;
+    block(&fixture.path().join(".reiny/state.json"))?;
 
     let stopped = fixture
         .cli(&["stop", &fixture.path().to_string_lossy()])

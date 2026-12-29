@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Ctrl+C ends an `apply` sooner when its owner does not answer
+
+- `apply` asks a running owner up to three times before it sends the plan, and each time
+  it waited up to 30 s for an owner that does not answer, Ctrl+C or not: with
+  `--prepared` the command could take 90 s to end. After Ctrl+C, SIGTERM, SIGHUP or a
+  `reiny stop` a cancelled `apply` now ends within about 5 s in most places, and within
+  about 15 s where the owner falls silent right after it has answered the first lookup:
+  the two questions that follow (5 s each) are not cut short. While the plan itself is
+  being sent, it still waits for the answer, about 33 s as before.
+- An owner that needs more than 5 s to answer a cancelled `apply` leaves only
+  `cancelled`, without the note that the deployment goes on.
+
+### `apply` says when the running owner does not answer as it begins
+
+- Such an `apply` cannot protect against a failure that comes while it is under way: it
+  may start everything again, as with 0.12.2. It now warns about that; until now only
+  `--log-level debug` showed it. An owner of 0.12.2 or before never answers, and any
+  owner may be too busy or hung.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its
