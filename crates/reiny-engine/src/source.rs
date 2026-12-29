@@ -8,9 +8,10 @@ use reiny_core::host_protocol::{FailureCode, TransportSettings};
 use crate::{BoxFuture, Engine, Result};
 
 /// The engine configuration handed to an owned child process: written to `file_name` in the
-/// child's runtime directory and passed as `flag <path>`.
+/// child's runtime directory and passed as `flag <path>`, or as `--engine-config <path>` when
+/// the module was itself given `--engine`. A source whose modules own children takes both.
 pub struct ChildEngineConfig {
-    /// The command-line flag the child's engine source understands.
+    /// The source's own flag for the file, used when the module was not given `--engine`.
     pub flag: &'static str,
     /// The file name inside the child's runtime directory.
     pub file_name: &'static str,
