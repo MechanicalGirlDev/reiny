@@ -162,7 +162,8 @@ fn a_request_without_an_answer_ends_the_lease_itself() -> Result<()> {
     let (lease, _read) = crate::deployment::lease::OwnerLease::hand_to(
         &mut crate::deployment::Command::new("true"),
     )?;
-    super::super::retiring::request(&Silent, "module", Some(&lease));
+    let unanswered = std::sync::atomic::AtomicBool::new(false);
+    super::super::retiring::request(&Silent, "module", Some(&lease), &unanswered);
     assert!(!lease.is_read(), "still open");
     Ok(())
 }

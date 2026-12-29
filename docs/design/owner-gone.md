@@ -27,8 +27,9 @@ it covers SIGKILL, SIGQUIT, a crash and an OOM kill of the owner process alone.
 - The owner also closes `W` of one module when it is stopping that module and the
   stop request got no answer, from the thread that made the request, so that nothing
   else the owner does can delay it: the module then shuts down the same way, so that a bus
-  that hangs does not cost its cleanup. A pipe per module, so that no other module is
-  touched. Owned children inherit their parent module's pipe.
+  that hangs does not cost its cleanup. After a request that got no answer, the next ones
+  of the same stop close `W` as they are made. A pipe per module, so that no other module
+  is touched. Owned children inherit their parent module's pipe.
 - The SDK (`run_with` and `ModuleContext::open`, so every language) uses the
   descriptor only if it is a pipe with the named device and inode, and looks again
   at its end of file, before anything is stopped. Anything else is left alone, with

@@ -1259,11 +1259,11 @@ fn every_order_of_answers_marks_and_stops_judges_as_stated() -> Result<()> {
 }
 
 /// Asks beside the loop that are never answered; the senders say which are still wanted.
-type Unanswered =
+type SilentStop =
     std::sync::Arc<Mutex<Vec<std::sync::mpsc::SyncSender<Result<super::super::asking::Heard>>>>>;
 
-fn never_answered(deployment: &mut Deployment) -> Unanswered {
-    let asked = Unanswered::default();
+fn never_answered(deployment: &mut Deployment) -> SilentStop {
+    let asked = SilentStop::default();
     let senders = std::sync::Arc::clone(&asked);
     deployment.owner.ask = Box::new(move |_, _| {
         let (answer, answers) = std::sync::mpsc::sync_channel(1);
@@ -1442,4 +1442,117 @@ fn a_stop_does_not_take_a_healthy_module_with_a_mark_for_faulty() -> Result<()> 
     );
     assert_ne!(phase_of(&deployment, &logger), DeploymentPhase::Failed);
     Ok(())
+}
+
+/// A module that ends when its lease does, and says so first.
+#[cfg(target_os = "linux")]
+const ENDS_WITH_ITS_LEASE: &str =
+    "fd=${REINY_OWNER_LEASE%%:*}; cat /proc/self/fd/$fd >/dev/null; : >told; exec sleep 60";
+
+/// A faulty module whose request fails after `takes`, and a healthy one whose request is never
+/// answered: it looks whether that one is told while it waits.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LeftUnanswered {
+    takes: Mutex<Duration>,
+    unready: std::sync::atomic::AtomicBool,
+    told_in: Mutex<std::path::PathBuf>,
+    told: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(target_os = "linux")]
+impl ModuleObserver for LeftUnanswered {
+    fn ready(&self, namespace: &str) -> Result<bool> {
+        Ok(!(namespace.ends_with("/a-logger") && self.unready.load(Ordering::SeqCst)))
+    }
+
+    fn request_stop(&self, namespace: &str) -> Result<()> {
+        if namespace.ends_with("/a-logger") {
+            std::thread::sleep(*self.takes.lock().unwrap_or_else(PoisonError::into_inner));
+        } else if namespace.ends_with("/driver") {
+            let told = self.told_in.lock().unwrap_or_else(PoisonError::into_inner);
+            let until = Instant::now() + STOP_GRACE / 2;
+            while !told.exists() && Instant::now() < until {
+                std::thread::sleep(TICK);
+            }
+            self.told.store(told.exists(), Ordering::SeqCst);
+        }
+        anyhow::bail!("no answer")
+    }
+}
+
+/// Whether the driver is told while its own request waits, in a stop during which the request to
+/// a faulty module has failed after `takes`.
+#[cfg(target_os = "linux")]
+fn told_without_waiting(takes: Duration) -> Result<bool> {
+    let observer: &'static LeftUnanswered = Box::leak(Box::default());
+    let others = [("a-logger", STAY_UP), ("driver", ENDS_WITH_ITS_LEASE)];
+    let mut deployment = Deployment::observed_beside(STAY_UP, observer, &others)?;
+    deployment.accept_reports()?;
+    *observer
+        .takes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = takes;
+    *observer
+        .told_in
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = deployment.owner.desired.root.join("told");
+    let logger = deployment.sibling("a-logger");
+    let generation = deployment.owner.status.modules[&logger].generation;
+    let report = deployment.owner.launcher.directory(generation);
+    std::fs::write(report.join("report.json.withdrawn"), "")?;
+    observer.unready.store(true, Ordering::SeqCst);
+    deployment.owner.observe()?;
+    deployment.owner.stop_all()?;
+    Ok(observer.told.load(Ordering::SeqCst))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bus_that_left_a_request_unanswered_is_not_waited_for_again() -> Result<()> {
+    assert!(told_without_waiting(STOP_GRACE)?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_request_refused_at_once_leaves_the_others_their_wait() -> Result<()> {
+    assert!(!told_without_waiting(Duration::ZERO)?);
+    Ok(())
+}
+
+/// With the driver told along with everyone else, a controller whose fault has not been noticed
+/// would lose it while it still parks.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_request_left_unanswered_in_an_earlier_stop_is_forgotten() -> Result<()> {
+    let observer: &'static LeftUnanswered = Box::leak(Box::default());
+    let others = [("a-logger", STAY_UP), ("driver", ENDS_WITH_ITS_LEASE)];
+    let mut deployment = Deployment::observed_beside(STAY_UP, observer, &others)?;
+    deployment.accept_reports()?;
+    *observer
+        .told_in
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = deployment.owner.desired.root.join("told");
+    let unanswered = Arc::clone(&deployment.owner.retiring.unanswered);
+
+    unanswered.store(true, Ordering::SeqCst);
+    deployment.owner.observe()?;
+    assert!(!unanswered.load(Ordering::SeqCst), "after a pass");
+
+    unanswered.store(true, Ordering::SeqCst);
+    deployment.owner.finish_retiring()?;
+    assert!(!unanswered.load(Ordering::SeqCst), "as an apply begins");
+
+    unanswered.store(true, Ordering::SeqCst);
+    deployment.owner.stop_all()?;
+    assert!(!observer.told.load(Ordering::SeqCst), "told at once");
+    Ok(())
+}
+
+#[test]
+fn an_answer_shows_that_the_bus_is_not_silent() {
+    let unanswered = std::sync::atomic::AtomicBool::new(true);
+    super::super::retiring::request(&Recorded::default(), "module", None, &unanswered);
+    assert!(!unanswered.load(Ordering::SeqCst));
 }

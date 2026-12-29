@@ -871,6 +871,7 @@ const CLEANS: &str = r#"#!/bin/sh
 trap '' TERM INT HUP
 printf '%s' "$1" > "$REINY_MODULE_REPORT.tmp" && mv "$REINY_MODULE_REPORT.tmp" "$REINY_MODULE_REPORT"
 cat "/proc/self/fd/${REINY_OWNER_LEASE%%:*}" > /dev/null
+sleep "${3:-0}"
 : > "$2"
 "#;
 
@@ -1168,7 +1169,9 @@ fn a_bus_silent_during_an_apply_keeps_no_cleanup_back() -> Result<()> {
 #[test]
 fn a_stop_without_answers_lets_a_reported_module_clean_up_first() -> Result<()> {
     let directory = tempfile::tempdir()?;
-    let plan = cleaning(directory.path(), &["a", "b"], false)?;
+    let mut plan = cleaning(directory.path(), &["a", "b"], false)?;
+    // `a` takes its time: asked together with it, `b` would note its cleanup first.
+    plan.nodes[0].run.args.push("1".into());
     let root = plan.root.clone();
     let stub = Stub::new(YES, HANG);
     let running = Running::serving(directory, plan, stub.clone())?;
@@ -1192,10 +1195,8 @@ fn a_stop_without_answers_lets_a_reported_module_clean_up_first() -> Result<()> 
     let cleaned = |name: &str| std::fs::metadata(root.join(name))?.modified();
     let (first, second) = (cleaned("a")?, cleaned("b")?);
     let between = second.duration_since(first).context("b before a")?;
-    ensure!(
-        between >= Duration::from_secs(1),
-        "{between:?} between them"
-    );
+    // The bus has kept the request to `a` for nothing: `b` does not wait another 2 s.
+    ensure!(between < Duration::from_secs(1), "{between:?} between them");
     Ok(())
 }
 

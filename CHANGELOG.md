@@ -16,6 +16,13 @@
 - Both `reiny` and the running owner have to be 0.12.3. With an older one on either
   side, `apply` behaves as it did.
 
+### A stop on a silent bus reaches the healthy modules sooner
+
+- A stop that first waits for a faulty module kept each request to stop for 2 s when the
+  bus did not answer, one after the other. Once a request has waited its 2 s in vain, the
+  next ones of the same stop end the module's lease along with the request, unless one is
+  answered meanwhile. The healthy modules so begin their cleanup about 2 s sooner.
+
 ## 0.12.2 - 2026-12-27
 
 `run` and `apply` clean up on SIGTERM and SIGHUP, an output that takes nothing no longer

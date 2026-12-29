@@ -923,11 +923,14 @@ impl Owner<'_> {
         // Ask all of them at once: a request can wait for its whole timeout, and
         // that must not hold back the request to another module.
         let observer = self.observer;
+        let unanswered = &*self.retiring.unanswered;
         std::thread::scope(|scope| {
             for name in names {
                 if self.children.contains_key(name) {
                     let lease = self.launcher.lease(name);
-                    scope.spawn(move || retiring::request(observer, name, lease.as_ref()));
+                    scope.spawn(move || {
+                        retiring::request(observer, name, lease.as_ref(), unanswered);
+                    });
                 }
             }
         });

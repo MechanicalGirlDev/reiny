@@ -1,8 +1,8 @@
 //! The pipe by which a module learns that its owner is gone, one for each module. The owner
 //! never writes to it and holds its only write end until the process ends, so that the end of
 //! that process closes it. It closes one before that only to ask a module to stop whose stop
-//! request got no answer, from the thread that made the request. See
-//! `docs/design/owner-gone.md`.
+//! request got no answer, or is made after another one got none in the same stop, from the
+//! thread that makes the request. See `docs/design/owner-gone.md`.
 
 #[cfg(unix)]
 use std::sync::{Arc, Mutex, PoisonError};
