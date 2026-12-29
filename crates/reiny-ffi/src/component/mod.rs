@@ -120,7 +120,11 @@ impl Context {
             1 => Ok(()),
             0 => Err(Error::new(
                 STATE,
-                "communication effects are forbidden during preparation",
+                format!(
+                    "component '{}' cannot send, receive, call or reply before run(), and nothing \
+                     is queued for later: open the port in prepare() and use it from run()",
+                    self.inner.id()
+                ),
             )),
             _ => Err(Error::new(
                 CLOSED,

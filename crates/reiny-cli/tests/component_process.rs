@@ -17,6 +17,9 @@ mod unrecorded;
 #[path = "component_process/unrecorded_stop.rs"]
 mod unrecorded_stop;
 
+#[path = "../../reiny/src/test_accepting.rs"]
+mod accepting;
+
 use anyhow::{Context, Result, ensure};
 use fixture::{DEADLINE, Events, Fixture, Hosts, describe, success};
 use reiny_engine_zenoh::zenoh::{self, Wait};

@@ -4,11 +4,15 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use reiny_launch::{DeploymentClient, DeploymentPhase, DeploymentStatus};
+use reiny_launch::{DeploymentPhase, DeploymentStatus};
 
+use super::running::find_owner;
 use crate::control::Control;
 
 const POLL: Duration = Duration::from_millis(50);
+/// How long a cancelled `apply` asks for the owner that it reports on, which may be busy
+/// for a few seconds.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What became of the plan this `apply` had for a running owner.
 pub(super) enum Plan {
@@ -40,7 +44,9 @@ impl Spared {
 pub(super) fn unsent(path: Option<&Path>, control: &Control) -> Option<Spared> {
     control.check().err()?;
     let root = crate::modulecmd::root_dir(path?).ok()?;
-    let client = DeploymentClient::find(&root).ok()??;
+    // Ctrl+C has been pressed by now, so an owner that does not answer is not waited for.
+    let asked = Instant::now();
+    let client = find_owner(&root, || asked.elapsed() >= PATIENCE).ok()??;
     spare(|| client.status(), control, &root, &Plan::NotSent)
 }
 

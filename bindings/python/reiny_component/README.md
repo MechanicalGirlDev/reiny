@@ -52,7 +52,9 @@ In `prepare`, open only declared named endpoints with `input`, `output`,
 `rpc_client`, `rpc_server`, and optionally `watch_input_ready`. Each schema is an
 owned `native.schema(protobuf_name, fingerprint, fingerprint_version=2)` handle.
 Derive fingerprints from Reiny's descriptor tooling; the adapter does not hash
-messages or infer authority from a schema. Payloads are copied opaque protobuf
+messages or infer authority from a schema. Until `run`, sending, receiving,
+calling and replying raise `ReinyError` with status `INVALID_STATE`; nothing is
+queued. Payloads are copied opaque protobuf
 `bytes`; matching fingerprints do not prove valid decoding.
 
 `Publisher.send`, `Subscription.receive`/`stats`, `Message.payload`/`source`/

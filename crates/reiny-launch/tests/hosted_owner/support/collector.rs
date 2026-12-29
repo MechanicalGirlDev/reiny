@@ -22,10 +22,13 @@ impl Collector {
             sender,
         } = self;
         let mut readers = Vec::new();
-        for _ in 0..2 {
+        while readers.len() < 2 {
             let (stream, _) = listener.accept()?;
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            if !crate::accepting::begins(&stream, crate::accepting::text) {
+                continue;
             }
             stream.set_read_timeout(Some(DEADLINE))?;
             let sockets = Arc::clone(&sockets);

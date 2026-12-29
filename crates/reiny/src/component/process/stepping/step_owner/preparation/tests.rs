@@ -95,7 +95,7 @@ async fn collect_at_limit(initial_bytes: usize) -> crate::Result<()> {
         crate::Result::<()>::Ok(())
     });
     let budget = Duration::from_secs(60);
-    let (stream, _) = timeout(budget, listener.accept()).await??;
+    let (stream, _) = timeout(budget, crate::test_accepting::host(&listener)).await??;
     let mut channel = Channel {
         stream,
         identity,
