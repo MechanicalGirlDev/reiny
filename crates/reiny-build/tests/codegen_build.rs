@@ -535,3 +535,45 @@ fn a_leaf_response_that_is_not_the_service_response_does_not_compile() {
         "{stderr}"
     );
 }
+
+/// A consumer compiles no proto, so its typed ports name the types of the schema crates.
+#[test]
+fn leaf_ports_in_a_schema_consumer_use_the_shared_types() {
+    let project = Project::new("consumer");
+    project.file(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"msg\", \"app\"]\nresolver = \"3\"\n",
+    );
+    project.package("msg", "consumer-msg", "links = \"consumer-msg\"\n", "");
+    project.package(
+        "app",
+        "consumer-app",
+        "",
+        "consumer-msg = { path = '../msg' }\n",
+    );
+    project.file("msg/src/lib.rs", "reiny::schema!();\n");
+    project.file(
+        "schema.yaml",
+        "version: 3\nschema:\n  shared_types:\n\
+         \x20   Command: {proto: proto/command.proto, message: robot.Command}\n\
+         \x20 schema_crates:\n    msg: {crate: consumer-msg, protos: [proto/command.proto]}\n\
+         \x20 projects:\n    consumer-app: {types: [Command]}\n",
+    );
+    project.file(
+        "proto/command.proto",
+        &format!("{PROTO}package robot;\nmessage Command {{}}\n"),
+    );
+    project.file(
+        "app/main.yaml",
+        "version: 5\nimpl: {bin: consumer-app}\nin: {command: robot.Command}\n",
+    );
+    project.file(
+        "app/src/main.rs",
+        "reiny::schema!();\n\
+         #[allow(dead_code)]\n\
+         fn open(context: &reiny::ModuleContext) -> reiny::Result<reiny::Subscriber<shared_types::Command>> {\n\
+         \x20   ports::consumer_app::input::command(context)\n}\n\
+         fn main() {}\n",
+    );
+    project.succeed("build");
+}
