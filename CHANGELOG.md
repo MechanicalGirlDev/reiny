@@ -9,6 +9,13 @@
   take 60 s to end. Ctrl+C, SIGTERM, SIGHUP or a `reiny stop` now end these waits at
   once. A cancelled `apply` then waits at most 5 s for the owner that it reports on.
 
+### `apply` says when the running owner does not answer as it begins
+
+- Such an `apply` cannot protect against a failure that comes while it is under way: it
+  may start everything again, as with 0.12.2. It now warns about that; until now only
+  `--log-level debug` showed it. An owner of 0.12.2 or before never answers, and any
+  owner may be too busy or hung.
+
 ## 0.12.3 - 2026-12-30
 
 An `apply` no longer starts everything again over a failure that came while it was on its

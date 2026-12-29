@@ -155,6 +155,12 @@ fn plans_sent(stand_in: Owner, said: &str) -> Result<Vec<Value>> {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(said), "{stderr}");
+    // Only an owner that does not answer the question is warned about.
+    assert_eq!(
+        stderr.contains("everything may be started again"),
+        !stand_in.knows,
+        "{stderr}"
+    );
     let requests = requests.lock().ok().context("requests")?.clone();
     Ok(requests
         .into_iter()

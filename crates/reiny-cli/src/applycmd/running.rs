@@ -63,7 +63,12 @@ impl Running {
                 // time limit, a refused connection or an owner that has just gone end
                 // here too. Such an `apply` is judged by `check` alone.
                 Err(error) => {
-                    tracing::debug!(%error, "the owner cannot be told what this apply saw");
+                    tracing::warn!(
+                        %error,
+                        "the running owner did not answer the question this apply begins with \
+                         (an owner of reiny 0.12.2 or before never does): if the deployment \
+                         fails while this apply is under way, everything may be started again"
+                    );
                     owner.status().ok().map(|status| (None, status))
                 }
             }
