@@ -163,6 +163,7 @@ impl ModuleContext {
             Registration::of::<T>(contract, self.port_endpoint(name, false)?, &live)?;
         let key = Key::output(self.domain(), self.endpoint_namespace(), name, T::TYPE_NAME);
         let publisher = Publisher::declare(self.engine.as_ref(), &key, &stream_qos(contract))?
+            .gated(self.shutdown_handle())
             .retain_port_lease(Box::new(self.port_lease(live)));
         ports.outputs.insert(name.to_string(), registration);
         Ok(publisher)
@@ -180,7 +181,8 @@ impl ModuleContext {
             Arc::clone(&self.engine),
             key,
             Box::new(self.port_lease(live)),
-        );
+        )
+        .gated(self.shutdown_handle());
         ports.inputs.insert(name.to_string(), registration);
         Ok(caller)
     }

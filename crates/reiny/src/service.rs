@@ -113,8 +113,7 @@ impl<S: Service> RpcServer<S> {
                 }
                 Err(e) => {
                     tracing::warn!(ty = S::TYPE_NAME, error = %e, "skipping undecodable request");
-                    if let Err(error) = request.reply_err(format!("undecodable request: {e}")).await
-                    {
+                    if let Err(error) = request.reject(format!("undecodable request: {e}")) {
                         tracing::warn!(%error, "reply_err failed");
                     }
                 }
@@ -172,6 +171,11 @@ pub struct RpcClient<S> {
 }
 
 impl<S: Service> RpcClient<S> {
+    pub(crate) fn gated(mut self, gate: Shutdown) -> Self {
+        self.core.gate = gate;
+        self
+    }
+
     pub(crate) fn declare(engine: Arc<dyn Engine>, key: Key, lease: Guard) -> Self {
         Self {
             _lease: Some(lease),
@@ -191,6 +195,7 @@ impl<S: Service> RpcClient<S> {
                 key,
                 request_schema: S::SCHEMA_FINGERPRINT,
                 response_schema: S::Response::SCHEMA_FINGERPRINT,
+                gate: Shutdown::default(),
             },
             timeout,
             exact_target,

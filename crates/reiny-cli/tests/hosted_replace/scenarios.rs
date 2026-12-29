@@ -950,11 +950,14 @@ fn stuck(deployment: &Deployment) -> Result<(std::path::PathBuf, std::path::Path
     let root = deployment.root();
     let (source, shim) = (root.join("stuck.c"), root.join("stuck.so"));
     std::fs::write(&source, STUCK)?;
-    let built = std::process::Command::new("cc")
+    // In the scene's own directory: `ld` also looks for libraries where it is run, which for a
+    // test is the source tree, and that may lie on a file system that hangs.
+    let mut cc = std::process::Command::new("cc");
+    cc.current_dir(root)
         .args(["-shared", "-fPIC", "-o"])
         .args([&shim, &source])
-        .arg("-ldl")
-        .status()?;
+        .arg("-ldl");
+    let built = super::fixture::run(&mut cc)?.status;
     ensure!(built.success(), "cc");
     Ok((shim, root.join("stuck")))
 }
@@ -1277,5 +1280,59 @@ fn replace_without_a_record((hangs, suspend, all): (bool, bool, bool)) -> Result
         outcome?;
     }
     drop(main.stop());
+    Ok(())
+}
+
+/// A replaced host prepares while the kept ones run and drive: nothing that it sends or
+/// calls in `prepare` reaches them.
+pub(super) fn a_replacement_sends_nothing_from_prepare() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    let source = &mut layout.part("source").settings;
+    source.eager = true;
+    let tried: Vec<String> = (source.send.iter().map(|port| format!("eager-send:{port}")))
+        .chain(source.call.iter().map(|port| format!("eager-call:{port}")))
+        .collect();
+    ensure!(!tried.is_empty(), "the replaced component drives nothing");
+    live.change(&layout)?;
+    live.replaced(&before, &["producer"])?;
+    net.events.grows(&ALL, 3)?;
+    for counter in &tried {
+        ensure!(
+            net.events.number("source", counter, "err") == 1
+                && net.events.number("source", counter, "ok") == 0,
+            "{counter} was not refused"
+        );
+    }
+    let reached = ALL
+        .iter()
+        .chain(&[("worker", "recv:work"), ("beat", "serve:far")])
+        .flat_map(|(component, _)| {
+            [
+                "recv:data",
+                "recv:ack",
+                "serve:far",
+                "serve:lost",
+                "recv:work",
+            ]
+            .map(|c| (*component, c))
+        })
+        .filter(|(component, counter)| {
+            net.events
+                .number(component, &format!("eager-{counter}"), "ok")
+                > 0
+        })
+        .collect::<Vec<_>>();
+    ensure!(reached.is_empty(), "reached the running ones: {reached:?}");
+    drop(main.stop());
+    println!("a replacement sends nothing from prepare: passed");
     Ok(())
 }

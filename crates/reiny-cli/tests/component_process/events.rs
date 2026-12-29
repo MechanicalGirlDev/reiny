@@ -44,6 +44,9 @@ impl Events {
                         };
                         let sender = sender.clone();
                         readers.spawn(async move {
+                            if !crate::accepting::begins_tokio(&socket, crate::accepting::text).await {
+                                return;
+                            }
                             let (reader, writer) = socket.into_split();
                             let mut command = Some(writer);
                             let mut lines = BufReader::new(reader).lines();

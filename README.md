@@ -125,7 +125,7 @@ have `main.yaml`; Rust payload catalogs live in `schema.yaml`. The wiring rules 
 [`docs/modules.md`](docs/modules.md).
 
 ```sh
-cargo install reiny-cli --version 0.12.3 --locked   # installs the `reiny` command
+cargo install reiny-cli --version 0.12.4 --locked   # installs the `reiny` command
 reiny new my-module
 reiny check my-module      # validate and show the type → topic map (no build)
 
@@ -277,8 +277,10 @@ The [example](crates/reiny/examples/component_host.rs) shows the whole contract:
   `recv_shared_envelope` pass the same `Arc` between components, as described
   under [shared delivery](#shared-delivery-inside-one-process).
 
-A `Component` has three hooks. `prepare` opens and keeps its endpoint handles;
-it must not publish or spawn detached work. The host then validates that the
+A `Component` has three hooks. `prepare` opens and keeps its endpoint handles
+and must not spawn detached work;
+`send`, `call` and
+`reply` are errors until `run`, and nothing is queued. The host then validates that the
 prepared reports form the declared closed graph and commits readiness before
 any `run` starts. `run` is a service: returning before shutdown counts as a
 failure (`UnexpectedExit`). `stop` receives a `StopReason` after the active

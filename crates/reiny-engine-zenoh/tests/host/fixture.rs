@@ -92,7 +92,7 @@ impl Fixture {
                 Some(Box::new(ZenohOptions::default())),
             )
         });
-        let (stream, _) = timeout(BUDGET, listener.accept()).await??;
+        let (stream, _) = timeout(BUDGET, crate::accepting::host(&listener)).await??;
         let stream = stream.into_std()?;
         let close = stream.try_clone()?;
         Ok(Self {
