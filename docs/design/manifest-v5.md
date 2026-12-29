@@ -571,14 +571,14 @@ It is an ordinary startup error.
 - The launcher spawns every module before it looks at any of them (`deployment/owner.rs:491`), so other modules **have** started.
 - With `report` (not `suspend_deployment`) they keep running while `apply` waits, up to `--ready-timeout` (default 30 s). If `apply` then fails, it stops the deployment when this `apply` started it or nothing is left to run; otherwise running modules are left running. Changing a component deployment replaces only the affected hosts (`docs/modules.md`).
 
-**A binary older than v5** ignores `--engine` and `--engine-config` (unknown arguments go to `extra_args`, `runtime/mod.rs:212-343`), opens zenoh with **default settings**, and can publish at once: publishing does not wait for `ready()`. If it reports, it is rejected on the first start: at most `START_GRACE` (30 s) until `ready()`, one launcher tick (20 ms), and `STOP_GRACE` (2 s) to stop it (`deployment.rs:25-27`). If it exits without reporting, it gets up to 3 starts.
+**A binary built with 0.12** is given bindings of version 4 (see below), refuses them and exits before it opens its engine. It writes no report, so this is a failed start: up to 3 starts. Only a program that opens its engine itself before `open` is connected until `open` refuses the bindings, with **default settings**, because it ignores `--engine` and `--engine-config` (unknown arguments go to `extra_args`, `runtime/mod.rs:212-343`).
 
 **Considered, not adopted:**
 
 - A marker embedded in the binary and read before spawn: it needs a macro-emitted static, a second declaration for binaries without the macro and a scanner, and its survival under LTO and strip is unverified.
 - A dedicated exit status for a mismatch: it needs a typed error, a `main` boundary that maps it, propagation through parents and a report written by a failing process, and hand-written `main`s still escape it. The failed-start limit needs none of this.
 
-**The bindings version keeps an old binary off the bus** (decided by nop on 2026-12-30; it replaces the decision of 2026-12-22 that the bindings do not change). The SDK takes bindings of version 3 and 4. The launcher writes 4 only for version 5 deployments, and an owned child gets the version of its parent. The shape of the bindings does not change, and hand-written and frozen bindings of version 3 stay valid. A 0.12.3 binary refuses version 4 before it opens its engine (`unsupported module bindings version`, tried with the released SDK), so it does not reach the bus with default settings. **Limit:** a program that opens its engine itself before `open` is not covered; it has connected by then, and the checks above are what remains.
+**The bindings version keeps an old binary off the bus** (decided by nop on 2026-12-30; it replaces the decision of 2026-12-22 that the bindings do not change). The SDK takes bindings of version 3 and 4. The launcher writes 4 only for version 5 deployments, and an owned child gets the version of its parent. The shape of the bindings does not change, and hand-written and frozen bindings of version 3 stay valid. A 0.12.3 binary refuses version 4 before it opens its engine (`unsupported module bindings version`, tried with the released SDK), so it does not reach the bus with default settings. **Limit:** a program that opens its engine itself before `open` is not covered; it is connected until `open` refuses the bindings.
 
 **The launcher needs the engine too.** Readiness and stop go over the bus, and `reiny-cli`'s `BusObserver` is written directly against zenoh (`modulecmd/observer.rs:6-60`). The `ModuleObserver` trait in `reiny-launch` (`deployment.rs:37`) is the replacement point. The CLI carries engines as features and fails at `plan` for an `engine` id it does not have. An engine without liveliness (link) cannot be used for managed deployments.
 
@@ -879,7 +879,7 @@ PR 0 is independent. PR 2 and PR 4 depend on the `refactor/engine-crates` PR; PR
 | 6 | `reiny generate ports --lang python` | send/receive test over UniFFI using the generated functions |
 | 7 | consumer upgrades: CE, HS | CE: `check-wiring.sh` passes with an unchanged jq program; `smoke-runtime.sh` expects report version 4. HS: fixtures and `check_layout.py` |
 
-**Added to row 4** (section 8, bindings version): the SDK takes bindings version 3 and 4, the launcher writes 4 only for a version 5 deployment, an owned child gets its parent's version, and hand-written bindings stay valid. Tests: a 0.12.3 binary given version 4 ends without connecting; a child of a version 3 parent is given 3. "Bindings identical to before conversion" holds except for this number.
+**Added to row 4** (section 8, bindings version): the SDK takes bindings version 3 and 4, the launcher writes 4 only for a version 5 deployment, an owned child gets its parent's version, and hand-written bindings stay valid. Tests: a 0.12.3 binary given version 4 ends without connecting; a child of a parent with version 3 bindings is given 3. "Bindings identical to before conversion" holds except for this number.
 
 ## 14. Risks
 

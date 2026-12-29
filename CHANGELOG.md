@@ -26,8 +26,8 @@ are new required methods.
   compares it yet. Code that builds a `ModuleReport` has to set `engine`.
 - **Stop every deployment with `reiny stop` before you update.** A running 0.12 owner stays
   0.12 also after the CLI is updated: it refuses the report of a module or component host of
-  this release (a host: its compatibility), and an `apply` with rebuilt binaries over it
-  stopped the whole deployment. With the status versions of this release the new CLI refuses
+  this release (a host: its compatibility), and an `apply` over it stopped the whole
+  deployment when every binary had been rebuilt. With the status versions of this release the new CLI refuses
   that `apply` and changes nothing.
 - A process module built with 0.12 still starts under the new owner; a component host built
   with 0.12 does not. An owned child of this release does not start under a parent built
