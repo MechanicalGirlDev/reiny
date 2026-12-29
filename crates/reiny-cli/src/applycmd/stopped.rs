@@ -124,6 +124,20 @@ impl StopWatch {
         if !self.stopped() {
             return error;
         }
+        let error = if self
+            .note
+            .notice
+            .as_ref()
+            .is_some_and(StopNotice::dated_ahead)
+        {
+            error.context(
+                "`.reiny/stop-request` is dated later than now, so it counts as a stop asked \
+                 for just now; run `reiny stop` once more to renew it (also if it then finds nothing \
+                 to stop)",
+            )
+        } else {
+            error
+        };
         // Kept as context so that the error still reads as a cancellation.
         match self.root.as_deref().filter(|root| may_run(root)) {
             Some(root) => error.context(format!(

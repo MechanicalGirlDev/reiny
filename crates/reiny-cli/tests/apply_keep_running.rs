@@ -1056,6 +1056,50 @@ fn reiny_stop_while_apply_waits_for_its_prepared_file_starts_nothing() -> Result
     Ok(())
 }
 
+/// A clock that was set back leaves a stop request dated ahead of it, which reads as just
+/// asked for. The `apply` it refuses says so, and another `reiny stop` renews the request.
+#[test]
+fn a_stop_request_dated_later_than_now_says_how_to_renew_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.start_healthy()?;
+    let prepared = reiny_in(&deployment, &["prepare", ".", "--out", "plan.json"]).output()?;
+    ensure!(prepared.status.success(), "{}", stderr(&prepared));
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    let note = deployment.root.path().join(".reiny/stop-request");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&note)?
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
+    let apply = [
+        "apply",
+        "--detach",
+        "--prepared",
+        "plan.json",
+        "--ready-timeout",
+        READY,
+    ];
+
+    let refused = reiny_in(&deployment, &apply).output()?;
+
+    let message = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(130), "{message}");
+    assert!(
+        message.contains("dated later than now") && message.contains("`reiny stop` once more"),
+        "{message}"
+    );
+    // Nothing runs, which `stop` reports as a failure; it renews the request all the same.
+    let again = deployment.command(&["stop"]).output()?;
+    assert!(
+        stderr(&again).contains("no live owner"),
+        "{}",
+        stderr(&again)
+    );
+    let applied = reiny_in(&deployment, &apply).output()?;
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    Ok(())
+}
+
 /// The message of an `apply` that a `reiny stop` overtook.
 fn assert_cancelled_by_stop(code: Option<i32>, message: &str) {
     assert_eq!(code, Some(130), "{message}");

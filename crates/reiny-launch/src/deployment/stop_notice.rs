@@ -15,6 +15,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(5);
 pub struct StopNotice {
     path: PathBuf,
     seen: Option<Vec<u8>>,
+    ahead: bool,
 }
 
 impl StopNotice {
@@ -23,7 +24,11 @@ impl StopNotice {
     pub fn watch(root: &Path) -> Self {
         let path = note(root);
         let seen = read(&path);
-        Self { path, seen }
+        Self {
+            path,
+            seen,
+            ahead: false,
+        }
     }
 
     /// As [`Self::watch`], for a root that was learnt only after `since`: a stop noted
@@ -34,10 +39,22 @@ impl StopNotice {
     pub fn watch_since(root: &Path, since: SystemTime) -> Self {
         let mut notice = Self::watch(root);
         let written = std::fs::metadata(&notice.path).and_then(|file| file.modified());
-        if written.is_ok_and(|written| written >= since) {
+        if let Ok(written) = written
+            && written >= since
+        {
             notice.seen = None;
+            notice.ahead = written > SystemTime::now();
         }
         notice
+    }
+
+    /// Whether the note that [`Self::watch_since`] counts is dated later than now was, as
+    /// after a clock was set back: every watch counts it until it is written again.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dated_ahead(&self) -> bool {
+        self.ahead
     }
 
     /// Whether a stop has been asked for since [`Self::watch`].
