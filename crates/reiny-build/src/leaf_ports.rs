@@ -38,12 +38,18 @@ pub(super) fn find_leaves(package_dir: &Path) -> Result<Vec<(PathBuf, Leaf)>> {
     rerun_if_changed(&path);
     // `main.yaml` is also the name of a root and of older manifests, which codegen
     // never read, so one without `impl` is left alone.
-    let value = std::fs::read_to_string(&path)
+    let text = std::fs::read_to_string(&path);
+    // A mistake in a leaf must not make its ports vanish with only a warning.
+    let says_impl = text
+        .as_ref()
+        .is_ok_and(|text| text.lines().any(|line| line.starts_with("impl:")));
+    let value = text
         .map_err(anyhow::Error::from)
         .and_then(|text| Ok(serde_yaml::from_str::<serde_yaml::Value>(&text)?));
     match value {
         Ok(value) if value.get("impl").is_some() => Ok(vec![read_leaf(path)?]),
         Ok(_) => Ok(Vec::new()),
+        Err(_) if says_impl => Ok(vec![read_leaf(path)?]),
         Err(error) => {
             println!(
                 "cargo:warning=reiny: {} is not read, so it gives no typed ports: {error:#}",

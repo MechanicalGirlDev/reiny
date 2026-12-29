@@ -58,6 +58,20 @@ fn only_a_main_yaml_with_impl_is_a_leaf() {
 }
 
 #[test]
+fn a_leaf_with_a_mistake_in_its_yaml_is_refused() {
+    let fixture = fixture("leaf-broken");
+    for text in [
+        "version: 5\nimpl: {bin: app}\nin: {p: app.State, p: app.State}\n",
+        "version: 5\nimpl: {bin: app}\nimpl: {bin: other}\n",
+        "version: 5\nimpl: {bin: app}\nin: [\n",
+    ] {
+        fixture.write("main.yaml", text);
+        let error = refused(&fixture);
+        assert!(error.contains("main.yaml"), "{text}: {error}");
+    }
+}
+
+#[test]
 fn listed_leaves_replace_main_yaml_and_must_be_leaves() {
     let fixture = fixture("leaf-list");
     fixture.write("main.yaml", "version: 5\nimpl: {bin: unlisted}\n");
