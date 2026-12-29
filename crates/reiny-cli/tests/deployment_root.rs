@@ -1,0 +1,101 @@
+//! The places of the CLI that look for a deployment's root, with a `deployment.yaml` alone.
+
+use std::path::Path;
+use std::process::{Command, Output};
+
+use anyhow::{Result, ensure};
+
+const BIN: &str = env!("CARGO_BIN_EXE_reiny");
+
+/// A root that is its own module, so that nothing needs to be built or started.
+fn root(directory: &Path) -> Result<()> {
+    std::fs::create_dir(directory.join("bin"))?;
+    std::fs::copy(
+        std::env::current_exe()?,
+        directory
+            .join("bin")
+            .join(format!("worker{}", std::env::consts::EXE_SUFFIX)),
+    )?;
+    std::fs::write(
+        directory.join("deployment.yaml"),
+        "version: 3\ndeployment: d\nproviders: {p: {type: process, bin_dir: bin}}\n\
+         run: {provider: p, bin: worker}\n",
+    )?;
+    Ok(())
+}
+
+fn succeeded(output: &Output) -> Result<()> {
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_renamed_binary_serves_the_deployment_yaml_beside_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("deployment.yaml"),
+        "version: 3\ndeployment: d\nmodules: {x: {source: absent-source, in: {}, out: {}}}\n",
+    )?;
+    let robot = directory
+        .path()
+        .join(format!("robot{}", std::env::consts::EXE_SUFFIX));
+    if std::fs::hard_link(BIN, &robot).is_err() {
+        std::fs::copy(BIN, &robot)?;
+    }
+
+    // It gets as far as loading the deployment, which fails.
+    let output = Command::new(&robot).output()?;
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(said.contains("absent-source"), "{said}");
+    Ok(())
+}
+
+#[test]
+fn build_takes_the_deployment_yaml_of_the_working_directory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    root(directory.path())?;
+
+    succeeded(
+        &Command::new(BIN)
+            .arg("build")
+            .current_dir(directory.path())
+            .output()?,
+    )
+}
+
+#[test]
+fn check_finds_a_deployment_yaml_above_it() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    root(directory.path())?;
+    let below = directory.path().join("below");
+    std::fs::create_dir(&below)?;
+
+    succeeded(&Command::new(BIN).arg("check").current_dir(below).output()?)
+}
+
+#[test]
+fn a_bundle_of_a_deployment_yaml_root_has_one_root() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("source");
+    std::fs::create_dir(&source)?;
+    root(&source)?;
+    let out = directory.path().join("bundle");
+
+    succeeded(
+        &Command::new(BIN)
+            .args(["bundle", "deployment.yaml", "--out"])
+            .arg(&out)
+            .current_dir(&source)
+            .output()?,
+    )?;
+
+    assert!(!out.join("deployment.yaml").exists());
+    reiny_launch::DeploymentPlan::load(&out, false)?;
+    Ok(())
+}
