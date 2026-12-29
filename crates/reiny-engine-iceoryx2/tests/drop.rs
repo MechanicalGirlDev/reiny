@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use iceoryx2::prelude::*;
 use reiny_core::{CongestionControl, Qos};
-use reiny_engine::{Engine, Key};
+use reiny_engine::{Engine, Key, QueryParams};
 use reiny_engine_iceoryx2::Iceoryx2;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -148,4 +148,42 @@ fn a_dropped_engine_delivers_nothing_more_under_a_flood() {
     over.store(true, Ordering::SeqCst);
     flood.join().expect("flood");
     assert_eq!(later, at_return, "the thread still delivers");
+}
+
+/// Requests that already wait are not handed to the server of a dropped engine.
+#[test]
+fn a_dropped_engine_takes_no_further_request() {
+    let (config, _) = config("served");
+    let engine = open(&config);
+    let peer = open(&config);
+    let taken = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&taken);
+    let (came, arrived) = mpsc::channel();
+    let _server = engine
+        .respond(
+            &key(),
+            Box::new(move |_| {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = came.send(());
+                    // The others are sent and the engine is dropped meanwhile.
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }),
+        )
+        .expect("server");
+    let ask = || {
+        let params = QueryParams {
+            payload: Some(vec![0]),
+            attachment: None,
+            timeout: WAIT,
+        };
+        peer.query(&key(), params).expect("query")
+    };
+    let first = ask();
+    arrived.recv_timeout(WAIT).expect("the first request");
+    let waiting: Vec<_> = (0..3).map(|_| ask()).collect();
+    drop(engine);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+    drop((first, waiting));
 }
