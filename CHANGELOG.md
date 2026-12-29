@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Breaking: a hosted component cannot send, call or reply before `run`
+
+`Publisher::send`, `RpcClient::call`, `Request::reply` and `reply_err` of a
+hosted component, and their byte-level forms, return an error that names the
+component until its `run` is admitted, also from a thread or a clone made in
+`prepare`. Nothing is queued: a latched publisher keeps no refused value.
+Before, they went out while the component prepared, to components that already
+ran, such as a driver that a replacement keeps. Open the ports in `prepare` and
+use them from `run`. A `stop` hook of a component that never ran cannot send
+either. Ports, subscriptions, request queues, presence and `ready` are
+unchanged.
+
+### iceoryx2: an engine that is dropped takes its thread and its files with it
+
+- Dropping an `Iceoryx2` engine did not wait for its thread, so a process that
+  ended right after left files in shared memory, even when it ended normally.
+  `Drop` now waits for the thread. A callback that never returns cannot hold it
+  up: the engines of a process together wait at most 500 ms, plus at least 50 ms
+  for each further engine that is held, a limit that is whole again after 2 s. A
+  callback that drops the engine itself does not wait. Nothing more is delivered
+  once the engine is being dropped. The wait comes out of the 2 s that a module
+  has to stop.
+- An engine that no callback holds ends in some milliseconds, or in up to about
+  0.3 s where thousands of nodes left by crashes of other programs lie in
+  `/tmp/iceoryx2`.
+
 ### Ctrl+C ends an `apply` sooner when its owner does not answer
 
 - `apply` asks a running owner up to three times before it sends the plan, and each time
@@ -20,6 +46,7 @@
   may start everything again, as with 0.12.2. It now warns about that; until now only
   `--log-level debug` showed it. An owner of 0.12.2 or before never answers, and any
   owner may be too busy or hung.
+
 
 ## 0.12.3 - 2026-12-30
 

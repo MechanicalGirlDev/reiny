@@ -1282,3 +1282,57 @@ fn replace_without_a_record((hangs, suspend, all): (bool, bool, bool)) -> Result
     drop(main.stop());
     Ok(())
 }
+
+/// A replaced host prepares while the kept ones run and drive: nothing that it sends or
+/// calls in `prepare` reaches them.
+pub(super) fn a_replacement_sends_nothing_from_prepare() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "main")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+    let before = live.processes()?;
+    let source = &mut layout.part("source").settings;
+    source.eager = true;
+    let tried: Vec<String> = (source.send.iter().map(|port| format!("eager-send:{port}")))
+        .chain(source.call.iter().map(|port| format!("eager-call:{port}")))
+        .collect();
+    ensure!(!tried.is_empty(), "the replaced component drives nothing");
+    live.change(&layout)?;
+    live.replaced(&before, &["producer"])?;
+    net.events.grows(&ALL, 3)?;
+    for counter in &tried {
+        ensure!(
+            net.events.number("source", counter, "err") == 1
+                && net.events.number("source", counter, "ok") == 0,
+            "{counter} was not refused"
+        );
+    }
+    let reached = ALL
+        .iter()
+        .chain(&[("worker", "recv:work"), ("beat", "serve:far")])
+        .flat_map(|(component, _)| {
+            [
+                "recv:data",
+                "recv:ack",
+                "serve:far",
+                "serve:lost",
+                "recv:work",
+            ]
+            .map(|c| (*component, c))
+        })
+        .filter(|(component, counter)| {
+            net.events
+                .number(component, &format!("eager-{counter}"), "ok")
+                > 0
+        })
+        .collect::<Vec<_>>();
+    ensure!(reached.is_empty(), "reached the running ones: {reached:?}");
+    drop(main.stop());
+    println!("a replacement sends nothing from prepare: passed");
+    Ok(())
+}

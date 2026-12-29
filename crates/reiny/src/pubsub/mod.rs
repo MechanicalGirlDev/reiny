@@ -131,6 +131,13 @@ impl<T: Message + MessageType> Publisher<T> {
             ..self
         }
     }
+
+    pub(crate) fn gated(self, gate: Shutdown) -> Self {
+        Self {
+            core: self.core.gated(gate),
+            ..self
+        }
+    }
 }
 
 /// The other half of a latched publisher — one queryable on its own publish key, answering with the
@@ -189,6 +196,8 @@ pub(crate) struct PublisherCore {
     /// a publication can block on a subscriber that is itself waiting for that reply.
     order: Mutex<()>,
     schema: u64,
+    /// The owning module's, which may not allow sending yet.
+    gate: Shutdown,
 }
 
 impl PublisherCore {
@@ -214,7 +223,12 @@ impl PublisherCore {
             last,
             order: Mutex::new(()),
             schema,
+            gate: Shutdown::default(),
         })
+    }
+
+    pub(crate) fn gated(self, gate: Shutdown) -> Self {
+        Self { gate, ..self }
     }
 
     pub(crate) fn send(&self, payload: Vec<u8>) -> Result<()> {
@@ -222,6 +236,8 @@ impl PublisherCore {
     }
 
     fn send_payload(&self, payload: Payload) -> Result<()> {
+        // Before the latch keeps the value: a refused one is not replayed either.
+        self.gate.sending("send")?;
         let _order = self.queryable.is_some().then(|| {
             let order = lock(&self.order);
             *lock(&self.last) = Some(payload.clone());

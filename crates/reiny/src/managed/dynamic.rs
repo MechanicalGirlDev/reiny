@@ -79,7 +79,8 @@ impl ModuleContext {
             request.fingerprint(),
             response.fingerprint(),
             Box::new(self.port_lease(live)),
-        );
+        )
+        .gated(self.shutdown_handle());
         ports.inputs.insert(name.to_owned(), registration);
         Ok(client)
     }
@@ -216,7 +217,8 @@ impl ModuleContext {
             &registration.transport_type,
         );
         let core =
-            PublisherCore::declare(self.engine.as_ref(), &key, &stream_qos(contract), schema)?;
+            PublisherCore::declare(self.engine.as_ref(), &key, &stream_qos(contract), schema)?
+                .gated(self.shutdown_handle());
         let publisher = DeclaredPublisher {
             core,
             _managed: self.port_lease(live),

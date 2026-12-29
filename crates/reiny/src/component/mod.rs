@@ -45,7 +45,8 @@ pub type ComponentFuture<'a> = Pin<Box<dyn Future<Output = crate::Result<()>> + 
 /// Trusted application code whose named endpoints are admitted as one closed graph.
 ///
 /// Hooks must yield to the runtime and tolerate cancellation. `prepare` must not
-/// publish or spawn detached work. `run` is a service and must not return before
+/// spawn detached work, and `send`, `call` and `reply` are errors until `run`, with nothing
+/// queued for later. `run` is a service and must not return before
 /// shutdown. A cancelled prepare/run future is dropped before `stop` is called.
 pub trait Component: Send + 'static {
     /// Open every declared endpoint and retain its live handle.
