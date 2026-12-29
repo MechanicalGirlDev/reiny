@@ -89,13 +89,19 @@ fn owner(cli: &str) -> Result<Owner> {
         root.join("z.json5"),
         "{ scouting: { multicast: { enabled: false } }, listen: { endpoints: [] } }",
     )?;
+    // Each test runs its own deployment, also beside the others.
+    let name = root
+        .file_name()
+        .context("temporary directory")?
+        .to_string_lossy()
+        .trim_start_matches('.')
+        .to_owned();
     std::fs::write(
         root.join("main.yaml"),
         format!(
-            "version: 3\ndeployment: released-{}\nproviders:\n  process: {{type: process, \
+            "version: 3\ndeployment: released-{name}\nproviders:\n  process: {{type: process, \
              bin_dir: bin, zenoh_config: z.json5}}\nmodules:\n  node: {{source: node, in: {{}}, \
              out: {{}}}}\n",
-            std::process::id()
         ),
     )?;
     let prepared = DeploymentPlan::load(&root, false)?.prepare()?;
