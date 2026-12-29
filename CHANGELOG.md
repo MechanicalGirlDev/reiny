@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `reiny-build` generates typed ports from version 5 leaves: the `main.yaml` of a package
+  if it has `impl`, or the files listed in `[package.metadata.reiny] leaves`. They appear
+  as `crate::ports::<bin or component>::{input,output}::<port>`. The launcher does not
+  read version 5 yet; versions 3 and 4 are unchanged. An unknown key in
+  `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
+  package's `main.yaml` now runs the build script again.
+- `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
 - `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
   names, for packages inside it, and refuses a `dependencies.<name>.path` of such a package
   that leads out of it. Nothing of reiny sets the variable yet.
