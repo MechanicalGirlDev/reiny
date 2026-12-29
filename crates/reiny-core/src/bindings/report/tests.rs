@@ -10,6 +10,48 @@ mod individual;
 #[path = "ordering.rs"]
 mod ordering;
 
+/// Version 4 names the engine; version 3, of reiny 0.12, has no such field.
+#[test]
+fn a_report_names_its_engine_from_version_4_on() {
+    let [source, _] = stream_graph();
+    let check = |version, engine: Option<&str>| {
+        let mut report = source.report.clone();
+        report.version = version;
+        report.engine = engine.map(Into::into);
+        validate_report(&source.bindings, &report).map_err(|error| error.code)
+    };
+    assert_eq!(check(MODULE_REPORT_VERSION, Some("any")), Ok(()));
+    assert_eq!(check(3, None), Ok(()));
+    for (version, engine) in [
+        (4, None),
+        (4, Some("")),
+        (3, Some("any")),
+        (2, None),
+        (5, Some("any")),
+    ] {
+        assert_eq!(
+            check(version, engine),
+            Err(ReportErrorCode::ReportVersion),
+            "{version} {engine:?}"
+        );
+    }
+}
+
+/// An owner of 0.12 refuses unknown fields, and records written without one are still read.
+#[test]
+fn a_report_without_an_engine_is_written_and_read_without_the_field() {
+    let [source, _] = stream_graph();
+    let mut report = source.report.clone();
+    report.version = 3;
+    report.engine = None;
+    let written = serde_json::to_value(&report).unwrap();
+    assert!(written.get("engine").is_none(), "{written}");
+    assert_eq!(
+        serde_json::from_value::<ModuleReport>(written).unwrap(),
+        report
+    );
+}
+
 #[test]
 fn semantic_contracts_match_exactly_for_streams_rpc_and_every_fan_in_source() {
     for make in [stream_graph, rpc_graph] {
@@ -173,6 +215,7 @@ fn fixture(bindings: ModuleBindings) -> Fixture {
     };
     let report = ModuleReport {
         version: MODULE_REPORT_VERSION,
+        engine: Some("zenoh".into()),
         fingerprint_version: crate::SCHEMA_FINGERPRINT_VERSION,
         namespace: bindings.namespace.clone(),
         endpoint_namespace: bindings.endpoint_namespace.clone(),

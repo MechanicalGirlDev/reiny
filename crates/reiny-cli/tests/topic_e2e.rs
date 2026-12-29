@@ -197,7 +197,17 @@ fn reiny_run(
             "--zenoh-mode",
             "client",
         ]);
+    // `service call` writes its report itself and not through the SDK.
+    let called = data && args[1] == "call";
+    if called {
+        drop(std::fs::remove_file(&report));
+    }
     let output = run(command);
+    if called && output.status.success() {
+        let written = std::fs::read(&report).expect("report of the call");
+        let written: serde_json::Value = serde_json::from_slice(&written).expect("report");
+        assert_eq!(written["engine"], "zenoh", "{written}");
+    }
     std::fs::remove_file(bindings).unwrap();
     if data && output.status.success() {
         let actual: reiny::bindings::ModuleReport =

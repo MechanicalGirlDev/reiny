@@ -7,7 +7,7 @@ import struct
 BUDGET = 20
 HERE = Path(__file__).resolve().parent
 COMPATIBILITY = {"reiny_release": "0.12.4", "bindings_version": 3,
-                 "report_version": 3, "fingerprint_version": 2, "named_key_epoch": 3}
+                 "report_version": 4, "fingerprint_version": 2, "named_key_epoch": 3}
 FACTORY = {"factory": "foreign", "revision": "1"}
 
 
@@ -44,7 +44,7 @@ def contract(rpc=False):
 
 def expected_report(bound):
     """Exact fixture assertion, not a public replacement for validate_graph."""
-    result = {"version": 3, "fingerprint_version": 2, "namespace": bound["namespace"],
+    result = {"version": 4, "engine": "zenoh", "fingerprint_version": 2, "namespace": bound["namespace"],
               "endpoint_namespace": bound["endpoint_namespace"], "inputs": {}, "outputs": {}}
     for side in ("inputs", "outputs"):
         for name, port in bound[side].items():
