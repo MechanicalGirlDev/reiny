@@ -10,10 +10,13 @@ a clearer error text.
 ### Before you update
 
 1. **If you use component hosts, look for a component that sends, calls or replies in
-   `prepare`** and move that to `run` (see below). The call now returns an error, and a
-   component that passes it on fails to start. When it replaces a running one, the old one
-   has already stopped: a robot is then without that controller until you have corrected
-   it and applied again.
+   `prepare`** and move that to `run` (see below). This concerns Rust components; C and
+   Python components already refused these calls, and only the error text changed. A
+   component that passes the error on fails to start; one that ignores it starts, but the
+   message is lost. When a component that fails replaces a running one, the old one has
+   already stopped and `apply` fails: without `on_failure: suspend_deployment` the kept
+   components go on (a driver with its last command), with it everything is stopped.
+   Correct the component and apply again.
 2. Bring the robot to a safe state and stop every deployment: `reiny stop <directory>`.
 3. Coming from 0.12.1 or before, follow the steps of 0.12.2 below first.
 4. Update the CLI, build every module and host again, then `apply`.
@@ -35,8 +38,9 @@ unchanged.
 - Dropping an `Iceoryx2` engine did not wait for its thread, so a process that
   ended right after left files in shared memory, even when it ended normally.
   `Drop` now waits for the thread. A callback that never returns cannot hold it
-  up: the engines of a process together wait at most 500 ms, plus at least 50 ms
-  for each further engine that is held, a limit that is whole again after 2 s. A
+  up: the engines of a process together wait at most about 500 ms, plus about 50 ms
+  for each further engine that is held, a limit that is whole again after 2 s. The
+  files of an engine that is left that way remain. A
   callback that drops the engine itself does not wait. Nothing more is delivered
   once the engine is being dropped. The wait comes out of the 2 s that a module
   has to stop.
