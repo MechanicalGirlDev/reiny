@@ -52,6 +52,10 @@ impl Drop for Watching {
 }
 
 impl Engine for Watching {
+    fn id(&self) -> &str {
+        self.local.id()
+    }
+
     fn caps(&self) -> Caps {
         self.local.caps()
     }

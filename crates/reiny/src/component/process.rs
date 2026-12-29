@@ -18,6 +18,7 @@
 //! cannot be killed safely inside a reusable embedding process.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +26,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::{ComponentFactory, ComponentRegistry};
-use crate::engine::EngineSource;
+use crate::engine::{Engine as _, EngineSource};
 
 use protocol::{FactoryRegistration, Nonce, SessionIdentity};
 /// Shared owner/host wire contract.
@@ -200,6 +201,10 @@ impl ProcessHost {
     /// `engine_source` opens the transport the owner assigns. `None` serves
     /// [`protocol::TransportSettings::Local`] only; any other assignment fails.
     ///
+    /// The host's own `--engine <id>` argument is read here: another engine than the one of
+    /// `engine_source` (the `Local` one for `None`) writes the two ids to standard error and
+    /// returns [`protocol::FailureCode::Compatibility`] without connecting.
+    ///
     /// Call outside any Tokio runtime, on the executable's main/control thread.
     /// Return means local cleanup was attempted, not that every task joined.
     /// The caller must exit the executable, especially after `Unresponsive`.
@@ -219,6 +224,19 @@ impl ProcessHost {
             || tokio::runtime::Handle::try_current().is_ok()
         {
             return Err(ProcessError::new(protocol::FailureCode::Assignment));
+        }
+        // Before the owner is connected to, so that its admission of this host fails.
+        let built = match &engine_source {
+            Some(source) => source.engine_id().to_owned(),
+            None => crate::engine::Local::new().id().to_owned(),
+        };
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned());
+        if let Err(error) = crate::runtime::check_host_engine(args, &built) {
+            // The error type carries only a wire code, so the names go to the host's log.
+            let _ = writeln!(std::io::stderr(), "Error: {error}");
+            return Err(ProcessError::new(protocol::FailureCode::Compatibility));
         }
         let workers = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

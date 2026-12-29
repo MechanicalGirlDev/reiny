@@ -58,6 +58,10 @@ struct Observed {
 }
 
 impl Engine for Observed {
+    fn id(&self) -> &str {
+        self.local.id()
+    }
+
     fn caps(&self) -> Caps {
         self.local.caps()
     }

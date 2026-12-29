@@ -294,6 +294,10 @@ impl RawPublisher for GatedPublisher {
 }
 
 impl Engine for Gate {
+    fn id(&self) -> &str {
+        self.bus.id()
+    }
+
     fn caps(&self) -> Caps {
         self.bus.caps()
     }
