@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A `reiny stop` that comes while `apply --prepared` still waits for its plan file now
+  cancels that `apply`; it used to start the deployment again.
 **Breaking for code that implements an engine:** `Engine::id` and `EngineSource::engine_id`
 are new required methods.
 

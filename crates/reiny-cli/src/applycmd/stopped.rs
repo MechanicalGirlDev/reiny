@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use reiny_launch::{DeploymentPhase, StopNotice};
@@ -55,10 +55,18 @@ impl Note {
 }
 
 impl StopWatch {
-    /// Watch the deployment of `root`, when the arguments name one.
-    pub(super) fn start(root: Option<&Path>, control: &Control) -> Result<Self> {
+    /// Watch the deployment of `root`, when the arguments name one; with `since`, a stop
+    /// asked for after that time counts too.
+    pub(super) fn start(
+        root: Option<&Path>,
+        control: &Control,
+        since: Option<SystemTime>,
+    ) -> Result<Self> {
         let note = Arc::new(Note {
-            notice: root.map(StopNotice::watch),
+            notice: root.map(|root| match since {
+                Some(since) => StopNotice::watch_since(root, since),
+                None => StopNotice::watch(root),
+            }),
             stopped: AtomicBool::new(false),
             watching: Mutex::new(true),
         });
@@ -205,7 +213,7 @@ mod tests {
     fn settle_looks_at_once() -> Result<()> {
         let directory = tempfile::tempdir()?;
         std::fs::create_dir(directory.path().join(".reiny"))?;
-        let watch = StopWatch::start(Some(directory.path()), &Control::default())?;
+        let watch = StopWatch::start(Some(directory.path()), &Control::default(), None)?;
         // Past the watcher's first look, well before its next one.
         std::thread::sleep(POLL / 5);
         std::fs::write(directory.path().join(".reiny/stop-request"), "stop")?;

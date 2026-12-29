@@ -127,6 +127,56 @@ fn apply_over_an_older_owner_starts_stops_and_replaces_nothing() -> Result<()> {
     Ok(())
 }
 
+/// An older owner may also appear while the plan is prepared; it is asked again then.
+#[test]
+fn apply_leaves_an_older_owner_that_appears_during_preparation() -> Result<()> {
+    let (_directory, root) = directory()?;
+    std::fs::create_dir(root.join("node"))?;
+    let (building, go) = (root.join("building"), root.join("go"));
+    std::fs::write(
+        root.join("node/main.yaml"),
+        format!(
+            "version: 3\nin: {{}}\nout: {{}}\nrun: {{provider: process, bin: idle}}\n\
+             build: {{type: command, argv: [sh, -c, \"touch '{}'; while [ ! -e '{}' ]; \
+             do sleep 0.05; done; touch idle; chmod +x idle\"], outputs: {{idle: idle}}}}\n",
+            building.display(),
+            go.display()
+        ),
+    )?;
+    std::fs::write(
+        root.join("main.yaml"),
+        "version: 3\ndeployment: late\nproviders:\n  process: {type: process}\n\
+         modules:\n  node: {source: node, in: {}, out: {}}\n",
+    )?;
+    let apply = Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .args(["apply", "--detach"])
+        .current_dir(&root)
+        .env("TMPDIR", &root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !building.exists() {
+        ensure!(Instant::now() < deadline, "the build did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Nothing of it runs any more, which a failed `apply` would otherwise stop.
+    let operations = owner(&root, 2, "failed")?;
+    std::fs::write(&go, "")?;
+
+    let output = apply.wait_with_output()?;
+
+    assert!(!output.status.success());
+    assert!(said(&output).contains("stop it first"), "{}", said(&output));
+    let sent = sent(&operations)?;
+    assert!(
+        sent.iter().all(|operation| operation == "status"),
+        "{sent:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn stop_and_status_go_by_the_directory_alone() -> Result<()> {
     let root_file = "version: 3\ndeployment: d\n";

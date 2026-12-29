@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
@@ -20,7 +20,7 @@ mod notice;
 mod running;
 mod spare;
 mod stopped;
-use running::{Running, find_owner, older_owner};
+use running::{Running, find_owner};
 use spare::Plan;
 use stopped::StopWatch;
 
@@ -58,13 +58,14 @@ pub(crate) fn apply_path(
 }
 
 pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
+    let began = SystemTime::now();
     let control = Control::install_for_apply(args.control_stdin)?;
-    let result = start(args, &control);
+    let result = start(args, &control, began);
     crate::signals::note_end(control.ended_by());
     result
 }
 
-fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
+fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result<()> {
     let protocol = Protocol::new(args.events);
     let timeout = Duration::try_from_secs_f64(args.ready_timeout)
         .context("invalid readiness deadline")
@@ -95,11 +96,13 @@ fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
         Some(Err(_)) => None,
         None => stopped::root(args.path.as_deref(), None),
     };
-    if let Err(error) = older_owner(root.as_deref()) {
-        return failed(&protocol, error);
-    }
-    let watch = StopWatch::start(root.as_deref(), control)?;
-    let running = Running::at(root.as_deref(), control);
+    // Before any owner is asked anything, so that no `stop` goes unnoticed. A plan file may
+    // have taken long to name the deployment, so a stop since this command began counts.
+    let watch = StopWatch::start(root.as_deref(), control, file.is_some().then_some(began))?;
+    let running = match Running::at(root.as_deref(), control) {
+        Ok(running) => running,
+        Err(error) => return failed(&protocol, error),
+    };
     let prepared = (|| {
         if let Some(bytes) = file {
             PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")

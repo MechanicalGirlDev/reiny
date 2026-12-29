@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -24,6 +24,20 @@ impl StopNotice {
         let path = note(root);
         let seen = read(&path);
         Self { path, seen }
+    }
+
+    /// As [`Self::watch`], for a root that was learnt only after `since`: a stop noted
+    /// from then on has arrived already. Goes by the note's modification time.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn watch_since(root: &Path, since: SystemTime) -> Self {
+        let mut notice = Self::watch(root);
+        let written = std::fs::metadata(&notice.path).and_then(|file| file.modified());
+        if written.is_ok_and(|written| written >= since) {
+            notice.seen = None;
+        }
+        notice
     }
 
     /// Whether a stop has been asked for since [`Self::watch`].

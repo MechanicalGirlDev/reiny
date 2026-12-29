@@ -44,15 +44,6 @@ pub(super) fn find_owner(
 /// The deployment that was running when this `apply` began.
 pub(super) struct Running(Option<Began>);
 
-/// Why the owner at `root` may not be given a plan: it is of an older reiny. Asked before
-/// anything is prepared, and again of the owner that the plan would go to.
-pub(super) fn older_owner(root: Option<&Path>) -> Result<()> {
-    match root.and_then(|root| DeploymentClient::find(root).ok().flatten()) {
-        Some(owner) => owner.require_current(),
-        None => Ok(()),
-    }
-}
-
 struct Began {
     /// The `owner_generation` of its owner.
     owner: String,
@@ -62,10 +53,16 @@ struct Began {
 
 impl Running {
     /// What this `apply` finds at `root` as it begins.
-    pub(super) fn at(root: Option<&Path>, control: &Control) -> Self {
+    ///
+    /// Fails if the owner is of an older reiny, which may not be given a plan.
+    pub(super) fn at(root: Option<&Path>, control: &Control) -> Result<Self> {
         let cancelled = || control.check().is_err();
-        let seen = root.and_then(|root| {
-            let owner = find_owner(root, cancelled).ok().flatten()?;
+        let owner = root.and_then(|root| find_owner(root, cancelled).ok().flatten());
+        // Told by the answer it has been found with, so this asks nothing.
+        if let Some(owner) = &owner {
+            owner.require_current()?;
+        }
+        let seen = owner.and_then(|owner| {
             match owner.begin_apply() {
                 Ok(status) => Some((Some(status.revision), status)),
                 // No answer to the question: an older owner closes the connection, but a
@@ -82,11 +79,9 @@ impl Running {
                 }
             }
         });
-        Self(
-            seen.and_then(|(revision, status)| {
-                began(status).map(|owner| Began { owner, revision })
-            }),
-        )
+        Ok(Self(seen.and_then(|(revision, status)| {
+            began(status).map(|owner| Began { owner, revision })
+        })))
     }
 
     /// The revision to tell `owner` with the plan, so that it starts nothing if the
