@@ -411,12 +411,7 @@ impl BuildRequest {
     }
 
     fn cargo_command(&self, build: &CargoBuild, bins: &BTreeSet<String>) -> Result<Command> {
-        let mut command = Command::new(
-            self.environment
-                .get(std::ffi::OsStr::new("CARGO"))
-                .cloned()
-                .unwrap_or_else(|| "cargo".into()),
-        );
+        let mut command = Command::new(cargo_program(&self.environment));
         command
             .current_dir(cargo_path(build.cwd.as_ref().context("missing Cargo cwd")?))
             .env_clear()
@@ -553,7 +548,15 @@ impl BuildRequest {
     }
 }
 
-fn cargo_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+/// The Cargo a build runs: `CARGO` of its environment, else the one on `PATH`.
+pub(crate) fn cargo_program(environment: &Environment) -> std::ffi::OsString {
+    environment
+        .get(std::ffi::OsStr::new("CARGO"))
+        .cloned()
+        .unwrap_or_else(|| "cargo".into())
+}
+
+pub(crate) fn cargo_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
