@@ -587,6 +587,8 @@ Because the engine split moves `ZenohSource`, HS (`reiny_rpc.rs`, `hs-gui`) and 
 
 "after" is the v5 proposal and cannot be run.
 
+**What a definition said about running it moves to the root.** `provider`, `kind`, `restart`, `on_failure`, `config`, `config_assets` and `args` of `run` or `component` go to the call in the root, or they are lost: a definition does not say them, and a call inside a composite cannot carry them. `on_failure: suspend_deployment` in particular must be written again there. The loader names the keys that such a file has.
+
 ### character-engine: leaf (`crates/99_tsukumoshion/tweet-gen/main.yaml`, 13 -> 11 lines)
 
 ```yaml
