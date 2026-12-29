@@ -4,7 +4,8 @@
 
 A component in a component host can no longer send before its `run`, Ctrl+C ends an `apply`
 sooner when its owner does not answer, and the iceoryx2 engine takes its files with it when
-it ends. Code changes are in `reiny`, `reiny-cli` and `reiny-engine-iceoryx2`.
+it ends. Code changes are in `reiny`, `reiny-cli` and `reiny-engine-iceoryx2`; `reiny-ffi` has
+a clearer error text.
 
 ### Before you update
 
