@@ -76,14 +76,27 @@ pub fn root_manifest(directory: &Path) -> Result<Option<PathBuf>, ModuleError> {
     if !preferred.is_file() {
         return Ok(other.is_file().then_some(other));
     }
-    // An unreadable file declares nothing here; loading the selected one says why.
+    // An unreadable file declares nothing here; loading the selected one says why, unless
+    // the other one is a root and the selected one only shares its name.
     let declares = |path: &Path| {
         std::fs::read_to_string(path).is_ok_and(|text| {
             serde_yaml::from_str::<serde_yaml::Value>(&text)
                 .is_ok_and(|value| value.get("deployment").is_some())
         })
     };
-    if declares(&preferred) && declares(&other) {
+    let other_declares = declares(&other);
+    if other_declares && !declares(&preferred) {
+        return Err(invalid(
+            directory.display().to_string(),
+            format!(
+                "{} is read first and requires deployment, which it does not declare or it \
+                 cannot be read; fix it, or name {} to load it",
+                preferred.display(),
+                other.display()
+            ),
+        ));
+    }
+    if declares(&preferred) && other_declares {
         return Err(invalid(
             directory.display().to_string(),
             format!(

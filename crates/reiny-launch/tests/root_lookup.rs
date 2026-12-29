@@ -85,6 +85,23 @@ fn the_selected_file_must_declare_a_deployment() {
     let path = directory.path();
     write(path, "main.yaml", &root("main"));
     write(path, "deployment.yaml", "version: 3\nin: {}\nout: {}\n");
+    // A file of something else by that name, too: say how the root can still be loaded.
+    for foreign in [
+        "version: 3\nin: {}\nout: {}\n",
+        "apiVersion: apps/v1\nkind: Deployment\n",
+        "a: 1\n---\nb: 2\n",
+    ] {
+        write(path, "deployment.yaml", foreign);
+        let error = refused(path);
+        let named = format!("name {} to load it", path.join("main.yaml").display());
+        assert!(
+            error.contains("deployment.yaml") && error.contains(&named),
+            "{foreign}: {error}"
+        );
+    }
+    // Without another root, the file itself is what is wrong.
+    std::fs::remove_file(path.join("main.yaml")).unwrap();
+    write(path, "deployment.yaml", "version: 3\nin: {}\nout: {}\n");
     let error = refused(path);
     assert!(error.contains("requires deployment"), "{error}");
 }
