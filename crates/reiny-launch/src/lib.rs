@@ -33,8 +33,8 @@ pub use deployment::{
 pub use modules::{
     ArtifactResource, BUNDLE_SLOT_PREFIX, DeploymentPlan, ExecutableModule, FailurePolicy,
     ModuleCall, ModuleError, ModuleManifest, ModuleSource, PortAddress, PortConnection,
-    PortSources, PortSpec, ProviderKind, ProviderSpec, ResolvedConnection, ResourceSpec,
-    RestartPolicy, RunKind, RunSpec, check_manifest,
+    PortSources, PortSpec, ProviderKind, ProviderSpec, ROOT_MANIFESTS, ResolvedConnection,
+    ResourceSpec, RestartPolicy, RunKind, RunSpec, check_manifest, root_manifest,
 };
 pub use prepared::{PreparedComponent, PreparedComponentHost, PreparedDeployment, PreparedModule};
 /// A registered component declaration with factory identity and configuration.

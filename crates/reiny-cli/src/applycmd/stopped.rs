@@ -164,7 +164,12 @@ pub(super) fn root(path: Option<&Path>, plan: Option<&[u8]>) -> Option<PathBuf> 
     } else {
         let path = path.unwrap_or_else(|| Path::new("."));
         let root = crate::modulecmd::root_dir(path).ok()?;
-        if !path.is_file() && !root.join("main.yaml").is_file() {
+        let has_root = || {
+            reiny_launch::ROOT_MANIFESTS
+                .iter()
+                .any(|name| root.join(name).is_file())
+        };
+        if !path.is_file() && !has_root() {
             return None;
         }
         root
@@ -208,6 +213,17 @@ mod tests {
         watch.settle();
 
         assert!(watch.stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn either_root_manifest_makes_a_root_to_stop_in() -> Result<()> {
+        for name in ["main.yaml", "deployment.yaml"] {
+            let directory = tempfile::tempdir()?;
+            std::fs::write(directory.path().join(name), "[")?;
+
+            assert!(root(Some(directory.path()), None).is_some(), "{name}");
+        }
         Ok(())
     }
 

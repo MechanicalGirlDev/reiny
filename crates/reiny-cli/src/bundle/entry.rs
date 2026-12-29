@@ -67,7 +67,7 @@ pub(crate) fn bundle_with_control(
             origin,
             &out.join("sources").join(index.to_string()),
             &out,
-            false,
+            &[],
             &mut left_out,
         )?;
     }
@@ -86,9 +86,17 @@ pub(crate) fn bundle_with_control(
         }
         let destination = out.join(instance_path(namespace, &plan.deployment)?);
         if namespace == plan.deployment {
-            copy_tree(source, &out, &out, true, &mut left_out)?;
+            // The root is written anew as `main.yaml`, and a `deployment.yaml` beside it
+            // would be taken for the root of the bundle.
+            copy_tree(
+                source,
+                &out,
+                &out,
+                &reiny_launch::ROOT_MANIFESTS,
+                &mut left_out,
+            )?;
         } else {
-            copy_tree(source, &destination, &out, true, &mut left_out)?;
+            copy_tree(source, &destination, &out, &["main.yaml"], &mut left_out)?;
         }
     }
     // A target directory may hold run-time files too, so say what is missing.
