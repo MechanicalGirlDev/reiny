@@ -109,12 +109,7 @@ fn invalid(module: impl Into<String>, message: impl Into<String>) -> ModuleError
 }
 
 fn validate_name(name: &str, kind: &str) -> Result<(), ModuleError> {
-    if name.is_empty()
-        || name == "in"
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !reiny_core::bindings::is_manifest_name(name) {
         return Err(invalid(
             name,
             format!("invalid {kind} name; use letters, digits, '_' or '-'"),

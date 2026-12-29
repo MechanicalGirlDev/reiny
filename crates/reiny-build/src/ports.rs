@@ -153,13 +153,13 @@ fn render_ports(path: &Path, resolution: &Resolution) -> Result<String> {
             };
             let sources = render_sources(port, input, rpc)
                 .with_context(|| format!("{}: [{section}.{name}].from", path.display()))?;
-            let ty = port_type_path(resolution, &port.type_name)
+            let ty = static_type_path(resolution, &port.type_name)
                 .with_context(|| format!("{}: [{section}.{name}].type", path.display()))?;
             let response = if rpc {
                 let response = port.response.as_ref().with_context(|| {
                     format!("{}: [{section}.{name}] requires response", path.display())
                 })?;
-                let response = port_type_path(resolution, response)
+                let response = static_type_path(resolution, response)
                     .with_context(|| format!("{}: [{section}.{name}].response", path.display()))?;
                 format!(
                     "Some(::reiny::PortType {{ ty: <{response} as ::reiny::MessageType>::TYPE_NAME, \
@@ -186,6 +186,10 @@ fn render_ports(path: &Path, resolution: &Resolution) -> Result<String> {
     Ok(out)
 }
 
+fn static_type_path(resolution: &Resolution, fqn: &str) -> Result<String> {
+    port_type_path(resolution, fqn).map(|path| format!("crate::{path}"))
+}
+
 fn render_sources(port: &PortDef, input: bool, rpc: bool) -> Result<String> {
     if input && (port.sources.is_empty() || (rpc && port.sources.len() != 1)) {
         bail!("requires exact sources (one for RPC)");
@@ -209,7 +213,8 @@ fn render_sources(port: &PortDef, input: bool, rpc: bool) -> Result<String> {
     Ok(out)
 }
 
-fn port_type_path(resolution: &Resolution, fqn: &str) -> Result<String> {
+/// The path of a catalog type below the root of the generated code.
+pub(super) fn port_type_path(resolution: &Resolution, fqn: &str) -> Result<String> {
     let entry = resolution
         .entries
         .iter()
@@ -220,7 +225,7 @@ fn port_type_path(resolution: &Resolution, fqn: &str) -> Result<String> {
         Exposure::SharedTypes => "shared_types".to_owned(),
         Exposure::Dependencies(name) => format!("dependencies::{name}"),
     };
-    Ok(format!("crate::{module}::{}", entry.alias))
+    Ok(format!("{module}::{}", entry.alias))
 }
 
 #[cfg(test)]

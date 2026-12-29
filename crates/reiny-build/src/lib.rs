@@ -530,6 +530,8 @@ mod names;
 use discovery::{find_manifest, parse_manifest, parse_yaml};
 mod ports;
 pub use ports::compile_ports;
+#[cfg(feature = "compile")]
+mod leaf_ports;
 
 /// per-project: own `exported_types` plus each dependency project's public types.
 fn resolve_per_project(manifest: &Manifest, root: &Path) -> Result<Vec<Entry>> {
