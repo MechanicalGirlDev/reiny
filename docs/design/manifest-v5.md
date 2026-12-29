@@ -529,7 +529,7 @@ A host binary does this before it connects to the owner, so admission fails. The
 **2. The launcher checks the readiness report**, which carries the id of the engine the process actually uses:
 
 - `ModuleReport` (`reiny-core/src/bindings.rs:218`) gains `engine`, an optional string on the wire so that an old report still parses, and required by validation. A routing wrapper reports the engine it wraps.
-- `MODULE_REPORT_VERSION` goes 3 to 4: the struct rejects unknown fields, so old readers cannot parse the new report. `MODULE_BINDINGS_VERSION` stays 3. The host protocol already compares the report version (`host_protocol/assignment.rs:44`), so an old host binary is rejected at authentication, before it opens its engine.
+- `MODULE_REPORT_VERSION` goes 3 to 4: the struct rejects unknown fields, so old readers cannot parse the new report. The bindings get a version of their own for v5, see below. The host protocol already compares the report version (`host_protocol/assignment.rs:44`), so an old host binary is rejected at authentication, before it opens its engine.
 - The deployment status embeds reports, so both status versions move. Today an ordinary deployment writes 2 (`STATUS_VERSION`) and a hosted one writes 3 (`deployment/owner.rs:159`, `165`), and the client accepts either (`deployment/client.rs:199`, `218`). v5 writes **4** and **5**, and the client accepts exactly 4 or 5.
 - The CLI builds its own report (`reiny-cli/src/bus.rs:151`, with the CLI's engine id), and `bindings/python/component_process_protocol.py` hardcodes report version 3; both change.
 
@@ -571,12 +571,14 @@ It is an ordinary startup error.
 - The launcher spawns every module before it looks at any of them (`deployment/owner.rs:491`), so other modules **have** started.
 - With `report` (not `suspend_deployment`) they keep running while `apply` waits, up to `--ready-timeout` (default 30 s). If `apply` then fails, it stops the deployment when this `apply` started it or nothing is left to run; otherwise running modules are left running. Changing a component deployment replaces only the affected hosts (`docs/modules.md`).
 
-**A binary older than v5** ignores `--engine` and `--engine-config` (unknown arguments go to `extra_args`, `runtime/mod.rs:212-343`), opens zenoh with **default settings**, and can publish at once: publishing does not wait for `ready()`. If it reports, it is rejected on the first start: at most `START_GRACE` (30 s) until `ready()`, one launcher tick (20 ms), and `STOP_GRACE` (2 s) to stop it (`deployment.rs:25-27`). If it exits without reporting, it gets up to 3 starts.
+**A binary built with 0.12** is given bindings of version 4 (see below), refuses them and exits before it opens its engine. It writes no report, so this is a failed start: up to 3 starts. Only a program that opens its engine itself before `open` is connected until `open` refuses the bindings, with **default settings**, because it ignores `--engine` and `--engine-config` (unknown arguments go to `extra_args`, `runtime/mod.rs:212-343`).
 
 **Considered, not adopted:**
 
 - A marker embedded in the binary and read before spawn: it needs a macro-emitted static, a second declaration for binaries without the macro and a scanner, and its survival under LTO and strip is unverified.
 - A dedicated exit status for a mismatch: it needs a typed error, a `main` boundary that maps it, propagation through parents and a report written by a failing process, and hand-written `main`s still escape it. The failed-start limit needs none of this.
+
+**The bindings version keeps an old binary off the bus** (decided by nop on 2026-12-30; it replaces the decision of 2026-12-22 that the bindings do not change). The SDK takes bindings of version 3 and 4. The launcher writes 4 only for version 5 deployments, and an owned child gets the version of its parent. The shape of the bindings does not change, and hand-written and frozen bindings of version 3 stay valid. A 0.12.3 binary refuses version 4 before it opens its engine (`unsupported module bindings version`, tried with the released SDK), so it does not reach the bus with default settings. **Limit:** a program that opens its engine itself before `open` is not covered; it is connected until `open` refuses the bindings.
 
 **The launcher needs the engine too.** Readiness and stop go over the bus, and `reiny-cli`'s `BusObserver` is written directly against zenoh (`modulecmd/observer.rs:6-60`). The `ModuleObserver` trait in `reiny-launch` (`deployment.rs:37`) is the replacement point. The CLI carries engines as features and fails at `plan` for an `engine` id it does not have. An engine without liveliness (link) cannot be used for managed deployments.
 
@@ -851,7 +853,7 @@ Decided by nop on 2026-12-22:
 | Target | Effect |
 | --- | --- |
 | `MODULE_MANIFEST_VERSION` (`reiny-core/src/bindings.rs:16`) | 3 to 5 (4 is a literal inside `reiny-launch`) |
-| module bindings, including hand-built and frozen ones | unchanged (version 3) |
+| module bindings, including hand-built and frozen ones | same shape. Version 4 for v5 deployments, written by the launcher; 3 stays valid (section 8) |
 | module report, status | versions in section 8. A v5 binary under an older launcher is rejected, but it ignores that launcher's `--zenoh-config` and runs with default zenoh settings until then, so **switch the CLI, the manifests and all binaries of a deployment together**. The new CLI rejects a status file of version 2 or 3. **Stop running deployments with the old CLI before upgrading:** the new client rejects the old owner's status (`deployment/client.rs:199`), so it treats that owner as unavailable and `stop` reports no live owner while it keeps running |
 | `Engine` trait | new required method `id` (breaking for implementers outside this repository) |
 | restart behaviour | changes for every manifest version (section 8) |
@@ -877,10 +879,12 @@ PR 0 is independent. PR 2 and PR 4 depend on the `refactor/engine-crates` PR; PR
 | 6 | `reiny generate ports --lang python` | send/receive test over UniFFI using the generated functions |
 | 7 | consumer upgrades: CE, HS | CE: `check-wiring.sh` passes with an unchanged jq program; `smoke-runtime.sh` expects report version 4. HS: fixtures and `check_layout.py` |
 
+**Added to row 4** (section 8, bindings version): the SDK takes bindings version 3 and 4, the launcher writes 4 only for a version 5 deployment, an owned child gets its parent's version, and hand-written bindings stay valid. Tests: a 0.12.3 binary given version 4 ends without connecting; a child of a parent with version 3 bindings is given 3. "Bindings identical to before conversion" holds except for this number.
+
 ## 14. Risks
 
 - **PR 4 is large.** Splitting it would require reading 3/4 and 5 in parallel. PRs 0 to 3 go first to shrink it.
-- **An old binary runs with default zenoh settings until it is rejected** and may reach peers it should not. Rebuild every binary of a deployment before switching it to v5.
+- **An old binary that opens its engine itself before `open` runs with default zenoh settings until it is rejected** and may reach peers it should not. Rebuild every binary of a deployment before switching it to v5.
 - **The limit gives up quickly.** With delays of 2 s and 8 s, a module that exits immediately is given up after about 10 s plus its start times, and recovery from a single early failure takes 2 s instead of 200 ms. One that exits in order to wait for a device or a peer therefore stops being retried, also in version 3 deployments since PR 0; it has to report first, or be restarted with `apply`.
 - **Code is generated from one leaf per bin.** A drifting variant is noticed only at `ready()`, not at build time.
 - **The engine split API is not final.** The check before open needs the engine factory to give its id without opening. If `#[reiny::main(engine = ...)]` or the way engine settings are read changes, sections 7 and 8 need updating.
