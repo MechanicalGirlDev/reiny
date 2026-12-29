@@ -2,15 +2,17 @@
 
 ## Unreleased
 
-### Ctrl+C ends an `apply` whose owner does not answer
+### Ctrl+C ends an `apply` sooner when its owner does not answer
 
 - `apply` asks a running owner up to three times before it sends the plan, and each time
   it waited up to 30 s for an owner that does not answer, Ctrl+C or not: with
-  `--prepared` the command could take 90 s to end. Ctrl+C, SIGTERM, SIGHUP or a
-  `reiny stop` now end these waits at once. A cancelled `apply` then asks for its report
-  and waits at most 5 s for an owner that does not answer. A question of 5 s to an owner
-  that had answered until then is not cut short, so with one that stops answering midway
-  the command can take up to 20 s to end.
+  `--prepared` the command could take 90 s to end. After Ctrl+C, SIGTERM, SIGHUP or a
+  `reiny stop` a cancelled `apply` now ends within about 5 s in most places, and within
+  about 15 s where the owner falls silent right after it has answered the first lookup:
+  the two questions that follow (5 s each) are not cut short. While the plan itself is
+  being sent, it still waits for the answer, about 33 s as before.
+- An owner that needs more than 5 s to answer a cancelled `apply` leaves only
+  `cancelled`, without the note that the deployment goes on.
 
 ### `apply` says when the running owner does not answer as it begins
 

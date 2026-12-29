@@ -1601,10 +1601,11 @@ says that this cannot be told.
   modules may still be running. If it does not answer before `apply` has reached
   it, `apply` prints only `cancelled`: the new plan was not sent. Before that, it
   asks the owner up to three times and waits up to 30 s each time without printing
-  anything. Ctrl+C ends these waits at once; the cancelled `apply` then asks for its
-  report and waits at most 5 s for an owner that does not answer. A question to an
-  owner that had answered until then is not cut short, so with one that stops
-  answering midway this can take up to 20 s.
+  anything. After Ctrl+C a cancelled `apply` ends within about 5 s in most places,
+  and within about 15 s where the owner falls silent right after it has answered
+  the first lookup: the two questions that follow (5 s each) are not cut short.
+  An owner that needs more than 5 s to answer then leaves only `cancelled`,
+  without the note that the deployment goes on.
 - Ctrl+C before that, for instance during a build, leaves the plan unapplied.
 - A second Ctrl+C never changes the outcome.
 - A failure stays one. A signal that comes while `apply` or `run` cleans up after a
