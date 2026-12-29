@@ -1,8 +1,9 @@
 use super::{
-    BTreeMap, BTreeSet, MODULE_MANIFEST_VERSION, ModuleCall, ModuleError, ModuleManifest,
-    PortConnection, ProviderKind, ProviderSpec, ReceiveBuffer, Replay, invalid, validate_contract,
-    validate_name, validate_port_names,
+    BTreeMap, MODULE_MANIFEST_VERSION, ModuleCall, ModuleError, ModuleManifest, PortConnection,
+    ProviderKind, ProviderSpec, ReceiveBuffer, Replay, invalid, validate_contract, validate_name,
+    validate_port_names,
 };
+use reiny_core::bindings::misdelegated_port;
 
 pub(super) fn validate_manifest(
     namespace: &str,
@@ -139,27 +140,21 @@ pub(super) fn validate_definition(
             PortConnection::try_from(port.clone())?;
         }
     }
-    let (mut delegated_inputs, mut delegated_outputs) = (BTreeSet::new(), BTreeSet::new());
     if !manifest.owned_children.is_empty() && manifest.run.is_none() {
         return Err(invalid(namespace, "owned_children requires run"));
     }
-    for (name, child) in &manifest.owned_children {
+    for name in manifest.owned_children.keys() {
         validate_name(name, "owned child")?;
-        for (names, ports, seen) in [
-            (&child.inputs, &manifest.inputs, &mut delegated_inputs),
-            (&child.outputs, &manifest.outputs, &mut delegated_outputs),
-        ] {
-            for port in names {
-                if !ports.contains_key(port) || !seen.insert(port) {
-                    return Err(invalid(
-                        namespace,
-                        format!(
-                            "owned child '{name}' has undefined or multiply delegated port '{port}'"
-                        ),
-                    ));
-                }
-            }
-        }
+    }
+    if let Some((name, port)) = misdelegated_port(
+        &manifest.owned_children,
+        &manifest.inputs,
+        &manifest.outputs,
+    ) {
+        return Err(invalid(
+            namespace,
+            format!("owned child '{name}' has undefined or multiply delegated port '{port}'"),
+        ));
     }
     Ok(())
 }

@@ -1,8 +1,9 @@
 use super::{
-    BTreeMap, BTreeSet, Deserialize, EndpointContract, GitSource, PathBuf, PortKind, QosProfile,
+    BTreeMap, Deserialize, EndpointContract, GitSource, PathBuf, PortKind, QosProfile,
     ReceiveBuffer, Replay, Retention, Serialize, invalid, validate_connection, validate_contract,
     validate_name,
 };
+use reiny_core::bindings::repeated_executable;
 
 /// Failure to load or connect a module declaration.
 #[derive(Debug, thiserror::Error)]
@@ -304,12 +305,11 @@ impl RunSpec {
 
     pub(super) fn validate_names(&self, namespace: &str) -> Result<(), ModuleError> {
         validate_name(&self.bin, "binary")?;
-        let mut binaries = BTreeSet::from([self.bin.as_str()]);
         for companion in &self.companions {
             validate_name(companion, "companion binary")?;
-            if !binaries.insert(companion.as_str()) {
-                return Err(invalid(namespace, "duplicate executable in runtime bundle"));
-            }
+        }
+        if repeated_executable(&self.bin, &self.companions).is_some() {
+            return Err(invalid(namespace, "duplicate executable in runtime bundle"));
         }
         Ok(())
     }

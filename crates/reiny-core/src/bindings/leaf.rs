@@ -4,8 +4,8 @@
 //! It lives here because `reiny-build` generates typed ports from a leaf and the launcher
 //! is to load the same files. It is format-neutral: the caller brings the YAML parser.
 
-use alloc::collections::BTreeMap;
 use alloc::collections::btree_map::Entry;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -71,6 +71,77 @@ pub fn is_manifest_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+/// The first binary that a bundle of `bin` and `companions` names a second time.
+// Public so that the launcher and the leaf grammar share one rule.
+#[doc(hidden)]
+#[must_use]
+pub fn repeated_executable<'a>(bin: &'a str, companions: &'a [String]) -> Option<&'a str> {
+    let mut names = BTreeSet::from([bin]);
+    companions
+        .iter()
+        .map(String::as_str)
+        .find(|name| !names.insert(name))
+}
+
+/// The first owned child and port where a child takes a port that is not declared, or that
+/// is already taken.
+// Public for the same reason.
+#[doc(hidden)]
+#[must_use]
+pub fn misdelegated_port<'a, I, O>(
+    children: &'a BTreeMap<String, PortDelegation>,
+    inputs: &BTreeMap<String, I>,
+    outputs: &BTreeMap<String, O>,
+) -> Option<(&'a str, &'a str)> {
+    let (mut taken_inputs, mut taken_outputs) = (BTreeSet::new(), BTreeSet::new());
+    for (child, delegation) in children {
+        let input = delegation
+            .inputs
+            .iter()
+            .find(|port| !inputs.contains_key(*port) || !taken_inputs.insert(*port));
+        let port = input.or_else(|| {
+            delegation
+                .outputs
+                .iter()
+                .find(|port| !outputs.contains_key(*port) || !taken_outputs.insert(*port))
+        });
+        if let Some(port) = port {
+            return Some((child, port));
+        }
+    }
+    None
+}
+
+/// For an optional key: written without a value, it is an error and not left out.
+fn not_null<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    // Refused inside the visitor, so that the format can still say which key it was.
+    struct Present<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Present<T> {
+        type Value = Option<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a value, or the key left out")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Err(E::custom("write a value or leave the key out"))
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            self.visit_none()
+        }
+
+        fn visit_some<D: Deserializer<'de>>(self, value: D) -> Result<Self::Value, D::Error> {
+            T::deserialize(value).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(Present(PhantomData))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLeaf {
@@ -86,10 +157,15 @@ struct RawLeaf {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawImpl {
+    #[serde(default, deserialize_with = "not_null")]
     bin: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
     component: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
     revision: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
     companions: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "not_null")]
     owned_children: Option<Unique<PortDelegation>>,
 }
 
@@ -186,11 +262,21 @@ impl TryFrom<RawLeaf> for Leaf {
                 raw.version
             ));
         }
-        Ok(Self {
+        let leaf = Self {
             implementation: implementation(raw.implementation)?,
             inputs: ports(raw.inputs, true)?,
             outputs: ports(raw.outputs, false)?,
-        })
+        };
+        if let LeafImpl::Bin { owned_children, .. } = &leaf.implementation
+            && let Some((child, port)) =
+                misdelegated_port(owned_children, &leaf.inputs, &leaf.outputs)
+        {
+            return Err(format!(
+                "impl.owned_children.{child} delegates `{port}`, which is not a port of this \
+                 leaf or is delegated twice"
+            ));
+        }
+        Ok(leaf)
     }
 }
 
@@ -209,10 +295,26 @@ fn implementation(raw: RawImpl) -> Result<LeafImpl, String> {
             if raw.revision.is_some() {
                 return Err("impl.revision belongs to impl.component".into());
             }
+            let bin = named(bin)?;
+            let companions = raw
+                .companions
+                .unwrap_or_default()
+                .into_iter()
+                .map(named)
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(repeated) = repeated_executable(&bin, &companions) {
+                return Err(format!(
+                    "impl.companions names `{repeated}` again; name each binary once"
+                ));
+            }
+            let owned_children = raw.owned_children.unwrap_or_default().0;
+            for child in owned_children.keys() {
+                named(child.clone())?;
+            }
             Ok(LeafImpl::Bin {
-                bin: named(bin)?,
-                companions: raw.companions.unwrap_or_default(),
-                owned_children: raw.owned_children.unwrap_or_default().0,
+                bin,
+                companions,
+                owned_children,
             })
         }
         (None, Some(component)) => {
