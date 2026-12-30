@@ -88,6 +88,84 @@ are new required methods.
   the engine knows of it at the call.
 - `reiny init` in a directory with a version 3 or 4 `main.yaml` writes nothing and fails.
 
+## 0.12.5 - 2026-12-31
+
+A stop right after a fault no longer ends the driver before the controller on a bus that loses
+answers, `reiny stop` also cancels an `apply --prepared` that still waits for its plan, and
+`reiny bag record` waits for publishers it has not seen yet. Code changes are in `reiny-cli`
+and `reiny-launch` only.
+
+### Before you update
+
+1. Coming from 0.12.3 or before, read the steps of 0.12.4 below first, and from 0.12.1 or
+   before those of 0.12.2 too.
+2. Bring the robot to a safe state and stop every deployment: `reiny stop <directory>`. A
+   deployment that goes on running keeps its old owner, without the first fix below.
+3. Update the CLI, build every module and host again, then `apply`.
+
+### Drivers: `latest: 1` does not keep old commands away after a freeze
+
+This is not new, but the documentation said otherwise. When a whole process or its host has
+stood still (SIGSTOP, a debugger, a suspended machine), the commands sent meanwhile can
+arrive afterwards in a burst, also with `buffer: { latest: 1 }`, the oldest as old as the stop
+was long. A driver must check the age of a command itself and not act on an old one; see
+`docs/modules.md`.
+
+### Fixed: a stop right after a fault, on a bus that loses answers, ends the driver last
+
+As a stop begins, the owner now waits up to 250 ms to hear of a fault it has not
+seen yet, instead of 100 ms. One readiness question takes up to 200 ms, so on a
+bus that loses only the answers the owner did not hear of the fault, asked the
+driver together with the faulty controller, and the driver could end before the
+controller had parked: 14 of 36 stops right after the fault in one measurement,
+with the faulty module's name before the driver's, and 0 of 36 with this change. A
+stop on a healthy bus takes as long as before; on a bus that loses the answers or is
+silent it takes about 0.1 s longer (medians of 2.39 s before, 2.47 s and 2.49 s after).
+
+### Fixed: a `reiny stop` before the plan file of `apply --prepared` arrives
+
+A `reiny stop` that came while `apply --prepared` still waited for its plan, as in
+`prepare | apply`, was not seen: the `apply` started the deployment again. It now
+cancels that `apply` (exit 130).
+
+The stop is judged by the modification time of `.reiny/stop-request`, so gaps
+remain:
+
+- A stop within some ms of the start of the `apply` can still be missed.
+- Where the file system is dated by another clock (a network file system), a stop
+  can be missed, or an earlier one can cancel the `apply`.
+- A request dated later than now (a clock that was set back) refuses every
+  `apply --prepared`. The error says so; running `reiny stop` once more renews it.
+
+An `apply --prepared` whose file never arrives goes on waiting, also after
+`reiny stop`; end it with Ctrl+C.
+
+### Fixed: `reiny bag record` no longer gives up on a publisher it has not seen yet
+
+`reiny bag record` asked for the descriptors of its inputs once, as it started. In
+Zenoh's default peer mode a publisher that already ran might not be seen yet, and
+the command ended without recording. It now asks again for up to 5 s in all and
+begins only when every declared publisher has answered; if one has not, it ends
+with the same error and exit status as before. When all answer at once, it starts
+as before.
+
+- A publisher that is not there is therefore reported after 5 s instead of at
+  once. A recorder in a deployment with `restart: on_failure` is given up after
+  about 25 s instead of about 10 s. An `apply --ready-timeout` shorter than the
+  wait ends with the timeout, not with the recorder's error.
+- A publisher that is seen but does not answer is reported after 10 s, as before.
+- Ctrl+C, SIGTERM, SIGHUP and `reiny stop` during the wait end it at once, without
+  a file, and it says `stopped before recording; no file written`. After Ctrl+C the
+  exit status is 130; before, the signal itself ended the process.
+- While `--out` does not open, such as a FIFO that nobody reads, these signals no
+  longer end the command; `kill -KILL` does.
+- `bag record --ready-json` asks no such question at its start and has not changed.
+
+### Known limits
+
+Those of 0.12.4 stay, besides the gaps named above. One of them, taken over from 0.12.3, is
+fixed here: a stop right after a fault on a bus that loses only the answers.
+
 ## 0.12.4 - 2026-12-30
 
 A component in a component host can no longer send before its `run`, Ctrl+C ends an `apply`

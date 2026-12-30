@@ -553,7 +553,7 @@ values instead of inferring support from the version string alone.
 For this CLI, `reiny capabilities --json` returns:
 
 ```json
-{"reiny_version":"0.12.4","prepare_protocol":1,"prepared_file":1,"apply_protocol":1,"build_kinds":["cargo","command"],"controlled_apply":true}
+{"reiny_version":"0.12.5","prepare_protocol":1,"prepared_file":1,"apply_protocol":1,"build_kinds":["cargo","command"],"controlled_apply":true}
 ```
 
 The prepared output must be new; Reiny does not replace an existing file.
@@ -626,13 +626,35 @@ in:
 ```
 
 A full `fifo` is 256 / (sending rate) seconds old, and a reader that falls behind
-works through it in order. In one measurement, a driver that had paused for 3 s
-then handled 236 old commands one by one, up to 2.55 s old: the robot follows a
-motion of the past. With `latest: 1` it handles none of them.
+works through it in order. In one measurement, a driver that had stopped reading
+for 3 s, while its process went on receiving, then handled 236 old commands one by
+one, up to 2.55 s old: the robot follows a motion of the past. With `latest: 1` it
+handles none of them.
+
+`latest: 1` does not help after the whole process or its host has stood still
+(SIGSTOP, a debugger, a suspended machine). The commands sent meanwhile have then
+not been received yet, so they arrive afterwards in a burst, oldest first, and a
+reader that is quick takes many of them before the newest is in. In measurements
+at 100 Hz, a driver stopped for 8 s and reading in a tight loop still handled about
+375 to 750 commands more than 0.5 s old with `latest: 1`, the first of them 8 s old.
+After a stop of 30 s it was 841, the oldest 30 s old: expect commands as old as the
+stop was long. A driver must therefore check the age of a command itself, for
+instance from a send time in the message (between hosts their clocks must agree),
+and not act on an old one.
 
 `command` keeps a publisher from dropping under congestion on the way; it does
 not promise that the application sees the sample. A command that is sent once
 can be lost in a full queue: send it as an RPC and check the reply.
+
+With multicast scouting off and a router given (`connect`), a peer that stood still
+may stay disconnected after it goes on: Zenoh 1.10.2 does not dial a peer again that
+it knows only through gossip
+([zenoh#2907](https://github.com/eclipse-zenoh/zenoh/issues/2907)). Its
+subscribers then receive nothing more from the other side, although `reiny status`
+can still say `ready`, so a driver must also stop when no command comes. With
+`mode: "client"` in the Zenoh configuration the link to the router is dialled
+again; all traffic then goes through the router. A component host cannot be
+configured so.
 
 With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
 default `wait_before_close`) when a peer hangs, such as a suspended process or a
@@ -1395,7 +1417,7 @@ returned by itself counts as one of these: a stop that comes then records it as
 of a healthy deployment. None of this waits for the disk.
 
 This holds for the reports that the owner has seen. As such a stop begins, it
-asks about the modules once more, for at most 100 ms together. One that it then
+asks about the modules once more, for at most 250 ms together. One that it then
 finds to have withdrawn since it last looked, also while it replaced modules for
 an `apply`, is asked first as well, but is not recorded as `Failed`: a module
 that was signalled along with the owner withdraws as it ends. `owner.log` names
@@ -1485,9 +1507,12 @@ does not show:
   same stop, so it cancels another `apply` that is being prepared. Ending the owner
   of tasks that completed is not such a stop, and nor is the cleanup after the owner
   is gone.
-- With `--prepared`, the deployment is known only once the plan has been read. A
-  stop before that is not seen, and the `apply` may start the deployment again. For
-  a file that is a short moment; in `prepare | apply` it is the whole preparation.
+- With `--prepared`, the deployment is known only once the plan has been read, which
+  in `prepare | apply` takes the whole preparation. A stop since the `apply` began
+  counts then, going by the modification time of `.reiny/stop-request`. It is missed
+  within some ms of that beginning, or where the file system is dated by a clock
+  behind the one of `apply`. A request dated later than now, after a clock was set
+  back, refuses every such `apply` until `reiny stop` is run once more.
 - While the owner verifies the new plan, the running deployment is served as
   usual. A `suspend_deployment` failure in that time refuses the `apply`.
 - While the owner stops the processes that the plan replaces, it answers nothing

@@ -1375,6 +1375,34 @@ fn a_stop_asks_a_module_that_has_just_withdrawn_first_and_does_not_fail_it() -> 
     Ok(())
 }
 
+/// On a bus that loses the answers, a question ends without one after its whole limit, which
+/// is 200 ms for the owner of the CLI; the module reads as not ready then, and its mark says
+/// whether it has withdrawn. The last look has to wait for that.
+#[test]
+fn a_stop_hears_of_a_fault_when_every_question_takes_its_limit() -> Result<()> {
+    const QUESTION: Duration = Duration::from_millis(200);
+    let (mut deployment, observer) = running(&["a-logger", "driver"], &[])?;
+    let logger = deployment.sibling("a-logger");
+    deployment.owner.ask = Box::new(move |name, _| {
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        let marked = name == logger;
+        std::thread::spawn(move || {
+            std::thread::sleep(QUESTION);
+            let _ = answer.send(Ok(super::super::asking::Heard::NotReady { marked }));
+        });
+        answers
+    });
+    deployment.owner.stop_all()?;
+    let logger_asked = observer.asked("a-logger").context("logger not asked")?;
+    let driver = observer.asked("driver").context("driver not asked")?;
+    let waited = driver.saturating_duration_since(logger_asked);
+    assert!(
+        waited >= STOP_GRACE,
+        "asked {waited:?} after the faulty one"
+    );
+    Ok(())
+}
+
 /// Signalled all at once, every module withdraws as it ends: none of them has failed.
 #[test]
 fn modules_that_all_withdraw_as_the_stop_begins_are_not_failed() -> Result<()> {
@@ -1416,7 +1444,8 @@ fn the_last_look_waits_once_for_all_modules() -> Result<()> {
     let took = began.elapsed();
     let asked = beside.lock().unwrap_or_else(PoisonError::into_inner).len();
     assert_eq!(asked, EIGHTEEN.len() + 1);
-    // 100 ms; one wait for each would be 1.8 s.
+    // 250 ms; one wait for each would be 4.5 s.
+    assert!(took >= Duration::from_millis(250), "the look took {took:?}");
     assert!(took < Duration::from_secs(1), "the look took {took:?}");
     deployment.owner.ask = super::super::asking::in_place(observer);
     deployment.owner.stop_all()
