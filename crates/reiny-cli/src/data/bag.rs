@@ -112,28 +112,11 @@ fn record(args: &RecordArgs) -> Result<()> {
     let (session, _) = args.bus.open()?;
     // Before the wait for the publishers, so that a signal or a stop of the module ends it.
     let (runtime, cloudy) = args.bus.context(session.clone(), bindings.clone())?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let signalled = Arc::new(std::sync::OnceLock::new());
-    crate::signals::on_stop({
-        let stop = Arc::clone(&stop);
-        let signalled = Arc::clone(&signalled);
-        move |signal| {
-            let _ = signalled.set(signal);
-            stop.store(true, Ordering::SeqCst);
-        }
-    })?;
-    // Leave on a signal, --duration or a stop of the module.
-    let module_stopping = Arc::new(AtomicBool::new(false));
-    {
-        let cloudy = Arc::clone(&cloudy);
-        let stop = Arc::clone(&stop);
-        let module_stopping = Arc::clone(&module_stopping);
-        runtime.spawn(async move {
-            cloudy.shutdown().await;
-            module_stopping.store(true, Ordering::SeqCst);
-            stop.store(true, Ordering::SeqCst);
-        });
-    }
+    let Stops {
+        stop,
+        signalled,
+        module_stopping,
+    } = Stops::watch(&runtime, &cloudy)?;
     let found = contract_schemas(&session, &contracts, &|| stop.load(Ordering::SeqCst))?;
     drop(session);
     let Some(schemas) = found.filter(|_| !stop.load(Ordering::SeqCst)) else {
@@ -217,6 +200,49 @@ fn record(args: &RecordArgs) -> Result<()> {
     say(&format!("{out} — {ending}"));
     // Not all that was sent is in the file: a script must be able to tell.
     ensure_whole(&ending, &out)
+}
+
+/// What tells a recorder to leave, besides `--duration`.
+struct Stops {
+    /// A signal or a stop of the module.
+    stop: Arc<AtomicBool>,
+    /// The signal, if it was one.
+    signalled: Arc<std::sync::OnceLock<crate::signals::Signal>>,
+    module_stopping: Arc<AtomicBool>,
+}
+
+impl Stops {
+    fn watch(
+        runtime: &tokio::runtime::Runtime,
+        cloudy: &Arc<reiny::ModuleContext>,
+    ) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signalled = Arc::new(std::sync::OnceLock::new());
+        crate::signals::on_stop({
+            let stop = Arc::clone(&stop);
+            let signalled = Arc::clone(&signalled);
+            move |signal| {
+                let _ = signalled.set(signal);
+                stop.store(true, Ordering::SeqCst);
+            }
+        })?;
+        let module_stopping = Arc::new(AtomicBool::new(false));
+        {
+            let cloudy = Arc::clone(cloudy);
+            let stop = Arc::clone(&stop);
+            let module_stopping = Arc::clone(&module_stopping);
+            runtime.spawn(async move {
+                cloudy.shutdown().await;
+                module_stopping.store(true, Ordering::SeqCst);
+                stop.store(true, Ordering::SeqCst);
+            });
+        }
+        Ok(Self {
+            stop,
+            signalled,
+            module_stopping,
+        })
+    }
 }
 
 /// The end of a recorder that was told to stop while it still waited for its publishers.

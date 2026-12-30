@@ -258,6 +258,9 @@ pub(crate) fn contract_schema(
     Ok((fqn, set))
 }
 
+/// Of each endpoint the FQN of its type and the descriptor set of it.
+pub(crate) type Schemas = BTreeMap<String, (String, Vec<u8>)>;
+
 /// How long [`contract_schemas`] goes on asking for a publisher it has not seen.
 const SEEN_WITHIN: Duration = Duration::from_secs(5);
 /// The pause before it asks again.
@@ -272,7 +275,7 @@ pub(crate) fn contract_schemas(
     session: &zenoh::Session,
     contracts: &BTreeMap<String, EndpointContract>,
     stopped: &dyn Fn() -> bool,
-) -> Result<Option<BTreeMap<String, (String, Vec<u8>)>>> {
+) -> Result<Option<Schemas>> {
     let deadline = Instant::now() + SEEN_WITHIN;
     let mut found = BTreeMap::new();
     let mut missed = false;
