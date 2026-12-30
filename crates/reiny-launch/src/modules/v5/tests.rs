@@ -77,6 +77,11 @@ pub(super) fn compare(
     root: &str,
 ) -> (Value, Loaded, BTreeSet<String>) {
     copy_example(example, directory);
+    compare_copy(directory, example, root)
+}
+
+/// [`compare`] for a copy of the example that is already in `directory`.
+fn compare_copy(directory: &Path, example: &str, root: &str) -> (Value, Loaded, BTreeSet<String>) {
     let loaded = load(&directory.join(root), false).unwrap();
     let new = serde_json::to_value(&loaded.plan).unwrap();
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -90,25 +95,6 @@ pub(super) fn compare(
     differences(&old, &new, "", &mut found);
     // The root is another file now.
     assert!(found.remove("/root_manifest"));
-    (old, loaded, found)
-}
-
-/// Load an example as it is, then as written in version 5 in the same directory.
-pub(super) fn convert(
-    directory: &Path,
-    example: &str,
-    files: &[(&str, &str)],
-) -> (Value, Loaded, BTreeSet<String>) {
-    copy_example(example, directory);
-    let old = DeploymentPlan::load(directory, false).unwrap();
-    let old = serde_json::to_value(old).unwrap();
-    for (name, text) in files {
-        write(directory, name, text);
-    }
-    let loaded = load(directory, false).unwrap();
-    let new = serde_json::to_value(&loaded.plan).unwrap();
-    let mut found = BTreeSet::new();
-    differences(&old, &new, "", &mut found);
     (old, loaded, found)
 }
 
@@ -267,36 +253,112 @@ fn named_ports_becomes_the_same_plan() {
 #[test]
 fn ping_pong_fanout_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, _, found) = convert(
-        directory.path(),
-        "ping-pong-fanout",
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: ping-pong-fanout\nengine: zenoh\nproviders: {process: {cargo: {profile: dev}}}\n\
-                 modules:\n\
-                 \x20 pong-1: {source: pong, restart: always, in: {ping: ping.ping}}\n\
-                 \x20 pong-2: {source: pong, restart: always, in: {ping: ping.ping}}\n\
-                 \x20 pong-3: {source: pong, restart: always, in: {ping: ping.ping}}\n\
-                 \x20 ping: {source: ping, in: {pong_1: pong-1.pong, pong_2: pong-2.pong, pong_3: pong-3.pong}}\n",
-            ),
-            (
-                "ping/main.yaml",
-                "version: 5\nimpl: {bin: ping}\n\
-                 in: {pong_1: pong.Pong, pong_2: pong.Pong, pong_3: pong.Pong}\nout: {ping: ping.Ping}\n",
-            ),
-            (
-                "pong/main.yaml",
-                "version: 5\nimpl: {bin: pong}\nin: {ping: ping.Ping}\nout: {pong: pong.Pong}\n",
-            ),
-        ],
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-fanout", "");
+    assert_eq!(
+        found,
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+            "/nodes/2/build",
+            "/nodes/2/provider/bin_dir",
+            "/nodes/3/build",
+            "/nodes/3/provider/bin_dir",
+        ])
     );
-    let pointers: Vec<_> = (0..4)
-        .flat_map(|node| {
-            ["build", "provider/bin_dir"].map(|field| format!("/nodes/{node}/{field}"))
-        })
-        .collect();
-    assert_eq!(found, pointers.into_iter().collect());
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
+}
+
+#[test]
+fn ping_pong_ring_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-ring", "");
+    assert_eq!(
+        found,
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+        ])
+    );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
+}
+
+#[test]
+fn ping_pong_schema_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-schema", "");
+    assert_eq!(
+        found,
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+        ])
+    );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
+}
+
+#[test]
+fn ping_pong_schema_split_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-schema-split", "");
+    assert_eq!(
+        found,
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+        ])
+    );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
+}
+
+#[test]
+fn ping_pong_workspace_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-workspace", "");
+    assert_eq!(
+        found,
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+        ])
+    );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
+}
+
+/// The leaves of this example are templates, which `03-add.sh` puts into the projects.
+#[test]
+fn ping_pong_cli_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    copy_example("ping-pong-cli", path);
+    for module in ["ping", "pong"] {
+        fs::create_dir_all(path.join(module)).unwrap();
+        fs::copy(
+            path.join("templates").join(module).join("main.yaml"),
+            path.join(module).join("main.yaml"),
+        )
+        .unwrap();
+    }
+    let (_, loaded, found) = compare_copy(path, "ping-pong-cli", "");
+    assert_eq!(
+        found,
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+        ])
+    );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 /// Load `old`, then `new` over it in the same directory, and expect the same plan.
