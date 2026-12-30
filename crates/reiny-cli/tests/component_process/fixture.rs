@@ -60,6 +60,10 @@ impl Hosts {
         copy_tree(&repository.join("crates"), &source.join("crates"))?;
         let example = source.join("examples/component-placement");
         copy_tree(&repository.join("examples/component-placement"), &example)?;
+        // These tests keep running the deployment as version 4 until that is removed.
+        std::fs::remove_file(example.join("deployment.yaml"))?;
+        let before = "crates/reiny-launch/tests/fixtures/before-v5/component-placement";
+        copy_tree(&repository.join(before), &example)?;
         let target = private.path().join("cargo-target");
         let output = tokio::time::timeout(
             Duration::from_mins(15),

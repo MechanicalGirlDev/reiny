@@ -1,0 +1,15 @@
+version: 5
+deployment: owned-child-example
+engine: zenoh
+providers:
+  process:
+    cargo: {profile: dev}
+modules:
+  host:
+    source: apps/host
+  probe:
+    source: apps/probe
+    kind: task
+    in:
+      state: host.state
+      adder: host.adder

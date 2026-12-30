@@ -20,19 +20,23 @@ are new required methods.
   zenoh engine.
 - `reiny-build` generates typed ports from version 5 leaves: the `main.yaml` of a package
   if it has `impl`, or the files listed in `[package.metadata.reiny] leaves`. They appear
-  as `crate::ports::<bin or component>::{input,output}::<port>`. The launcher starts it;
-  versions 3 and 4 are unchanged. An unknown key in
+  as `crate::ports::<bin or component>::{input,output}::<port>`. An unknown key in
   `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
-- `reiny plan`, `prepare`, `build`, `apply`, `run` and `bundle` read version 5 deployments.
-- `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher, for versions
-  3 and 4 as well. The launcher gives a module `--engine` and `--engine-config`
-  and a host `--engine` alone (none on `local` transport; its settings go through the host
+- `reiny plan`, `prepare`, `build`, `apply`, `run` and `bundle` read version 5 deployments,
+  and the launcher starts them; versions 3 and 4 are unchanged. The launcher gives a module
+  `--engine` and `--engine-config` and a host `--engine` alone (none on `local` transport; its settings go through the host
   protocol), and stops a program that reports another engine or none. Its bindings have version 4, which the SDK accepts beside
   3 and a program built with reiny 0.12 refuses. `DeploymentPlan` and `PreparedDeployment` have
   a new field `engine`, their modules and component hosts a new field `engine_config`, and
   the prepared file of a version 5 deployment has version 3.
+- The bundle of a version 5 deployment carries the directory of each module that has a
+  binary, the configs with their assets and the engine settings. Other files are not carried:
+  those in the directory of a composite, in a directory outside of every module, or in the
+  directory of the root.
+- `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher, for versions
+  3 and 4 as well.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.
 - `reiny init` refuses a directory that has a `deployment.yaml` and no `main.yaml`.
 - **Breaking:** `reiny new` and `init` write a version 5 project: `deployment.yaml` (the

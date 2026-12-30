@@ -14,6 +14,15 @@ pub(super) fn write(directory: &Path, name: &str, text: &str) {
 
 /// The manifests and engine settings of an example, without its code.
 fn copy_example(name: &str, to: &Path) {
+    copy_manifests(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(name),
+        to,
+    );
+}
+
+fn copy_manifests(from: &Path, to: &Path) {
     fn copy(from: &Path, to: &Path) {
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
@@ -31,12 +40,7 @@ fn copy_example(name: &str, to: &Path) {
             }
         }
     }
-    copy(
-        &Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples")
-            .join(name),
-        to,
-    );
+    copy(from, to);
 }
 
 /// The JSON pointers at which two values differ.
@@ -65,6 +69,30 @@ fn differences(old: &Value, new: &Value, at: &str, found: &mut BTreeSet<String>)
     }
 }
 
+/// Load an example as the tree has it, then the manifests it had before version 5 in the
+/// same directory. `root` is the directory of the deployment below the example.
+pub(super) fn compare(
+    directory: &Path,
+    example: &str,
+    root: &str,
+) -> (Value, Loaded, BTreeSet<String>) {
+    copy_example(example, directory);
+    let loaded = load(&directory.join(root), false).unwrap();
+    let new = serde_json::to_value(&loaded.plan).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/before-v5")
+        .join(example);
+    fs::remove_file(directory.join(root).join("deployment.yaml")).unwrap();
+    copy_manifests(&fixture, directory);
+    let old = DeploymentPlan::load(&directory.join(root), false).unwrap();
+    let old = serde_json::to_value(old).unwrap();
+    let mut found = BTreeSet::new();
+    differences(&old, &new, "", &mut found);
+    // The root is another file now.
+    assert!(found.remove("/root_manifest"));
+    (old, loaded, found)
+}
+
 /// Load an example as it is, then as written in version 5 in the same directory.
 pub(super) fn convert(
     directory: &Path,
@@ -91,27 +119,7 @@ pub(super) fn expected(pointers: &[&str]) -> BTreeSet<String> {
 #[test]
 fn ping_pong_config_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (old, loaded, found) = convert(
-        directory.path(),
-        "ping-pong-config",
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: ping-pong-config\nengine: zenoh\n\
-                 providers:\n  process: {cargo: {profile: dev}}\nmodules:\n\
-                 \x20 pong: {source: pong, restart: always, config: pong.config.yaml, in: {ping: ping.ping}}\n\
-                 \x20 ping: {source: ping, in: {pong: pong.pong}}\n",
-            ),
-            (
-                "ping/main.yaml",
-                "version: 5\nimpl: {bin: ping}\nin: {pong: pong.Pong}\nout: {ping: ping.Ping}\n",
-            ),
-            (
-                "pong/main.yaml",
-                "version: 5\nimpl: {bin: pong}\nin: {ping: ping.Ping}\nout: {pong: pong.Pong}\n",
-            ),
-        ],
-    );
+    let (old, loaded, found) = compare(directory.path(), "ping-pong-config", "");
     assert_eq!(
         found,
         expected(&[
@@ -137,38 +145,17 @@ fn ping_pong_config_becomes_the_same_plan() {
 #[test]
 fn owned_child_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = convert(
-        directory.path(),
-        "owned-child",
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: owned-child-example\nengine: zenoh\n\
-                 providers:\n  process: {cargo: {profile: dev}}\nmodules:\n\
-                 \x20 host: {source: apps/host}\n\
-                 \x20 probe: {source: apps/probe, kind: task, in: {state: host.state, adder: host.adder}}\n",
-            ),
-            (
-                "apps/host/main.yaml",
-                "version: 5\nimpl: {bin: host, companions: [driver], owned_children: {driver: {outputs: [state, adder]}}}\n\
-                 out:\n  state: {type: owned.State, retention: last}\n  adder: {type: owned.Add, response: owned.Sum}\n",
-            ),
-            (
-                "apps/probe/main.yaml",
-                "version: 5\nimpl: {bin: probe}\n\
-                 in:\n  state: {type: owned.State, replay: last}\n  adder: {type: owned.Add, response: owned.Sum}\n",
-            ),
-        ],
-    );
+    let (_, loaded, found) = compare(directory.path(), "owned-child", "");
     assert_eq!(
         found,
         expected(&[
             "/nodes/0/build",
-            "/nodes/1/build",
             "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
             "/nodes/1/provider/bin_dir",
         ])
     );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
     assert_eq!(
         loaded.plan.nodes[0].bindings.executables,
         ["host", "driver"]
@@ -178,33 +165,7 @@ fn owned_child_becomes_the_same_plan() {
 #[test]
 fn component_placement_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = convert(
-        directory.path(),
-        "component-placement",
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: placement\nengine: zenoh\nproviders:\n\
-                 \x20 process: {bin_dir: target/debug}\nhosts:\n\
-                 \x20 producer: {bin: placement-sender, engine_config: sender-zenoh.json}\n\
-                 \x20 consumer: {bin: placement-receiver, engine_config: zenoh.json}\nmodules:\n\
-                 \x20 sender: {source: sender, host: producer, in: {acknowledgement: receiver.acknowledgement}}\n\
-                 \x20 receiver: {source: receiver, host: consumer, in: {data: sender.data}}\n",
-            ),
-            (
-                "sender/main.yaml",
-                "version: 5\nimpl: {component: sender, revision: \"1\"}\n\
-                 in:\n  acknowledgement: {type: placement.Tick, replay: last}\n\
-                 out:\n  data: {type: placement.Tick, retention: last}\n",
-            ),
-            (
-                "receiver/main.yaml",
-                "version: 5\nimpl: {component: receiver, revision: \"1\"}\n\
-                 in:\n  data: {type: placement.Tick, replay: last}\n\
-                 out:\n  acknowledgement: {type: placement.Tick, retention: last}\n",
-            ),
-        ],
-    );
+    let (_, loaded, found) = compare(directory.path(), "component-placement", "");
     let mut pointers = Vec::new();
     for host in ["consumer", "producer"] {
         // Two providers that differed only in their engine settings become one, and the
@@ -222,43 +183,39 @@ fn component_placement_becomes_the_same_plan() {
 #[test]
 fn ping_pong_service_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = convert(
-        directory.path(),
-        "ping-pong-service",
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: ping-pong-service\nengine: zenoh\nengine_config: root.json5\n\
-                 providers:\n  process: {cargo: {}}\nmodules:\n\
-                 \x20 calc: {source: calc, restart: always, engine_config: calc.json5}\n\
-                 \x20 asker: {source: asker, in: {adder: calc.adder}}\n",
-            ),
-            (
-                "calc/main.yaml",
-                "version: 5\nimpl: {bin: calc}\nout:\n  adder: {type: calc.Add, response: calc.Sum}\n",
-            ),
-            (
-                "asker/main.yaml",
-                "version: 5\nimpl: {bin: asker}\nin:\n  adder: {type: calc.Add, response: calc.Sum}\n",
-            ),
-        ],
-    );
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-service", "");
     assert_eq!(
         found,
         expected(&[
             "/nodes/0/build",
-            "/nodes/1/build",
             "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
             "/nodes/1/provider/bin_dir",
         ])
     );
-    // A call's settings replace the root's.
-    let config = |namespace: &str| {
-        loaded.node_engine_configs[&format!("ping-pong-service/{namespace}")].clone()
-    };
-    assert!(config("calc").ends_with("calc.json5"));
-    assert!(config("asker").ends_with("root.json5"));
-    assert_eq!(loaded.cargo_profiles["process"], "release");
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
+}
+
+/// The settings of a call replace those of the root.
+#[test]
+fn a_call_replaces_the_engine_config_of_the_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(
+        path,
+        "main.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nengine_config: root.json5\n\
+         providers: {p: {cargo: {}}}\nmodules:\n\
+         \x20 calc: {source: a, engine_config: calc.json5}\n  asker: {source: a}\n",
+    );
+    write(path, "a/main.yaml", "version: 5\nimpl: {bin: a}\n");
+    write(path, "root.json5", "{}");
+    write(path, "calc.json5", "{}");
+    let loaded = load(path, false).unwrap();
+    let config = |namespace: &str| loaded.node_engine_configs[namespace].clone();
+    assert!(config("d/calc").ends_with("calc.json5"));
+    assert!(config("d/asker").ends_with("root.json5"));
+    assert_eq!(loaded.cargo_profiles["p"], "release");
 }
 
 #[test]
@@ -299,29 +256,12 @@ fn a_list_of_sources_is_a_fan_in() {
 #[test]
 fn named_ports_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let request = "{type: named.Request, response: named.Value}";
-    let leaf = format!(
-        "version: 5\nimpl: {{bin: named-ports}}\n\
-         in: {{left: named.Value, right: named.Value, call_first: {request}, call_second: {request}}}\n\
-         out: {{first: named.Value, second: named.Value, rpc_first: {request}, rpc_second: {request}}}\n"
-    );
-    let (_, _, found) = convert(
-        directory.path(),
-        "named-ports",
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: named-ports\nengine: zenoh\nproviders: {process: {cargo: {profile: dev}}}\n\
-                 modules:\n  proof: {source: apps/proof, in: {left: proof.first, right: proof.second, \
-                 call_first: proof.rpc_first, call_second: proof.rpc_second}}\n",
-            ),
-            ("apps/proof/main.yaml", &leaf),
-        ],
-    );
+    let (_, loaded, found) = compare(directory.path(), "named-ports", "");
     assert_eq!(
         found,
-        expected(&["/nodes/0/build", "/nodes/0/provider/bin_dir"])
+        expected(&["/nodes/0/build", "/nodes/0/provider/bin_dir",])
     );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]

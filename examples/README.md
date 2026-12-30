@@ -1,6 +1,7 @@
 # reiny examples
 
-Runtime modules use `main.yaml` for executable definitions and explicit composition.
+Modules use `main.yaml` for executable definitions and composition. A deployment root is
+`deployment.yaml`, or `main.yaml` in the examples that are still written in version 3.
 Build-time type catalogs live separately in `schema.yaml`; catalogs grant no communication.
 Rust examples are independent Cargo workspaces with their own locks.
 
@@ -29,4 +30,4 @@ Codegen searches upward for the nearest `schema.yaml`. `ModuleContext::open` req
 resolved module bindings from `apply` / `run`; schema catalogs alone cannot open endpoints.
 
 Build and run from the example directory with `cargo build --locked` and
-`reiny run main.yaml`. Start with the ring example, then compare the shared catalogs.
+`reiny run .`. Start with the ring example, then compare the shared catalogs.

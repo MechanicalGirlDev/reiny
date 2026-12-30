@@ -250,3 +250,50 @@ fn a_failed_cargo_fetch_keeps_the_files_and_says_what_to_run() {
         assert!(sandbox.0.join("demo").join(file).is_file(), "{file}");
     }
 }
+
+/// A package whose `main.yaml` is a module, not a root, gets the root it lacks.
+#[test]
+fn init_adds_the_root_beside_a_module() {
+    let sandbox = Sandbox::new();
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("main.yaml", "version: 5\nimpl: {bin: demo}\n"),
+        ("src/main.rs", "fn main() {}\n"),
+    ];
+    std::fs::create_dir(sandbox.0.join("src")).unwrap();
+    for (file, text) in files {
+        std::fs::write(sandbox.0.join(file), text).unwrap();
+    }
+
+    let init = |name: &str| {
+        sandbox
+            .command(&["init", ".", "--name", name])
+            .env("CARGO", "true")
+            .output()
+            .unwrap()
+    };
+
+    // The name goes into the root, so it is checked while there is none.
+    let refused = init("deps");
+    assert!(!refused.status.success());
+    assert!(!sandbox.0.join("deployment.yaml").exists());
+
+    let output = init("demo");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        yaml(&sandbox.0.join("deployment.yaml"))["modules"]["demo"]["source"],
+        "."
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.0.join("main.yaml")).unwrap(),
+        files[1].1
+    );
+}

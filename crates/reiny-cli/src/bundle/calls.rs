@@ -187,14 +187,7 @@ fn add_node(
     let entries = std::fs::read_dir(directory)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
-    let natives: BTreeSet<_> = entries
-        .iter()
-        .filter_map(|path| wrapped_native(path))
-        .collect();
     for path in entries {
-        if natives.contains(&path) {
-            continue;
-        }
         let name = PathBuf::from(path.file_name().context("entry has no name")?);
         if let Some(native) = wrapped_native(&path) {
             files.add(name, native, true)?;
