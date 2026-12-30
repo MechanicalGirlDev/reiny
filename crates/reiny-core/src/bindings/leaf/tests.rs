@@ -54,6 +54,7 @@ fn a_component_leaf() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one table
 fn every_wrong_leaf_is_refused_by_name() {
     const BIN: &str = r#""version": 5, "impl": {"bin": "a"}"#;
     let ports = |section: &str, port: &str| format!(r#"{{{BIN}, "{section}": {{{port}}}}}"#);
@@ -94,6 +95,49 @@ fn every_wrong_leaf_is_refused_by_name() {
         (
             implementation(r#"{"bin": "a", "owned_children": {"d": {}, "d": {}}}"#),
             "`d` is written twice",
+        ),
+        // A key written without a value is not the same as a key left out.
+        (
+            implementation(r#"{"bin": "a", "companions": null}"#),
+            "leave the key out",
+        ),
+        (
+            implementation(r#"{"bin": "a", "owned_children": null}"#),
+            "leave the key out",
+        ),
+        (
+            implementation(r#"{"bin": "a", "component": null}"#),
+            "leave the key out",
+        ),
+        (
+            implementation(r#"{"component": "a", "revision": null}"#),
+            "leave the key out",
+        ),
+        (
+            implementation(r#"{"bin": "a", "companions": ["b/c"]}"#),
+            "b/c",
+        ),
+        (
+            implementation(r#"{"bin": "a", "companions": ["b", "b"]}"#),
+            "companions names `b` again",
+        ),
+        (
+            implementation(r#"{"bin": "a", "companions": ["a"]}"#),
+            "companions names `a` again",
+        ),
+        (
+            implementation(r#"{"bin": "a", "owned_children": {"d/e": {}}}"#),
+            "d/e",
+        ),
+        (
+            implementation(r#"{"bin": "a", "owned_children": {"d": {"inputs": ["p"]}}}"#),
+            "owned_children.d delegates `p`",
+        ),
+        (
+            r#"{"version": 5, "impl": {"bin": "a", "owned_children":
+                {"d": {"outputs": ["p"]}, "e": {"outputs": ["p"]}}}, "out": {"p": "a.A"}}"#
+                .to_string(),
+            "owned_children.e delegates `p`",
         ),
         (
             ports("in", r#""p": "a.A", "p": "a.B""#),

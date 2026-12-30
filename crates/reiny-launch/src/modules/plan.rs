@@ -87,6 +87,20 @@ impl DeploymentPlan {
             source_stack: Vec::new(),
         };
         loader.visit(&deployment, &root, manifest, providers, true)?;
+        loader.assemble(root, root_manifest, deployment, domain)
+    }
+}
+
+impl Loader {
+    /// Place, connect and check the instances of a deployment that have been read.
+    pub(super) fn assemble(
+        mut self,
+        root: PathBuf,
+        root_manifest: PathBuf,
+        deployment: String,
+        domain: String,
+    ) -> Result<DeploymentPlan, ModuleError> {
+        let loader = &mut self;
         let component_hosts = loader.component_hosts(&deployment)?;
         let placement = loader.components(&deployment, &component_hosts)?;
         let mut connections = Vec::new();
@@ -119,7 +133,7 @@ impl DeploymentPlan {
             .map(|(name, instance)| (name.clone(), instance.dir.clone()))
             .collect();
         loader.resolver.finish()?;
-        Ok(Self {
+        Ok(DeploymentPlan {
             root,
             root_manifest,
             deployment,
@@ -132,7 +146,9 @@ impl DeploymentPlan {
             resources: connected.resources,
         })
     }
+}
 
+impl DeploymentPlan {
     /// Return the authored manifest for a resolved instance.
     ///
     /// Root selection is explicit; child sources retain the `main.yaml` convention.

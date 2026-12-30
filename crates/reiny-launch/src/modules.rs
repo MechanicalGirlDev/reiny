@@ -21,6 +21,7 @@ mod model;
 mod placement;
 mod plan;
 mod types;
+mod v5;
 mod validation;
 
 pub(crate) use hosted::{

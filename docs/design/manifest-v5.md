@@ -187,6 +187,7 @@ out: {data: placement.Tick}
 - `name: T` expands to `name: {type: T}`. **A long form containing only `type` is an error** (one way to write it).
 - `in` may set `response`, `replay`, `buffer`; `out` may set `response`, `qos`, `retention` (the current direction checks).
 - `companions` and `owned_children` are allowed only with `bin`; with `component` they are a load error.
+- A key or list entry written without a value (`~`, or nothing after the colon) is a load error, in every v5 file: read as left out, `on_failure: ~` would drop what its author meant to say.
 - `impl.revision` is required with `component` and must not be empty (as `factory_revision` today, `modules/hosted.rs:27`).
 
 ### Composite
@@ -587,6 +588,8 @@ Because the engine split moves `ZenohSource`, HS (`reiny_rpc.rs`, `hs-gui`) and 
 ## 9. Conversion examples
 
 "after" is the v5 proposal and cannot be run.
+
+**What a definition said about running it moves to the root.** `provider`, `kind`, `restart`, `on_failure`, `config`, `config_assets` and `args` of `run` or `component` go to the call in the root, or they are lost: a definition does not say them, and a call inside a composite cannot carry them. `on_failure: suspend_deployment` in particular must be written again there. The loader names the keys that such a file has.
 
 ### character-engine: leaf (`crates/99_tsukumoshion/tweet-gen/main.yaml`, 13 -> 11 lines)
 
