@@ -213,6 +213,24 @@ mod tests {
         Ok(())
     }
 
+    /// A remote host is told its engine on the line that starts it.
+    #[test]
+    fn the_remote_command_names_the_engine() -> Result<()> {
+        let target: SshTarget = serde_json::from_value(serde_json::json!({
+            "ssh": "/usr/bin/ssh", "address": "127.0.0.1", "user": "u", "port": 22,
+            "host_key": "", "identity_file": "/key", "executable": "/opt/host",
+            "bundle": "/opt", "working_directory": "/opt", "configs": {}, "control_port": 1
+        }))?;
+        let (script, _) = target.script(BTreeMap::new(), Some("zenoh"))?;
+        assert!(
+            script.ends_with("exec '/opt/host' --engine 'zenoh' 1>&2"),
+            "{script}"
+        );
+        let (script, _) = target.script(BTreeMap::new(), None)?;
+        assert!(script.ends_with("exec '/opt/host' 1>&2"), "{script}");
+        Ok(())
+    }
+
     #[test]
     fn failed_inventory_never_emits_verification_marker() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -825,3 +825,41 @@ fn an_engine_config_is_fingerprinted_and_verified() {
     fs::write(frozen.with_file_name("beside"), "").unwrap();
     assert!(other.verify().is_err());
 }
+
+/// A plan that names its engine has bindings that a program of an older reiny refuses, and
+/// one that names none has those of version 3.
+#[test]
+fn the_check_of_a_plan_holds_bindings_to_its_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(
+        path,
+        "main.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+         modules: {a: {source: a}}\n",
+    );
+    write(path, "a/main.yaml", BIN);
+    fs::create_dir_all(path.join("bin")).unwrap();
+    fs::copy(std::env::current_exe().unwrap(), path.join("bin/a")).unwrap();
+    let mut prepared = DeploymentPlan::load(path, false)
+        .unwrap()
+        .prepare()
+        .unwrap();
+    let check = |nodes: &[crate::PreparedModule], engine| {
+        crate::prepared::validate_legacy("d", "d", nodes, engine).map_err(|error| error.to_string())
+    };
+
+    check(&prepared.nodes, Some("zenoh")).unwrap();
+    assert!(
+        check(&prepared.nodes, None)
+            .unwrap_err()
+            .contains("bindings")
+    );
+    prepared.nodes[0].bindings.version = 3;
+    assert!(
+        check(&prepared.nodes, Some("zenoh"))
+            .unwrap_err()
+            .contains("bindings")
+    );
+    check(&prepared.nodes, None).unwrap();
+}

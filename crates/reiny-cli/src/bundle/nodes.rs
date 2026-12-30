@@ -69,12 +69,12 @@ pub(super) fn bundle_nodes(
                 }
             }
         }
-        copy_libs(
-            &node.executable,
-            wrapped.as_deref(),
-            include_system,
-            &destination,
-        )?;
+        for lib in needed_libs(&node.executable, wrapped.as_deref(), include_system)? {
+            copy_file(
+                &lib,
+                &destination.join(lib.file_name().context("library has no name")?),
+            )?;
+        }
         write_bundle_files(&destination)?;
         let mut slot = format!("{}{index}", reiny_launch::BUNDLE_SLOT_PREFIX);
         while slots.contains(&slot) {
@@ -111,15 +111,14 @@ pub(super) fn bundle_nodes(
     Ok(providers)
 }
 
-/// Add the libraries `executable` needs to `destination`. A wrapped bundle already
-/// carries its own beside the native file, where the copy of its directory took them
-/// from, so only the system ones can be missing.
-fn copy_libs(
+/// The libraries `executable` needs beside it. A wrapped bundle already carries its own
+/// beside the native file, where the copy of its directory takes them from, so only the
+/// system ones can be missing.
+pub(super) fn needed_libs(
     executable: &Path,
     wrapped: Option<&Path>,
     include_system: bool,
-    destination: &Path,
-) -> Result<()> {
+) -> Result<Vec<PathBuf>> {
     let mut libs = Vec::new();
     match wrapped {
         None => collect_libs(executable, None, include_system, &mut libs)?,
@@ -128,13 +127,7 @@ fn copy_libs(
         }
         Some(_) => {}
     }
-    for lib in libs {
-        copy_file(
-            &lib,
-            &destination.join(lib.file_name().context("library has no name")?),
-        )?;
-    }
-    Ok(())
+    Ok(libs)
 }
 
 /// Retain the exact runtime inventory when this distribution is prepared again.

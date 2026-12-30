@@ -23,6 +23,10 @@ pub const MODULE_BINDINGS_VERSION: u32 = 3;
 // Public so that the launcher writes what the SDK accepts.
 #[doc(hidden)]
 pub const ENGINE_BINDINGS_VERSION: u32 = 4;
+/// The id of the in-process engine, which also the launcher has to know: components of a
+/// host on `local` transport report it.
+#[doc(hidden)]
+pub const LOCAL_ENGINE_ID: &str = "local";
 /// Version of compiled runtime module reports.
 pub const MODULE_REPORT_VERSION: u32 = 4;
 

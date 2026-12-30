@@ -1,5 +1,9 @@
 //! Parsed deployment contracts and executable relocation regressions.
 
+#[cfg(unix)]
+#[path = "module_bundle/version_five.rs"]
+mod version_five;
+
 #[cfg(all(windows, target_env = "msvc"))]
 #[path = "module_bundle/native_runtime.rs"]
 mod native_runtime;
