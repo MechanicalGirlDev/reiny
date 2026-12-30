@@ -34,8 +34,8 @@ pub use deployment::{
 };
 pub use modules::{
     ArtifactResource, BUNDLE_SLOT_PREFIX, DeploymentPlan, ExecutableModule, FailurePolicy,
-    ModuleError, PortAddress, ProviderKind, ProviderSpec, ROOT_MANIFESTS, ResolvedConnection,
-    RestartPolicy, RunKind, RunSpec, check_manifest, root_manifest,
+    MIGRATION, ModuleError, PortAddress, ProviderKind, ProviderSpec, ROOT_MANIFESTS,
+    ResolvedConnection, RestartPolicy, RunKind, RunSpec, check_manifest, root_manifest,
 };
 // The file of versions 3 and 4, for `reiny-cli`, which rewrites it in a bundle of those.
 #[doc(hidden)]

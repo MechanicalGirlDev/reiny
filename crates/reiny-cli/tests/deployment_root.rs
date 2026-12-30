@@ -128,7 +128,7 @@ fn a_bundle_of_a_deployment_yaml_root_has_one_root() -> Result<()> {
 fn init_goes_on_where_both_files_are() -> Result<()> {
     let directory = tempfile::tempdir()?;
     root(directory.path())?;
-    let main = "version: 3\nin: {}\nout: {}\n";
+    let main = "version: 5\nimpl: {bin: worker}\n";
     std::fs::write(directory.path().join("main.yaml"), main)?;
 
     let output = Command::new(BIN)

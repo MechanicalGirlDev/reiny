@@ -38,7 +38,7 @@ fn user_values_and_sources_survive_when_initialized() {
     std::fs::create_dir(sandbox.0.join("src")).unwrap();
     let source = "fn main() { println!(\"existing\"); }\n";
     let build = "fn main() {}\n";
-    let manifest = "version: 3\n";
+    let manifest = "version: 5\nimpl: {bin: custom}\n";
     std::fs::write(sandbox.0.join("src/main.rs"), source).unwrap();
     std::fs::write(sandbox.0.join("build.rs"), build).unwrap();
     std::fs::write(sandbox.0.join("main.yaml"), manifest).unwrap();
@@ -211,7 +211,10 @@ fn a_module_without_publications_builds_when_created() {
 /// A root in `main.yaml` is where the leaf of the directory would have to be.
 #[test]
 fn init_writes_nothing_where_main_yaml_is_a_deployment() {
-    for version in [3, 5] {
+    for (version, why) in [
+        (3, "main.yaml is a version 3 manifest"),
+        (5, "main.yaml declares a deployment"),
+    ] {
         let sandbox = Sandbox::new();
         let root = format!("version: {version}\ndeployment: old\n");
         std::fs::write(sandbox.0.join("main.yaml"), &root).unwrap();
@@ -220,7 +223,7 @@ fn init_writes_nothing_where_main_yaml_is_a_deployment() {
 
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{version}");
-        assert!(said.contains("main.yaml declares a deployment"), "{said}");
+        assert!(said.contains(why), "{said}");
         assert_eq!(std::fs::read_dir(&sandbox.0).unwrap().count(), 1, "{said}");
         assert_eq!(
             std::fs::read_to_string(sandbox.0.join("main.yaml")).unwrap(),

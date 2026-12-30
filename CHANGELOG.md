@@ -69,6 +69,10 @@ are new required methods.
   serve a deployment that 0.12 runs; `apply` refuses it and changes nothing: stop it first.
   A 0.12 CLI stops a newer deployment too, but reports a failure, and cannot read its status
   or apply to it, so update the CLI before you use it on such a deployment.
+- `spawn_owned_child` fails at once, `owned child '<name>' is already running`, while a child of
+  that name runs, also one of a context made anew: await `wait()` of the old child first. With
+  zenoh the call could hang there.
+- `reiny init` in a directory with a version 3 or 4 `main.yaml` writes nothing and fails.
 
 ## 0.12.4 - 2026-12-30
 

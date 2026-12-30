@@ -67,6 +67,12 @@ struct Loader {
     source_stack: Vec<PathBuf>,
 }
 
+/// Where the move from versions 3 and 4 is described. Every refusal of such a file names it.
+/// Shared with `reiny-cli`, not part of the API.
+#[doc(hidden)]
+pub const MIGRATION: &str = "\"Moving from versions 3 and 4 to version 5\" in \
+     https://github.com/MechanicalGirlDev/reiny/blob/main/CHANGELOG.md";
+
 /// The names a directory's deployment root may have, the preferred first.
 /// Shared with `reiny-cli`, not part of the API.
 #[doc(hidden)]
