@@ -56,6 +56,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Preparation event/control protocol version.
 pub const PREPARE_PROTOCOL_VERSION: u32 = 1;
 /// Public prepared deployment envelope version.
-pub const PREPARED_FILE_VERSION: u32 = 2;
+pub const PREPARED_FILE_VERSION: u32 = 3;
 /// Controlled apply event/control protocol version.
 pub const APPLY_PROTOCOL_VERSION: u32 = 1;

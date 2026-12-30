@@ -1119,6 +1119,52 @@ fn reiny_stop_while_apply_waits_for_its_prepared_file_starts_nothing() -> Result
     Ok(())
 }
 
+/// A clock that was set back leaves a stop request dated ahead, which every prepared `apply`
+/// takes for one of its own time: it says so, and one more `stop` renews the request. A stop
+/// from before an `apply` began does not cancel it.
+#[test]
+fn a_stop_request_dated_later_than_now_refuses_a_prepared_apply_until_the_next_stop() -> Result<()>
+{
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    let root = deployment.root.path().to_owned();
+    let prepared = reiny_in(&deployment, &["prepare", ".", "--out", "plan.json"]).output()?;
+    ensure!(prepared.status.success(), "{}", stderr(&prepared));
+    let request = root.join(".reiny/stop-request");
+    std::fs::write(&request, "an earlier stop")?;
+    std::fs::File::options()
+        .write(true)
+        .open(&request)?
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
+    let apply = [
+        "apply",
+        "--detach",
+        "--prepared",
+        "plan.json",
+        "--ready-timeout",
+        READY,
+    ];
+
+    let refused = reiny_in(&deployment, &apply).output()?;
+    let message = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(130), "{message}");
+    for part in ["dated later than now", "`reiny stop` once more renews it"] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
+    assert!(alive(healthy)?, "the running deployment was stopped");
+
+    let stopped = reiny_in(&deployment, &["stop"]).output()?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    wait_gone(owner)?;
+    let applied = reiny_in(&deployment, &apply).output()?;
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let again = deployment.status()?.owner_pid;
+    let stopped = reiny_in(&deployment, &["stop"]).output()?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    wait_gone(again)
+}
+
 /// A clock that was set back leaves a stop request dated ahead of it, which reads as just
 /// asked for. The `apply` it refuses says so, and another `reiny stop` renews the request.
 #[test]

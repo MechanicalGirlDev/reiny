@@ -4,18 +4,43 @@
 
 ### Moving from versions 3 and 4 to version 5
 
-A release reads version 5 only. Do the steps in this order, so that no robot is stopped by
-files that the running programs cannot take.
+A release reads version 5 only. Prepared files and bundles made with 0.12 cannot be used; run
+`reiny prepare` or `reiny bundle` again.
 
-1. **Rebuild every program** (modules, hosts, owned children, bindings) against this release.
-   Build only: do not `apply`. A program built with reiny 0.12 refuses the bindings of a
-   version 5 deployment before it opens its engine.
-2. **Bring the robot to a safe posture**, one in which it stays if every program ends.
-3. **Stop every deployment with the old CLI**: `reiny stop <directory>`.
+Do the steps in this order:
+
+1. **Bring the robot to a safe posture**, one in which it stays if every program ends.
+2. **Stop every deployment**: `reiny stop <directory>`.
+3. **Rebuild every program** (modules, hosts, owned children, bindings) against this release. A
+   program built with reiny 0.12 refuses the bindings of a version 5 deployment before it opens
+   its engine.
 4. **Update the CLI.**
 5. **Rewrite the files**: the root becomes `deployment.yaml`, each module keeps a `main.yaml`.
 6. **`reiny check`** in the directory of the root.
 7. **`reiny apply`**.
+
+#### A shorter standstill, for compiled programs only
+
+A running 0.12 owner starts a crashed module or host again from the copy that it froze when it
+was applied: building anew does not change that copy. It does not freeze what a program reads
+from elsewhere, so a script or a wrapper starts the new code (seen with a shell script that runs
+a file of the module's directory).
+
+So use this order only if every program that reiny starts, and every owned child, is a compiled
+program that loads nothing you are about to replace (built by a Cargo provider, or a native
+binary with its libraries beside it in `bin_dir`):
+
+1. Rebuild every program, and do not `apply`.
+2. Update the CLI.
+3. Rewrite the files.
+4. `reiny check`, then `reiny prepare . --out plan.json`, while the old deployment still runs.
+5. Bring the robot to a safe posture.
+6. `reiny stop <directory>`.
+7. `reiny apply --prepared plan.json`.
+
+Do not use it with a module that is a script (a Python module imports the SDK where it is
+installed), with a wrapper, or with hosts over SSH: their files are not copied by the owner,
+which refuses to start a host again once they differ.
 
 `new` and `init` write version 5. In a directory with a `main.yaml` of version 3 or 4, `init`
 writes nothing and fails: rewrite the files by hand first.
@@ -136,6 +161,7 @@ What to watch for:
 | `build: {type: command}` | build yourself and use `bin_dir` |
 | `resources`, `type: artifact` providers | `config_assets`, or `companions` for executables |
 | `component_hosts`, `placement` | `hosts`, and `host:` on each component's call |
+| `component_hosts.*.transport: local` | no key: see below |
 | `component_hosts.*.build`, `restart` | built by the provider; hosts restart manually |
 | port `kind: rpc` | a port with `response` |
 | port `semantics` | no manifest key |
@@ -144,15 +170,16 @@ What to watch for:
 | `in` of a composite | nothing: call the module that needs an outside input from the root |
 | a component below a composite | call it from the root |
 
+Only the `transport: local` of a manifest is gone. A component host without an engine
+(`ProcessHost::run(.., None)`), run by an owner of your own that sends `TransportSettings::Local`,
+keeps working.
+
 A program that is still given `--zenoh-config` by hand refuses it before it opens a session
 and names `--engine-config`. The commands of the CLI that are used by hand (`topic`, `bag`, ...)
 keep `--zenoh-config`.
 
 ### Changes
 
-- A `reiny stop` that comes while `apply --prepared` still waits for its plan file now
-  cancels that `apply`; it used to start the deployment again. If the clock has gone back
-  since the last `reiny stop`, `apply --prepared` is cancelled; run `reiny stop` again.
 **Breaking for code that implements an engine:** `Engine::id` and `EngineSource::engine_id`
 are new required methods.
 
@@ -189,14 +216,15 @@ are new required methods.
   public.
 - **Breaking:** what only versions 3 and 4 used is gone from the public API:
   `ModuleManifest`, `ModuleSource`, `PortSources`, `ArtifactResource`, `CommandBuild`,
-  `ComponentTransport` (with the `local` transport of a component host), `BUNDLE_SLOT_PREFIX`,
+  `ComponentTransport` (the manifest's choice of a host's transport), `BUNDLE_SLOT_PREFIX`,
   `ProviderSpec::{zenoh_config, connect}`, `ProviderKind::Artifact`, `BuildSpec::Command`,
   `BuildKind::Command`, `GroupKind::{Command, Resource}`, the `resources` of `DeploymentPlan`,
   `PreparedDeployment` and `DeploymentStatus` (also in `status --json`),
   `DeploymentPlan::resource_origins`, the third value of `DeploymentPlan::summary`,
   `ChildEngineConfig::flag` and `reiny_core::bindings::MODULE_MANIFEST_VERSION`. An owned
   child is always given its engine settings as `--engine-config`. `capabilities --json` names
-  `cargo` as the only one of `build_kinds`.
+  `cargo` as the only one of `build_kinds`, and 3 as `prepared_file`, the value of
+  `reiny_launch::PREPARED_FILE_VERSION`.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.
 - `reiny init` refuses a directory that has a `deployment.yaml` and no `main.yaml`.
 - **Breaking: versions 3 and 4 are no longer read.** `check`, `plan`, `prepare`, `build`,
@@ -235,6 +263,84 @@ are new required methods.
   zenoh the call could hang there. A child that another program runs is noticed only as far as
   the engine knows of it at the call.
 - `reiny init` in a directory with a version 3 or 4 `main.yaml` writes nothing and fails.
+
+## 0.12.5 - 2026-12-31
+
+A stop right after a fault no longer ends the driver before the controller on a bus that loses
+answers, `reiny stop` also cancels an `apply --prepared` that still waits for its plan, and
+`reiny bag record` waits for publishers it has not seen yet. Code changes are in `reiny-cli`
+and `reiny-launch` only.
+
+### Before you update
+
+1. Coming from 0.12.3 or before, read the steps of 0.12.4 below first, and from 0.12.1 or
+   before those of 0.12.2 too.
+2. Bring the robot to a safe state and stop every deployment: `reiny stop <directory>`. A
+   deployment that goes on running keeps its old owner, without the first fix below.
+3. Update the CLI, build every module and host again, then `apply`.
+
+### Drivers: `latest: 1` does not keep old commands away after a freeze
+
+This is not new, but the documentation said otherwise. When a whole process or its host has
+stood still (SIGSTOP, a debugger, a suspended machine), the commands sent meanwhile can
+arrive afterwards in a burst, also with `buffer: { latest: 1 }`, the oldest as old as the stop
+was long. A driver must check the age of a command itself and not act on an old one; see
+`docs/modules.md`.
+
+### Fixed: a stop right after a fault, on a bus that loses answers, ends the driver last
+
+As a stop begins, the owner now waits up to 250 ms to hear of a fault it has not
+seen yet, instead of 100 ms. One readiness question takes up to 200 ms, so on a
+bus that loses only the answers the owner did not hear of the fault, asked the
+driver together with the faulty controller, and the driver could end before the
+controller had parked: 14 of 36 stops right after the fault in one measurement,
+with the faulty module's name before the driver's, and 0 of 36 with this change. A
+stop on a healthy bus takes as long as before; on a bus that loses the answers or is
+silent it takes about 0.1 s longer (medians of 2.39 s before, 2.47 s and 2.49 s after).
+
+### Fixed: a `reiny stop` before the plan file of `apply --prepared` arrives
+
+A `reiny stop` that came while `apply --prepared` still waited for its plan, as in
+`prepare | apply`, was not seen: the `apply` started the deployment again. It now
+cancels that `apply` (exit 130).
+
+The stop is judged by the modification time of `.reiny/stop-request`, so gaps
+remain:
+
+- A stop within some ms of the start of the `apply` can still be missed.
+- Where the file system is dated by another clock (a network file system), a stop
+  can be missed, or an earlier one can cancel the `apply`.
+- A request dated later than now (a clock that was set back) refuses every
+  `apply --prepared`. The error says so; running `reiny stop` once more renews it.
+
+An `apply --prepared` whose file never arrives goes on waiting, also after
+`reiny stop`; end it with Ctrl+C.
+
+### Fixed: `reiny bag record` no longer gives up on a publisher it has not seen yet
+
+`reiny bag record` asked for the descriptors of its inputs once, as it started. In
+Zenoh's default peer mode a publisher that already ran might not be seen yet, and
+the command ended without recording. It now asks again for up to 5 s in all and
+begins only when every declared publisher has answered; if one has not, it ends
+with the same error and exit status as before. When all answer at once, it starts
+as before.
+
+- A publisher that is not there is therefore reported after 5 s instead of at
+  once. A recorder in a deployment with `restart: on_failure` is given up after
+  about 25 s instead of about 10 s. An `apply --ready-timeout` shorter than the
+  wait ends with the timeout, not with the recorder's error.
+- A publisher that is seen but does not answer is reported after 10 s, as before.
+- Ctrl+C, SIGTERM, SIGHUP and `reiny stop` during the wait end it at once, without
+  a file, and it says `stopped before recording; no file written`. After Ctrl+C the
+  exit status is 130; before, the signal itself ended the process.
+- While `--out` does not open, such as a FIFO that nobody reads, these signals no
+  longer end the command; `kill -KILL` does.
+- `bag record --ready-json` asks no such question at its start and has not changed.
+
+### Known limits
+
+Those of 0.12.4 stay, besides the gaps named above. One of them, taken over from 0.12.3, is
+fixed here: a stop right after a fault on a bus that loses only the answers.
 
 ## 0.12.4 - 2026-12-30
 

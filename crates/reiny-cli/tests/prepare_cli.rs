@@ -1357,3 +1357,16 @@ fn capabilities_name_the_builds_that_exist() -> anyhow::Result<()> {
     assert_eq!(capabilities["build_kinds"], serde_json::json!(["cargo"]));
     Ok(())
 }
+
+#[test]
+fn capabilities_name_the_version_of_the_file_that_prepare_writes() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.manifest(None, None)?;
+    fixture.prepare()?;
+    let file: Value = serde_json::from_slice(&std::fs::read(fixture.prepared())?)?;
+    let output = reiny().args(["capabilities", "--json"]).output()?;
+    ensure!(output.status.success(), "{output:?}");
+    let capabilities: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(capabilities["prepared_file"], file["version"]);
+    Ok(())
+}

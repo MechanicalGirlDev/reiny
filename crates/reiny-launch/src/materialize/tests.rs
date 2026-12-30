@@ -179,8 +179,18 @@ fn a_prepared_file_of_version_3_or_4_is_refused_with_the_way_on() -> Result<()> 
     stage(&plan)?.write_file(&path)?;
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     for version in [1, 2] {
+        // With what 0.12 writes and this release does not know.
         let mut old = envelope.clone();
         old["version"] = version.into();
+        old["deployment"]["resources"] = serde_json::json!({});
+        for host in old["deployment"]["component_hosts"]
+            .as_object_mut()
+            .context("hosts")?
+            .values_mut()
+        {
+            host["provider"]["zenoh_config"] = serde_json::Value::Null;
+            host["provider"]["connect"] = serde_json::json!([]);
+        }
         fs::write(&path, serde_json::to_vec(&old)?)?;
         let error = PreparedDeployment::load_file(&path)
             .err()

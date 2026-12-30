@@ -68,9 +68,6 @@ pub struct PreparedDeployment {
     pub engine: Option<String>,
 }
 
-/// The version of a prepared file of a version 5 deployment, which names its engine.
-const ENGINE_FILE_VERSION: u32 = 3;
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope {
@@ -91,15 +88,10 @@ impl PreparedDeployment {
             "prepared output already exists: {}",
             path.display()
         );
+        ensure!(self.engine.is_some(), "a prepared file names its engine");
         self.verify()?;
         let envelope = Envelope {
-            version: if self.engine.is_some() {
-                ENGINE_FILE_VERSION
-            } else if self.components.is_empty() {
-                1
-            } else {
-                crate::PREPARED_FILE_VERSION
-            },
+            version: crate::PREPARED_FILE_VERSION,
             reiny_version: crate::VERSION.to_owned(),
             prepare_protocol: crate::PREPARE_PROTOCOL_VERSION,
             payload_sha256: digest(&serde_json::to_vec(self)?),
@@ -141,23 +133,27 @@ impl PreparedDeployment {
     }
 
     fn load(bytes: &[u8], source: &str) -> Result<Self> {
-        let envelope: Envelope =
-            serde_json::from_slice(bytes).with_context(|| format!("parse {source}"))?;
+        // The version alone first: a file of another one need not read as one of this.
+        #[derive(Deserialize)]
+        struct Head {
+            version: u32,
+        }
+        let parse = || format!("parse {source}");
+        let Head { version } = serde_json::from_slice(bytes).with_context(parse)?;
         ensure!(
-            !matches!(envelope.version, 1 | crate::PREPARED_FILE_VERSION),
-            "{source} is version {}, prepared from a version 3 or 4 deployment, which this \
-             release does not read; see {}",
-            envelope.version,
+            !matches!(version, 1 | 2),
+            "{source} is version {version}, prepared from a version 3 or 4 deployment, which \
+             this release does not read; see {}",
             crate::MIGRATION
         );
         ensure!(
-            envelope.version == ENGINE_FILE_VERSION,
-            "unsupported prepared file version {}",
-            envelope.version
+            version == crate::PREPARED_FILE_VERSION,
+            "unsupported prepared file version {version}"
         );
+        let envelope: Envelope = serde_json::from_slice(bytes).with_context(parse)?;
         ensure!(
             envelope.deployment.engine.is_some(),
-            "a version {ENGINE_FILE_VERSION} prepared file names its engine"
+            "a prepared file names its engine"
         );
         ensure!(
             envelope.prepare_protocol == crate::PREPARE_PROTOCOL_VERSION,
