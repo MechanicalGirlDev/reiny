@@ -118,3 +118,39 @@ fn write(root: &Path) -> Result<()> {
 fn note(root: &Path) -> PathBuf {
     root.join(".reiny/stop-request")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A root with a note dated `at`.
+    fn noted(at: SystemTime) -> Result<tempfile::TempDir> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".reiny"))?;
+        let file = std::fs::File::create(note(root.path()))?;
+        std::io::Write::write_all(&mut &file, b"stop")?;
+        file.set_modified(at)?;
+        Ok(root)
+    }
+
+    #[test]
+    fn a_note_counts_by_its_date() -> Result<()> {
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        for (written, since, arrived, ahead) in [
+            (now - hour, now, false, false),
+            (now - hour, now - hour, true, false),
+            (now - hour, now - hour * 2, true, false),
+            (now + hour, now, true, true),
+        ] {
+            let root = noted(written)?;
+            let notice = StopNotice::watch_since(root.path(), since);
+            assert_eq!(notice.arrived(), arrived, "{written:?} since {since:?}");
+            assert_eq!(notice.dated_ahead(), ahead, "{written:?}");
+            assert!(!StopNotice::watch(root.path()).arrived());
+        }
+        let root = tempfile::tempdir()?;
+        assert!(!StopNotice::watch_since(root.path(), now).arrived());
+        Ok(())
+    }
+}

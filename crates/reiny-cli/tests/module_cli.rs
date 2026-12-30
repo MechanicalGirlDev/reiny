@@ -365,7 +365,7 @@ fn recorder(out: &str) -> Call {
 #[test]
 fn a_recorder_records_until_stopped() -> Result<()> {
     let deployment = Deployment::new()?;
-    // The recorder asks once for the schema, so the publisher is up first.
+    // The publisher is up first: the start then does not wait to discover it.
     deployment.describe(&[])?;
     deployment.apply()?;
     let bag = deployment.path("record.mcap");

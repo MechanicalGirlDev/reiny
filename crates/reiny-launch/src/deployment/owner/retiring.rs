@@ -18,8 +18,10 @@ use super::{
 
 /// How long after it was asked a module is killed when the request never returns.
 const UNANSWERED: Duration = Duration::from_secs(4);
-/// How long a stop waits to hear of the modules, all of them together.
-const LAST_LOOK: Duration = Duration::from_millis(100);
+/// How long a stop waits to hear of the modules, all of them together. It is longer than one
+/// readiness question takes (200 ms for the owner of the CLI): on a bus that loses the answers
+/// a question says `not ready` only when that time is up.
+const LAST_LOOK: Duration = Duration::from_millis(250);
 
 /// Sends one stop request and drops the sender once it is over, however it ended. The lease
 /// is the one of the asked process.
