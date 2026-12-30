@@ -4,7 +4,7 @@ This slice adds the Rust `reiny_launch::serve_remote` entry point. It accepts th
 same verified `PreparedDeployment` as `serve`, plus an explicit host-name-to-
 `SshTarget` map. Hosts absent from the map still execute locally. The
 `ssh_owner` example reads these two inputs from JSON files. Existing CLI
-manifests and prepared-file versions do not acquire an implicit remote provider.
+manifests and prepared files name no remote provider.
 
 ## Execution and verification
 

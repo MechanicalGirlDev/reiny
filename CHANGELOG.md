@@ -2,12 +2,190 @@
 
 ## Unreleased
 
+### Moving from versions 3 and 4 to version 5
+
+A release reads version 5 only. Prepared files and bundles made with 0.12 cannot be used; run
+`reiny prepare` or `reiny bundle` again.
+
+Do the steps in this order:
+
+1. **Bring the robot to a safe posture**, one in which it stays if every program ends.
+2. **Stop every deployment**: `reiny stop <directory>`.
+3. **Rebuild every program** (modules, hosts, owned children, bindings) against this release. A
+   program built with reiny 0.12 refuses the bindings of a version 5 deployment before it opens
+   its engine.
+4. **Update the CLI.**
+5. **Rewrite the files**: the root becomes `deployment.yaml`, each module keeps a `main.yaml`.
+6. **`reiny check`** in the directory of the root.
+7. **`reiny apply`**.
+
+#### A shorter standstill, for compiled programs only
+
+A running 0.12 owner starts a crashed module or host again from the copy that it froze when it
+was applied: building anew does not change that copy. It does not freeze what a program reads
+from elsewhere, so a script or a wrapper starts the new code (seen with a shell script that runs
+a file of the module's directory).
+
+So use this order only if every program that reiny starts, and every owned child, is a compiled
+program that loads nothing you are about to replace (built by a Cargo provider, or a native
+binary with its libraries beside it in `bin_dir`):
+
+1. Rebuild every program, and do not `apply`.
+2. Update the CLI.
+3. Rewrite the files.
+4. `reiny check`, then `reiny prepare . --out plan.json`, while the old deployment still runs.
+5. Bring the robot to a safe posture.
+6. `reiny stop <directory>`.
+7. `reiny apply --prepared plan.json`.
+
+Do not use it with a module that is a script (a Python module imports the SDK where it is
+installed), with a wrapper, or with hosts over SSH: their files are not copied by the owner,
+which refuses to start a host again once they differ.
+
+`new` and `init` write version 5. In a directory with a `main.yaml` of version 3 or 4, `init`
+writes nothing and fails: rewrite the files by hand first.
+
+#### One deployment, before and after
+
+The [`ping-pong-config`](examples/ping-pong-config) example. Before, `main.yaml`:
+
+```yaml
+version: 3
+deployment: ping-pong-config
+providers:
+  process: {type: process, bin_dir: target/debug}
+modules:
+  pong:
+    source: pong
+    in:
+      ping: {type: ping.Ping, from: ping.ping}
+    out:
+      pong: {type: pong.Pong}
+  ping:
+    source: ping
+    in:
+      pong: {type: pong.Pong, from: pong.pong}
+    out:
+      ping: {type: ping.Ping}
+```
+
+`pong/main.yaml` (`ping/main.yaml` is its mirror image, without `config` and `restart`):
+
+```yaml
+version: 3
+in:
+  ping: {type: ping.Ping}
+out:
+  pong: {type: pong.Pong}
+run:
+  provider: process
+  bin: pong
+  config: ../pong.config.yaml
+  restart: always
+build:
+  type: cargo
+  manifest: ../Cargo.toml
+  package: pong
+  profile: dev
+```
+
+After, `deployment.yaml`:
+
+```yaml
+version: 5
+deployment: ping-pong-config
+engine: zenoh
+providers:
+  process: {cargo: {profile: dev}}
+modules:
+  pong:
+    source: pong
+    restart: always
+    config: pong.config.yaml
+    in:
+      ping: ping.ping
+  ping:
+    source: ping
+    in:
+      pong: pong.pong
+```
+
+`pong/main.yaml`:
+
+```yaml
+version: 5
+impl:
+  bin: pong
+in:
+  ping: ping.Ping
+out:
+  pong: pong.Pong
+```
+
+`ping/main.yaml`:
+
+```yaml
+version: 5
+impl:
+  bin: ping
+in:
+  pong: pong.Pong
+out:
+  ping: ping.Ping
+```
+
+What to watch for:
+
+- `config` of a module is now written at its call, **relative to the root**, not to the module.
+- With `cargo`, `Cargo.lock` has to exist and be current (`cargo fetch`): builds are `--locked`.
+- A profile written `debug` is `dev` for Cargo.
+- A `main.yaml` that was root and module at once (`run` beside `deployment`) becomes two files,
+  `deployment.yaml` with `modules: {<name>: {source: .}}` and `main.yaml` with the leaf. Its
+  namespace changes from `<name>` to `<name>/<name>`, and with it its keys and its status entry.
+- `schema.yaml` stays as it is.
+- A module that reads its engine settings from the command line gets `--engine-config`.
+- A Git source has to point at a commit whose files are version 5; then `reiny update`.
+
+#### What is gone, and what replaces it
+
+| Versions 3 and 4 | Version 5 |
+| --- | --- |
+| `run` | `impl` in the leaf (`bin`, `companions`); how it runs at the call in the root |
+| `component: {factory, factory_revision}` | `impl: {component, revision}` |
+| `run.provider`, `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args` | the same keys at the call of the root |
+| `providers` on a call (slot remapping) | `provider:` on a call of the root |
+| `providers.*.type` | nothing: a provider is `bin_dir` or `cargo` |
+| `providers.*.zenoh_config` | `engine_config` on the root, a call or a host |
+| `providers.*.connect` | `connect.endpoints` in that file |
+| `build: {type: cargo, ...}` | `providers.*.cargo.profile`; the package follows from the binary name. No features, target, `cwd` or `env`: build yourself and use `bin_dir` |
+| `build: {type: command}` | build yourself and use `bin_dir` |
+| `resources`, `type: artifact` providers | `config_assets`, or `companions` for executables |
+| `component_hosts`, `placement` | `hosts`, and `host:` on each component's call |
+| `component_hosts.*.transport: local` | no key: see below |
+| `component_hosts.*.build`, `restart` | built by the provider; hosts restart manually |
+| port `kind: rpc` | a port with `response` |
+| port `semantics` | no manifest key |
+| `in.<port>: {from: child.port}` | `<port>: child.port` |
+| `type` in a call, `out` of a call, `out` of a root | nothing: the leaf says the types |
+| `in` of a composite | nothing: call the module that needs an outside input from the root |
+| a component below a composite | call it from the root |
+
+Only the `transport: local` of a manifest is gone. A component host without an engine
+(`ProcessHost::run(.., None)`), run by an owner of your own that sends `TransportSettings::Local`,
+keeps working.
+
+A program that is still given `--zenoh-config` by hand refuses it before it opens a session
+and names `--engine-config`. The commands of the CLI that are used by hand (`topic`, `bag`, ...)
+keep `--zenoh-config`.
+
+### Changes
+
 **Breaking for code that implements an engine:** `Engine::id` and `EngineSource::engine_id`
 are new required methods.
 
 - A binary given `--engine <id>` refuses to start when it runs on another engine, before it
   opens the engine or a port; a component host refuses before it connects to its owner. The
-  ids are `zenoh`, `link`, `iceoryx2` and `local`. The launcher does not pass the flag yet.
+  ids are `zenoh`, `link`, `iceoryx2` and `local`.
 - **Breaking:** the zenoh engine takes its settings file as `--engine-config <path>`, and a
   program now **refuses `--zenoh-config`**, before it opens a session. The commands of the CLI
   that are used by hand (`topic`, `bag`, ...) still take it. An owned child of a module that was given `--engine` receives `--engine` and
@@ -23,8 +201,8 @@ are new required methods.
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
 - `reiny plan`, `prepare`, `build`, `apply`, `run` and `bundle` read version 5 deployments,
-  and the launcher starts them. The launcher gives a module
-  `--engine` and `--engine-config` and a host `--engine` alone (none on `local` transport; its settings go through the host
+  and the launcher starts them; **Breaking:** versions 3 and 4 are no longer read (see above). The launcher gives a module
+  `--engine` and `--engine-config` and a host `--engine` alone (its settings go through the host
   protocol), and stops a program that reports another engine or none. Its bindings have version 4, which the SDK accepts beside
   3 and a program built with reiny 0.12 refuses. `DeploymentPlan` and `PreparedDeployment` have
   a new field `engine`, their modules and component hosts a new field `engine_config`, and
@@ -34,9 +212,11 @@ are new required methods.
   those in the directory of a composite, in a directory outside of every module, or in the
   directory of the root unless it is the directory of a module.
 - `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher.
+- **Breaking:** `ModuleCall`, `PortConnection`, `PortSpec` and `ResourceSpec` are no longer
+  public.
 - **Breaking:** what only versions 3 and 4 used is gone from the public API:
   `ModuleManifest`, `ModuleSource`, `PortSources`, `ArtifactResource`, `CommandBuild`,
-  `ComponentTransport` (with the `local` transport of a component host), `BUNDLE_SLOT_PREFIX`,
+  `ComponentTransport` (the manifest's choice of a host's transport), `BUNDLE_SLOT_PREFIX`,
   `ProviderSpec::{zenoh_config, connect}`, `ProviderKind::Artifact`, `BuildSpec::Command`,
   `BuildKind::Command`, `GroupKind::{Command, Resource}`, the `resources` of `DeploymentPlan`,
   `PreparedDeployment` and `DeploymentStatus` (also in `status --json`),
@@ -56,15 +236,13 @@ are new required methods.
   has `deployment`.
 - `reiny check` reads version 5.
 - A version 5 `cargo` provider builds with `--locked`.
-- The readiness report is version 4 and names the engine in its new field `engine`; nothing
-  compares it yet. Code that builds a `ModuleReport` has to set `engine`.
+- The readiness report is version 4 and names the engine in its new field `engine`. Code that builds a `ModuleReport` has to set `engine`.
 - **Stop every deployment with `reiny stop` before you update.** A running 0.12 owner stays
   0.12 also after the CLI is updated: it refuses the report of a module or component host of
   this release (a host: its compatibility), and an `apply` over it stopped the whole
   deployment when every binary had been rebuilt. With the status versions of this release the new CLI refuses
   that `apply` and changes nothing.
-- A process module built with 0.12 still starts under the new owner; a component host built
-  with 0.12 does not. An owned child of this release does not start under a parent built
+- A program built with 0.12 does not start in a deployment of this release. An owned child of this release does not start under a parent built
   with 0.12; build them together. A 0.12 CLI cannot read the status of a deployment whose
   modules report version 4; its `stop` stops it, but exits 1 and reports no live owner.
 - `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
