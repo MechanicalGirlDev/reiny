@@ -68,7 +68,7 @@ Sharing a Rust type makes schemas compatible; only runtime wiring connects endpo
 ## Build and runtime files (don't conflate)
 
 - **`Cargo.toml`** - Rust build.
-- **`main.yaml`** - runtime composition, normative guide `docs/modules.md`, field schema `docs/main.schema.yaml` (mirror of `reiny-launch/src/modules.rs`; update both together). Each runtime definition must have an executable `run` or nonempty `modules`. Schema catalogs are rejected.
+- **`main.yaml`** - runtime composition, normative guide `docs/modules.md`, field schema `docs/main.schema.yaml` (mirror of `reiny-launch/src/modules/v5/grammar.rs` and `reiny-core/src/bindings/leaf.rs`; update both together). A deployment's root is `deployment.yaml`, and each module has a `main.yaml` with `impl` or `modules`. Schema catalogs are rejected.
 - **`schema.yaml`** - build-time catalog discovered upward by `reiny-build`, with `version: 3` and a `schema` envelope. It can live beside a runtime manifest or in a schema-only package directory. Never derive runtime endpoint permissions from this file.
 
 ## Deployments (`reiny-launch` + `reiny-cli` + `reiny` managed mode)
