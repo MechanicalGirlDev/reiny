@@ -1,6 +1,27 @@
 # Changelog
 
-## Unreleased
+## 0.12.5 - 2026-12-31
+
+A stop right after a fault no longer ends the driver before the controller on a bus that loses
+answers, `reiny stop` also cancels an `apply --prepared` that still waits for its plan, and
+`reiny bag record` waits for publishers it has not seen yet. Code changes are in `reiny-cli`
+and `reiny-launch` only.
+
+### Before you update
+
+1. Coming from 0.12.3 or before, read the steps of 0.12.4 below first, and from 0.12.1 or
+   before those of 0.12.2 too.
+2. Bring the robot to a safe state and stop every deployment: `reiny stop <directory>`. A
+   deployment that goes on running keeps its old owner, without the first fix below.
+3. Update the CLI, build every module and host again, then `apply`.
+
+### Drivers: `latest: 1` does not keep old commands away after a freeze
+
+This is not new, but the documentation said otherwise. When a whole process or its host has
+stood still (SIGSTOP, a debugger, a suspended machine), the commands sent meanwhile arrive
+afterwards in a burst, also with `buffer: { latest: 1 }`, and they are as old as the stop was
+long. A driver must check the age of a command itself and not act on an old one; see
+`docs/modules.md`.
 
 ### Fixed: a stop right after a fault, on a bus that loses answers, ends the driver last
 
@@ -9,9 +30,9 @@ seen yet, instead of 100 ms. One readiness question takes up to 200 ms, so on a
 bus that loses only the answers the owner did not hear of the fault, asked the
 driver together with the faulty controller, and the driver could end before the
 controller had parked: 14 of 36 stops right after the fault in one measurement,
-with the faulty module's name before the driver's, and 0 of 36 with this change. A stop on a healthy bus takes as long as before; on a
-bus that loses the answers or is silent it takes about 0.1 s longer (medians of
-2.39 s before, 2.47 s and 2.49 s after). Only `reiny` itself changes.
+with the faulty module's name before the driver's, and 0 of 36 with this change. A
+stop on a healthy bus takes as long as before; on a bus that loses the answers or is
+silent it takes about 0.1 s longer (medians of 2.39 s before, 2.47 s and 2.49 s after).
 
 ### Fixed: a `reiny stop` before the plan file of `apply --prepared` arrives
 
@@ -51,6 +72,10 @@ as before.
 - While `--out` does not open, such as a FIFO that nobody reads, these signals no
   longer end the command; `kill -KILL` does.
 - `bag record --ready-json` asks no such question at its start and has not changed.
+
+### Known limits
+
+Those of 0.12.4 stay, besides the gaps named above.
 
 ## 0.12.4 - 2026-12-30
 
