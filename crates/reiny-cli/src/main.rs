@@ -81,7 +81,7 @@ enum Command {
         #[command(flatten)]
         build: preparecmd::BuildOptions,
     },
-    /// Create a standalone module with main.yaml and a Cargo build declaration.
+    /// Create a standalone module: deployment.yaml (the root) and main.yaml (the module).
     New {
         path: PathBuf,
         #[arg(long)]

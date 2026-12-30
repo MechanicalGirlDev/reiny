@@ -1170,7 +1170,7 @@ foreground `run` or `apply` for the reader of its events.
 | `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
-| `reiny new` / `init` / `add` | Scaffold a leaf module, or add a local schema dependency. |
+| `reiny new` / `init` / `add` | Scaffold a module (`deployment.yaml` and `main.yaml`, version 5), or add a local schema dependency. |
 | `reiny check [path]` | Validate composition or describe the schema without compiling. |
 | `reiny build [--release]` | Prepare declared build artifacts without starting processes. |
 

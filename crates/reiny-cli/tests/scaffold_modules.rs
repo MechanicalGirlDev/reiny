@@ -24,11 +24,20 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_reiny"))
+        self.command(args).output().unwrap()
+    }
+
+    /// `reiny` here, with a Cargo that resolves from what the test run already has: before a
+    /// `fetch` it is given the workspace's lock file.
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_reiny"));
+        command
             .current_dir(&self.0)
             .args(args)
-            .output()
-            .unwrap()
+            .env("CARGO_NET_OFFLINE", "true");
+        #[cfg(unix)]
+        command.env("CARGO", seeded_cargo());
+        command
     }
 
     fn success(&self, args: &[&str]) {
@@ -49,12 +58,42 @@ impl Drop for Sandbox {
     }
 }
 
+#[cfg(unix)]
+fn seeded_cargo() -> &'static Path {
+    static SHIM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    SHIM.get_or_init(|| {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("seeded-cargo-{}", std::process::id()));
+        let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = fetch ] && cp '{}' Cargo.lock\nexec '{}' \"$@\"\n",
+            lock.display(),
+            env!("CARGO")
+        );
+        // Written by another process, so that no test forks while it is open here.
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$0\" > \"$1\" && chmod +x \"$1\"",
+                &script,
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    })
+}
+
 fn yaml(path: &Path) -> Value {
     serde_yaml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
 #[path = "scaffold_modules/checks.rs"]
 mod checks;
+#[cfg(unix)]
+#[path = "scaffold_modules/lifecycle.rs"]
+mod lifecycle;
 #[path = "scaffold_modules/plan_status.rs"]
 mod plan_status;
 #[path = "scaffold_modules/scaffolding.rs"]

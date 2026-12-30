@@ -263,3 +263,12 @@ pub(super) fn read_definition(path: &Path) -> Result<Definition, ModuleError> {
     }
     typed(path, &text).map(Definition::Composite)
 }
+
+pub(super) fn declares_deployment(path: &Path) -> Result<bool, ModuleError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let value: Value = serde_yaml::from_str(&text).map_err(parse_error(path))?;
+    Ok(value.get("deployment").is_some())
+}

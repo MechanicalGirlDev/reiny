@@ -66,7 +66,8 @@ pub(super) fn build(
         target: None,
         features: Vec::new(),
         default_features: true,
-        locked: false,
+        // The lock file is the user's: version 5 builds it as it is.
+        locked: true,
         env: BTreeMap::new(),
     });
     Ok(Some((spec, workspace.packages)))

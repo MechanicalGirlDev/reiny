@@ -64,6 +64,15 @@ pub(super) fn declares_version_5(path: &Path) -> bool {
         })
 }
 
+/// What `reiny check` asks of a version 5 file: a root is loaded as `plan` loads it, a leaf
+/// or a composite is read for itself.
+pub(super) fn check(path: &Path) -> Result<Option<DeploymentPlan>, ModuleError> {
+    if grammar::declares_deployment(path)? {
+        return read_deployment(path, false, None).map(|loaded| Some(loaded.into_plan()));
+    }
+    grammar::read_definition(path).map(|_| None)
+}
+
 impl Loaded {
     /// The plan as the public loader gives it.
     pub(super) fn into_plan(self) -> DeploymentPlan {
