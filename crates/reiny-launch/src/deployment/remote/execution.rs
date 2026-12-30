@@ -22,9 +22,11 @@ impl SshTarget {
         assignments: &mut [reiny_core::host_protocol::ComponentAssignment],
         directory: &Path,
         local_port: u16,
+        engine: Option<&str>,
     ) -> Result<(Command, String)> {
         let key = self.validate(host)?;
-        let (script, target_digest) = self.script(self.mappings(host, prepared, assignments)?)?;
+        let (script, target_digest) =
+            self.script(self.mappings(host, prepared, assignments)?, engine)?;
         // Do not interpret the verification program in the account's configured
         // login shell (which may be fish). Replace it with an explicit POSIX shell,
         // which in turn execs only the verified native executable.

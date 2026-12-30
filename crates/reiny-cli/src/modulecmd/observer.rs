@@ -55,7 +55,7 @@ impl bounded::Bus for BusObserver {
         let previous = self.sessions()?;
         let mut sessions = BTreeMap::new();
         for node in &prepared.nodes {
-            let signature = serde_json::to_string(&node.provider)?;
+            let signature = serde_json::to_string(&(&node.provider, &node.engine_config))?;
             if let Some((existing, session)) = previous.get(&node.namespace)
                 && existing == &signature
             {
@@ -63,7 +63,12 @@ impl bounded::Bus for BusObserver {
                 continue;
             }
             let mut options = ZenohOptions::default();
-            options.use_zenoh_file(node.provider.zenoh_config.clone());
+            let file = node
+                .provider
+                .zenoh_config
+                .as_ref()
+                .or(node.engine_config.as_ref());
+            options.use_zenoh_file(file.cloned());
             if !node.provider.connect.is_empty() {
                 options.override_zenoh(
                     "connect/endpoints",

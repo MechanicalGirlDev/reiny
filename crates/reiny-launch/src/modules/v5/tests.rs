@@ -736,3 +736,92 @@ fn loading_version_5_can_be_cancelled() {
         "{outcome:?}"
     );
 }
+
+/// A version 5 plan is given bindings that a program of an older reiny refuses, and its
+/// engine is part of what decides whether a process is kept.
+#[test]
+fn a_version_5_plan_has_bindings_of_version_4_and_its_engine_in_the_fingerprint() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    fs::create_dir_all(path.join("bin")).unwrap();
+    for bin in ["h", "a"] {
+        fs::copy(std::env::current_exe().unwrap(), path.join("bin").join(bin)).unwrap();
+    }
+    write(path, "a/main.yaml", BIN);
+    write(path, "c/main.yaml", COMPONENT);
+    // Processes and hosted components cannot be mixed, so there is a plan of each.
+    let prepare = |engine: &str, rest: &str| {
+        write(
+            path,
+            "main.yaml",
+            &format!(
+                "version: 5\ndeployment: d\nengine: {engine}\nproviders: {{p: {{bin_dir: bin}}}}\n{rest}\n"
+            ),
+        );
+        DeploymentPlan::load(path, false)
+            .unwrap()
+            .prepare()
+            .unwrap()
+    };
+    let module = "modules: {a: {source: a}}";
+    let component = "hosts: {h: {bin: h}}\nmodules: {c: {source: c, host: h}}";
+
+    let (one, other) = (prepare("one", module), prepare("other", module));
+    assert_eq!(one.nodes[0].bindings.version, 4);
+    assert_ne!(one.nodes[0].fingerprint, other.nodes[0].fingerprint);
+
+    let (one, other) = (prepare("one", component), prepare("other", component));
+    assert_eq!(one.components[0].bindings.version, 4);
+    assert_ne!(
+        one.components[0].fingerprint,
+        other.components[0].fingerprint
+    );
+    assert_ne!(
+        one.component_hosts["h"].fingerprint,
+        other.component_hosts["h"].fingerprint
+    );
+}
+
+/// Another setting of the engine replaces what runs, and the frozen file is checked.
+#[test]
+fn an_engine_config_is_fingerprinted_and_verified() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    fs::create_dir_all(path.join("bin")).unwrap();
+    for bin in ["h", "a"] {
+        fs::copy(std::env::current_exe().unwrap(), path.join("bin").join(bin)).unwrap();
+    }
+    write(path, "a/main.yaml", BIN);
+    write(path, "c/main.yaml", COMPONENT);
+    let prepare = |settings: &str, rest: &str| {
+        write(path, "z.json5", settings);
+        write(
+            path,
+            "main.yaml",
+            &format!(
+                "version: 5\ndeployment: d\nengine: zenoh\nengine_config: z.json5\n\
+                 providers: {{p: {{bin_dir: bin}}}}\n{rest}\n"
+            ),
+        );
+        DeploymentPlan::load(path, false)
+            .unwrap()
+            .prepare()
+            .unwrap()
+    };
+
+    let component =
+        "hosts: {h: {bin: h, engine_config: z.json5}}\nmodules: {c: {source: c, host: h}}";
+    let (one, other) = (prepare("{}", component), prepare("{ }", component));
+    assert_ne!(
+        one.component_hosts["h"].fingerprint,
+        other.component_hosts["h"].fingerprint
+    );
+
+    let module = "modules: {a: {source: a}}";
+    let (one, other) = (prepare("{}", module), prepare("{ }", module));
+    assert_ne!(one.nodes[0].fingerprint, other.nodes[0].fingerprint);
+    other.verify().unwrap();
+    let frozen = other.nodes[0].engine_config.as_ref().unwrap();
+    fs::write(frozen.with_file_name("beside"), "").unwrap();
+    assert!(other.verify().is_err());
+}

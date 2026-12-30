@@ -78,7 +78,7 @@ pub(super) fn assemble(
         }
     }
     for (name, host) in &mut hosts {
-        host.fingerprint = prepared::host_fingerprint(name, host, inputs.domain)?;
+        host.fingerprint = prepared::host_fingerprint(name, host, inputs.domain, inputs.engine)?;
     }
     for component in &mut components {
         let host = hosts.get(&component.host).context("unassigned component")?;

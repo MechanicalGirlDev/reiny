@@ -20,13 +20,15 @@ are new required methods.
   zenoh engine.
 - `reiny-build` generates typed ports from version 5 leaves: the `main.yaml` of a package
   if it has `impl`, or the files listed in `[package.metadata.reiny] leaves`. They appear
-  as `crate::ports::<bin or component>::{input,output}::<port>`. The launcher loads, plans
-  and prepares version 5 but does not start it yet; versions 3 and 4 are unchanged. An unknown key in
+  as `crate::ports::<bin or component>::{input,output}::<port>`. The launcher starts it;
+  versions 3 and 4 are unchanged. An unknown key in
   `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
-- `reiny plan`, `prepare` and `build` read version 5 deployments; `apply`, `run` and
-  `bundle` do not start or package them yet. `DeploymentPlan` and `PreparedDeployment` have
+- `reiny plan`, `prepare`, `build`, `apply` and `run` read version 5 deployments; `bundle`
+  does not package them yet. The launcher gives every program `--engine` and stops one that
+  reports another engine or none. Its bindings have version 4, which the SDK accepts beside
+  3 and a program built with reiny 0.12 refuses. `DeploymentPlan` and `PreparedDeployment` have
   a new field `engine`, their modules and component hosts a new field `engine_config`, and
   the prepared file of a version 5 deployment has version 3.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.
@@ -44,7 +46,8 @@ are new required methods.
   modules report version 4; its `stop` stops it, but exits 1 and reports no live owner.
 - `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
   names, for packages inside it, and refuses a `dependencies.<name>.path` of such a package
-  that leads out of it. Nothing of reiny sets the variable yet.
+  that leads out of it. `prepare` sets it for the
+  builds of a fetched checkout.
 - A directory stands for its `deployment.yaml` if it has one, and for its `main.yaml`
   otherwise. **A directory with a `deployment.yaml` that is no deployment root, or with two
   files that both declare a `deployment`, is now refused** by `apply`, `plan`, `prepare`,

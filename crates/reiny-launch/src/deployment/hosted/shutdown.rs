@@ -89,6 +89,17 @@ impl Hosted {
         name: &str,
         error: &str,
     ) -> Result<()> {
+        // One that never connected has no other way to say why.
+        let said = self
+            .sessions
+            .get(name)
+            .filter(|session| session.phase == Phase::Authenticating)
+            .map(|session| super::super::process::last_words(&session.log))
+            .filter(|said| !said.is_empty());
+        let error = &said.map_or_else(
+            || error.to_owned(),
+            |said| format!("{error}; it said: {said}"),
+        );
         let turned_away = self
             .sessions
             .get(name)
@@ -397,6 +408,8 @@ mod tests {
             },
             phase: Phase::Stopping,
             reports: BTreeSet::new(),
+            engine: None,
+            log: std::path::PathBuf::new(),
             startup_deadline: Instant::now(),
             stop_deadline: Some(Instant::now()),
             stop_reason: Some(StopReason::Requested),

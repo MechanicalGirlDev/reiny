@@ -172,6 +172,7 @@ fn apply(
     let result = (|| {
         control.check()?;
         prepared.verify()?;
+        crate::control::ensure_watchable(prepared.engine.as_deref())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

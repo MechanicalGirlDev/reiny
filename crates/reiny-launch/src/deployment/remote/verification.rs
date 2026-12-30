@@ -144,7 +144,11 @@ impl SshTarget {
         Ok(mappings)
     }
 
-    pub(super) fn script(&self, mappings: BTreeMap<PathBuf, PathBuf>) -> Result<(String, String)> {
+    pub(super) fn script(
+        &self,
+        mappings: BTreeMap<PathBuf, PathBuf>,
+        engine: Option<&str>,
+    ) -> Result<(String, String)> {
         let mut script = String::from("set -eu; ");
         let mut manifests = BTreeMap::new();
         for (local, remote) in mappings {
@@ -165,9 +169,13 @@ impl SshTarget {
             }
             manifests.insert(remote, entries);
         }
+        let engine = match engine {
+            Some(engine) => format!(" --engine {}", quote(engine)?),
+            None => String::new(),
+        };
         write!(
             script,
-            "cd {}; printf 'REINY_VERIFIED\\n'; unset REINY_CONFIG_DIR REINY_MODULE_REPORT REINY_SPAWNED; export REINY_BUNDLE_DIR={}; exec {} 1>&2",
+            "cd {}; printf 'REINY_VERIFIED\\n'; unset REINY_CONFIG_DIR REINY_MODULE_REPORT REINY_SPAWNED; export REINY_BUNDLE_DIR={}; exec {}{engine} 1>&2",
             path(&self.working_directory)?,
             path(&self.bundle)?,
             path(&self.executable)?
@@ -231,7 +239,7 @@ mod tests {
             configs: BTreeMap::new(),
             control_port: 1,
         };
-        let (script, _) = target.script(BTreeMap::from([(local, remote)]))?;
+        let (script, _) = target.script(BTreeMap::from([(local, remote)]), None)?;
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o0))?;
         let output = Command::new("/bin/sh").arg("-c").arg(script).output();
         std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700))?;

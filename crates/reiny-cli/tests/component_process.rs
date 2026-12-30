@@ -16,6 +16,8 @@ mod semantics;
 mod unrecorded;
 #[path = "component_process/unrecorded_stop.rs"]
 mod unrecorded_stop;
+#[path = "component_process/version_five.rs"]
+mod version_five;
 
 #[path = "../../reiny/src/test_accepting.rs"]
 mod accepting;
@@ -300,4 +302,19 @@ async fn hosted_cli_placement_delivery_rejection_and_process_cleanup() -> Result
     unrecorded_stop::foreground(&hosts, &endpoint).await?;
     network.close().await.map_err(anyhow::Error::msg)?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn version_5_hosts_that_cargo_builds_deliver() -> Result<()> {
+    let _serial = PROCESS_FIXTURE.lock().await;
+    let hosts = Hosts::build().await?;
+    let router = hub().await?;
+    let endpoint = router
+        .info()
+        .locators()
+        .await
+        .first()
+        .map(ToString::to_string)
+        .context("router endpoint")?;
+    version_five::cargo_built_hosts(&hosts, &endpoint).await
 }

@@ -11,10 +11,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
 use super::{BUNDLE_DIR_ENV, CONFIG_DIR_ENV, MODULE_REPORT_ENV, Ports};
-use crate::bindings::{MODULE_BINDINGS_VERSION, ModuleBindings, ModuleReport};
+use crate::bindings::{ModuleBindings, ModuleReport};
 use crate::contract_io as config;
 use crate::engine::{Engine, Guard, Key, Presence, QueryParams, READY_CHUNK, STOP_CHUNK};
 use crate::{ModuleContext, Result};
+use reiny_core::bindings::ENGINE_BINDINGS_VERSION;
 
 /// Every owned child of this process that has not been reaped, for [`exit_now`].
 static RUNNING: Mutex<BTreeMap<u32, mpsc::UnboundedSender<Termination>>> =
@@ -164,6 +165,8 @@ pub struct OwnedChild {
     name: String,
     pid: u32,
     bindings: ModuleBindings,
+    /// The engine of the parent.
+    engine: String,
     report_path: PathBuf,
     ports: Arc<Mutex<Ports>>,
     ready: watch::Receiver<bool>,
@@ -227,6 +230,16 @@ impl OwnedChild {
             .context("parsing owned child report")?;
             reiny_core::bindings::validate_report(&self.bindings, &report)
                 .context("invalid owned child report")?;
+            let reported = report.engine.as_deref();
+            if self.bindings.version == ENGINE_BINDINGS_VERSION && reported != Some(&self.engine) {
+                self.request_kill(Termination::Forced);
+                anyhow::bail!(
+                    "owned child '{}' reported the engine `{}`, its parent runs on `{}`",
+                    self.name,
+                    reported.unwrap_or("none"),
+                    self.engine
+                );
+            }
             let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
             let child = ports
                 .children
@@ -428,6 +441,7 @@ impl ModuleContext {
             name: name.to_string(),
             pid,
             bindings: child_bindings,
+            engine: self.engine.id().to_owned(),
             report_path,
             ports: Arc::clone(&self.module.ports),
             ready,
@@ -632,7 +646,7 @@ pub(super) fn delegated_bindings(bindings: &ModuleBindings, name: &str) -> Resul
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("undeclared owned child '{name}'"))?;
     let child = ModuleBindings {
-        version: MODULE_BINDINGS_VERSION,
+        version: bindings.version,
         namespace: format!("{}/owned/{name}", bindings.namespace),
         endpoint_namespace: bindings.endpoint_namespace.clone(),
         inputs: delegation

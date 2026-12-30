@@ -147,6 +147,7 @@ pub(super) fn run() -> Result<()> {
     } else {
         Fault::Healthy
     };
+    check_version_5(config.fault, fault)?;
     // Held open until the host ends.
     let _strangers = stranger::connect(fault, bootstrap.address, &bootstrap.identity)?;
     let mut peer = Peer {
@@ -195,7 +196,10 @@ pub(super) fn run() -> Result<()> {
         | Fault::DuplicateReport
         | Fault::Commit
         | Fault::UnrequestedCancel
+        | Fault::OtherEngine
+        | Fault::Refuses
         | Fault::Healthy => {}
+        Fault::FiveHealthy => check_transport(&prepare.transport)?,
     }
     reports::send(&mut peer, prepare.assignments, fault)?;
     peer.send(HostMessage::PreparedComplete {})?;
@@ -228,6 +232,33 @@ pub(super) fn run() -> Result<()> {
     peer.send(HostMessage::Running {})?;
     let message = peer.command()?;
     peer.finish(&message)
+}
+
+/// What a version 5 host is started with.
+fn check_version_5(configured: Fault, mine: Fault) -> Result<()> {
+    if !configured.is_version_5() {
+        return Ok(());
+    }
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    anyhow::ensure!(
+        arguments == ["--engine", "zenoh"],
+        "unexpected host arguments {arguments:?}"
+    );
+    if matches!(mine, Fault::Refuses) {
+        eprintln!("the fixture refuses to start");
+        std::process::exit(3);
+    }
+    Ok(())
+}
+
+/// The endpoint that only the `engine_config` of the host names.
+fn check_transport(transport: &reiny_core::host_protocol::TransportSettings) -> Result<()> {
+    let transport = serde_json::to_string(transport)?;
+    anyhow::ensure!(
+        transport.contains("tcp/127.0.0.1:7447"),
+        "the engine_config is missing: {transport}"
+    );
+    Ok(())
 }
 
 #[path = "peer/authentication.rs"]

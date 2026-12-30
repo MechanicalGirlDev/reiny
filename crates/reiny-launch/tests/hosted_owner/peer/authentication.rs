@@ -79,6 +79,9 @@ pub(super) fn authenticate(peer: &mut Peer, nonce: Nonce, fault: Fault) -> Resul
         | Fault::BinaryStranger
         | Fault::SilentStranger
         | Fault::Strangers
+        | Fault::OtherEngine
+        | Fault::FiveHealthy
+        | Fault::Refuses
         | Fault::Healthy
         | Fault::NestedDuplicateJson => None,
     };

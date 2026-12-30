@@ -206,8 +206,16 @@ pub use hosted::{PreparedComponent, PreparedComponentHost};
 pub(crate) use hosted::{component_fingerprint, host_fingerprint};
 pub(crate) use legacy_verify::validate_legacy;
 
-pub(crate) fn fingerprint(node: &PreparedModule, domain: &str) -> Result<String> {
+pub(crate) fn fingerprint(
+    node: &PreparedModule,
+    domain: &str,
+    engine: Option<&str>,
+) -> Result<String> {
     let mut hash = Sha256::new();
+    // Added only where it is set, so that versions 3 and 4 hash as before.
+    if let Some(engine) = engine {
+        hash.update(engine);
+    }
     hash.update(std::fs::read(&node.executable)?);
     hash.update(node.executable.to_string_lossy().as_bytes());
     hash.update(serde_json::to_vec(&(
