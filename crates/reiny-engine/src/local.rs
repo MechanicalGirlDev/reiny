@@ -75,7 +75,7 @@ fn next_id() -> u64 {
 
 impl Engine for Local {
     fn id(&self) -> &'static str {
-        "local"
+        reiny_core::bindings::LOCAL_ENGINE_ID
     }
 
     fn caps(&self) -> Caps {

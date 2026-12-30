@@ -728,7 +728,8 @@ fn leaf_workspace(directory: &Path, prefix: &str) {
     write(
         directory,
         "Cargo.toml",
-        "[workspace]\nmembers = [\"one\", \"two\"]\nresolver = \"2\"\n",
+        "[workspace]\nmembers = [\"one\", \"two\"]\ndefault-members = [\"one\"]\n\
+         resolver = \"2\"\n",
     );
     write(
         directory,
@@ -862,4 +863,30 @@ fn a_failing_build_in_a_nested_workspace_names_the_exclude() {
             "{place}: {said}"
         );
     }
+}
+
+/// A host whose binary is in no default member of its workspace is built as well.
+#[test]
+fn preparing_version_5_builds_a_host_outside_the_default_members() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    leaf_workspace(dir.path(), "near");
+    write(
+        dir.path(),
+        "main.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {cargo: {profile: dev}}}\n\
+         hosts: {h: {bin: near-two}}\nmodules: {c: {source: c, host: h}}\n",
+    );
+    write(
+        dir.path(),
+        "c/main.yaml",
+        "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+    );
+
+    let output = command(REINY, dir.path())
+        .args(["prepare", ".", "--out", "plan.json"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", output_text(&output));
 }

@@ -26,8 +26,9 @@ are new required methods.
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
 - `reiny plan`, `prepare`, `build`, `apply` and `run` read version 5 deployments; `bundle`
-  does not package them yet. The launcher gives every program `--engine` and stops one that
-  reports another engine or none. Its bindings have version 4, which the SDK accepts beside
+  does not package them yet. The launcher gives a module `--engine` and `--engine-config`
+  and a host `--engine` alone (none on `local` transport; its settings go through the host
+  protocol), and stops a program that reports another engine or none. Its bindings have version 4, which the SDK accepts beside
   3 and a program built with reiny 0.12 refuses. `DeploymentPlan` and `PreparedDeployment` have
   a new field `engine`, their modules and component hosts a new field `engine_config`, and
   the prepared file of a version 5 deployment has version 3.

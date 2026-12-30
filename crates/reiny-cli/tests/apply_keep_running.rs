@@ -1321,6 +1321,99 @@ fn a_program_that_refuses_the_bindings_is_told_to_be_rebuilt() -> Result<()> {
     Ok(())
 }
 
+/// The advice to rebuild is for what a program of an older reiny says about the bindings of
+/// a version 5 deployment, and for nothing else.
+#[test]
+fn only_a_refusal_of_version_5_bindings_is_told_to_be_rebuilt() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let refuses = "echo 'Error: unsupported module bindings version' >&2; exit 7";
+    // Version 5 ending otherwise, then version 3 saying the same words.
+    for (five, script) in [(true, "exit 7"), (false, refuses)] {
+        if five {
+            deployment.describe_five(&[("broken", Five::Silent)], "report")?;
+        } else {
+            deployment.describe(&[("broken", Behaviour::Broken)])?;
+        }
+        let path = deployment.root.path().join("main.yaml");
+        let mut manifest: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+        let call = &mut manifest["modules"]["broken"];
+        let args = if five {
+            &mut call["args"]
+        } else {
+            &mut call["run"]["args"]
+        };
+        if args.is_null() {
+            let definition = deployment.root.path().join("broken/main.yaml");
+            let mut leaf: Value = serde_yaml::from_slice(&std::fs::read(&definition)?)?;
+            leaf["run"]["args"] = json!(["-c", script]);
+            std::fs::write(definition, serde_yaml::to_string(&leaf)?)?;
+        } else {
+            *args = json!(["-c", script]);
+            std::fs::write(&path, serde_yaml::to_string(&manifest)?)?;
+        }
+
+        let applied = deployment.apply(READY)?;
+
+        let message = stderr(&applied);
+        assert!(!applied.status.success(), "{script}");
+        assert!(message.contains("exit status: 7"), "{script}: {message}");
+        assert!(!message.contains("rebuild"), "{script}: {message}");
+    }
+    Ok(())
+}
+
+/// A prepared file is held to what the CLI can watch, as a manifest is.
+#[test]
+fn a_prepared_file_of_an_engine_the_cli_cannot_watch_is_refused() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    deployment.describe_five(&[("healthy", Five::Reports(Some("link")))], "report")?;
+    let root = deployment.root.path().to_owned();
+    let path = root.join("main.yaml");
+    let text = std::fs::read_to_string(&path)?.replace("engine: zenoh", "engine: link");
+    std::fs::write(&path, text)?;
+    reiny_launch::DeploymentPlan::load(&root, false)?
+        .prepare()?
+        .write_file(&root.join("plan.json"))?;
+
+    let refused = reiny_in(
+        &deployment,
+        &["apply", "--detach", "--prepared", "plan.json"],
+    )
+    .args(["--ready-timeout", READY])
+    .output()?;
+
+    assert!(!refused.status.success());
+    let message = stderr(&refused);
+    assert!(message.contains("only watch `zenoh`"), "{message}");
+    assert!(alive(healthy)?, "{message}");
+    deployment.stop_leaves_nothing(healthy)
+}
+
+/// The owner watches the bus that the `engine_config` names now, not the one it named.
+#[test]
+fn a_changed_engine_config_is_what_the_owner_watches() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = [("healthy", Five::Reports(Some("zenoh")))];
+    deployment.describe_five(&healthy, "report")?;
+    let applied = deployment.apply(READY)?;
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let first = deployment.pid(&deployment.status()?, "healthy")?;
+
+    // Another bus, on which alone the module is seen from now on.
+    let mut other = Deployment::new()?;
+    std::mem::swap(&mut deployment.session, &mut other.session);
+    std::mem::swap(&mut deployment.endpoint, &mut other.endpoint);
+    deployment.ready.clear();
+    deployment.describe_five(&healthy, "report")?;
+    let applied = deployment.apply(READY)?;
+
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let again = deployment.pid(&deployment.status()?, "healthy")?;
+    assert!(again != first && !alive(first)? && alive(again)?);
+    deployment.stop_leaves_nothing(again)
+}
+
 /// A host says why it ends in its own output only; `status` shows the last of it.
 #[test]
 fn a_host_that_ends_before_it_connects_shows_why() -> Result<()> {

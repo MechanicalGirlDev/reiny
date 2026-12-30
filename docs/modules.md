@@ -1863,8 +1863,10 @@ answer `status`.
 ## The engine of a version 5 deployment
 
 A version 5 deployment names its engine (`engine`) and, per call or host, the settings file
-of it (`engine_config`). The launcher starts every program with `--engine <id>` and, where
-there is a file, `--engine-config <path>`, and an owned child is given the same.
+of it (`engine_config`). The launcher starts a module with `--engine <id>` and, where there is
+a file, `--engine-config <path>`, and an owned child is given the same. A host is given only
+`--engine <id>`, and none on `local` transport: its settings reach it through the host
+protocol.
 
 - A program built on another engine ends before it opens it.
 - A readiness report that names another engine, or none, is an invalid report: the module
