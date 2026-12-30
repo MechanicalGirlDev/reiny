@@ -114,3 +114,46 @@ fn a_bundle_of_version_5_loads_as_its_deployment_did() -> Result<()> {
     assert!(before.same_runtime_bindings(&DeploymentPlan::load(&again, false)?));
     Ok(())
 }
+
+/// What goes into the directory of a call, and what the root of a bundle no longer says.
+#[test]
+fn a_bundle_of_version_5_takes_libraries_and_directories_along() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    fixture(&root)?;
+    // A program with libraries, a directory beside it, and no call that takes the settings
+    // of the root.
+    std::fs::copy("/bin/true", root.join("installed/worker"))?;
+    write(&root.join("installed/models/a.bin"), "model")?;
+    write(
+        &root.join("installed/.reiny-bundle.json"),
+        r#"{"v":1,"files":["worker","beside.so","models/a.bin"]}"#,
+    )?;
+    let manifest = std::fs::read_to_string(root.join("main.yaml"))?.replace(
+        "pair: {source: apps/pair}",
+        "pair: {source: apps/solo, engine_config: own.json}",
+    );
+    write(&root.join("main.yaml"), &manifest)?;
+    let output = workspace.path().join("bundled");
+
+    bundle::bundle(&root, &output, None, true)?;
+
+    let call = output.join("bin/solo");
+    assert_eq!(std::fs::read_to_string(call.join("models/a.bin"))?, "model");
+    let libraries = std::fs::read_dir(&call)?
+        .filter_map(std::result::Result::ok)
+        .any(|entry| entry.file_name().to_string_lossy().starts_with("libc.so"));
+    assert!(libraries, "no C library in {}", call.display());
+    let written: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(output.join("deployment.yaml"))?)?;
+    assert!(written.get("engine_config").is_none(), "{written:?}");
+
+    for name in ["deployment.yaml", "configs"] {
+        let other = workspace.path().join(name);
+        let error = bundle::bundle(&root, &other, Some(name), false)
+            .err()
+            .context(name)?;
+        assert!(format!("{error:#}").contains("launcher"), "{error:#}");
+    }
+    Ok(())
+}

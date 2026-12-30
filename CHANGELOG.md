@@ -25,7 +25,9 @@ are new required methods.
   `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
-- `reiny plan`, `prepare`, `build`, `apply`, `run` and `bundle` read version 5 deployments. The launcher gives a module `--engine` and `--engine-config`
+- `reiny plan`, `prepare`, `build`, `apply`, `run` and `bundle` read version 5 deployments.
+- `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher, for versions
+  3 and 4 as well. The launcher gives a module `--engine` and `--engine-config`
   and a host `--engine` alone (none on `local` transport; its settings go through the host
   protocol), and stops a program that reports another engine or none. Its bindings have version 4, which the SDK accepts beside
   3 and a program built with reiny 0.12 refuses. `DeploymentPlan` and `PreparedDeployment` have
