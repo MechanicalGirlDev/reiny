@@ -38,7 +38,7 @@ async fn separate_hosts(hosts: &Hosts, endpoint: &str) -> Result<()> {
 /// A local-only host cannot enforce a policy; the apply has to say so.
 async fn local_host(hosts: &Hosts, endpoint: &str) -> Result<()> {
     let mut events = Events::listen().await?;
-    let fixture = Fixture::new(hosts, endpoint, &events.address, false, "1")?;
+    let fixture = Fixture::four(hosts, endpoint, &events.address, false, "1")?;
     set_qos(&fixture, "sender", "data", "command")?;
     let path = fixture.path().join("main.yaml");
     let mut manifest: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;

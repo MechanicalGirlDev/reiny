@@ -309,6 +309,8 @@ pub(crate) struct Layout {
     /// Hosts with `on_failure: suspend_deployment`.
     pub(crate) suspend: Vec<&'static str>,
     pub(crate) resource: bool,
+    /// Written as version 4, which alone has resources.
+    pub(crate) four: bool,
 }
 
 impl Layout {
@@ -357,6 +359,7 @@ impl Layout {
             ],
             suspend: Vec::new(),
             resource: false,
+            four: false,
         };
         if other_schema {
             // The edges from `source`, on both of their ends.
@@ -376,9 +379,16 @@ impl Layout {
     }
 }
 
-fn leaf(settings: &Settings) -> Value {
-    let stream = json!({"type": "loss.Value"});
-    let rpc = json!({"kind": "rpc", "type": "loss.Ask", "response": "loss.Answer"});
+fn leaf(settings: &Settings, four: bool) -> Value {
+    let stream = if four {
+        json!({"type": "loss.Value"})
+    } else {
+        json!("loss.Value")
+    };
+    let mut rpc = json!({"type": "loss.Ask", "response": "loss.Answer"});
+    if four {
+        rpc["kind"] = "rpc".into();
+    }
     let mut inputs = serde_json::Map::new();
     let mut outputs = serde_json::Map::new();
     for port in &settings.recv {
@@ -393,10 +403,14 @@ fn leaf(settings: &Settings) -> Value {
     for port in &settings.serve {
         outputs.insert(port.clone(), rpc.clone());
     }
-    let mut leaf = json!({
-        "version": 4,
-        "component": {"factory": "node", "factory_revision": "1", "config": "settings.toml"},
-    });
+    let mut leaf = if four {
+        json!({
+            "version": 4,
+            "component": {"factory": "node", "factory_revision": "1", "config": "settings.toml"},
+        })
+    } else {
+        json!({"version": 5, "impl": {"component": "node", "revision": "1"}})
+    };
     if !inputs.is_empty() {
         leaf["in"] = inputs.into();
     }
@@ -404,6 +418,45 @@ fn leaf(settings: &Settings) -> Value {
         leaf["out"] = outputs.into();
     }
     leaf
+}
+
+/// The root in version 5 of what `manifest` says in version 4.
+fn five(layout: &Layout, manifest: &Value) -> Result<Value> {
+    let mut providers = serde_json::Map::new();
+    let mut hosts = serde_json::Map::new();
+    for (name, host) in manifest["component_hosts"].as_object().context("hosts")? {
+        let provider = &manifest["providers"][name];
+        providers.insert(name.clone(), json!({"bin_dir": provider["bin_dir"]}));
+        let mut host = host.clone();
+        host["engine_config"] = provider["zenoh_config"].clone();
+        hosts.insert(name.clone(), host);
+    }
+    let mut modules = serde_json::Map::new();
+    for part in &layout.parts {
+        let inputs: serde_json::Map<_, _> = part
+            .inputs
+            .as_object()
+            .context("inputs")?
+            .iter()
+            .map(|(port, input)| (port.clone(), input["from"].clone()))
+            .collect();
+        modules.insert(
+            part.name.into(),
+            json!({
+                "source": part.name, "host": part.host, "in": inputs,
+                "config": format!("{}/settings.toml", part.name),
+            }),
+        );
+    }
+    Ok(json!({
+        "version": 5,
+        "deployment": manifest["deployment"],
+        "domain": manifest["domain"],
+        "engine": "zenoh",
+        "providers": providers,
+        "hosts": hosts,
+        "modules": modules,
+    }))
 }
 
 /// One deployment of a graph in its own directory, like one machine.
@@ -489,7 +542,7 @@ impl Deployment {
             std::fs::create_dir_all(&directory)?;
             std::fs::write(
                 directory.join("main.yaml"),
-                serde_yaml::to_string(&leaf(&part.settings))?,
+                serde_yaml::to_string(&leaf(&part.settings, layout.four))?,
             )?;
             let mut settings = part.settings.clone();
             if listening {
@@ -510,6 +563,9 @@ impl Deployment {
             std::fs::write(root.join("table.bin"), b"table")?;
             manifest["providers"]["files"] = json!({"type": "artifact"});
             manifest["resources"] = json!({"table": {"type": "artifact.file", "provider": "files", "source": "table.bin"}});
+        }
+        if !layout.four {
+            manifest = five(layout, &manifest)?;
         }
         std::fs::write(root.join("main.yaml"), serde_yaml::to_string(&manifest)?)?;
         let prepared = root.join("prepared.json");

@@ -1,4 +1,5 @@
 //! Semantic admission through real CLI ownership and actual SDK host processes.
+//! Version 5 has no `semantics`: the SDK tests cover the admission, this goes with version 4.
 
 use std::collections::BTreeMap;
 
@@ -113,7 +114,7 @@ pub(super) async fn admission(hosts: &Hosts, endpoint: &str) -> Result<()> {
         Case::MissingAssertions,
     ] {
         let mut events = Events::listen().await?;
-        let fixture = Fixture::new(hosts, endpoint, &events.address, false, "1")?;
+        let fixture = Fixture::four(hosts, endpoint, &events.address, false, "1")?;
         let prepared = prepare(&fixture, case).await?;
         let sender = prepared
             .components

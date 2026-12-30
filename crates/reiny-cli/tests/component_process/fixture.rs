@@ -36,6 +36,8 @@ pub(super) fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
 pub(super) struct Hosts {
     _private: tempfile::TempDir,
     pub(super) example: PathBuf,
+    /// The manifests of the example before version 5, for what version 5 cannot express.
+    before: PathBuf,
     pub(super) binaries: PathBuf,
 }
 
@@ -60,10 +62,11 @@ impl Hosts {
         copy_tree(&repository.join("crates"), &source.join("crates"))?;
         let example = source.join("examples/component-placement");
         copy_tree(&repository.join("examples/component-placement"), &example)?;
-        // These tests keep running the deployment as version 4 until that is removed.
-        std::fs::remove_file(example.join("deployment.yaml"))?;
-        let before = "crates/reiny-launch/tests/fixtures/before-v5/component-placement";
-        copy_tree(&repository.join(before), &example)?;
+        let before = source.join("examples/before-version-5");
+        copy_tree(&example, &before)?;
+        std::fs::remove_file(before.join("deployment.yaml"))?;
+        let manifests = "crates/reiny-launch/tests/fixtures/before-v5/component-placement";
+        copy_tree(&repository.join(manifests), &before)?;
         let target = private.path().join("cargo-target");
         let output = tokio::time::timeout(
             Duration::from_mins(15),
@@ -88,6 +91,7 @@ impl Hosts {
         Ok(Self {
             _private: private,
             example,
+            before,
             binaries: target.join("debug"),
         })
     }
@@ -117,10 +121,43 @@ impl Fixture {
         wrong_type: bool,
         revision: &str,
     ) -> Result<Self> {
+        Self::write(
+            &hosts.example,
+            hosts,
+            endpoint,
+            events,
+            wrong_type,
+            revision,
+        )
+    }
+
+    /// The same deployment in version 4: a `local` transport and port `semantics` have no
+    /// key in version 5.
+    pub(super) fn four(
+        hosts: &Hosts,
+        endpoint: &str,
+        events: &str,
+        wrong_type: bool,
+        revision: &str,
+    ) -> Result<Self> {
+        Self::write(&hosts.before, hosts, endpoint, events, wrong_type, revision)
+    }
+
+    fn write(
+        template: &Path,
+        hosts: &Hosts,
+        endpoint: &str,
+        events: &str,
+        wrong_type: bool,
+        revision: &str,
+    ) -> Result<Self> {
         let root = tempfile::tempdir()?;
-        copy_tree(&hosts.example, root.path())?;
-        let mut manifest: Value =
-            serde_yaml::from_str(&std::fs::read_to_string(root.path().join("main.yaml"))?)?;
+        copy_tree(template, root.path())?;
+        let four = template == hosts.before;
+        let file = root
+            .path()
+            .join(if four { "main.yaml" } else { "deployment.yaml" });
+        let mut manifest: Value = serde_yaml::from_str(&std::fs::read_to_string(&file)?)?;
         manifest["domain"] = format!(
             "placement-{}",
             root.path()
@@ -139,36 +176,54 @@ impl Fixture {
         let consumer_listener = std::net::TcpListener::bind((address, 0))?;
         let producer_endpoint = format!("tcp/{}", producer_listener.local_addr()?);
         let consumer_endpoint = format!("tcp/{}", consumer_listener.local_addr()?);
+        let binaries = hosts.binaries.display().to_string();
+        if !four {
+            manifest["providers"]["process"]["bin_dir"] = binaries.clone().into();
+        }
         // Zenoh's peer region requires a clique, not a router-mediated star.
-        for (provider, listen, peer) in [
+        for (name, listen, peer) in [
             ("producer", &producer_endpoint, &consumer_endpoint),
             ("consumer", &consumer_endpoint, &producer_endpoint),
         ] {
-            let config = format!("{provider}-zenoh.json");
-            manifest["providers"][provider]["bin_dir"] =
-                hosts.binaries.display().to_string().into();
-            manifest["providers"][provider]["connect"] = json!([endpoint, peer]);
-            manifest["providers"][provider]["zenoh_config"] = config.clone().into();
+            let config = format!("{name}-zenoh.json");
+            // Version 4 has the peers in the provider, version 5 in the file.
+            let peers = if four {
+                manifest["providers"][name]["bin_dir"] = binaries.clone().into();
+                manifest["providers"][name]["connect"] = json!([endpoint, peer]);
+                manifest["providers"][name]["zenoh_config"] = config.clone().into();
+                json!([])
+            } else {
+                manifest["hosts"][name]["engine_config"] = config.clone().into();
+                json!([endpoint, peer])
+            };
             std::fs::write(
                 root.path().join(config),
                 json!({
-                    "connect": {"endpoints": []},
+                    "connect": {"endpoints": peers},
                     "listen": {"endpoints": [listen]},
                     "scouting": {"multicast": {"enabled": false}}
                 })
                 .to_string(),
             )?;
         }
-        std::fs::write(
-            root.path().join("main.yaml"),
-            serde_yaml::to_string(&manifest)?,
-        )?;
+        if !four {
+            for role in ["sender", "receiver"] {
+                manifest["modules"][role]["config"] = format!("{role}/settings.toml").into();
+            }
+        }
+        std::fs::write(&file, serde_yaml::to_string(&manifest)?)?;
         for role in ["sender", "receiver"] {
             let path = root.path().join(role).join("main.yaml");
             let mut leaf: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-            leaf["component"]["config"] = "settings.toml".into();
+            if four {
+                leaf["component"]["config"] = "settings.toml".into();
+            }
             if role == "sender" {
-                leaf["component"]["factory_revision"] = revision.into();
+                if four {
+                    leaf["component"]["factory_revision"] = revision.into();
+                } else {
+                    leaf["impl"]["revision"] = revision.into();
+                }
             }
             std::fs::write(path, serde_yaml::to_string(&leaf)?)?;
             std::fs::write(
