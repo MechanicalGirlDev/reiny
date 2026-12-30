@@ -1389,7 +1389,7 @@ returned by itself counts as one of these: a stop that comes then records it as
 of a healthy deployment. None of this waits for the disk.
 
 This holds for the reports that the owner has seen. As such a stop begins, it
-asks about the modules once more, for at most 100 ms together. One that it then
+asks about the modules once more, for at most 250 ms together. One that it then
 finds to have withdrawn since it last looked, also while it replaced modules for
 an `apply`, is asked first as well, but is not recorded as `Failed`: a module
 that was signalled along with the owner withdraws as it ends. `owner.log` names
