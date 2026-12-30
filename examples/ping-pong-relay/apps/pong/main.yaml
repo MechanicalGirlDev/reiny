@@ -1,16 +1,5 @@
-version: 3
+version: 5
+impl:
+  bin: pong
 in:
-  relayed:
-    type: "relay.Relayed"
-out: {}
-run:
-  provider: "process"
-  bin: "pong"
-build:
-  type: "cargo"
-  manifest: "../../Cargo.toml"
-  package: "pong"
-  profile: "debug"
-  features: []
-  default_features: true
-  locked: true
+  relayed: relay.Relayed

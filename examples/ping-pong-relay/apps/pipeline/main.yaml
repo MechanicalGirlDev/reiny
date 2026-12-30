@@ -1,20 +1,15 @@
-version: 3
-in: {}
-out:
-  relay_relayed:
-    from: "relay.relayed"
-  ping_ping:
-    from: "ping.ping"
+version: 5
 modules:
   relay:
-    source: "../relay"
+    source: ../relay
     in:
-      ping:
-        from: "ping.ping"
+      ping: ping.ping
   pong:
-    source: "../pong"
+    source: ../pong
     in:
-      relayed:
-        from: "relay.relayed"
+      relayed: relay.relayed
   ping:
-    source: "../ping"
+    source: ../ping
+out:
+  relay_relayed: relay.relayed
+  ping_ping: ping.ping

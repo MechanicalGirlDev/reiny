@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use super::tests::{convert, expected, write};
+use super::tests::{compare, expected, write};
 use super::*;
 
 const LEAF_OUT: &str = "version: 5\nimpl: {bin: a}\nout: {x: a.A}\n";
@@ -28,46 +28,34 @@ fn refused(path: &Path) -> String {
 #[test]
 fn ping_pong_relay_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, _, found) = convert(
-        directory.path(),
-        "ping-pong-relay",
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: ping-pong-relay\nengine: zenoh\n\
-                 providers: {process: {cargo: {profile: dev}}}\n\
-                 modules: {pipeline: {source: apps/pipeline}}\n",
-            ),
-            (
-                "apps/pipeline/main.yaml",
-                "version: 5\nmodules:\n\
-                 \x20 relay: {source: ../relay, in: {ping: ping.ping}}\n\
-                 \x20 pong: {source: ../pong, in: {relayed: relay.relayed}}\n\
-                 \x20 ping: {source: ../ping}\n\
-                 out: {relay_relayed: relay.relayed, ping_ping: ping.ping}\n",
-            ),
-            (
-                "apps/ping/main.yaml",
-                "version: 5\nimpl: {bin: ping}\nout: {ping: ping.Ping}\n",
-            ),
-            (
-                "apps/pong/main.yaml",
-                "version: 5\nimpl: {bin: pong}\nin: {relayed: relay.Relayed}\n",
-            ),
-            (
-                "apps/relay/main.yaml",
-                "version: 5\nimpl: {bin: relay}\nin: {ping: ping.Ping}\nout: {relayed: relay.Relayed}\n",
-            ),
-        ],
-    );
-    let pointers: Vec<_> = (0..3)
-        .flat_map(|node| {
-            ["build", "provider/bin_dir"].map(|field| format!("/nodes/{node}/{field}"))
-        })
-        .collect();
+    let (_, _, found) = compare(directory.path(), "ping-pong-relay", "");
     assert_eq!(
         found,
-        expected(&pointers.iter().map(String::as_str).collect::<Vec<_>>())
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+            "/nodes/2/build",
+            "/nodes/2/provider/bin_dir",
+        ])
+    );
+}
+
+#[test]
+fn the_local_project_of_the_relay_becomes_the_same_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, _, found) = compare(directory.path(), "ping-pong-relay", "projects/local");
+    assert_eq!(
+        found,
+        expected(&[
+            "/nodes/0/build",
+            "/nodes/0/provider/bin_dir",
+            "/nodes/1/build",
+            "/nodes/1/provider/bin_dir",
+            "/nodes/2/build",
+            "/nodes/2/provider/bin_dir",
+        ])
     );
 }
 

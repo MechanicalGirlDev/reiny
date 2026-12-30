@@ -9,8 +9,8 @@ From this independent workspace:
 
 ```sh
 cargo build --bins
-reiny apply main.yaml --detach
-reiny stop main.yaml
+reiny apply deployment.yaml --detach
+reiny stop deployment.yaml
 ```
 
 The root composition wires a finite probe task to the host state and RPC outputs.

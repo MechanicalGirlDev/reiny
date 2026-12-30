@@ -1,4 +1,4 @@
 # Overrides schema.config defaults from pong/schema.yaml.
-# The leaf run.config path resolves relative to the leaf module directory.
+# The `config` path of the call resolves relative to the deployment root.
 reply: PONG!
 delay_ms: 250

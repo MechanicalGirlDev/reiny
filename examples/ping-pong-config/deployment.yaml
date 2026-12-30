@@ -1,0 +1,17 @@
+version: 5
+deployment: ping-pong-config
+engine: zenoh
+providers:
+  process:
+    cargo: {profile: dev}
+modules:
+  pong:
+    source: pong
+    restart: always
+    config: pong.config.yaml
+    in:
+      ping: ping.ping
+  ping:
+    source: ping
+    in:
+      pong: pong.pong

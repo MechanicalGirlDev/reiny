@@ -5,7 +5,7 @@ feeds pong. Ping produces once per second. Relay records its canonical identity
 and a hop count. Pong consumes and logs elapsed time without declaring an output.
 
 `apps/pipeline/main.yaml` owns the reusable composition. Both the root
-`main.yaml` and `projects/local/main.yaml` call it rather than copying its
+`deployment.yaml` and `projects/local/deployment.yaml` call it rather than copying its
 leaves. Calls provide only wiring: input types come from app definitions, and
 all declared child outputs are visible without caller redeclarations.
 
@@ -22,14 +22,13 @@ From this independent Cargo workspace:
 
 ```sh
 cargo build --locked
-reiny run main.yaml
+reiny run deployment.yaml
 # Or run the project instance:
-reiny run projects/local/main.yaml
+reiny run projects/local/deployment.yaml
 ```
 
-The root process provider resolves binaries in `target/debug`; the project
-instance uses its root-relative `../../target/debug`. Each runtime leaf has its own
-`main.yaml`, explicit `in`/`out` contracts, and a Cargo build declaration. Runtime module
+The `cargo` provider of the root builds the binaries with the `dev` profile. Each module
+has its own `main.yaml` with its ports and binary; `deployment.yaml` says how they run. Module
 paths determine identities under the deployment namespace. Ports are created synchronously;
 `cloudy.ready()?` is called only after every named port has been created.
 The app introduces a `pipeline` namespace component, so identities are
