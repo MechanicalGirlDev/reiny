@@ -25,7 +25,7 @@ fn hosted_owner_rejects_unrepresentable_transport_before_listening() -> Result<(
     .err()
     .context("owner must reject transport settings it cannot preserve")?;
 
-    assert!(error.to_string().contains("hosted zenoh_config"));
+    assert!(error.to_string().contains("hosted engine_config requires"));
     assert!(!listened.load(Ordering::Acquire));
     assert!(!root.path().join(".reiny/control.json").exists());
     Ok(())

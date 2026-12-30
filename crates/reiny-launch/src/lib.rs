@@ -25,7 +25,7 @@ pub use windows_job::WindowsJobCompletion;
 
 pub use acquire::{GitSource, shell_word};
 pub use apply_progress::{ApplyEvent, ApplyStatus};
-pub use artifacts::{BuildKind, BuildSpec, CargoBuild, CommandBuild};
+pub use artifacts::{BuildKind, BuildSpec, CargoBuild};
 pub use deployment::{
     ComponentHostStatus, ComponentStatus, DeploymentClient, DeploymentPhase, DeploymentStatus,
     ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget, StopNotice,
@@ -33,20 +33,15 @@ pub use deployment::{
     restarts_every_component_host, root_is_owned, serve, serve_remote, stop,
 };
 pub use modules::{
-    ArtifactResource, BUNDLE_SLOT_PREFIX, DeploymentPlan, ExecutableModule, FailurePolicy,
-    MIGRATION, ModuleError, PortAddress, ProviderKind, ProviderSpec, ROOT_MANIFESTS,
-    ResolvedConnection, RestartPolicy, RunKind, RunSpec, check_manifest, root_manifest,
+    DeploymentPlan, ExecutableModule, FailurePolicy, MIGRATION, ModuleError, PortAddress,
+    ProviderKind, ProviderSpec, ROOT_MANIFESTS, ResolvedConnection, RestartPolicy, RunKind,
+    RunSpec, check_manifest, root_manifest,
 };
-// The file of versions 3 and 4, for `reiny-cli`, which rewrites it in a bundle of those.
-#[doc(hidden)]
-pub use modules::{ModuleManifest, ModuleSource, PortSources};
 pub use prepared::{PreparedComponent, PreparedComponentHost, PreparedDeployment, PreparedModule};
 /// A registered component declaration with factory identity and configuration.
 pub type ComponentSpec = modules::ComponentSpec;
 /// A root-owned native component-host declaration.
 pub type ComponentHostSpec = modules::ComponentHostSpec;
-/// Explicit hosted data transport and visibility.
-pub type ComponentTransport = modules::ComponentTransport;
 /// A resolved host provider and executable build declaration.
 pub type ComponentHost = modules::ComponentHost;
 /// A resolved component instance with exact placement and endpoint bindings.
@@ -61,6 +56,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Preparation event/control protocol version.
 pub const PREPARE_PROTOCOL_VERSION: u32 = 1;
 /// Public prepared deployment envelope version.
-pub const PREPARED_FILE_VERSION: u32 = 2;
+pub const PREPARED_FILE_VERSION: u32 = 3;
 /// Controlled apply event/control protocol version.
 pub const APPLY_PROTOCOL_VERSION: u32 = 1;

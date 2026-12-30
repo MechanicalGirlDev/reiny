@@ -96,7 +96,7 @@ fn workspace(
     let root = within(checkout, &metadata.workspace_root)?;
     let mut packages = BTreeMap::new();
     for bin in bins.iter().copied().collect::<BTreeSet<_>>() {
-        artifacts::validate_executable_name(bin)?;
+        validate_executable_name(bin)?;
         let found: Vec<_> = metadata
             .packages
             .iter()
@@ -215,3 +215,21 @@ fn metadata(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
+
+pub(crate) fn validate_executable_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte)),
+        "invalid executable name {name}"
+    );
+    ensure!(
+        std::env::consts::EXE_SUFFIX.is_empty()
+            || !name.to_lowercase().ends_with(std::env::consts::EXE_SUFFIX),
+        "logical executable name must not include the platform suffix: {name}"
+    );
+    Ok(())
+}

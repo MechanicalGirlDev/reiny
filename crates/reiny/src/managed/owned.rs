@@ -491,8 +491,7 @@ impl ModuleContext {
         anyhow::bail!("owned child executable is not a declared staged artifact")
     }
 
-    /// Name the engine and write its settings for a child. A module given `--engine` hands
-    /// both on as it was given them; without it the source's own flag is used.
+    /// Name the engine, if the module was given `--engine`, and write its settings for a child.
     fn hand_down_engine(&self, command: &mut Command, child_dir: &Path) -> Result<()> {
         let engine = self.module.configured_engine.as_deref();
         if let Some(engine) = engine {
@@ -501,8 +500,7 @@ impl ModuleContext {
         if let Some(config) = &self.module.child_engine_config {
             let path = child_dir.join(config.file_name);
             std::fs::write(&path, &config.contents)?;
-            let flag = engine.map_or(config.flag, |_| "--engine-config");
-            command.arg(flag).arg(path);
+            command.arg("--engine-config").arg(path);
         }
         Ok(())
     }

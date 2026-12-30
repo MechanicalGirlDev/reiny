@@ -39,11 +39,6 @@ impl Loader {
                         format!("unknown process provider '{}'", spec.provider),
                     )
                 })?;
-            if spec.transport == super::ComponentTransport::Local
-                && (!provider.connect.is_empty() || provider.zenoh_config.is_some())
-            {
-                return Err(invalid(name, "local host forbids Zenoh provider settings"));
-            }
             let mut spec = spec.clone();
             if let Some(build) = &mut spec.build {
                 build.resolve_paths(&root.dir);

@@ -196,14 +196,10 @@ pub enum PreparePhase {
 pub enum GroupKind {
     /// Cargo incremental validation and artifact snapshot.
     Cargo,
-    /// An explicit argv builder.
-    Command,
     /// Installed executable snapshot.
     Prebuilt,
     /// Configuration and declared assets.
     Config,
-    /// A managed file resource.
-    Resource,
 }
 
 /// Lifecycle of one planned group.
@@ -249,7 +245,7 @@ pub enum PrepareEvent {
     },
     /// Complete group count, before any group event.
     Planned {
-        /// Number of executable, config and resource groups.
+        /// Number of executable and config groups.
         total_groups: usize,
     },
     /// A group transition.

@@ -5,18 +5,17 @@ use std::path::{Path, PathBuf};
 
 use reiny_core::bindings::{
     EndpointAddress, EndpointContract, InputBinding, MODULE_BINDINGS_VERSION, ModuleBindings,
-    OutputBinding, PortDelegation, PortKind, QosProfile, ReceiveBuffer, Replay, Retention,
+    OutputBinding, PortDelegation, PortKind, Replay, Retention,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::acquire::{GitSource, SourceResolver};
+use crate::acquire::SourceResolver;
 use crate::artifacts::BuildSpec;
 
 mod bindings;
 mod connect;
 mod declaration;
 mod hosted;
-mod manifest;
 mod model;
 mod placement;
 mod plan;
@@ -25,10 +24,7 @@ mod v5;
 mod validation;
 
 use declaration::Declaration;
-pub(crate) use hosted::{
-    ComponentHost, ComponentHostSpec, ComponentModule, ComponentSpec, ComponentTransport,
-};
-pub use manifest::ModuleManifest;
+pub(crate) use hosted::{ComponentHost, ComponentHostSpec, ComponentModule, ComponentSpec};
 pub use model::*;
 pub use plan::check_manifest;
 pub use types::*;
@@ -138,11 +134,6 @@ fn manifest_path(path: &Path) -> Result<PathBuf, ModuleError> {
     ))
 }
 
-/// `bundle` gives every executable a provider slot of its own that starts with this.
-/// Shared with `reiny-cli`, not part of the API.
-#[doc(hidden)]
-pub const BUNDLE_SLOT_PREFIX: &str = "__bundle_";
-
 fn invalid(module: impl Into<String>, message: impl Into<String>) -> ModuleError {
     ModuleError::Invalid {
         module: module.into(),
@@ -211,23 +202,6 @@ fn resolve_endpoint(
     }
     resolved.insert(address.clone(), routes.clone());
     Ok(routes)
-}
-
-fn validate_connection(namespace: &str, port: &PortSpec) -> Result<(), ModuleError> {
-    if !port.semantics.is_empty()
-        || port.kind != PortKind::Stream
-        || port.response.is_some()
-        || port.qos != QosProfile::Default
-        || port.retention != Retention::Volatile
-        || port.replay != Replay::Live
-        || port.buffer != ReceiveBuffer::Fifo
-    {
-        return Err(invalid(
-            namespace,
-            "callers connect app-owned endpoints; they cannot redefine endpoint policy",
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn validate_contract(

@@ -27,7 +27,6 @@ pub(super) fn assemble(
             engine_config: None,
         });
     }
-    let mut resources = BTreeMap::new();
     for Completed { members, output } in outputs {
         match output {
             Output::Build(built) => {
@@ -59,7 +58,6 @@ pub(super) fn assemble(
                     };
                     let node = &mut nodes[*index];
                     match slot {
-                        Slot::Zenoh => node.provider.zenoh_config = Some(path.clone()),
                         Slot::Engine => node.engine_config = Some(path.clone()),
                         Slot::App => {
                             node.run.config = Some(path.clone());
@@ -69,9 +67,6 @@ pub(super) fn assemble(
                         }
                     }
                 }
-            }
-            Output::Resource { address, path } => {
-                resources.insert(address, path);
             }
         }
     }
@@ -85,7 +80,6 @@ pub(super) fn assemble(
         nodes,
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources,
         engine: inputs.engine.map(str::to_owned),
     };
     Ok(prepared)

@@ -1,5 +1,4 @@
-//! What a file inside a fetched Git checkout may name. Version 5 rules: the loader of
-//! versions 3 and 4 does not apply them, because it loads such references today.
+//! What a file inside a fetched Git checkout may name.
 
 use std::path::{Path, PathBuf};
 

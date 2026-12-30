@@ -44,7 +44,6 @@ fn runtime_plan_accepts_a_bare_manifest_filename_in_its_own_directory() {
             modules: std::collections::BTreeMap::new(),
             component_hosts: std::collections::BTreeMap::new(),
             components: std::collections::BTreeMap::new(),
-            resources: std::collections::BTreeMap::new(),
             error: None,
         };
         std::fs::create_dir_all(sandbox.0.join(".reiny")).unwrap();

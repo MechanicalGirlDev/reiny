@@ -101,7 +101,23 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
     let watch = StopWatch::start(root.as_deref(), control, file.is_some().then_some(began))?;
     let running = match Running::at(root.as_deref(), control) {
         Ok(running) => running,
-        Err(error) => return failed(&protocol, error),
+        // The owner is of an older reiny. Whoever is told only to stop it finds out
+        // afterwards that the files are refused: say that first. Nothing is built or sent.
+        Err(older) => {
+            let read = if let Some(bytes) = file {
+                bytes
+                    .and_then(|bytes| PreparedDeployment::from_slice(&bytes).map(drop))
+                    .context("loading the prepared file")
+            } else {
+                let path = args.path.as_deref().unwrap_or(Path::new("."));
+                preparecmd::load(path, &args.build, control).map(drop)
+            };
+            let error = match read {
+                Err(refused) if format!("{refused:#}").contains(reiny_launch::MIGRATION) => refused,
+                _ => older,
+            };
+            return failed(&protocol, error);
+        }
     };
     let prepared = (|| {
         if let Some(bytes) = file {
@@ -954,7 +970,7 @@ mod tests {
                 "version": 3, "root": root.path(), "deployment": "d", "domain": "d",
                 "owner_generation": "g", "owner_pid": 1, "owner_alive": true, "revision": 1,
                 "phase": "stopping", "modules": { "d/a": module, "d/b": module },
-                "resources": {}, "error": null,
+                "error": null,
             }))?,
         )?;
         let mut owner = owner(root.path(), 0)?;

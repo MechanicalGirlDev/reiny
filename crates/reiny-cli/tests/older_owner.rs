@@ -61,7 +61,7 @@ fn owner(root: &Path, version: u32, phase: &str) -> Result<Operations> {
         "version": version, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "older", "owner_pid": std::process::id(),
         "owner_alive": true, "revision": 1, "phase": phase,
-        "modules": {}, "resources": {}, "error": null,
+        "modules": {}, "error": null,
     });
     let answer = json!({"status": status, "error": null}).to_string();
     let operations = Operations::default();
@@ -151,7 +151,7 @@ fn status_and_stop_serve_an_older_owner() -> Result<()> {
 fn apply_over_an_older_owner_starts_stops_and_replaces_nothing() -> Result<()> {
     for (version, phase) in [(2, "ready"), (3, "ready"), (2, "failed"), (2, "completed")] {
         let (_directory, root) = directory()?;
-        std::fs::write(root.join("main.yaml"), "this is never read: [")?;
+        std::fs::write(root.join("main.yaml"), "not a manifest: [")?;
         let operations = owner(&root, version, phase)?;
 
         let output = reiny(&root, &["apply", "--detach"])?;
@@ -162,6 +162,43 @@ fn apply_over_an_older_owner_starts_stops_and_replaces_nothing() -> Result<()> {
         assert!(
             sent.iter().all(|operation| operation == "status"),
             "{phase}: {sent:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Told only to stop the old deployment, one would find out afterwards that the files are
+/// refused too.
+#[test]
+fn files_of_an_older_release_are_refused_before_the_older_owner_is_spoken_of() -> Result<()> {
+    for command in ["apply", "run"] {
+        let (_directory, root) = directory()?;
+        std::fs::create_dir(root.join("node"))?;
+        std::fs::write(
+            root.join("node/main.yaml"),
+            "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
+        )?;
+        std::fs::write(
+            root.join("main.yaml"),
+            "version: 3\ndeployment: d\nproviders:\n  process: {type: process}\n\
+             modules:\n  node: {source: node, in: {}, out: {}}\n",
+        )?;
+        let alone = reiny(&root, &[command, "--detach"])?;
+        let operations = owner(&root, 2, "ready")?;
+
+        let beside = reiny(&root, &[command, "--detach"])?;
+
+        assert_eq!(beside.status.code(), Some(1), "{}", said(&beside));
+        assert!(
+            said(&beside).contains("this file is version 3"),
+            "{command}: {}",
+            said(&beside)
+        );
+        assert_eq!(said(&beside), said(&alone), "{command}");
+        let sent = sent(&operations)?;
+        assert!(
+            !sent.is_empty() && sent.iter().all(|operation| operation == "status"),
+            "{command}: {sent:?}"
         );
     }
     Ok(())
@@ -250,7 +287,7 @@ fn a_dead_older_owner_leaves_its_record_and_nothing_to_stop() -> Result<()> {
         json!({
             "version": 2, "root": root, "deployment": "d", "domain": "d",
             "owner_generation": "older", "owner_pid": 1, "owner_alive": true, "revision": 1,
-            "phase": "ready", "modules": {}, "resources": {}, "error": null,
+            "phase": "ready", "modules": {}, "error": null,
         })
         .to_string(),
     )?;

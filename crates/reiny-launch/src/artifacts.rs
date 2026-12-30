@@ -19,16 +19,11 @@ mod runtime_libraries;
 
 /// SHA-256 for individual artifacts and serialized metadata.
 pub(crate) mod integrity {
-    use super::{Digest, Path, Result, Sha256, fs};
+    use super::{Digest, Sha256};
 
     /// Hash bytes as lowercase hexadecimal SHA-256.
     pub(crate) fn digest(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
-    }
-
-    /// Hash the bytes of a single file.
-    pub(crate) fn digest_file(path: &Path) -> Result<String> {
-        Ok(digest(&fs::read(path)?))
     }
 }
 
@@ -66,7 +61,7 @@ fn file_digest_uses_lexically_normalized_path() -> Result<()> {
     let normalized = lexical_absolute(&directory.join("missing/../config"))?;
     assert_eq!(normalized, file);
     assert_eq!(
-        integrity::digest_file(&normalized)?,
+        integrity::digest(&fs::read(&normalized)?),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     Ok(())
@@ -78,8 +73,6 @@ fn file_digest_uses_lexically_normalized_path() -> Result<()> {
 pub enum BuildKind {
     /// Build a Rust executable through Cargo.
     Cargo,
-    /// Run an explicit argument vector.
-    Command,
 }
 
 /// Declarative build engine and its exact configuration.
@@ -88,8 +81,6 @@ pub enum BuildKind {
 pub enum BuildSpec {
     /// Cargo's own incremental compiler.
     Cargo(CargoBuild),
-    /// An explicit command with declared outputs.
-    Command(CommandBuild),
 }
 
 impl BuildSpec {
@@ -98,7 +89,6 @@ impl BuildSpec {
     pub const fn kind(&self) -> BuildKind {
         match self {
             Self::Cargo(_) => BuildKind::Cargo,
-            Self::Command(_) => BuildKind::Command,
         }
     }
 
@@ -108,7 +98,6 @@ impl BuildSpec {
                 build.manifest = module_dir.join(&build.manifest);
                 build.cwd = Some(module_dir.join(build.cwd.as_deref().unwrap_or(Path::new("."))));
             }
-            Self::Command(build) => build.cwd = module_dir.join(&build.cwd),
         }
     }
 }
@@ -160,60 +149,6 @@ impl Default for CargoBuild {
             env: BTreeMap::new(),
         }
     }
-}
-
-/// An argv builder; shells are used only when explicitly named in `argv`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandBuild {
-    /// Nonempty executable and argument vector.
-    pub argv: Vec<String>,
-    /// Working directory relative to the declaring module.
-    #[serde(default = "default_cwd")]
-    pub cwd: PathBuf,
-    /// Environment overrides for this invocation.
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    /// Logical executable names (without suffix) to sources relative to cwd.
-    #[serde(deserialize_with = "unique_map")]
-    pub outputs: BTreeMap<String, PathBuf>,
-    /// Safe relative bundle destinations to sources relative to cwd.
-    #[serde(default, deserialize_with = "unique_map")]
-    pub files: BTreeMap<PathBuf, PathBuf>,
-}
-
-fn unique_map<'de, D, K, V>(deserializer: D) -> std::result::Result<BTreeMap<K, V>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    K: Deserialize<'de> + Ord,
-    V: Deserialize<'de>,
-{
-    struct Unique<K, V>(std::marker::PhantomData<(K, V)>);
-    impl<'de, K: Deserialize<'de> + Ord, V: Deserialize<'de>> serde::de::Visitor<'de> for Unique<K, V> {
-        type Value = BTreeMap<K, V>;
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a map with unique keys")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut access: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut values = BTreeMap::new();
-            while let Some((key, value)) = access.next_entry()? {
-                if values.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom(
-                        "duplicate build output or file destination",
-                    ));
-                }
-            }
-            Ok(values)
-        }
-    }
-    deserializer.deserialize_map(Unique(std::marker::PhantomData))
-}
-
-fn default_cwd() -> PathBuf {
-    PathBuf::from(".")
 }
 
 fn default_manifest() -> PathBuf {
@@ -309,27 +244,6 @@ impl BuildRequest {
                     environment.insert(key.into(), value.into());
                 }
             }
-            BuildSpec::Command(build) => {
-                ensure!(
-                    !build.argv.is_empty() && !build.argv[0].is_empty(),
-                    "command argv must be nonempty"
-                );
-                build.cwd = build.cwd.canonicalize().context("resolve command cwd")?;
-                let mut destinations = build.files.clone();
-                for (name, source) in &build.outputs {
-                    validate_executable_name(name)?;
-                    ensure!(
-                        destinations
-                            .insert(executable_name(name), source.clone())
-                            .is_none(),
-                        "duplicate command output {name}"
-                    );
-                }
-                validate_paths(&destinations)?;
-                for (key, value) in &build.env {
-                    environment.insert(key.into(), value.into());
-                }
-            }
         }
         // Compiler-affecting inherited environment is frozen for the whole
         // request. Temporary transaction paths are not compiler identities.
@@ -378,17 +292,9 @@ impl BuildRequest {
         })
     }
 
-    pub(crate) fn declares_output(&self, bin: &str) -> bool {
-        match &self.spec {
-            BuildSpec::Cargo(_) => true,
-            BuildSpec::Command(build) => build.outputs.contains_key(bin),
-        }
-    }
-
     pub(crate) const fn kind(&self) -> GroupKind {
         match self.spec {
             BuildSpec::Cargo(_) => GroupKind::Cargo,
-            BuildSpec::Command(_) => GroupKind::Command,
         }
     }
 
@@ -403,53 +309,6 @@ impl BuildRequest {
         cancel.check()?;
         match &self.spec {
             BuildSpec::Cargo(build) => self.cargo(build, bins, cache, cancel, events, id),
-            BuildSpec::Command(build) => {
-                for bin in bins {
-                    ensure!(
-                        self.declares_output(bin),
-                        "command outputs does not declare executable {bin}"
-                    );
-                }
-                let _lock = build_lock(&build.cwd.join(".reiny/command.lock"), cancel, events, id)?;
-                let mut command = Command::new(&build.argv[0]);
-                command
-                    .args(&build.argv[1..])
-                    .current_dir(&build.cwd)
-                    .env_clear()
-                    .envs(&self.environment);
-                let status = runner::run(command, cancel, |stream, text| {
-                    diagnostic(events, id, stream, text);
-                    Ok(())
-                })?;
-                ensure!(
-                    status.success(),
-                    "command {:?} failed with {status}",
-                    build.argv
-                );
-                cancel.check()?;
-                let mut files = BTreeMap::new();
-                for (name, source) in &build.files {
-                    files.insert(name.clone(), command_source(&build.cwd, source)?);
-                }
-                for (name, source) in &build.outputs {
-                    ensure!(
-                        files
-                            .insert(executable_name(name), command_source(&build.cwd, source)?)
-                            .is_none(),
-                        "duplicate command output {name}"
-                    );
-                }
-                let entry = executable_name(bins.first().context("empty build group")?);
-                let first = stage_files_with(&files, cache, &entry, cancel)?;
-                let directory = first.parent().context("command snapshot has no parent")?;
-                Ok(Built {
-                    executables: bins
-                        .iter()
-                        .map(|bin| (bin.clone(), directory.join(executable_name(bin))))
-                        .collect(),
-                    fresh: false,
-                })
-            }
         }
     }
 
@@ -672,44 +531,8 @@ fn build_lock(
     })
 }
 
-fn command_source(cwd: &Path, source: &Path) -> Result<PathBuf> {
-    ensure!(
-        !source.is_absolute() && !source.has_root(),
-        "command output must be relative to cwd: {}",
-        source.display()
-    );
-    let source = cwd
-        .join(source)
-        .canonicalize()
-        .with_context(|| format!("command output not found: {}", cwd.join(source).display()))?;
-    ensure!(
-        source.starts_with(cwd) && source.is_file(),
-        "command output escapes cwd or is not a file: {}",
-        source.display()
-    );
-    Ok(source)
-}
-
 pub(crate) fn executable_name(bin: &str) -> PathBuf {
     PathBuf::from(format!("{bin}{}", std::env::consts::EXE_SUFFIX))
-}
-
-pub(crate) fn validate_executable_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name != "."
-            && name != ".."
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte)),
-        "invalid executable name {name}"
-    );
-    ensure!(
-        std::env::consts::EXE_SUFFIX.is_empty()
-            || !name.to_lowercase().ends_with(std::env::consts::EXE_SUFFIX),
-        "logical executable name must not include the platform suffix: {name}"
-    );
-    Ok(())
 }
 
 #[cfg(test)]

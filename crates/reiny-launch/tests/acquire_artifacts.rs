@@ -288,9 +288,7 @@ fn schemas_have_defaults_and_reject_unknown_fields() {
     assert!(serde_yaml::from_str::<GitSource>("git: a\nref: b\nunknown: true\n").is_err());
     let build: BuildSpec = serde_yaml::from_str("type: cargo\n").unwrap();
     assert!(matches!(build.kind(), BuildKind::Cargo));
-    let BuildSpec::Cargo(build) = build else {
-        panic!("expected Cargo")
-    };
+    let BuildSpec::Cargo(build) = build;
     assert_eq!(build.manifest, PathBuf::from("Cargo.toml"));
     assert_eq!(build.profile, "release");
     assert!(build.package.is_none() && build.features.is_empty());

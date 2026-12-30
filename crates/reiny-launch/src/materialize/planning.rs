@@ -17,7 +17,7 @@ pub(super) fn plan_groups(
         node.run.validate(&node.namespace)?;
         let mut bins = BTreeSet::new();
         for bin in std::iter::once(&node.run.bin).chain(&node.run.companions) {
-            artifacts::validate_executable_name(bin)?;
+            crate::bins::validate_executable_name(bin)?;
             ensure!(bins.insert(bin.clone()), "duplicate executable name {bin}");
         }
         let checkout = inputs.checkouts.get(&node.namespace);
@@ -44,13 +44,6 @@ pub(super) fn plan_groups(
         let (id, kind, work) = if let Some(spec) = &spec {
             let mut build = BuildRequest::new(spec, &node.module_dir, base, environment)?;
             build.confine(checkout.map(PathBuf::as_path));
-            for bin in &bins {
-                ensure!(
-                    build.declares_output(bin),
-                    "{}: command outputs does not declare {bin}",
-                    node.namespace
-                );
-            }
             (
                 format!("build-{}", build.key),
                 build.kind(),
@@ -87,19 +80,6 @@ pub(super) fn plan_groups(
     let (host_builds, host_configs) = super::hosted::groups(inputs, base, environment, cancel)?;
     builds.extend(host_builds);
     frozen.extend(host_configs);
-    for resource in inputs.resources {
-        ensure!(
-            resource.source.is_file(),
-            "artifact {} source not found: {}",
-            resource.address,
-            resource.source.display()
-        );
-        frozen.push(Group::new(
-            format!("resource-{}", resource.address),
-            GroupKind::Resource,
-            Work::Resource(resource.clone()),
-        ));
-    }
     Ok(builds.into_values().chain(frozen).collect())
 }
 
@@ -116,12 +96,6 @@ fn plan_configs(node: &crate::modules::ExecutableModule, index: usize) -> Result
             node.run.config_assets.as_slice(),
             Slot::App,
             "app",
-        ),
-        (
-            node.provider.zenoh_config.as_ref(),
-            [].as_slice(),
-            Slot::Zenoh,
-            "zenoh",
         ),
         (
             node.engine_config.as_ref(),

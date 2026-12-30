@@ -37,6 +37,17 @@ are new required methods.
   those in the directory of a composite, in a directory outside of every module, or in the
   directory of the root unless it is the directory of a module.
 - `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher.
+- **Breaking:** what only versions 3 and 4 used is gone from the public API:
+  `ModuleManifest`, `ModuleSource`, `PortSources`, `ArtifactResource`, `CommandBuild`,
+  `ComponentTransport` (with the `local` transport of a component host), `BUNDLE_SLOT_PREFIX`,
+  `ProviderSpec::{zenoh_config, connect}`, `ProviderKind::Artifact`, `BuildSpec::Command`,
+  `BuildKind::Command`, `GroupKind::{Command, Resource}`, the `resources` of `DeploymentPlan`,
+  `PreparedDeployment` and `DeploymentStatus` (also in `status --json`),
+  `DeploymentPlan::resource_origins`, the third value of `DeploymentPlan::summary`,
+  `ChildEngineConfig::flag` and `reiny_core::bindings::MODULE_MANIFEST_VERSION`. An owned
+  child is always given its engine settings as `--engine-config`. `capabilities --json` names
+  `cargo` as the only one of `build_kinds`, and 3 as `prepared_file`, the value of
+  `reiny_launch::PREPARED_FILE_VERSION`.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.
 - `reiny init` refuses a directory that has a `deployment.yaml` and no `main.yaml`.
 - **Breaking: versions 3 and 4 are no longer read.** `check`, `plan`, `prepare`, `build`,
