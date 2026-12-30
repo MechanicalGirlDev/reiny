@@ -126,18 +126,21 @@ fn prebuilt() -> Result<(tempfile::TempDir, DeploymentPlan)> {
     fs::write(root.path().join("config/app.yaml"), b"asset: input.bin")?;
     fs::write(root.path().join("config/input.bin"), b"asset")?;
     fs::write(root.path().join("zenoh.json5"), b"{}")?;
-    fs::write(root.path().join("resource.bin"), b"resource")?;
+    fs::write(
+        root.path().join("deployment.yaml"),
+        r"version: 5
+deployment: fixture
+engine: zenoh
+engine_config: zenoh.json5
+providers:
+  process: {bin_dir: bin}
+modules:
+  app: {source: ., config: config/app.yaml, config_assets: [input.bin]}
+",
+    )?;
     fs::write(
         root.path().join("main.yaml"),
-        r"version: 3
-deployment: fixture
-providers:
-  process: {type: process, bin_dir: bin, zenoh_config: zenoh.json5}
-  files: {type: artifact}
-run: {provider: process, bin: app, companions: [helper], config: config/app.yaml, config_assets: [input.bin]}
-resources:
-  table: {type: artifact.file, provider: files, source: resource.bin}
-",
+        "version: 5\nimpl: {bin: app, companions: [helper]}\n",
     )?;
     let plan = DeploymentPlan::load(root.path(), false)?;
     Ok((root, plan))
@@ -168,8 +171,7 @@ fn complete_events_and_prepared_envelope_reject_every_tampered_input() -> Result
             .as_ref()
             .context("config dir")?
             .join("input.bin"),
-        node.provider.zenoh_config.clone().context("Zenoh config")?,
-        prepared.resources["fixture/table"].clone(),
+        node.engine_config.clone().context("engine config")?,
     ];
     for path in paths {
         let original = fs::read(&path)?;
@@ -202,7 +204,6 @@ fn complete_events_and_prepared_envelope_reject_every_tampered_input() -> Result
     fs::write(&output, original)?;
     fs::remove_dir_all(root.path().join("bin"))?;
     fs::remove_dir_all(root.path().join("config"))?;
-    fs::remove_file(root.path().join("resource.bin"))?;
     fs::remove_file(root.path().join("zenoh.json5"))?;
     PreparedDeployment::load_file(&output)?;
     Ok(())
@@ -1008,7 +1009,7 @@ fn cancellation_reaps_a_live_git_fetch_and_does_not_publish_pins() -> Result<()>
     fs::write(
         root.path().join("main.yaml"),
         format!(
-            "version: 3\ndeployment: acquire\nmodules:\n  remote:\n    source: {{git: 'http://{}/repository', ref: main}}\n",
+            "version: 5\ndeployment: acquire\nengine: zenoh\nmodules:\n  remote:\n    source: {{git: 'http://{}/repository', ref: main}}\n",
             listener.local_addr()?
         ),
     )?;

@@ -1,9 +1,8 @@
 //! The file of versions 3 and 4, and what only it says: the version and the root's settings.
 
 use super::{
-    BTreeMap, BuildSpec, ComponentHostSpec, ComponentSpec, Declaration, Deserialize,
-    MODULE_MANIFEST_VERSION, ModuleCall, ModuleError, PortDelegation, PortSpec, ProviderSpec,
-    ResourceSpec, RunSpec, Serialize, hosted, invalid,
+    BTreeMap, BuildSpec, ComponentHostSpec, ComponentSpec, Deserialize, ModuleCall, PortDelegation,
+    PortSpec, ProviderSpec, ResourceSpec, RunSpec, Serialize, hosted,
 };
 
 /// The file of versions 3 and 4. Public only because `reiny-cli` rewrites these files when
@@ -60,44 +59,4 @@ pub struct ModuleManifest {
     /// Exclusive endpoint subsets implemented by owned child processes.
     #[serde(default)]
     pub owned_children: BTreeMap<String, PortDelegation>,
-}
-
-impl ModuleManifest {
-    pub(super) fn has_root_settings(&self) -> bool {
-        self.deployment.is_some()
-            || self.domain.is_some()
-            || !self.providers.is_empty()
-            || self.component_hosts.is_some()
-            || self.placement.is_some()
-    }
-
-    /// What the module declares, once what depends on the version has been checked.
-    pub(super) fn declaration(self, namespace: &str) -> Result<Declaration, ModuleError> {
-        if self.version != MODULE_MANIFEST_VERSION && self.version != 4 {
-            return Err(invalid(
-                namespace,
-                format!("unsupported module version {}", self.version),
-            ));
-        }
-        if self.version == MODULE_MANIFEST_VERSION
-            && (self.component.is_some()
-                || self.component_hosts.is_some()
-                || self.placement.is_some())
-        {
-            return Err(invalid(
-                namespace,
-                "component, component_hosts and placement require version 4",
-            ));
-        }
-        Ok(Declaration {
-            modules: self.modules,
-            run: self.run,
-            component: self.component,
-            build: self.build,
-            inputs: self.inputs,
-            outputs: self.outputs,
-            resources: self.resources,
-            owned_children: self.owned_children,
-        })
-    }
 }

@@ -12,6 +12,58 @@ pub(super) struct ConnectedModules {
 }
 
 impl Loader {
+    pub(super) fn reference(
+        &self,
+        namespace: &str,
+        text: &str,
+    ) -> Result<PortAddress, ModuleError> {
+        let error = |message: &str| ModuleError::Reference {
+            module: namespace.to_string(),
+            reference: text.to_string(),
+            message: message.to_string(),
+        };
+        let (owner, name) = text
+            .split_once('.')
+            .ok_or_else(|| error("use sibling.port or in.port"))?;
+        if name.contains('.') {
+            return Err(error(
+                "module shared_types and absolute paths are not public references",
+            ));
+        }
+        let instance = self
+            .instances
+            .get(namespace)
+            .ok_or_else(|| error("unknown module"))?;
+        if owner == "in" {
+            if !instance.declaration.inputs.contains_key(name) {
+                return Err(error("input is not declared"));
+            }
+            Ok(PortAddress {
+                namespace: namespace.to_string(),
+                input: true,
+                name: name.to_string(),
+            })
+        } else {
+            instance
+                .declaration
+                .modules
+                .get(owner)
+                .ok_or_else(|| error("sibling module is not declared"))?;
+            let child = self
+                .instances
+                .get(&format!("{namespace}/{owner}"))
+                .ok_or_else(|| error("sibling module is not resolved"))?;
+            if !child.declaration.outputs.contains_key(name) {
+                return Err(error("sibling output is not declared by its app"));
+            }
+            Ok(PortAddress {
+                namespace: format!("{namespace}/{owner}"),
+                input: false,
+                name: name.to_string(),
+            })
+        }
+    }
+
     pub(super) fn connect(
         &self,
         placement: &BTreeMap<String, String>,

@@ -95,7 +95,7 @@ fn runtime_is_preserved_when_local_schema_dependency_is_added() {
     let manifest = sandbox.0.join("main.yaml");
     std::fs::write(
         &manifest,
-        "version: 3\ndeployment: demo\nproviders: {process: {type: process}}\nrun: {provider: process, bin: demo}\nbuild: {type: cargo, features: [fast], locked: false}\n",
+        "version: 5\ndeployment: demo\nengine: zenoh\nproviders: {process: {cargo: {features: [fast], locked: false}}}\nmodules: {demo: {source: demo}}\n",
     ).unwrap();
     let before = yaml(&manifest);
     let catalog = sandbox.0.join("schema.yaml");
@@ -109,7 +109,7 @@ fn runtime_is_preserved_when_local_schema_dependency_is_added() {
     sandbox.success(&["add", "dep"]);
     // Then
     let after = yaml(&manifest);
-    for field in ["version", "deployment", "providers", "run", "build"] {
+    for field in ["version", "deployment", "engine", "providers", "modules"] {
         assert_eq!(after[field], before[field]);
     }
     let after_catalog = yaml(&catalog);
@@ -168,15 +168,37 @@ fn empty_scaffold_declares_no_ports_when_created() {
 fn raw_cargo_arguments_are_rejected_when_deployment_needs_no_build() {
     // Given: this deployment prepares successfully if arguments are ignored.
     let sandbox = Sandbox::new();
+    std::fs::create_dir(sandbox.0.join("demo")).unwrap();
     std::fs::write(
-        sandbox.0.join("main.yaml"),
-        "version: 3\ndeployment: demo\n",
+        sandbox.0.join("demo/main.yaml"),
+        "version: 5\nimpl: {bin: demo}\n",
     )
     .unwrap();
+    std::fs::create_dir(sandbox.0.join("bin")).unwrap();
+    std::fs::write(
+        sandbox
+            .0
+            .join(format!("bin/demo{}", std::env::consts::EXE_SUFFIX)),
+        "not run",
+    )
+    .unwrap();
+    std::fs::write(
+        sandbox.0.join("main.yaml"),
+        "version: 5\ndeployment: demo\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+         modules: {demo: {source: demo}}\n",
+    )
+    .unwrap();
+    sandbox.success(&["build"]);
+    std::fs::remove_dir_all(sandbox.0.join(".reiny")).unwrap();
     // When
     let output = sandbox.run(&["build", "--", "--features", "other"]);
     // Then
+    let said = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
+    assert!(
+        said.contains("raw Cargo arguments are unsupported"),
+        "{said}"
+    );
     assert!(!sandbox.0.join(".reiny/build").exists());
 }
 

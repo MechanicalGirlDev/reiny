@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_yaml::Value;
 
-use super::super::{FailurePolicy, ModuleError, RestartPolicy, RunKind, invalid};
+use super::super::{FailurePolicy, MIGRATION, ModuleError, RestartPolicy, RunKind, invalid};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,9 +167,8 @@ fn read(path: &Path, old: &str, definition: bool) -> Result<(Value, String), Mod
             Err(invalid(
                 path.display().to_string(),
                 format!(
-                    "this file is version {version} and a version 5 deployment reads version \
-                     5: write `version: 5` and {old}{moved} (docs/design/manifest-v5.md, \
-                     sections 5 and 9)"
+                    "this file is version {version}, and this release reads version 5: write \
+                     `version: 5` and {old}{moved}; see {MIGRATION}"
                 ),
             ))
         }

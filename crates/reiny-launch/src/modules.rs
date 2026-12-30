@@ -4,9 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use reiny_core::bindings::{
-    EndpointAddress, EndpointContract, InputBinding, MODULE_BINDINGS_VERSION,
-    MODULE_MANIFEST_VERSION, ModuleBindings, OutputBinding, PortDelegation, PortKind, QosProfile,
-    ReceiveBuffer, Replay, Retention,
+    EndpointAddress, EndpointContract, InputBinding, MODULE_BINDINGS_VERSION, ModuleBindings,
+    OutputBinding, PortDelegation, PortKind, QosProfile, ReceiveBuffer, Replay, Retention,
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +16,6 @@ mod bindings;
 mod connect;
 mod declaration;
 mod hosted;
-mod load;
 mod manifest;
 mod model;
 mod placement;
@@ -34,7 +32,7 @@ pub use manifest::ModuleManifest;
 pub use model::*;
 pub use plan::check_manifest;
 pub use types::*;
-use validation::{validate_definition, validate_module};
+use validation::validate_module;
 
 #[derive(Clone)]
 struct ResolvedRoute {
@@ -64,7 +62,6 @@ struct Instance {
 struct Loader {
     resolver: SourceResolver,
     instances: BTreeMap<String, Instance>,
-    source_stack: Vec<PathBuf>,
 }
 
 /// Where the move from versions 3 and 4 is described. Every refusal of such a file names it.
@@ -146,20 +143,6 @@ fn manifest_path(path: &Path) -> Result<PathBuf, ModuleError> {
 #[doc(hidden)]
 pub const BUNDLE_SLOT_PREFIX: &str = "__bundle_";
 
-fn read_manifest(path: &Path) -> Result<ModuleManifest, ModuleError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    // A typed map keeps the last of two equal keys; reading a `Value` first rejects them.
-    serde_yaml::from_str::<serde_yaml::Value>(&text)
-        .and_then(|_| serde_yaml::from_str(&text))
-        .map_err(|source| ModuleError::Yaml {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
 fn invalid(module: impl Into<String>, message: impl Into<String>) -> ModuleError {
     ModuleError::Invalid {
         module: module.into(),
@@ -189,18 +172,6 @@ fn absolute(base: &Path, path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         base.join(path)
-    }
-}
-
-fn check_type(port: &str, expected: &PortSpec, actual: &PortConnection) -> Result<(), ModuleError> {
-    if actual.type_name.is_empty() || expected.type_name == actual.type_name {
-        Ok(())
-    } else {
-        Err(ModuleError::TypeMismatch {
-            port: port.to_string(),
-            expected: expected.type_name.clone(),
-            actual: actual.type_name.clone(),
-        })
     }
 }
 

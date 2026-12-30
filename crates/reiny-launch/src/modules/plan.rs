@@ -1,8 +1,7 @@
 use super::{
     BTreeMap, BuildSpec, ComponentHostSpec, DeploymentPlan, EndpointContract, Loader,
-    ModuleBindings, ModuleError, ModuleManifest, Path, PathBuf, PortAddress, ProviderSpec,
-    ResolvedConnection, SourceResolver, absolute, invalid, manifest_path, read_manifest, v5,
-    validate_definition, validate_name,
+    ModuleBindings, ModuleError, Path, PathBuf, PortAddress, ProviderSpec, ResolvedConnection,
+    invalid, manifest_path, v5,
 };
 
 impl DeploymentPlan {
@@ -27,80 +26,12 @@ impl DeploymentPlan {
         cancel: &crate::CancelToken,
     ) -> Result<Self, crate::PrepareError> {
         cancel.check()?;
-        let result = (|| {
-            let path = manifest_path(path)?;
-            if v5::declares_version_5(&path) {
-                return v5::read_deployment(&path, update, Some(cancel)).map(v5::Loaded::into_plan);
-            }
-            let manifest = read_manifest(&path)?;
-            Self::resolve(path, manifest, update, Some(cancel))
-        })();
+        let result = v5::read_deployment(path, update, Some(cancel)).map(v5::Loaded::into_plan);
         if cancel.is_cancelled() {
             Err(crate::PrepareError::Cancelled)
         } else {
             result.map_err(|error| crate::PrepareError::Failed(error.into()))
         }
-    }
-
-    fn resolve(
-        root_manifest: PathBuf,
-        manifest: ModuleManifest,
-        update: bool,
-        cancel: Option<&crate::CancelToken>,
-    ) -> Result<Self, ModuleError> {
-        let root = root_manifest
-            .parent()
-            .ok_or_else(|| {
-                invalid(
-                    root_manifest.display().to_string(),
-                    "manifest has no directory",
-                )
-            })?
-            .to_path_buf();
-        let deployment = manifest.deployment.clone().ok_or_else(|| {
-            invalid(
-                root.display().to_string(),
-                "root runtime manifest requires deployment",
-            )
-        })?;
-        validate_name(&deployment, "deployment")?;
-        let domain = manifest
-            .domain
-            .clone()
-            .unwrap_or_else(|| deployment.clone());
-        validate_name(&domain, "domain")?;
-        if !manifest.inputs.is_empty() {
-            return Err(invalid(&deployment, "root inputs have no supplying parent"));
-        }
-        let mut providers = manifest.providers.clone();
-        for (name, provider) in &mut providers {
-            validate_name(name, "provider")?;
-            provider.bin_dir = absolute(&root, &provider.bin_dir);
-            if let Some(config) = &mut provider.zenoh_config {
-                *config = absolute(&root, config);
-            }
-        }
-        let mut resolver = match cancel {
-            Some(cancel) => SourceResolver::open_with(&root, update, cancel)?,
-            None => SourceResolver::open(&root, update)?,
-        };
-        resolver.manifest = Some(root_manifest.clone());
-        let mut loader = Loader {
-            resolver,
-            instances: BTreeMap::new(),
-            source_stack: Vec::new(),
-        };
-        let component_hosts = manifest.component_hosts.clone().unwrap_or_default();
-        let placement = manifest.placement.clone().unwrap_or_default();
-        loader.visit(&deployment, &root, manifest, providers, true)?;
-        loader.assemble(
-            root,
-            root_manifest,
-            deployment,
-            domain,
-            &component_hosts,
-            placement,
-        )
     }
 }
 
@@ -344,19 +275,5 @@ impl DeploymentPlan {
 /// sources. Deployment roots use the same resolver as [`DeploymentPlan::load`],
 /// without building artifacts or starting processes. Schema catalogs are not read.
 pub fn check_manifest(path: &Path) -> Result<Option<DeploymentPlan>, ModuleError> {
-    let path = manifest_path(path)?;
-    if v5::declares_version_5(&path) {
-        return v5::check(&path);
-    }
-    let manifest = read_manifest(&path)?;
-    if manifest.deployment.is_some() {
-        DeploymentPlan::resolve(path, manifest, false, None).map(Some)
-    } else {
-        let name = path.display().to_string();
-        if manifest.has_root_settings() {
-            return Err(invalid(&name, "root settings require deployment"));
-        }
-        validate_definition(&name, &manifest.declaration(&name)?)?;
-        Ok(None)
-    }
+    v5::check(&manifest_path(path)?)
 }

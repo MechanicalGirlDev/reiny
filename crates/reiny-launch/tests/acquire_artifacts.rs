@@ -76,7 +76,9 @@ fn source(repo: &Path) -> GitSource {
 fn resolve(root: &Path, source: &GitSource, update: bool) -> PathBuf {
     let mut resolver =
         SourceResolver::open_with(root, update, &progress::CancelToken::default()).unwrap();
-    let path = resolver.resolve("module", root, source).unwrap();
+    let (_, path) = resolver
+        .resolve_in_checkout("module", root, source)
+        .unwrap();
     resolver.finish().unwrap();
     path
 }
@@ -94,9 +96,11 @@ fn refs_stay_pinned_until_explicit_update_and_aliases_share_checkout() {
     assert_eq!(fs::read(root.path().join("lock.yaml")).unwrap(), old_lock);
 
     let mut resolver = SourceResolver::open(root.path(), true).unwrap();
-    let updated = resolver.resolve("module", root.path(), &source).unwrap();
-    let alias = resolver
-        .resolve("nested/alias", root.path(), &source)
+    let (_, updated) = resolver
+        .resolve_in_checkout("module", root.path(), &source)
+        .unwrap();
+    let (_, alias) = resolver
+        .resolve_in_checkout("nested/alias", root.path(), &source)
         .unwrap();
     assert_eq!(updated, alias);
     assert_ne!(updated, first);
@@ -140,7 +144,11 @@ fn missing_pin_does_not_fall_back_to_newest_ref_or_overwrite_lock() {
     let before = fs::read(&lock_path).unwrap();
     fs::remove_dir_all(root.path().join(".reiny/cache/git")).unwrap();
     let mut resolver = SourceResolver::open(root.path(), false).unwrap();
-    assert!(resolver.resolve("module", root.path(), &source).is_err());
+    assert!(
+        resolver
+            .resolve_in_checkout("module", root.path(), &source)
+            .is_err()
+    );
     assert!(resolver.finish().is_err());
     assert_eq!(fs::read(lock_path).unwrap(), before);
 }
@@ -156,7 +164,11 @@ fn failed_resolution_leaves_good_lock_and_new_transactions_unlocked() {
     {
         let mut resolver = SourceResolver::open(root.path(), false).unwrap();
         assert!(SourceResolver::open(root.path(), false).is_err());
-        assert!(resolver.resolve("bad", root.path(), &source).is_err());
+        assert!(
+            resolver
+                .resolve_in_checkout("bad", root.path(), &source)
+                .is_err()
+        );
         assert!(resolver.finish().is_err());
         assert_eq!(fs::read(root.path().join("lock.yaml")).unwrap(), before);
     }
@@ -195,8 +207,8 @@ fn local_relative_and_file_urls_resolve_and_unsafe_inputs_fail() {
         ..source.clone()
     };
     let mut resolver = SourceResolver::open(root.path(), false).unwrap();
-    let path = resolver
-        .resolve("relative", repo.path().parent().unwrap(), &relative)
+    let (_, path) = resolver
+        .resolve_in_checkout("relative", repo.path().parent().unwrap(), &relative)
         .unwrap();
     assert_eq!(fs::read(path.join("value")).unwrap(), b"first");
     resolver.finish().unwrap();
@@ -238,7 +250,7 @@ fn local_relative_and_file_urls_resolve_and_unsafe_inputs_fail() {
         let mut resolver = SourceResolver::open(root.path(), false).unwrap();
         assert!(
             resolver
-                .resolve("unsafe", root.path(), &unsafe_source)
+                .resolve_in_checkout("unsafe", root.path(), &unsafe_source)
                 .is_err()
         );
         assert!(resolver.finish().is_err());
@@ -259,7 +271,11 @@ fn symlinked_module_cannot_escape_checkout() {
         ..source(repo.path())
     };
     let mut resolver = SourceResolver::open(root.path(), false).unwrap();
-    assert!(resolver.resolve("escape", root.path(), &source).is_err());
+    assert!(
+        resolver
+            .resolve_in_checkout("escape", root.path(), &source)
+            .is_err()
+    );
     assert!(resolver.finish().is_err());
     assert!(!root.path().join("lock.yaml").exists());
 }

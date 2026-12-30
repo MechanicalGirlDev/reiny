@@ -52,18 +52,6 @@ struct Scope {
     provider: Option<String>,
 }
 
-/// Whether the file at `path` declares version 5. What anything else is, also a file that
-/// cannot be read, is for the loader of versions 3 and 4 to say.
-pub(super) fn declares_version_5(path: &Path) -> bool {
-    // Only of a file: reading a pipe here would leave nothing for the loader.
-    path.is_file()
-        && std::fs::read_to_string(path).is_ok_and(|text| {
-            serde_yaml::from_str::<serde_yaml::Value>(&text).is_ok_and(|value| {
-                value.get("version").and_then(serde_yaml::Value::as_u64) == Some(5)
-            })
-        })
-}
-
 /// What `reiny check` asks of a version 5 file: a root is loaded as `plan` loads it, a leaf
 /// or a composite is read for itself.
 pub(super) fn check(path: &Path) -> Result<Option<DeploymentPlan>, ModuleError> {
@@ -348,7 +336,6 @@ impl<'a> Translation<'a> {
         let loader = Loader {
             resolver: self.resolver,
             instances: self.instances,
-            source_stack: Vec::new(),
         };
         let plan = loader
             .assemble(

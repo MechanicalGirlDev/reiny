@@ -99,34 +99,6 @@ fn bundle_leaves_out_only_cargo_output() {
     assert!(dist.join("modules/node/cargo/manifest.yaml").is_file());
 }
 
-/// Resources are of version 3 alone, and so is this test.
-#[test]
-fn a_resource_inside_cargo_output_is_still_refused() {
-    let dir = scratch();
-    let app = dir.path().join("app");
-    write(
-        &app,
-        "main.yaml",
-        "version: 3\ndeployment: robot\nproviders:\n  process: {type: process, bin_dir: bin}\n  files: {type: artifact}\nmodules:\n  node: {source: node}\n",
-    );
-    write(
-        &app,
-        "node/main.yaml",
-        "version: 3\nrun: {provider: process, bin: node}\nresources:\n  goal: {type: artifact.file, provider: files, source: target/pose.yaml}\n",
-    );
-    std::fs::create_dir_all(app.join("bin")).unwrap();
-    succeed("cp", &app, &["/bin/true", "bin/node"]);
-    write(&app, "node/target/pose.yaml", "x: 1\n");
-    write(&app, "node/target/.rustc_info.json", "{}");
-    let output = run(REINY, &app, &["bundle", ".", "--out", "../dist"]);
-    assert!(!output.status.success(), "{}", output_text(&output));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("excluded build/cache directory"),
-        "{}",
-        output_text(&output)
-    );
-}
-
 #[test]
 fn a_positional_launch_rejects_further_arguments() {
     let dir = scratch();
