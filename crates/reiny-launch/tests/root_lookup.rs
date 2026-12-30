@@ -8,8 +8,8 @@ use reiny_launch::{DeploymentPlan, check_manifest};
 
 fn root(name: &str) -> String {
     format!(
-        "version: 3\ndeployment: {name}\nproviders:\n  process: {{type: process, bin_dir: bin}}\n\
-         modules:\n  node: {{source: node, in: {{}}, out: {{}}}}\n"
+        "version: 5\ndeployment: {name}\nengine: zenoh\nproviders:\n  process: {{bin_dir: bin}}\n\
+         modules:\n  node: {{source: node}}\n"
     )
 }
 
@@ -19,7 +19,7 @@ fn directory() -> tempfile::TempDir {
     write(
         directory.path(),
         "node/main.yaml",
-        "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
+        "version: 5\nimpl: {bin: idle}\n",
     );
     directory
 }
@@ -50,11 +50,7 @@ fn deployment_yaml_is_the_root_and_main_yaml_without_it() {
     assert_eq!(loaded(path), "main.yaml main");
 
     // A module definition beside the root: no conflict.
-    write(
-        path,
-        "main.yaml",
-        "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
-    );
+    write(path, "main.yaml", "version: 5\nimpl: {bin: idle}\n");
     write(path, "deployment.yaml", &root("chosen"));
     assert_eq!(loaded(path), "deployment.yaml chosen");
     write(path, "main.yaml", "not: [yaml");
@@ -84,10 +80,10 @@ fn the_selected_file_must_declare_a_deployment() {
     let directory = directory();
     let path = directory.path();
     write(path, "main.yaml", &root("main"));
-    write(path, "deployment.yaml", "version: 3\nin: {}\nout: {}\n");
+    write(path, "deployment.yaml", "version: 5\nimpl: {bin: idle}\n");
     // A file of something else by that name, too: say how the root can still be loaded.
     for foreign in [
-        "version: 3\nin: {}\nout: {}\n",
+        "version: 5\nimpl: {bin: idle}\n",
         "apiVersion: apps/v1\nkind: Deployment\n",
         "a: 1\n---\nb: 2\n",
     ] {
@@ -101,7 +97,7 @@ fn the_selected_file_must_declare_a_deployment() {
     }
     // Without another root, the file itself is what is wrong.
     std::fs::remove_file(path.join("main.yaml")).unwrap();
-    write(path, "deployment.yaml", "version: 3\nin: {}\nout: {}\n");
+    write(path, "deployment.yaml", "version: 5\nimpl: {bin: idle}\n");
     let error = refused(path);
-    assert!(error.contains("requires deployment"), "{error}");
+    assert!(error.contains("a root needs `deployment:`"), "{error}");
 }

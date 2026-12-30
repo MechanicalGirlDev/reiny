@@ -30,21 +30,20 @@ fn fixture() -> anyhow::Result<tempfile::TempDir> {
     fs::write(root.path().join("config/nested/input.bin"), b"asset bytes")?;
     fs::write(root.path().join("zenoh.json5"), b"{}\n")?;
     fs::write(
-        root.path().join("main.yaml"),
-        r"version: 3
+        root.path().join("deployment.yaml"),
+        r"version: 5
 deployment: frozen
+engine: zenoh
+engine_config: zenoh.json5
 providers:
-  process:
-    type: process
-    bin_dir: bin
-    zenoh_config: zenoh.json5
-run:
-  provider: process
-  bin: app
-  companions: [helper]
-  config: config/app.yaml
-  config_assets: [nested/input.bin]
+  process: {bin_dir: bin}
+modules:
+  app: {source: ., config: config/app.yaml, config_assets: [nested/input.bin]}
 ",
+    )?;
+    fs::write(
+        root.path().join("main.yaml"),
+        "version: 5\nimpl: {bin: app, companions: [helper]}\n",
     )?;
     Ok(root)
 }
@@ -125,10 +124,9 @@ fn source_mutation_and_deletion_cannot_change_prepared_bytes() -> anyhow::Result
     );
     assert_eq!(
         fs::read(
-            node.provider
-                .zenoh_config
+            node.engine_config
                 .as_ref()
-                .context("missing frozen Zenoh config")?
+                .context("missing frozen engine config")?
         )?,
         b"{}\n"
     );
@@ -250,6 +248,8 @@ fn config_assets_follow_the_selected_config_origin() -> anyhow::Result<()> {
 #[test]
 fn caller_assets_replace_defaults_and_freeze_from_selected_config_parent() -> anyhow::Result<()> {
     let root = fixture()?;
+    // Defaults of an app's own are in no leaf of version 5.
+    fs::remove_file(root.path().join("deployment.yaml"))?;
     fs::create_dir(root.path().join("app"))?;
     fs::rename(root.path().join("config"), root.path().join("app/config"))?;
     fs::write(root.path().join("app/config/override.bin"), b"app override")?;
