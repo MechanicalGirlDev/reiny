@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, sync_channel};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -15,6 +15,7 @@ const WRITE_WAIT: Duration = Duration::from_secs(5);
 pub struct StopNotice {
     path: PathBuf,
     seen: Option<Vec<u8>>,
+    ahead: bool,
 }
 
 impl StopNotice {
@@ -23,7 +24,37 @@ impl StopNotice {
     pub fn watch(root: &Path) -> Self {
         let path = note(root);
         let seen = read(&path);
-        Self { path, seen }
+        Self {
+            path,
+            seen,
+            ahead: false,
+        }
+    }
+
+    /// As [`Self::watch`], for a root that was learnt only after `since`: a stop noted
+    /// from then on has arrived already. Goes by the note's modification time.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn watch_since(root: &Path, since: SystemTime) -> Self {
+        let mut notice = Self::watch(root);
+        let written = std::fs::metadata(&notice.path).and_then(|file| file.modified());
+        if let Ok(written) = written
+            && written >= since
+        {
+            notice.seen = None;
+            notice.ahead = written > SystemTime::now();
+        }
+        notice
+    }
+
+    /// Where the note is dated later than now, if [`Self::watch_since`] counted it so: it
+    /// then counts for every later `apply` too, until a stop writes it anew.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dated_ahead(&self) -> Option<&Path> {
+        self.ahead.then_some(self.path.as_path())
     }
 
     /// Whether a stop has been asked for since [`Self::watch`].
@@ -86,4 +117,40 @@ fn write(root: &Path) -> Result<()> {
 
 fn note(root: &Path) -> PathBuf {
     root.join(".reiny/stop-request")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A root with a note dated `at`.
+    fn noted(at: SystemTime) -> Result<tempfile::TempDir> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir(root.path().join(".reiny"))?;
+        let file = std::fs::File::create(note(root.path()))?;
+        std::io::Write::write_all(&mut &file, b"stop")?;
+        file.set_modified(at)?;
+        Ok(root)
+    }
+
+    #[test]
+    fn a_note_counts_by_its_date() -> Result<()> {
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        for (written, since, arrived, ahead) in [
+            (now - hour, now, false, false),
+            (now - hour, now - hour, true, false),
+            (now - hour, now - hour * 2, true, false),
+            (now + hour, now, true, true),
+        ] {
+            let root = noted(written)?;
+            let notice = StopNotice::watch_since(root.path(), since);
+            assert_eq!(notice.arrived(), arrived, "{written:?} since {since:?}");
+            assert_eq!(notice.dated_ahead().is_some(), ahead, "{written:?}");
+            assert!(!StopNotice::watch(root.path()).arrived());
+        }
+        let root = tempfile::tempdir()?;
+        assert!(!StopNotice::watch_since(root.path(), now).arrived());
+        Ok(())
+    }
 }
