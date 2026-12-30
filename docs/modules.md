@@ -912,6 +912,10 @@ repeat only a request that may run twice, or ask with a harmless one first.
 For an `owned_children` entry, resolve the helper with
 `cloudy.artifact("worker")?`, build a `tokio::process::Command`, and pass it to
 `cloudy.spawn_owned_child("worker", &mut command, runtime_directory)?`.
+
+While a child of that name runs, a second start fails at once with `owned child 'worker' is
+already running`, also from a context made anew: await `wait()` of the old child first. A child
+that another program runs is noticed only as far as the engine knows of it at the call.
 The runtime directory must be absolute and writable. Keep the returned
 `OwnedChild` alive, await `child.wait_ready()`, initialize the host, then call
 `cloudy.ready()`. The SDK creates dedicated bindings and report files and
