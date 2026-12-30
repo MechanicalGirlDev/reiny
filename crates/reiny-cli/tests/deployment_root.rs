@@ -122,3 +122,24 @@ fn a_bundle_of_a_deployment_yaml_root_has_one_root() -> Result<()> {
     reiny_launch::DeploymentPlan::load(&out, false)?;
     Ok(())
 }
+
+/// With a `main.yaml` already there, `init` writes no second root.
+#[test]
+fn init_goes_on_where_both_files_are() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    root(directory.path())?;
+    let main = "version: 3\nin: {}\nout: {}\n";
+    std::fs::write(directory.path().join("main.yaml"), main)?;
+
+    let output = Command::new(BIN)
+        .args(["init", "--name", "demo"])
+        .current_dir(directory.path())
+        .output()?;
+
+    succeeded(&output)?;
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join("main.yaml"))?,
+        main
+    );
+    Ok(())
+}
