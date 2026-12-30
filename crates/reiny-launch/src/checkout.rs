@@ -13,10 +13,6 @@ pub(crate) fn inside(root: &Path, path: &Path) -> std::io::Result<Option<PathBuf
 }
 
 /// The directory of a local `source` written in a file of `base`, which is inside `checkout`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the version 5 loader is not there yet")
-)]
 pub(crate) fn local_source(
     namespace: &str,
     checkout: &Path,
@@ -45,10 +41,6 @@ pub(crate) fn local_source(
 
 /// Refuse a Git `url` of a fetched manifest unless it is remote by its form. Hosts are not
 /// looked at, so a loopback URL still reaches a repository of this machine.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the version 5 loader is not there yet")
-)]
 pub(crate) fn fetched_url(namespace: &str, url: &str) -> Result<()> {
     let remote = match url.split_once("://") {
         Some((scheme, _)) => matches!(scheme, "https" | "http" | "ssh" | "git"),

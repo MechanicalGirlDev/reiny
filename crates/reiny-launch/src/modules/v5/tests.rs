@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::*;
 
-fn write(directory: &Path, name: &str, text: &str) {
+pub(super) fn write(directory: &Path, name: &str, text: &str) {
     let path = directory.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
@@ -66,7 +66,7 @@ fn differences(old: &Value, new: &Value, at: &str, found: &mut BTreeSet<String>)
 }
 
 /// Load an example as it is, then as written in version 5 in the same directory.
-fn convert(
+pub(super) fn convert(
     directory: &Path,
     example: &str,
     files: &[(&str, &str)],
@@ -77,14 +77,14 @@ fn convert(
     for (name, text) in files {
         write(directory, name, text);
     }
-    let loaded = load(directory).unwrap();
+    let loaded = load(directory, false).unwrap();
     let new = serde_json::to_value(&loaded.plan).unwrap();
     let mut found = BTreeSet::new();
     differences(&old, &new, "", &mut found);
     (old, loaded, found)
 }
 
-fn expected(pointers: &[&str]) -> BTreeSet<String> {
+pub(super) fn expected(pointers: &[&str]) -> BTreeSet<String> {
     pointers.iter().map(|&pointer| pointer.to_owned()).collect()
 }
 
@@ -282,7 +282,7 @@ fn a_list_of_sources_is_a_fan_in() {
         "in/main.yaml",
         "version: 5\nimpl: {bin: b}\nin: {x: a.A}\n",
     );
-    let plan = load(path).unwrap().plan;
+    let plan = load(path, false).unwrap().plan;
     let sink = plan
         .nodes
         .iter()
@@ -370,7 +370,7 @@ fn assert_same_plan(old: &[(&str, &str)], new: &[(&str, &str)]) {
     for (name, text) in new {
         write(path, name, text);
     }
-    let after = serde_json::to_value(load(path).unwrap().plan).unwrap();
+    let after = serde_json::to_value(load(path, false).unwrap().plan).unwrap();
     let mut found = BTreeSet::new();
     differences(&before, &after, "", &mut found);
     assert_eq!(found, BTreeSet::new());
@@ -483,7 +483,10 @@ fn refused(root: &str, leaf: &str) -> String {
     write(directory.path(), "main.yaml", root);
     write(directory.path(), "a/main.yaml", leaf);
     write(directory.path(), "b/main.yaml", COMPONENT);
-    load(directory.path()).map(drop).unwrap_err().to_string()
+    load(directory.path(), false)
+        .map(drop)
+        .unwrap_err()
+        .to_string()
 }
 
 #[test]
@@ -589,19 +592,6 @@ fn errors_name_the_file_the_key_and_the_way_on() {
             root("source: a}", "source: a, in: {x: a.gone}}"),
             "version: 5\nimpl: {bin: a}\nin: {x: a.A}\n",
             &["main.yaml", "a.gone"],
-        ),
-        (
-            root(
-                "source: a}",
-                "source: {git: \"https://example.com/r.git\", ref: main}}",
-            ),
-            BIN,
-            &["modules.a.source", "Git"],
-        ),
-        (
-            ROOT.into(),
-            "version: 5\nmodules: {x: {source: ../b}}\n",
-            &["a/main.yaml", "composite"],
         ),
         (
             ROOT.into(),

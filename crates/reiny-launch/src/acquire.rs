@@ -228,6 +228,16 @@ impl SourceResolver {
         base: &Path,
         source: &GitSource,
     ) -> Result<PathBuf> {
+        Ok(self.resolve_in_checkout(namespace, base, source)?.1)
+    }
+
+    /// [`Self::resolve`], with the root of the checkout that the module is in first.
+    pub(crate) fn resolve_in_checkout(
+        &mut self,
+        namespace: &str,
+        base: &Path,
+        source: &GitSource,
+    ) -> Result<(PathBuf, PathBuf)> {
         let result = self.resolve_inner(namespace, base, source);
         if result.is_err() {
             self.failed = true;
@@ -240,7 +250,7 @@ impl SourceResolver {
         namespace: &str,
         base: &Path,
         source: &GitSource,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, PathBuf)> {
         self.check_cancelled()?;
         ensure!(
             self.lock.is_some(),
@@ -316,7 +326,7 @@ impl SourceResolver {
                 commit,
             },
         );
-        Ok(module)
+        Ok((checkout, module))
     }
 
     /// Why the module is not in the checkout of `commit`. A pin from the lock may be
