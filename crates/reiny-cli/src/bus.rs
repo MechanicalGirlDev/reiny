@@ -61,6 +61,21 @@ pub(crate) struct BusArgs {
     pub(crate) engine_config: Option<PathBuf>,
 }
 
+impl BusArgs {
+    /// `conflicts_with` sees one command at a time: of a command with a subcommand, one flag
+    /// before it and the other behind it both arrive.
+    pub(crate) fn refuse_two_engine_files(&self) {
+        if self.zenoh_config.is_some() && self.engine_config.is_some() {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--engine-config <ENGINE_CONFIG>' cannot be used with \
+                 '--zenoh-config <ZENOH_CONFIG>'\n",
+            )
+            .exit();
+        }
+    }
+}
+
 /// Parsed with the arguments, so that another engine is refused before anything is opened.
 fn own_engine(configured: &str) -> Result<String, String> {
     let options = ZenohOptions::default();
