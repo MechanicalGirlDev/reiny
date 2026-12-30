@@ -157,3 +157,230 @@ fn a_bundle_of_version_5_takes_libraries_and_directories_along() -> Result<()> {
     }
     Ok(())
 }
+
+/// One module of this test binary, so that the bundle has a program that says what it is.
+fn single(root: &Path, call: &str) -> Result<()> {
+    write(
+        &root.join("main.yaml"),
+        &format!(
+            "version: 5\ndeployment: robot\nengine: zenoh\nproviders: {{built: {{bin_dir: installed}}}}\n\
+             modules:\n  arm: {{source: apps/arm{call}}}\n"
+        ),
+    )?;
+    write(
+        &root.join("apps/arm/main.yaml"),
+        "version: 5\nimpl: {bin: worker}\n",
+    )?;
+    std::fs::create_dir_all(root.join("installed"))?;
+    std::fs::copy(std::env::current_exe()?, root.join("installed/worker"))?;
+    Ok(())
+}
+
+#[test]
+fn a_bundled_program_runs_and_keeps_config_relative_assets_without_its_sources() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    single(
+        &root,
+        ", config: configs/arm.json, config_assets: [../assets/calibration.bin, main.yaml]",
+    )?;
+    write(
+        &root.join("configs/arm.json"),
+        r#"{"asset":"../assets/calibration.bin","ordinary":"not/a/path"}"#,
+    )?;
+    write(&root.join("configs/main.yaml"), "value: included-config")?;
+    write(&root.join("assets/calibration.bin"), "calibration")?;
+    write(
+        &root.join("installed/fixture.dll"),
+        "runtime library fixture",
+    )?;
+    let output = workspace.path().join("bundled");
+
+    bundle::bundle(&root, &output, None, false)?;
+    std::fs::remove_dir_all(&root)?;
+
+    let prepared = DeploymentPlan::load(&output, false)?.prepare()?;
+    let node = prepared.nodes.first().context("node")?;
+    let config = node.run.config.as_ref().context("config")?;
+    ensure!(config.canonicalize()?.starts_with(output.canonicalize()?));
+    let value: serde_json::Value = serde_json::from_slice(&std::fs::read(config)?)?;
+    let directory = config.parent().context("config parent")?;
+    let asset = directory.join(value["asset"].as_str().context("asset reference")?);
+    assert_eq!(std::fs::read_to_string(asset)?, "calibration");
+    assert_eq!(value["ordinary"], "not/a/path");
+    assert!(directory.join("main.yaml").is_file());
+    let beside = node.executable.parent().context("executable parent")?;
+    assert_eq!(
+        std::fs::read_to_string(beside.join("fixture.dll"))?,
+        "runtime library fixture"
+    );
+    let result = std::process::Command::new(&node.executable)
+        .arg("--list")
+        .current_dir(&node.module_dir)
+        .output()?;
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout)?.contains(
+        "a_bundled_program_runs_and_keeps_config_relative_assets_without_its_sources: test"
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_config_from_outside_the_deployment_is_frozen_into_the_bundle() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    single(&root, ", config: ../outside.json")?;
+    let external = workspace.path().join("outside.json");
+    write(&external, "{}")?;
+    let output = workspace.path().join("bundled");
+
+    bundle::bundle(&root, &output, None, false)?;
+    std::fs::remove_dir_all(&root)?;
+    std::fs::remove_file(external)?;
+
+    let prepared = DeploymentPlan::load(&output, false)?.prepare()?;
+    let config = prepared.nodes[0].run.config.as_ref().context("config")?;
+    assert_eq!(std::fs::read_to_string(config)?, "{}");
+    Ok(())
+}
+
+#[test]
+fn an_existing_output_is_not_overwritten_by_a_bundle() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    single(&root, "")?;
+    let output = workspace.path().join("bundled");
+    write(&output.join("keep"), "unchanged")?;
+
+    let error = bundle::bundle(&root, &output, None, false)
+        .err()
+        .context("bundled over it")?;
+
+    assert!(
+        format!("{error:#}").contains("must be an empty directory"),
+        "{error:#}"
+    );
+    assert_eq!(std::fs::read_to_string(output.join("keep"))?, "unchanged");
+    Ok(())
+}
+
+#[test]
+fn a_bundle_inside_a_module_directory_does_not_hold_itself() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    single(&root, "")?;
+    let output = root.join("apps/arm/distribution/bundle");
+
+    bundle::bundle(&root, &output, None, false)?;
+
+    assert!(!output.join("modules/arm/distribution/bundle").exists());
+    assert_eq!(DeploymentPlan::load(&output, false)?.nodes.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_bundle_of_version_5_writes_the_same_manifests_twice() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    fixture(&root)?;
+    let first = workspace.path().join("first");
+    let second = workspace.path().join("second");
+
+    bundle::bundle(&root, &first, None, false)?;
+    bundle::bundle(&root, &second, None, false)?;
+
+    for manifest in [
+        "deployment.yaml",
+        "modules/solo/main.yaml",
+        "modules/pair/main.yaml",
+        "modules/pair/a/main.yaml",
+        "modules/pair/b/main.yaml",
+    ] {
+        assert_eq!(
+            std::fs::read(first.join(manifest)).context(manifest)?,
+            std::fs::read(second.join(manifest)).context(manifest)?,
+            "{manifest}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn leaves_of_one_binary_name_keep_their_own_builds() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    write(
+        &root.join("main.yaml"),
+        "version: 5\ndeployment: twins\nengine: zenoh\nproviders: {built: {cargo: {profile: dev}}}\n\
+         modules:\n  first: {source: definitions/first}\n  second: {source: definitions/second}\n",
+    )?;
+    for name in ["first", "second"] {
+        let directory = root.join("definitions").join(name);
+        write(
+            &directory.join("main.yaml"),
+            "version: 5\nimpl: {bin: worker}\n",
+        )?;
+        write(
+            &directory.join("Cargo.toml"),
+            &format!(
+                "[workspace]\n[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+                 [[bin]]\nname = \"worker\"\npath = \"src/main.rs\"\n"
+            ),
+        )?;
+        write(
+            &directory.join("src/main.rs"),
+            &format!("fn main() {{ println!(\"{name}\"); }}\n"),
+        )?;
+        let locked = std::process::Command::new(env!("CARGO"))
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(&directory)
+            .output()?;
+        ensure!(locked.status.success(), "{name}: no lock file");
+    }
+    let output = workspace.path().join("bundled");
+
+    bundle::bundle(&root, &output, None, false)?;
+    std::fs::remove_dir_all(&root)?;
+
+    for node in DeploymentPlan::load(&output, false)?.prepare()?.nodes {
+        let expected = node.namespace.strip_prefix("twins/").context("namespace")?;
+        let result = std::process::Command::new(&node.executable).output()?;
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8(result.stdout)?.trim(), expected);
+    }
+    Ok(())
+}
+
+/// A module that lies where a fetched checkout lies goes into the bundle like any other,
+/// without what its repository and Cargo keep beside it.
+#[test]
+fn a_module_in_the_cache_is_carried_without_repository_and_build_state() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    single(&root, "")?;
+    let module = ".reiny/cache/git/checkouts/revision/module";
+    let manifest = std::fs::read_to_string(root.join("main.yaml"))?.replace("apps/arm", module);
+    write(&root.join("main.yaml"), &manifest)?;
+    let module = root.join(module);
+    write(
+        &module.join("main.yaml"),
+        "version: 5\nimpl: {bin: worker}\n",
+    )?;
+    write(&module.join("data"), "checkout asset")?;
+    write(&module.join(".git/ignored"), "repository state")?;
+    write(&module.join("target/.rustc_info.json"), "{}")?;
+    let output = workspace.path().join("bundled");
+
+    bundle::bundle(&root, &output, None, false)?;
+    std::fs::remove_dir_all(&root)?;
+
+    let carried = output.join("modules/arm");
+    assert_eq!(
+        std::fs::read_to_string(carried.join("data"))?,
+        "checkout asset"
+    );
+    assert!(!carried.join(".git").exists());
+    assert!(!carried.join("target").exists());
+    DeploymentPlan::load(&output, false)?.prepare()?;
+    Ok(())
+}
