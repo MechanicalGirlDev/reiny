@@ -27,8 +27,9 @@ impl Sandbox {
         self.command(args).output().unwrap()
     }
 
-    /// `reiny` here, with a Cargo that resolves from what the test run already has: before a
-    /// `fetch` it is given the workspace's lock file.
+    /// `reiny` here, with a Cargo that resolves from what the test run already has: a `fetch`
+    /// is given the workspace's lock file, and leaves out the crates of other platforms, which
+    /// a build of the workspace does not download.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_reiny"));
         command
@@ -66,9 +67,11 @@ fn seeded_cargo() -> &'static Path {
             .join(format!("seeded-cargo-{}", std::process::id()));
         let lock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
         let script = format!(
-            "#!/bin/sh\n[ \"$1\" = fetch ] && cp '{}' Cargo.lock\nexec '{}' \"$@\"\n",
-            lock.display(),
-            env!("CARGO")
+            "#!/bin/sh\nif [ \"$1\" = fetch ]; then\n  cp '{lock}' Cargo.lock\n  \
+             set -- \"$@\" --target \"$('{cargo}' -vV | sed -n 's/^host: //p')\"\nfi\n\
+             exec '{cargo}' \"$@\"\n",
+            lock = lock.display(),
+            cargo = env!("CARGO")
         );
         // Written by another process, so that no test forks while it is open here.
         let status = Command::new("sh")
