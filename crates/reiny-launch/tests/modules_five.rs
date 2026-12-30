@@ -34,6 +34,12 @@ fn refused(fixture: &tempfile::TempDir) -> String {
     error.expect_err("refused").to_string()
 }
 
+/// The refusal of `fixture` says `why`.
+fn refused_for(fixture: &tempfile::TempDir, why: &str) {
+    let error = refused(fixture);
+    assert!(error.contains(why), "{why}: {error}");
+}
+
 const ROOT: &str =
     "version: 5\ndeployment: test\nengine: zenoh\nproviders:\n  process: {bin_dir: bin}\n";
 const PRODUCER: &str = "version: 5\nimpl: {bin: producer}\nout:\n  state: test.State\n";
@@ -74,7 +80,7 @@ fn manifest_qos_profiles_are_explicit_and_legacy_reliable_is_rejected() {
             expected
         );
         write(fixture.path(), "a/main.yaml", &leaf("reliable"));
-        assert!(load(&fixture).is_err());
+        refused_for(&fixture, "unknown variant `reliable`");
     }
 }
 
@@ -312,38 +318,46 @@ fn run_and_modules_cannot_share_one_instance() {
         "a/main.yaml",
         "version: 5\nimpl: {bin: a}\nmodules:\n  child: {source: ./child}\n",
     );
-    let error = refused(&fixture);
-    assert!(error.contains("modules"), "{error}");
+    refused_for(&fixture, "has no `impl`");
 }
 
 #[test]
 fn build_time_schema_is_rejected_even_on_executable_manifests() {
-    for schema in ["{}", "{project: {name: catalog}}"] {
+    for (schema, why) in [
+        ("{}", "unknown field `schema`"),
+        ("null", "`schema` has no value"),
+        ("{project: {name: catalog}}", "unknown field `schema`"),
+    ] {
         let fixture = project("  a: {source: a}\n");
         write(
             fixture.path(),
             "a/main.yaml",
             &format!("{PRODUCER}schema: {schema}\n"),
         );
-        let error = refused(&fixture);
-        assert!(error.contains("schema"), "{error}");
+        refused_for(&fixture, why);
     }
 }
 
 #[test]
 fn manifests_without_executable_or_child_composition_are_rejected() {
     let fixture = tempfile::tempdir().expect("fixture");
-    for modules in ["", "modules: {}\n"] {
+    for (modules, why) in [
+        ("", "missing field `modules`"),
+        (
+            "modules: {}\n",
+            "module requires exactly one of run, component or nonempty modules",
+        ),
+    ] {
         write(
             fixture.path(),
             "deployment.yaml",
             &format!("{ROOT}{modules}"),
         );
-        assert!(load(&fixture).is_err(), "{modules:?}");
+        refused_for(&fixture, why);
     }
     let fixture = project("  catalog: {source: ./catalog}\n");
     write(fixture.path(), "catalog/main.yaml", "version: 5\n");
-    assert!(load(&fixture).is_err());
+    refused_for(&fixture, "missing field `impl`");
 }
 
 #[test]
@@ -457,7 +471,12 @@ fn instance_config_assets_and_args_replace_app_defaults_relative_to_caller() {
 
 #[test]
 fn instance_overrides_require_an_executable_and_assets_require_config() {
-    for overrides in ["config: settings.yaml", "args: []", "config_assets: []"] {
+    for (overrides, why) in [
+        ("config: settings.yaml", "modules.app.config"),
+        ("args: []", "modules.app.args"),
+        ("config_assets: []", "modules.app.config_assets"),
+        ("config_assets: [asset.bin]", "modules.app.config_assets"),
+    ] {
         let fixture = project(&format!("  app: {{source: app, {overrides}}}\n"));
         write(
             fixture.path(),
@@ -465,13 +484,17 @@ fn instance_overrides_require_an_executable_and_assets_require_config() {
             "version: 5\nmodules:\n  child: {source: child}\n",
         );
         write(fixture.path(), "app/child/main.yaml", PRODUCER);
-        let error = refused(&fixture);
-        assert!(error.contains("app"), "{overrides}: {error}");
+        refused_for(&fixture, why);
     }
     let fixture = project("  app: {source: app, config_assets: [asset.bin]}\n");
     write(fixture.path(), "app/main.yaml", PRODUCER);
-    let error = refused(&fixture);
-    assert!(error.contains("config_assets"), "{error}");
+    refused_for(
+        &fixture,
+        "config_assets requires the selected instance config",
+    );
+    let fixture = project("  app: {source: app, config_assets: []}\n");
+    write(fixture.path(), "app/main.yaml", PRODUCER);
+    load(&fixture).expect("an empty list needs no config");
 }
 
 #[test]
@@ -535,8 +558,10 @@ fn child_delegation_rejects_duplicate_endpoint_ownership() {
         "main.yaml",
         "version: 5\nimpl:\n  bin: host\n  owned_children:\n    first: {outputs: [state]}\n    second: {outputs: [state]}\nout:\n  state: test.State\n",
     );
-    let error = refused(&fixture);
-    assert!(error.contains("second"), "{error}");
+    refused_for(
+        &fixture,
+        "delegates `state`, which is not a port of this leaf or is delegated twice",
+    );
 }
 
 #[test]
@@ -598,7 +623,7 @@ fn caller_cannot_change_app_owned_receive_policy() {
     );
     write(fixture.path(), "a/main.yaml", PRODUCER);
     write(fixture.path(), "c/main.yaml", CONSUMER);
-    assert!(load(&fixture).is_err());
+    refused_for(&fixture, "modules.c.in.state: write `state: child.port`");
 }
 
 #[test]
@@ -616,17 +641,142 @@ fn reusable_definition_is_checked_without_caller_bindings_or_executable_files() 
 
 #[test]
 fn malformed_reusable_definitions_are_rejected_without_a_deployment() {
-    for definition in [
-        "version: 1\nimpl: {bin: app}\n",
-        "version: 5\n",
-        "version: 5\nimpl: {bin: app}\nmodules: {child: {source: child}}\n",
-        "version: 5\nimpl: {bin: app}\nbuild: {type: cargo}\n",
-        "version: 5\nimpl: {bin: app}\nin: {request: {response: test.Response}}\n",
-        "version: 5\nimpl: {bin: app, owned_children: {worker: {inputs: [missing]}}}\n",
+    for (definition, why) in [
+        ("version: 1\nimpl: {bin: app}\n", "unknown field `impl`"),
+        ("version: 5\n", "missing field `impl`"),
+        (
+            "version: 5\nimpl: {bin: app}\nmodules: {child: {source: child}}\n",
+            "has no `impl`",
+        ),
+        (
+            "version: 5\nimpl: {bin: app}\nbuild: {type: cargo}\n",
+            "unknown field `build`",
+        ),
+        (
+            "version: 5\nimpl: {bin: app}\nin: {request: {response: test.Response}}\n",
+            "port `request` needs a type",
+        ),
+        (
+            "version: 5\nimpl: {bin: app, owned_children: {worker: {inputs: [missing]}}}\n",
+            "delegates `missing`, which is not a port of this leaf",
+        ),
     ] {
         let fixture = tempfile::tempdir().expect("fixture");
         write(fixture.path(), "main.yaml", definition);
-        let checked = reiny_launch::check_manifest(fixture.path());
-        assert!(checked.is_err(), "{definition}: {checked:?}");
+        let error = reiny_launch::check_manifest(fixture.path())
+            .map(|plan| format!("accepted: {}", plan.is_some()))
+            .expect_err(definition)
+            .to_string();
+        assert!(error.contains(why), "{why}: {error}");
+    }
+}
+
+/// What a host, the call of a component and its leaf may not say.
+#[test]
+#[allow(clippy::too_many_lines)] // one table
+fn what_does_not_apply_to_a_component_is_refused_with_its_reason() {
+    for (case, root, leaf, why) in [
+        (
+            "a host without a component",
+            "hosts: {h: {bin: h}, idle: {bin: h}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "every component host must have at least one instance",
+        ),
+        (
+            "an empty host name",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: \"\"}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "names the unknown host ``",
+        ),
+        (
+            "an empty host entry",
+            "hosts: {h: {}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "missing field `bin`",
+        ),
+        (
+            "hosts.h.restart",
+            "hosts: {h: {bin: h, restart: always}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "unknown field `restart`",
+        ),
+        (
+            "hosts.h.transport",
+            "hosts: {h: {bin: h, transport: local}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "unknown field `transport`",
+        ),
+        (
+            "hosts.h.build",
+            "hosts: {h: {bin: h, build: {type: cargo}}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "unknown field `build`",
+        ),
+        (
+            "a component call with provider",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h, provider: p}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "modules.a.provider does not apply to a component",
+        ),
+        (
+            "a component call with on_failure",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h, on_failure: report}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "modules.a.on_failure does not apply to a component",
+        ),
+        (
+            "a component call with kind",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h, kind: task}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "modules.a.kind does not apply to a component",
+        ),
+        (
+            "a component call with args",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h, args: [x]}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "modules.a.args does not apply to a component",
+        ),
+        (
+            "a component call with engine_config",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h, engine_config: e.json}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "modules.a.engine_config does not apply to a component",
+        ),
+        (
+            "a component call with config_assets and no config",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h, config_assets: [x]}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+            "config_assets requires the selected instance config",
+        ),
+        (
+            "an empty revision",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"\"}\n",
+            "needs a nonempty impl.revision",
+        ),
+        (
+            "a blank revision",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \" \"}\n",
+            "needs a nonempty impl.revision",
+        ),
+        (
+            "companions of a component",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\", companions: [w]}\n",
+            "impl.companions is allowed only with impl.bin",
+        ),
+        (
+            "owned children of a component",
+            "hosts: {h: {bin: h}}\nmodules: {a: {source: a, host: h}}\n",
+            "version: 5\nimpl: {component: c, revision: \"1\", owned_children: {}}\n",
+            "impl.owned_children is allowed only with impl.bin",
+        ),
+    ] {
+        let fixture = tempfile::tempdir().expect("fixture");
+        write(fixture.path(), "deployment.yaml", &format!("{ROOT}{root}"));
+        write(fixture.path(), "a/main.yaml", leaf);
+        let error = refused(&fixture);
+        assert!(error.contains(why), "{case}: {why}: {error}");
     }
 }

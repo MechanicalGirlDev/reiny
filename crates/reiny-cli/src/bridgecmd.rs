@@ -52,6 +52,7 @@ enum BridgeEngine {
 }
 
 pub(crate) fn run(args: BridgeArgs) -> Result<()> {
+    args.bus.refuse_two_engine_files();
     let bindings = args.bus.bindings()?;
     validate_bridge_ports(&bindings)?;
     let id = bindings.namespace.clone();
