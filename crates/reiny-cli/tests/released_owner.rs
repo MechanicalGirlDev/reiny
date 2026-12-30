@@ -194,9 +194,12 @@ fn a_released_cli_with_the_new_owner() -> Result<()> {
     let mut owner = owner(NEW)?;
     let root = owner.root.clone();
     let module = owner.module.clone().context("module")?;
+    // It reads version 3 only: past its parser, it meets the owner.
+    files(&root, 3)?;
 
     run(&old, &root, &["status", "--json"])?;
-    run(&old, &root, &["apply", "--detach"])?;
+    let (_, said) = run(&old, &root, &["apply", "--detach"])?;
+    ensure!(said.contains("already has an owner"), "{said}");
     ensure!(
         signal("-0", &module) && owner.child.try_wait()?.is_none(),
         "the old apply stopped something"

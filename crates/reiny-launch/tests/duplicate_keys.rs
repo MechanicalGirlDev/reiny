@@ -80,7 +80,7 @@ fn a_port_declaration() {
         .expect_err("two ports of one name")
         .to_string();
     assert!(
-        error.contains("node/main.yaml") && error.contains("state"),
+        error.contains("node/main.yaml") && error.contains(r#"duplicate entry with key "state""#),
         "{error}"
     );
 }
