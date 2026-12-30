@@ -666,3 +666,58 @@ fn the_update_command_of_a_disagreement_names_the_manifest() {
     let output = fixture.reiny(&["update", manifest]).output().unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
 }
+
+/// A fetched repository may name another one by an https URL only. Git rewrites it here to
+/// a repository on this machine.
+#[test]
+fn a_git_source_inside_a_git_source_is_loaded() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (inner, outer, root) = (
+        dir.path().join("inner"),
+        dir.path().join("outer"),
+        dir.path().join("root"),
+    );
+    write(&inner, "main.yaml", "version: 5\nimpl: {bin: a}\n");
+    write(
+        &outer,
+        "main.yaml",
+        "version: 5\nmodules: {deep: {source: {git: \"https://example.invalid/inner\", ref: main}}}\n",
+    );
+    for repository in [&inner, &outer] {
+        git(
+            repository,
+            &["init", "-q", "--initial-branch=main", "--template="],
+        );
+        git(repository, &["add", "-A"]);
+        git(repository, &["commit", "-q", "-m", "fixture"]);
+    }
+    write(
+        &root,
+        "main.yaml",
+        &format!(
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders: {{p: {{cargo: {{}}}}}}\n\
+             modules: {{out: {{source: {{git: \"{}\", ref: main}}}}}}\n",
+            outer.display()
+        ),
+    );
+
+    let output = command(REINY, &root)
+        .args(["plan", ".", "--json"])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.file://{}.insteadOf", inner.display()),
+        )
+        .env("GIT_CONFIG_VALUE_0", "https://example.invalid/inner")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("\"namespace\": \"d/out/deep\""),
+        "{}",
+        output_text(&output)
+    );
+    let lock = std::fs::read_to_string(root.join("lock.yaml")).unwrap();
+    assert!(lock.contains("https://example.invalid/inner"), "{lock}");
+}

@@ -51,6 +51,7 @@ impl Loader {
                 hosts.insert(
                     name.clone(),
                     ComponentHost {
+                        engine_config: None,
                         module_dir: root.dir.clone(),
                         spec,
                         provider: provider.clone(),

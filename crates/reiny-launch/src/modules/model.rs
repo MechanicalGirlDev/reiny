@@ -74,6 +74,9 @@ pub struct ExecutableModule {
     pub provider: ProviderSpec,
     /// Exact runtime port bindings, without forwarding publishers.
     pub bindings: ModuleBindings,
+    /// The settings file of the engine, from version 5 on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_config: Option<PathBuf>,
 }
 
 /// One file artifact to materialize.
@@ -98,6 +101,9 @@ pub struct DeploymentPlan {
     pub deployment: String,
     /// Shared communication domain.
     pub domain: String,
+    /// The engine id of a version 5 deployment; versions 3 and 4 name none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     /// Definition directories of every instance, including composite modules.
     pub module_sources: BTreeMap<String, PathBuf>,
     /// Executable modules sorted by namespace.

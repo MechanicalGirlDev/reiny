@@ -33,6 +33,29 @@ fn succeeded(output: &Output) -> Result<()> {
     Ok(())
 }
 
+/// A `main.yaml` with `deployment` beside it would make the directory have two roots.
+#[test]
+fn init_writes_nothing_beside_a_deployment_yaml() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    root(directory.path())?;
+    let before = std::fs::read_dir(directory.path())?.count();
+
+    let output = Command::new(BIN)
+        .args(["init", "--name", "demo"])
+        .current_dir(directory.path())
+        .output()?;
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(said.contains("deployment.yaml"), "{said}");
+    assert_eq!(
+        std::fs::read_dir(directory.path())?.count(),
+        before,
+        "{said}"
+    );
+    Ok(())
+}
+
 #[test]
 fn a_renamed_binary_serves_the_deployment_yaml_beside_it() -> Result<()> {
     let directory = tempfile::tempdir()?;

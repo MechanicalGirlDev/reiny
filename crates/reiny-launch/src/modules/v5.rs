@@ -20,12 +20,9 @@ use super::{
     ModuleError, ModuleManifest, ProviderKind, ProviderSpec, RestartPolicy, SourceResolver,
     absolute, invalid, manifest_path, validate_manifest, validate_name,
 };
+use crate::CancelToken;
 
 /// A version 5 deployment as far as loading takes it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "version 5 preparation is not there yet")
-)]
 #[derive(Debug)]
 pub(crate) struct Loaded {
     /// What versions 3 and 4 also say. A module of a `cargo` provider has no build yet.
@@ -37,8 +34,16 @@ pub(crate) struct Loaded {
     /// The same for each component host, by host name.
     pub(crate) host_engine_configs: BTreeMap<String, PathBuf>,
     /// The profile of each `cargo` provider; the other providers have a `bin_dir`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "version 5 preparation is not there yet")
+    )]
     pub(crate) cargo_profiles: BTreeMap<String, String>,
     /// The root of the Git checkout of each instance that is in one, by namespace.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "version 5 preparation is not there yet")
+    )]
     pub(crate) checkouts: BTreeMap<String, PathBuf>,
 }
 
@@ -55,13 +60,51 @@ struct Scope {
     provider: Option<String>,
 }
 
+/// Whether the file at `path` declares version 5. What anything else is, also a file that
+/// cannot be read, is for the loader of versions 3 and 4 to say.
+pub(super) fn declares_version_5(path: &Path) -> bool {
+    // Only of a file: reading a pipe here would leave nothing for the loader.
+    path.is_file()
+        && std::fs::read_to_string(path).is_ok_and(|text| {
+            serde_yaml::from_str::<serde_yaml::Value>(&text).is_ok_and(|value| {
+                value.get("version").and_then(serde_yaml::Value::as_u64) == Some(5)
+            })
+        })
+}
+
+impl Loaded {
+    /// The plan as the public loader gives it.
+    pub(super) fn into_plan(self) -> DeploymentPlan {
+        let Self {
+            mut plan,
+            engine,
+            mut node_engine_configs,
+            mut host_engine_configs,
+            ..
+        } = self;
+        plan.engine = Some(engine);
+        for node in &mut plan.nodes {
+            node.engine_config = node_engine_configs.remove(&node.namespace);
+        }
+        for (name, host) in &mut plan.component_hosts {
+            host.engine_config = host_engine_configs.remove(name);
+        }
+        plan
+    }
+}
+
+#[cfg(test)]
+fn load(path: &Path, update: bool) -> Result<Loaded, ModuleError> {
+    read_deployment(path, update, None)
+}
+
 /// Load the version 5 root at `path`, or that of the directory `path`, and what it calls.
 /// Nothing is built and Cargo is not asked; Git refs move only with `update`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no command reads version 5 yet")
-)]
-pub(crate) fn load(path: &Path, update: bool) -> Result<Loaded, ModuleError> {
+pub(super) fn read_deployment(
+    path: &Path,
+    update: bool,
+    cancel: Option<&CancelToken>,
+) -> Result<Loaded, ModuleError> {
     let path = manifest_path(path)?;
     let root = path
         .parent()
@@ -86,7 +129,10 @@ pub(crate) fn load(path: &Path, update: bool) -> Result<Loaded, ModuleError> {
         .unwrap_or_else(|| declared.deployment.clone());
     validate_name(&domain, "domain")?;
 
-    let mut resolver = SourceResolver::open(&root, update)?;
+    let mut resolver = match cancel {
+        Some(cancel) => SourceResolver::open_with(&root, update, cancel)?,
+        None => SourceResolver::open(&root, update)?,
+    };
     resolver.manifest = Some(path.clone());
     let mut translation = Translation::new(&root, &path, &declared, resolver)?;
     let called = translation.declare();
@@ -147,11 +193,11 @@ impl<'a> Translation<'a> {
         for (name, provider) in &declared.providers {
             validate_name(name, "provider")?;
             let bin_dir = match (&provider.bin_dir, &provider.cargo) {
-                (Some(bin_dir), None) => bin_dir.as_path(),
+                (Some(bin_dir), None) => Some(bin_dir.as_path()),
                 (None, Some(cargo)) => {
                     let profile = cargo.profile.as_deref().unwrap_or("release");
                     cargo_profiles.insert(name.clone(), profile.to_owned());
-                    Path::new(".")
+                    None
                 }
                 _ => {
                     return Err(invalid(
@@ -162,7 +208,7 @@ impl<'a> Translation<'a> {
             };
             let spec = ProviderSpec {
                 kind: ProviderKind::Process,
-                bin_dir: absolute(root, bin_dir),
+                bin_dir: bin_dir.map_or_else(PathBuf::new, |bin_dir| absolute(root, bin_dir)),
                 zenoh_config: None,
                 connect: Vec::new(),
             };
