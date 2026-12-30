@@ -202,13 +202,7 @@ fn metadata(
         Ok(())
     })?;
     if !status.success() {
-        // Cargo searches for a workspace above the checkout by itself.
-        let hint = if fetched && said.contains("believes it's in a workspace when it's not") {
-            "\nthe checkout lies inside the deployment's Cargo workspace: add \
-             `exclude = [\".reiny\"]` to the [workspace] of that Cargo.toml"
-        } else {
-            ""
-        };
+        let hint = artifacts::nested_workspace_hint(fetched, &said);
         bail!(
             "cargo metadata for {} failed ({status}):\n{}{hint}",
             manifest.display(),

@@ -242,6 +242,16 @@ pub(crate) struct Built {
     pub(crate) fresh: bool,
 }
 
+/// Cargo searches for a workspace above a package by itself, also above a fetched checkout.
+pub(crate) fn nested_workspace_hint(cached: bool, said: &str) -> &'static str {
+    if cached && said.contains("believes it's in a workspace when it's not") {
+        "\nthe checkout lies inside the deployment's Cargo workspace: add \
+         `exclude = [\".reiny\"]` to the [workspace] of that Cargo.toml"
+    } else {
+        ""
+    }
+}
+
 impl BuildRequest {
     pub(crate) fn new(
         spec: &BuildSpec,
@@ -479,6 +489,8 @@ impl BuildRequest {
         let mut linked_paths = BTreeSet::new();
         let mut fresh = true;
         let mut done = 0_u32;
+        let cached = build.manifest.iter().any(|part| part == ".reiny");
+        let mut hint = "";
         let status = runner::run(command, cancel, |stream, text| {
             let message = if stream == Stream::Stdout {
                 serde_json::from_str::<serde_json::Value>(text).ok()
@@ -535,11 +547,14 @@ impl BuildRequest {
                     });
                 }
             } else {
+                if hint.is_empty() {
+                    hint = nested_workspace_hint(cached, text);
+                }
                 diagnostic(events, id, stream, text);
             }
             Ok(())
         })?;
-        ensure!(status.success(), "Cargo build failed with {status}");
+        ensure!(status.success(), "Cargo build failed with {status}{hint}");
         for bin in bins {
             ensure!(
                 executables.contains_key(bin),

@@ -817,3 +817,41 @@ fn preparing_version_5_builds_each_leaf_within_its_own_bounds() {
     assert!(output.status.success(), "{}", output_text(&output));
     assert_eq!(profile(), "release");
 }
+
+/// The same for a `build:` whose package lies in a cache below a Cargo workspace. Elsewhere
+/// the `exclude` would be the wrong advice.
+#[test]
+fn a_failing_build_in_a_nested_workspace_names_the_exclude() {
+    for (place, named) in [(".reiny/fetched", true), ("plain", false)] {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        write(dir.path(), "Cargo.toml", "[workspace]\nmembers = []\n");
+        let package = dir.path().join(place);
+        write(
+            &package,
+            "Cargo.toml",
+            "[package]\nname = \"nested\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(&package, "src/main.rs", "fn main() {}\n");
+        write(
+            &package,
+            "main.yaml",
+            "version: 3\ndeployment: d\nproviders: {p: {type: process}}\n\
+             run: {provider: p, bin: nested}\nbuild: {type: cargo, manifest: Cargo.toml}\n",
+        );
+
+        let output = command(REINY, &package)
+            .args(["prepare", ".", "--out", "plan.json"])
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success(), "{place}");
+        let said = output_text(&output);
+        assert!(said.contains("Cargo build failed"), "{place}: {said}");
+        assert_eq!(
+            said.contains("add `exclude = [\".reiny\"]`"),
+            named,
+            "{place}: {said}"
+        );
+    }
+}
