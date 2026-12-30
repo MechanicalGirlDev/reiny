@@ -9,7 +9,7 @@ seen yet, instead of 100 ms. One readiness question takes up to 200 ms, so on a
 bus that loses only the answers the owner did not hear of the fault, asked the
 driver together with the faulty controller, and the driver could end before the
 controller had parked: 14 of 36 stops right after the fault in one measurement,
-0 of 36 with this change. A stop on a healthy bus takes as long as before; on a
+with the faulty module's name before the driver's, and 0 of 36 with this change. A stop on a healthy bus takes as long as before; on a
 bus that loses the answers or is silent it takes about 0.1 s longer (medians of
 2.39 s before, 2.47 s and 2.49 s after). Only `reiny` itself changes.
 
@@ -27,6 +27,30 @@ remain:
   can be missed, or an earlier one can cancel the `apply`.
 - A request dated later than now (a clock that was set back) refuses every
   `apply --prepared`. The error says so; running `reiny stop` once more renews it.
+
+An `apply --prepared` whose file never arrives goes on waiting, also after
+`reiny stop`; end it with Ctrl+C.
+
+### Fixed: `reiny bag record` no longer gives up on a publisher it has not seen yet
+
+`reiny bag record` asked for the descriptors of its inputs once, as it started. In
+Zenoh's default peer mode a publisher that already ran might not be seen yet, and
+the command ended without recording. It now asks again for up to 5 s in all and
+begins only when every declared publisher has answered; if one has not, it ends
+with the same error and exit status as before. When all answer at once, it starts
+as before.
+
+- A publisher that is not there is therefore reported after 5 s instead of at
+  once. A recorder in a deployment with `restart: on_failure` is given up after
+  about 25 s instead of about 10 s. An `apply --ready-timeout` shorter than the
+  wait ends with the timeout, not with the recorder's error.
+- A publisher that is seen but does not answer is reported after 10 s, as before.
+- Ctrl+C, SIGTERM, SIGHUP and `reiny stop` during the wait end it at once, without
+  a file, and it says `stopped before recording; no file written`. After Ctrl+C the
+  exit status is 130; before, the signal itself ended the process.
+- While `--out` does not open, such as a FIFO that nobody reads, these signals no
+  longer end the command; `kill -KILL` does.
+- `bag record --ready-json` asks no such question at its start and has not changed.
 
 ## 0.12.4 - 2026-12-30
 

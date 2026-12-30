@@ -624,13 +624,35 @@ in:
 ```
 
 A full `fifo` is 256 / (sending rate) seconds old, and a reader that falls behind
-works through it in order. In one measurement, a driver that had paused for 3 s
-then handled 236 old commands one by one, up to 2.55 s old: the robot follows a
-motion of the past. With `latest: 1` it handles none of them.
+works through it in order. In one measurement, a driver that had stopped reading
+for 3 s, while its process went on receiving, then handled 236 old commands one by
+one, up to 2.55 s old: the robot follows a motion of the past. With `latest: 1` it
+handles none of them.
+
+`latest: 1` does not help after the whole process or its host has stood still
+(SIGSTOP, a debugger, a suspended machine). The commands sent meanwhile have then
+not been received yet, so they arrive afterwards in a burst, oldest first, and a
+reader that is quick takes many of them before the newest is in. In measurements
+at 100 Hz, a driver stopped for 8 s and reading in a tight loop still handled about
+375 to 750 commands more than 0.5 s old with `latest: 1`, the first of them 8 s old.
+After a stop of 30 s it was 841, the oldest 30 s old: expect commands as old as the
+stop was long. A driver must therefore check the age of a command itself, for
+instance from a send time in the message (between hosts their clocks must agree),
+and not act on an old one.
 
 `command` keeps a publisher from dropping under congestion on the way; it does
 not promise that the application sees the sample. A command that is sent once
 can be lost in a full queue: send it as an RPC and check the reply.
+
+With multicast scouting off and a router given (`connect`), a peer that stood still
+may stay disconnected after it goes on: Zenoh 1.10.2 does not dial a peer again that
+it knows only through gossip
+([zenoh#2907](https://github.com/eclipse-zenoh/zenoh/issues/2907)). Its
+subscribers then receive nothing more from the other side, although `reiny status`
+can still say `ready`, so a driver must also stop when no command comes. With
+`mode: "client"` in the Zenoh configuration the link to the router is dialled
+again; all traffic then goes through the router. A component host cannot be
+configured so.
 
 With Zenoh, in any module, a `command` put can block for up to 5 s (Zenoh's
 default `wait_before_close`) when a peer hangs, such as a suspended process or a
