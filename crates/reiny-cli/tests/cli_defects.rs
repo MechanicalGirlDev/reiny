@@ -69,18 +69,19 @@ fn bundle_leaves_out_only_cargo_output() {
     );
     write(&app, "node/config.yaml", "x: 1\n");
     write(&app, "node/assets/target/pose.yaml", "x: 1\n");
+    // Below the module's directory, which alone of the deployment's files goes into a bundle.
     write(
         &app,
-        "target/CACHEDIR.TAG",
+        "node/tagged/CACHEDIR.TAG",
         "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
     );
-    write(&app, "target/debug/big", "");
+    write(&app, "node/tagged/debug/big", "");
     // A target directory that existed before Cargo used it has no tag.
     write(&app, "node/target/.rustc_info.json", "{}");
     write(&app, "node/target/debug/big", "");
     // With CARGO_TARGET_DIR=out, reiny builds in out/cargo/<digest> and only that
     // directory gets Cargo's tag.
-    let cache = "out/cargo/0123456789abcdef0123456789abcdef";
+    let cache = "node/out/cargo/0123456789abcdef0123456789abcdef";
     write(&app, &format!("{cache}/.rustc_info.json"), "{}");
     write(&app, &format!("{cache}.lock"), "");
     write(&app, "node/cargo/manifest.yaml", "x: 1\n");
@@ -92,9 +93,9 @@ fn bundle_leaves_out_only_cargo_output() {
         .collect();
     assert_eq!(configs.len(), 1, "{configs:?}");
     assert!(configs[0].join("assets/target/pose.yaml").is_file());
-    assert!(!dist.join("target").exists());
+    assert!(!dist.join("modules/node/tagged").exists());
     assert!(!dist.join("modules/node/target").exists());
-    assert!(!dist.join("out/cargo").exists());
+    assert!(!dist.join("modules/node/out/cargo").exists());
     assert!(dist.join("modules/node/cargo/manifest.yaml").is_file());
 }
 
@@ -399,13 +400,13 @@ fn bundle_with_the_default_target_directory() {
 
 #[test]
 fn bundle_with_a_target_directory_variable_inside_the_deployment() {
-    bundle_holds_exactly_the_sources(&TargetDir::Env("../out"), true);
+    bundle_holds_exactly_the_sources(&TargetDir::Env("node/out"), true);
 }
 
 #[test]
 fn bundle_with_only_reinys_own_cache_inside_the_deployment() {
     // Relative to reiny's working directory, the deployment.
-    bundle_holds_exactly_the_sources(&TargetDir::Env("out"), false);
+    bundle_holds_exactly_the_sources(&TargetDir::Env("node/out"), false);
 }
 
 #[test]
@@ -415,7 +416,7 @@ fn bundle_with_a_target_directory_variable_outside_the_deployment() {
 
 #[test]
 fn bundle_with_a_configured_target_directory_inside_the_deployment() {
-    bundle_holds_exactly_the_sources(&TargetDir::Config("../out"), true);
+    bundle_holds_exactly_the_sources(&TargetDir::Config("out"), true);
 }
 
 #[test]

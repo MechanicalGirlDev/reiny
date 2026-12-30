@@ -123,6 +123,7 @@ fn a_bundle_of_a_deployment_yaml_root_has_one_root() -> Result<()> {
             .output()?,
     )?;
 
+    assert!(out.join("deployment.yaml").is_file());
     assert!(!out.join("main.yaml").exists());
     reiny_launch::DeploymentPlan::load(&out, false)?;
     Ok(())
