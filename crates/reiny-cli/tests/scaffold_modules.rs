@@ -20,7 +20,16 @@ impl Sandbox {
             NEXT_DIR.fetch_add(1, Ordering::Relaxed),
         ));
         std::fs::create_dir(&dir).unwrap();
-        Self(dir)
+        // `init` and `new` look for the SDK above the module and above the binary, and
+        // write a registry version without it, which cannot be had offline: put it above.
+        #[cfg(unix)]
+        for name in ["crates", "Cargo.toml"] {
+            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            std::os::unix::fs::symlink(workspace.join(name), dir.join(name)).unwrap();
+        }
+        let sandbox = dir.join("sandbox");
+        std::fs::create_dir(&sandbox).unwrap();
+        Self(sandbox)
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -53,8 +62,10 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            eprintln!("removing {}: {error}", self.0.display());
+        // The links are removed, not what they point to.
+        let above = self.0.parent().unwrap_or(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(above) {
+            eprintln!("removing {}: {error}", above.display());
         }
     }
 }
