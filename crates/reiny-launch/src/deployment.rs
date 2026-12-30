@@ -173,7 +173,14 @@ pub use status::{
     ComponentHostStatus, ComponentStatus, DeploymentPhase, DeploymentStatus, ModuleStatus,
 };
 pub use stop_notice::StopNotice;
+/// Whether `prepared` may be started. The owner asks before it starts its first process and
+/// before a new plan stops or replaces one.
 fn validate_prepared(prepared: &PreparedDeployment, cancel: &crate::CancelToken) -> Result<()> {
+    ensure!(
+        prepared.engine.is_none(),
+        "this is a version 5 deployment, which this build of reiny prepares but does not \
+         start yet"
+    );
     if prepared.components.is_empty() && prepared.component_hosts.is_empty() {
         crate::prepared::validate_legacy(&prepared.deployment, &prepared.domain, &prepared.nodes)
     } else {

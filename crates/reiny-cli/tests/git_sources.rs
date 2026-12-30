@@ -721,3 +721,137 @@ fn a_git_source_inside_a_git_source_is_loaded() {
     let lock = std::fs::read_to_string(root.join("lock.yaml")).unwrap();
     assert!(lock.contains("https://example.invalid/inner"), "{lock}");
 }
+
+/// A workspace at `directory` with a leaf for two binaries of two packages. Each build
+/// script records what it was told to stay inside.
+fn leaf_workspace(directory: &Path, prefix: &str) {
+    write(
+        directory,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"one\", \"two\"]\nresolver = \"2\"\n",
+    );
+    write(
+        directory,
+        "main.yaml",
+        &format!("version: 5\nimpl: {{bin: {prefix}-one, companions: [{prefix}-two]}}\n"),
+    );
+    for name in ["one", "two"] {
+        let package = directory.join(name);
+        write(
+            &package,
+            "Cargo.toml",
+            &format!(
+                "[package]\nname = \"{prefix}-{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
+            ),
+        );
+        write(&package, "src/main.rs", "fn main() {}\n");
+        write(
+            &package,
+            "build.rs",
+            "fn main() {\n    let told = std::env::var(\"REINY_SOURCE_ROOT\");\n    \
+             let file = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../told\");\n    \
+             std::fs::write(file, told.unwrap_or_else(|_| \"nothing\".into())).unwrap();\n    \
+             let file = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../profile\");\n    \
+             std::fs::write(file, std::env::var(\"PROFILE\").unwrap()).unwrap();\n}\n",
+        );
+    }
+}
+
+/// Cargo finds the binaries of a leaf, and only a build from a fetched checkout is told to
+/// stay inside one, whatever the caller's environment says.
+#[test]
+fn preparing_version_5_builds_each_leaf_within_its_own_bounds() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (remote, root) = (dir.path().join("remote"), dir.path().join("root"));
+    leaf_workspace(&remote, "far");
+    git(
+        &remote,
+        &["init", "-q", "--initial-branch=main", "--template="],
+    );
+    git(&remote, &["add", "-A"]);
+    git(&remote, &["commit", "-q", "-m", "fixture"]);
+    leaf_workspace(&root.join("near"), "near");
+    write(
+        &root,
+        "main.yaml",
+        &format!(
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders: {{p: {{cargo: {{profile: dev}}}}}}\n\
+             modules: {{near: {{source: near}}, far: {{source: {{git: \"{}\", ref: main}}}}}}\n",
+            remote.display()
+        ),
+    );
+
+    let output = command(REINY, &root)
+        .args(["prepare", ".", "--out", "plan.json"])
+        .env("REINY_SOURCE_ROOT", "/inherited")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    let told = |directory: &Path| std::fs::read_to_string(directory.join("told")).unwrap();
+    assert_eq!(told(&root.join("near")), "nothing");
+    let checkouts = root.join(".reiny/cache/git/checkouts");
+    let checkout = std::fs::read_dir(checkouts)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    assert_eq!(
+        Path::new(&told(&checkout)),
+        checkout.canonicalize().unwrap()
+    );
+    let plan = std::fs::read_to_string(root.join("plan.json")).unwrap();
+    for bin in ["near-one", "near-two", "far-one", "far-two"] {
+        assert!(plan.contains(bin), "{bin}: {plan}");
+    }
+
+    // `build` does the same, and `--release` reaches the `cargo` provider.
+    let profile = || std::fs::read_to_string(root.join("near/profile")).unwrap();
+    assert_eq!(profile(), "debug");
+    let output = command(REINY, &root)
+        .args(["build", "--release"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(profile(), "release");
+}
+
+/// The same for a `build:` whose package lies in a cache below a Cargo workspace. Elsewhere
+/// the `exclude` would be the wrong advice.
+#[test]
+fn a_failing_build_in_a_nested_workspace_names_the_exclude() {
+    for (place, named) in [(".reiny/fetched", true), ("plain", false)] {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        write(dir.path(), "Cargo.toml", "[workspace]\nmembers = []\n");
+        let package = dir.path().join(place);
+        write(
+            &package,
+            "Cargo.toml",
+            "[package]\nname = \"nested\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write(&package, "src/main.rs", "fn main() {}\n");
+        write(
+            &package,
+            "main.yaml",
+            "version: 3\ndeployment: d\nproviders: {p: {type: process}}\n\
+             run: {provider: p, bin: nested}\nbuild: {type: cargo, manifest: Cargo.toml}\n",
+        );
+
+        let output = command(REINY, &package)
+            .args(["prepare", ".", "--out", "plan.json"])
+            .env_remove("CARGO_TARGET_DIR")
+            .output()
+            .unwrap();
+
+        assert!(!output.status.success(), "{place}");
+        let said = output_text(&output);
+        assert!(said.contains("Cargo build failed"), "{place}: {said}");
+        assert_eq!(
+            said.contains("add `exclude = [\".reiny\"]`"),
+            named,
+            "{place}: {said}"
+        );
+    }
+}

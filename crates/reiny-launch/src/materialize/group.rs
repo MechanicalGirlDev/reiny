@@ -30,6 +30,13 @@ impl Group {
         self.bins.extend(bins);
     }
 
+    /// The packages that hold further binaries of the same Cargo build.
+    pub(super) fn add_packages(&mut self, packages: BTreeMap<String, String>) {
+        if let Work::Build(build) = &mut self.work {
+            build.packages.extend(packages);
+        }
+    }
+
     pub(super) fn event(&self, events: &Events<'_>, state: GroupState) {
         events.emit(PrepareEvent::Group {
             id: self.id.clone(),
@@ -100,17 +107,13 @@ impl Group {
                     fresh: true,
                 }))
             }
-            Work::Config {
-                files,
-                entry,
-                zenoh,
-            } => {
+            Work::Config { files, entry, slot } => {
                 let (path, bundle) =
                     super::config::freeze_config(files, entry, &cache.join("config"), cancel)?;
                 Ok(Output::Config {
                     path,
                     bundle,
-                    zenoh: *zenoh,
+                    slot: *slot,
                 })
             }
             Work::Resource(resource) => {

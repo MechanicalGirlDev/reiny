@@ -81,13 +81,7 @@ impl PreparedDeployment {
                 ),
                 _ => anyhow::bail!("prepared config bundle metadata is inconsistent"),
             }
-            if let Some(config) = &node.provider.zenoh_config {
-                let bundle = config
-                    .parent()
-                    .context("Zenoh config has no bundle directory")?;
-                contained_file(bundle, config)?;
-                directories.insert(bundle.to_owned());
-            }
+            engine_files(node, &mut directories)?;
             ensure!(
                 fingerprint(node, &self.domain)? == node.fingerprint,
                 "prepared module {} fingerprint mismatch",
@@ -112,4 +106,22 @@ impl PreparedDeployment {
         }
         Ok(())
     }
+}
+
+/// The frozen settings files of the engine of `node`, and their bundles.
+fn engine_files(
+    node: &super::PreparedModule,
+    directories: &mut std::collections::BTreeSet<std::path::PathBuf>,
+) -> Result<()> {
+    for config in [&node.provider.zenoh_config, &node.engine_config]
+        .into_iter()
+        .flatten()
+    {
+        let bundle = config
+            .parent()
+            .context("engine config has no bundle directory")?;
+        contained_file(bundle, config)?;
+        directories.insert(bundle.to_owned());
+    }
+    Ok(())
 }

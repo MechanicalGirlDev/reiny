@@ -282,6 +282,52 @@ schema:
     );
 }
 
+/// The leaves of a package are bounded by the variable too, read by the real build script.
+#[cfg(unix)]
+#[test]
+fn a_real_build_reads_no_leaf_from_outside_the_source_root() {
+    let project = Project::new("source-root-leaf");
+    project.package(
+        "checkout",
+        "codegen-source-root-leaf",
+        "
+[workspace]
+",
+        "",
+    );
+    std::fs::copy(
+        project.root.join("Cargo.lock"),
+        project.root.join("checkout/Cargo.lock"),
+    )
+    .unwrap();
+    project.file("checkout/src/lib.rs", "");
+    project.file(
+        "checkout/schema.yaml",
+        "version: 3\nschema:\n  project: {name: app}\n",
+    );
+    project.file("outside.yaml", "version: 5\nimpl: {bin: a}\n");
+    std::os::unix::fs::symlink(
+        project.root.join("outside.yaml"),
+        project.root.join("checkout/main.yaml"),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO"))
+        .args(["build", "--quiet", "--offline"])
+        .current_dir(project.root.join("checkout"))
+        .env("REINY_SOURCE_ROOT", project.root.join("checkout"))
+        .env(
+            "CARGO_TARGET_DIR",
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join("codegen-target"),
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("main.yaml leaves the Git checkout"),
+        "{stderr}"
+    );
+}
+
 /// A `dependencies.<name>.path` of a package inside the checkout cannot name a catalog
 /// outside it.
 #[test]

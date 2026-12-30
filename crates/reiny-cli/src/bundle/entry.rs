@@ -14,10 +14,7 @@ pub(crate) fn bundle_with_control(
     let options = crate::preparecmd::BuildOptions::default();
     let plan = crate::preparecmd::load(config, &options, control)
         .with_context(|| format!("loading deployment {}", config.display()))?;
-    ensure!(
-        !plan.has_hosted_components(),
-        "hosted component bundle export is not supported; use the verified prepared deployment"
-    );
+    ensure_exportable(&plan)?;
     let launcher_name = launcher.unwrap_or("reiny");
     ensure!(
         !launcher_name.is_empty()
@@ -117,5 +114,17 @@ pub(crate) fn bundle_with_control(
     finalize_bundle(&plan, &out, launcher_name, include_system)?;
     control.check()?;
     out!("bundled {} into {}", plan.deployment, out.display());
+    Ok(())
+}
+
+fn ensure_exportable(plan: &reiny_launch::DeploymentPlan) -> Result<()> {
+    ensure!(
+        plan.engine.is_none(),
+        "this is a version 5 deployment, which this build of reiny does not bundle yet"
+    );
+    ensure!(
+        !plan.has_hosted_components(),
+        "hosted component bundle export is not supported; use the verified prepared deployment"
+    );
     Ok(())
 }

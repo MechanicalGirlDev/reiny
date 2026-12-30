@@ -1,3 +1,4 @@
+use super::Slot;
 use super::{
     BTreeMap, BTreeSet, BuildRequest, Context, Environment, Group, GroupKind, Inputs, Member, Path,
     PathBuf, Result, Work, artifacts, ensure,
@@ -44,13 +45,36 @@ pub(super) fn groups(
     inputs: &Inputs<'_>,
     base: &Path,
     environment: &Environment,
+    cancel: &crate::CancelToken,
 ) -> Result<(BTreeMap<String, Group>, Vec<Group>)> {
     let mut builds: BTreeMap<String, Group> = BTreeMap::new();
     let mut configs = Vec::new();
     for (name, host) in inputs.component_hosts {
         artifacts::validate_executable_name(&host.spec.bin)?;
-        let (id, kind, work) = if let Some(spec) = &host.spec.build {
-            let request = BuildRequest::new(spec, &host.module_dir, base, environment)?;
+        let bins = BTreeSet::from([host.spec.bin.clone()]);
+        let found = match &host.spec.build {
+            Some(_) => None,
+            None => super::cargo::build(
+                inputs,
+                &super::cargo::Member {
+                    provider: &host.spec.provider,
+                    bin_dir: &host.provider.bin_dir,
+                    from: &host.module_dir,
+                    checkout: None,
+                    bins: &bins,
+                },
+                environment,
+                cancel,
+            )
+            .with_context(|| format!("host {name}: finding its binary"))?,
+        };
+        let (spec, packages) = found.map_or_else(
+            || (host.spec.build.clone(), BTreeMap::new()),
+            |(spec, packages)| (Some(spec), packages),
+        );
+        let (id, kind, work) = if let Some(spec) = &spec {
+            let mut request = BuildRequest::new(spec, &host.module_dir, base, environment)?;
+            request.confine(None);
             ensure!(
                 request.declares_output(&host.spec.bin),
                 "host {name}: command output does not declare {}",
@@ -87,14 +111,21 @@ pub(super) fn groups(
             .or_insert_with(|| Group::new(id, kind, work));
         group.add_member(Member::Host(name.clone()), name);
         group.add_bins([host.spec.bin.clone()]);
-        if let Some(config) = &host.provider.zenoh_config {
-            configs.push(config_group(
-                config,
-                &[],
-                format!("host-config-{name}"),
-                Member::Host(name.clone()),
-                name,
-            )?);
+        group.add_packages(packages);
+        for (config, slot, id) in [
+            (&host.provider.zenoh_config, Slot::Zenoh, "host-config"),
+            (&host.engine_config, Slot::Engine, "host-engine"),
+        ] {
+            if let Some(config) = config {
+                configs.push(config_group(
+                    config,
+                    &[],
+                    format!("{id}-{name}"),
+                    Member::Host(name.clone()),
+                    name,
+                    slot,
+                )?);
+            }
         }
     }
     for (index, component) in inputs.components.iter().enumerate() {
@@ -109,6 +140,7 @@ pub(super) fn groups(
                 format!("component-config-{}", component.namespace),
                 Member::Component(index),
                 &component.namespace,
+                Slot::App,
             )?);
         }
     }
@@ -121,17 +153,10 @@ fn config_group(
     id: String,
     member: Member,
     node: &str,
+    slot: Slot,
 ) -> Result<Group> {
     let (files, entry) = super::config::config_files(config, assets)?;
-    let mut group = Group::new(
-        id,
-        GroupKind::Config,
-        Work::Config {
-            files,
-            entry,
-            zenoh: false,
-        },
-    );
+    let mut group = Group::new(id, GroupKind::Config, Work::Config { files, entry, slot });
     group.add_member(member, node);
     Ok(group)
 }

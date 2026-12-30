@@ -81,6 +81,7 @@ fn an_older_owner_is_read_and_stopped_but_given_nothing() -> Result<()> {
             components: Vec::new(),
             component_hosts: BTreeMap::new(),
             resources: BTreeMap::new(),
+            engine: None,
         };
         // Also one that has not asked anything yet.
         let fresh = DeploymentClient::endpoint(&root)?.expect("an endpoint");

@@ -235,6 +235,7 @@ pub(in crate::deployment::owner) fn one_module(
     };
     configure(&mut run);
     let node = PreparedModule {
+        engine_config: None,
         namespace: namespace.clone(),
         module_dir: root.clone(),
         bundle_dir: shell.parent().context("shell directory")?.to_owned(),
@@ -260,6 +261,7 @@ pub(in crate::deployment::owner) fn one_module(
         fingerprint: "unchanged".into(),
     };
     Ok(PreparedDeployment {
+        engine: None,
         root,
         deployment,
         domain: "failed-start-tests".into(),

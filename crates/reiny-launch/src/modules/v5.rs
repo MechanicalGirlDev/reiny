@@ -34,16 +34,8 @@ pub(crate) struct Loaded {
     /// The same for each component host, by host name.
     pub(crate) host_engine_configs: BTreeMap<String, PathBuf>,
     /// The profile of each `cargo` provider; the other providers have a `bin_dir`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "version 5 preparation is not there yet")
-    )]
     pub(crate) cargo_profiles: BTreeMap<String, String>,
     /// The root of the Git checkout of each instance that is in one, by namespace.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "version 5 preparation is not there yet")
-    )]
     pub(crate) checkouts: BTreeMap<String, PathBuf>,
 }
 
@@ -80,9 +72,12 @@ impl Loaded {
             engine,
             mut node_engine_configs,
             mut host_engine_configs,
-            ..
+            cargo_profiles,
+            checkouts,
         } = self;
         plan.engine = Some(engine);
+        plan.cargo_profiles = cargo_profiles;
+        plan.checkouts = checkouts;
         for node in &mut plan.nodes {
             node.engine_config = node_engine_configs.remove(&node.namespace);
         }

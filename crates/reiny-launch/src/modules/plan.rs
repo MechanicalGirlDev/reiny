@@ -142,6 +142,8 @@ impl Loader {
             deployment,
             domain,
             engine: None,
+            cargo_profiles: BTreeMap::new(),
+            checkouts: BTreeMap::new(),
             module_sources,
             nodes: connected.nodes,
             components: connected.components,
@@ -213,6 +215,11 @@ impl DeploymentPlan {
         for node in &mut self.nodes {
             configure(&mut node.provider, &mut node.build, bin_dir, release);
         }
+        if release {
+            for profile in self.cargo_profiles.values_mut() {
+                "release".clone_into(profile);
+            }
+        }
         for host in self.component_hosts.values_mut() {
             configure(&mut host.provider, &mut host.spec.build, bin_dir, release);
         }
@@ -266,21 +273,6 @@ impl DeploymentPlan {
                 &node.bindings,
             )
         })
-    }
-
-    /// Fail for a version 5 deployment, which can only be loaded and planned so far:
-    /// nothing of it may be built or started.
-    /// Shared with `reiny-cli`, not part of the API.
-    #[doc(hidden)]
-    pub fn ensure_preparable(&self) -> Result<(), ModuleError> {
-        if self.engine.is_none() {
-            return Ok(());
-        }
-        Err(invalid(
-            self.root_manifest.display().to_string(),
-            "this is a version 5 deployment, which this build of reiny can load and show \
-             with `reiny plan`, but not prepare, build, bundle, apply or run yet",
-        ))
     }
 
     /// Describe the root-owned hosts by name and declared binary.

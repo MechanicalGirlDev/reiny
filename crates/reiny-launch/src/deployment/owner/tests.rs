@@ -38,6 +38,7 @@ impl ModuleObserver for NoProcesses {
 fn completed_revision_notifies_before_the_next_desired_state() -> Result<()> {
     let root = tempfile::tempdir()?;
     let prepared = PreparedDeployment {
+        engine: None,
         root: root.path().to_owned(),
         deployment: format!(
             "terminal-{}",
