@@ -147,6 +147,28 @@ impl Harness {
         Ok(apply)
     }
 
+    /// `apply` the deployment with other settings of its engine, which replaces the hosts.
+    pub(super) fn apply_other_engine_config(&mut self) -> Result<()> {
+        let root = &self.prepared.root.clone();
+        let path = root.join("engine.json");
+        let settings = std::fs::read_to_string(&path)?.replace(
+            "\"tcp/127.0.0.1:7447\"",
+            "\"tcp/127.0.0.1:7447\",\"tcp/127.0.0.1:7448\"",
+        );
+        std::fs::write(path, settings)?;
+        let prepared = reiny_launch::DeploymentPlan::load(root, false)?.prepare()?;
+        let before = self.client.status()?;
+        self.client.apply(&prepared)?;
+        let after = self.client.wait_ready(DEADLINE)?;
+        for (name, host) in &after.component_hosts {
+            anyhow::ensure!(
+                host.generation != before.component_hosts[name].generation,
+                "host {name} was not replaced"
+            );
+        }
+        Ok(())
+    }
+
     /// How many host processes have connected.
     pub(super) fn connections(&mut self) -> usize {
         self.events()

@@ -22,7 +22,8 @@ impl Collector {
             sender,
         } = self;
         let mut readers = Vec::new();
-        while readers.len() < 2 {
+        // Until told to stop: hosts that replace others connect too.
+        loop {
             let (stream, _) = listener.accept()?;
             if stop.load(Ordering::Acquire) {
                 break;

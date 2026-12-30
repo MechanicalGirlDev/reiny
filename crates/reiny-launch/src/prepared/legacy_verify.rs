@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Result, bail, ensure};
-use reiny_core::bindings::MODULE_BINDINGS_VERSION;
+use reiny_core::bindings::{ENGINE_BINDINGS_VERSION, MODULE_BINDINGS_VERSION};
 
 use super::PreparedModule;
 
@@ -9,7 +9,10 @@ pub(crate) fn validate_legacy(
     deployment: &str,
     domain: &str,
     nodes: &[PreparedModule],
+    engine: Option<&str>,
 ) -> Result<()> {
+    // A plan that names its engine is one that an older program has to refuse.
+    let version = engine.map_or(MODULE_BINDINGS_VERSION, |_| ENGINE_BINDINGS_VERSION);
     ensure!(
         !deployment.is_empty() && !domain.is_empty(),
         "empty deployment identity"
@@ -27,7 +30,7 @@ pub(crate) fn validate_legacy(
             "module namespace is outside deployment"
         );
         ensure!(
-            node.bindings.version == MODULE_BINDINGS_VERSION
+            node.bindings.version == version
                 && node.bindings.namespace == node.namespace
                 && node.bindings.endpoint_namespace == node.namespace,
             "invalid module bindings identity"

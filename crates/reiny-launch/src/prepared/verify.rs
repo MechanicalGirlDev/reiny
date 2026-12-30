@@ -14,7 +14,12 @@ impl PreparedDeployment {
     pub(crate) fn verify_with(&self, cancel: &crate::CancelToken) -> Result<()> {
         cancel.check()?;
         if self.components.is_empty() && self.component_hosts.is_empty() {
-            super::validate_legacy(&self.deployment, &self.domain, &self.nodes)?;
+            super::validate_legacy(
+                &self.deployment,
+                &self.domain,
+                &self.nodes,
+                self.engine.as_deref(),
+            )?;
         } else {
             self.verify_hosted(cancel)?;
         }
@@ -83,7 +88,7 @@ impl PreparedDeployment {
             }
             engine_files(node, &mut directories)?;
             ensure!(
-                fingerprint(node, &self.domain)? == node.fingerprint,
+                fingerprint(node, &self.domain, self.engine.as_deref())? == node.fingerprint,
                 "prepared module {} fingerprint mismatch",
                 node.namespace
             );

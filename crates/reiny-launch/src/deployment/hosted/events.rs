@@ -35,6 +35,11 @@ impl Session {
                     report.namespace == expected.bindings.namespace,
                     "unexpected, duplicate or unordered host report"
                 );
+                super::super::contracts::check_engine(
+                    &report.namespace,
+                    self.engine.as_deref(),
+                    &report,
+                )?;
                 validate_report(&expected.bindings, &report)?;
                 self.reports.insert(report.namespace.clone());
                 let instance = deployment

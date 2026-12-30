@@ -133,6 +133,7 @@ fn modules_that_are_gone_leave_no_leases() -> Result<()> {
         let (_, mut process) = owner.launcher.launch_module(
             &node,
             &owner.desired.domain,
+            None,
             "owner",
             &crate::deployment::gate::Locks::default(),
         )?;

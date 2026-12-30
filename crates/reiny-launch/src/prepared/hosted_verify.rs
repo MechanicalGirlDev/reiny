@@ -80,7 +80,12 @@ impl PreparedDeployment {
                 assigned == declared,
                 "host instance set does not match exact placement"
             );
-            directories.extend(verify_host(name, host, &self.domain)?);
+            directories.extend(verify_host(
+                name,
+                host,
+                &self.domain,
+                self.engine.as_deref(),
+            )?);
         }
         self.verify_hosted_edges(&instances)?;
         for directory in directories {
@@ -131,6 +136,7 @@ fn verify_host(
     name: &str,
     host: &PreparedComponentHost,
     domain: &str,
+    engine: Option<&str>,
 ) -> Result<BTreeSet<PathBuf>> {
     ensure!(
         host.spec.transport != crate::ComponentTransport::Local
@@ -171,7 +177,7 @@ fn verify_host(
         directories.insert(directory.to_owned());
     }
     ensure!(
-        host_fingerprint(name, host, domain)? == host.fingerprint,
+        host_fingerprint(name, host, domain, engine)? == host.fingerprint,
         "prepared host {name} fingerprint mismatch"
     );
     Ok(directories)

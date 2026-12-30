@@ -52,6 +52,7 @@ pub(crate) fn host_fingerprint(
     name: &str,
     host: &PreparedComponentHost,
     domain: &str,
+    engine: Option<&str>,
 ) -> Result<String> {
     let mut bytes = serde_json::to_vec(&(
         name,
@@ -63,7 +64,10 @@ pub(crate) fn host_fingerprint(
         &host.instances,
         domain,
     ))?;
-    // Added only where it is set, so that versions 3 and 4 hash as before.
+    // Added only where they are set, so that versions 3 and 4 hash as before.
+    if let Some(engine) = engine {
+        bytes.extend(engine.as_bytes());
+    }
     if let Some(config) = &host.engine_config {
         bytes.extend(serde_json::to_vec(config)?);
     }

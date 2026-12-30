@@ -67,6 +67,29 @@ modules:
 "
         ),
     )?;
+    if fault.is_version_5() {
+        for name in ["left", "right"] {
+            std::fs::write(
+                root.path().join(name).join("main.yaml"),
+                "version: 5\nimpl: {component: peer, revision: '1'}\nout: {value: wire.Value}\n",
+            )?;
+        }
+        std::fs::write(
+            root.path().join("engine.json"),
+            r#"{"connect":{"endpoints":["tcp/127.0.0.1:7447"]},"listen":{"endpoints":[]},"scouting":{"multicast":{"enabled":false}}}"#,
+        )?;
+        std::fs::write(
+            root.path().join("main.yaml"),
+            format!(
+                "version: 5\ndeployment: wire\ndomain: {domain}\nengine: zenoh\n\
+                 providers: {{local: {{bin_dir: bin}}}}\nhosts:\n  \
+                 failing: {{bin: peer, engine_config: engine.json}}\n  \
+                 healthy: {{bin: peer, engine_config: engine.json}}\n\
+                 modules:\n  left: {{source: left, host: failing}}\n  \
+                 right: {{source: right, host: healthy}}\n"
+            ),
+        )?;
+    }
     let prepared = DeploymentPlan::load(root.path(), false)?.prepare()?;
     Ok((root, prepared))
 }

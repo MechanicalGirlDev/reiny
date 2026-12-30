@@ -18,6 +18,11 @@ pub use report::{validate_graph, validate_report};
 pub const MODULE_MANIFEST_VERSION: u32 = 3;
 /// Version of resolved runtime module bindings.
 pub const MODULE_BINDINGS_VERSION: u32 = 3;
+/// The bindings of a deployment that names its engine: the shape of version 3, under a
+/// number that a program which cannot check the engine refuses.
+// Public so that the launcher writes what the SDK accepts.
+#[doc(hidden)]
+pub const ENGINE_BINDINGS_VERSION: u32 = 4;
 /// Version of compiled runtime module reports.
 pub const MODULE_REPORT_VERSION: u32 = 4;
 
@@ -539,7 +544,10 @@ impl ModuleBindings {
 
     fn validate_identity(&self) -> Result<(), BindingError> {
         require(
-            self.version == MODULE_BINDINGS_VERSION,
+            matches!(
+                self.version,
+                MODULE_BINDINGS_VERSION | ENGINE_BINDINGS_VERSION
+            ),
             "unsupported module bindings version",
         )?;
         validate_namespace(&self.namespace)?;
@@ -637,6 +645,16 @@ impl ModuleBindings {
 #[allow(clippy::unwrap_used)] // tests may fail by panicking
 mod tests {
     use super::*;
+
+    /// Version 4 has the shape of version 3; a release that does not know it refuses it.
+    #[test]
+    fn versions_3_and_4_are_accepted() {
+        for (version, accepted) in [(2, false), (3, true), (4, true), (5, false)] {
+            let mut bindings = bindings();
+            bindings.version = version;
+            assert_eq!(bindings.validate().is_ok(), accepted, "{version}");
+        }
+    }
 
     fn bindings() -> ModuleBindings {
         ModuleBindings {

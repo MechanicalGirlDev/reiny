@@ -76,7 +76,7 @@ pub(super) fn assemble(
         }
     }
     for node in &mut nodes {
-        node.fingerprint = prepared::fingerprint(node, inputs.domain)?;
+        node.fingerprint = prepared::fingerprint(node, inputs.domain, inputs.engine)?;
     }
     let prepared = PreparedDeployment {
         root,

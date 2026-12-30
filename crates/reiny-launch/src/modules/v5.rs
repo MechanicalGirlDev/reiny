@@ -84,6 +84,15 @@ impl Loaded {
         for (name, host) in &mut plan.component_hosts {
             host.engine_config = host_engine_configs.remove(name);
         }
+        // A program of an older reiny ends on these before it opens the bus.
+        let nodes = plan.nodes.iter_mut().map(|node| &mut node.bindings);
+        let components = plan
+            .components
+            .iter_mut()
+            .map(|component| &mut component.bindings);
+        for bindings in nodes.chain(components) {
+            bindings.version = reiny_core::bindings::ENGINE_BINDINGS_VERSION;
+        }
         plan
     }
 }

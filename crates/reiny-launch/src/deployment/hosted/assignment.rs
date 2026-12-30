@@ -51,11 +51,17 @@ pub(super) fn transport(
             placement,
         });
     }
-    let (mut connect, listen, multicast_scouting) = match &host.provider.zenoh_config {
+    // Versions 3 and 4 name the file on the provider, version 5 on the host.
+    let config = host
+        .provider
+        .zenoh_config
+        .as_ref()
+        .or(host.engine_config.as_ref());
+    let (mut connect, listen, multicast_scouting) = match config {
         Some(path) => {
             let bytes = std::fs::read(path)?;
             let config: TransportConfig = codec::decode(&bytes).context(
-                "hosted zenoh_config requires explicit connect/endpoints, listen/endpoints and scouting/multicast/enabled only; other settings cannot be preserved by host protocol v1",
+                "hosted zenoh_config (engine_config in version 5) requires explicit connect/endpoints, listen/endpoints and scouting/multicast/enabled only; other settings cannot be preserved by host protocol v1",
             )?;
             (
                 config.connect.endpoints,
