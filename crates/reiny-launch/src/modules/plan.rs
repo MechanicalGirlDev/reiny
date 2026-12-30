@@ -5,7 +5,8 @@ use super::{
 };
 
 impl DeploymentPlan {
-    /// Load an explicit runtime manifest or a directory's `main.yaml`.
+    /// Load an explicit runtime manifest, or a directory's root: its `deployment.yaml`,
+    /// else its `main.yaml`.
     ///
     /// No build or executable module is run. `update` explicitly refreshes Git refs.
     pub fn load(path: &Path, update: bool) -> Result<Self, ModuleError> {

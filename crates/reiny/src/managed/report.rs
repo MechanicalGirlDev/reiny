@@ -205,6 +205,7 @@ impl ModuleContext {
     pub(super) fn build_report(&self, ports: &Ports) -> Result<ModuleReport> {
         let mut report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some(self.engine.id().to_owned()),
             namespace: self.id.clone(),
             endpoint_namespace: self.endpoint_namespace().to_owned(),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,

@@ -130,6 +130,10 @@ fn moved_to_the_root(value: &Value) -> Option<String> {
 /// The file as data, refused if it is of an older version, and its text. `old` says what to
 /// write in such a file instead.
 fn read(path: &Path, old: &str, definition: bool) -> Result<(Value, String), ModuleError> {
+    /// A composite is rewritten otherwise than a leaf.
+    const COMPOSITE: &str = "keep `modules` with only `source` and `in: {port: child.port}` in \
+                             each call, and forward outputs as `out: {port: child.port}`; a \
+                             composite has no `impl` and no `in` of its own";
     let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
         path: path.to_path_buf(),
         source,
@@ -146,6 +150,11 @@ fn read(path: &Path, old: &str, definition: bool) -> Result<(Value, String), Mod
             None => Ok((value, text)),
         },
         Some(version @ (3 | 4)) => {
+            let old = if definition && value.get("modules").is_some() {
+                COMPOSITE
+            } else {
+                old
+            };
             let moved = moved_to_the_root(&value)
                 .filter(|_| definition)
                 .map_or_else(String::new, |keys| {
