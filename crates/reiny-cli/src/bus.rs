@@ -310,11 +310,9 @@ pub(crate) fn contract_schemas(
         let Some(key) = contracts.keys().find(|key| !found.contains_key(*key)) else {
             return Ok(Some(found));
         };
-        let again = Instant::now() + ASK_AGAIN_AFTER;
-        ensure!(
-            again < deadline,
-            "no descriptor for declared endpoint {key}"
-        );
+        let now = Instant::now();
+        ensure!(now < deadline, "no descriptor for declared endpoint {key}");
+        let again = deadline.min(now + ASK_AGAIN_AFTER);
         while Instant::now() < again {
             if stopped() {
                 return Ok(None);
