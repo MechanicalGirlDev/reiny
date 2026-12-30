@@ -26,7 +26,15 @@ pub(crate) fn bundle_with_control(
                 Path::new(launcher_name).components().next(),
                 Some(Component::Normal(_))
             )
-            && !["main.yaml", "sources", "modules", "bin"].contains(&launcher_name),
+            && ![
+                "main.yaml",
+                "deployment.yaml",
+                "configs",
+                "sources",
+                "modules",
+                "bin",
+            ]
+            .contains(&launcher_name),
         "launcher must be a plain executable name"
     );
     // Never merge with another bundle or replace an existing executable.
@@ -49,6 +57,26 @@ pub(crate) fn bundle_with_control(
     )
     .context("preparing deployment artifacts")?;
 
+    if plan.engine.is_some() {
+        super::calls::write(&plan, &prepared, &out, include_system, control)?;
+    } else {
+        write_instances(&plan, &prepared, &out, include_system, control)?;
+    }
+    control.check()?;
+    finalize_bundle(&plan, &out, launcher_name, include_system)?;
+    control.check()?;
+    out!("bundled {} into {}", plan.deployment, out.display());
+    Ok(())
+}
+
+/// Versions 3 and 4: each instance gets a manifest that says how it runs.
+fn write_instances(
+    plan: &reiny_launch::DeploymentPlan,
+    prepared: &reiny_launch::PreparedDeployment,
+    out: &Path,
+    include_system: bool,
+    control: &crate::control::Control,
+) -> Result<()> {
     let mut manifests = BTreeMap::new();
     for (namespace, _, path) in plan.module_instances() {
         control.check()?;
@@ -56,14 +84,14 @@ pub(crate) fn bundle_with_control(
             .with_context(|| format!("reading {}", path.display()))?;
         manifests.insert(namespace.to_owned(), manifest);
     }
-    let origins = source_origins(&plan)?;
+    let origins = source_origins(plan)?;
     let mut left_out = BTreeSet::new();
     for (index, origin) in origins.iter().enumerate() {
         control.check()?;
         copy_tree(
             origin,
             &out.join("sources").join(index.to_string()),
-            &out,
+            out,
             &[],
             &mut left_out,
         )?;
@@ -87,13 +115,13 @@ pub(crate) fn bundle_with_control(
             // would be taken for the root of the bundle.
             copy_tree(
                 source,
-                &out,
-                &out,
+                out,
+                out,
                 &reiny_launch::ROOT_MANIFESTS,
                 &mut left_out,
             )?;
         } else {
-            copy_tree(source, &destination, &out, &["main.yaml"], &mut left_out)?;
+            copy_tree(source, &destination, out, &["main.yaml"], &mut left_out)?;
         }
     }
     // A target directory may hold run-time files too, so say what is missing.
@@ -102,26 +130,18 @@ pub(crate) fn bundle_with_control(
     }
     control.check()?;
     let providers = bundle_nodes(
-        &plan,
-        &prepared,
-        &out,
+        plan,
+        prepared,
+        out,
         &origins,
         &mut manifests,
         include_system,
     )?;
-    write_manifests(&plan, &out, &origins, &mut manifests, &providers)?;
-    control.check()?;
-    finalize_bundle(&plan, &out, launcher_name, include_system)?;
-    control.check()?;
-    out!("bundled {} into {}", plan.deployment, out.display());
+    write_manifests(plan, out, &origins, &mut manifests, &providers)?;
     Ok(())
 }
 
 fn ensure_exportable(plan: &reiny_launch::DeploymentPlan) -> Result<()> {
-    ensure!(
-        plan.engine.is_none(),
-        "this is a version 5 deployment, which this build of reiny does not bundle yet"
-    );
     ensure!(
         !plan.has_hosted_components(),
         "hosted component bundle export is not supported; use the verified prepared deployment"

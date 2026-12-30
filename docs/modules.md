@@ -1880,3 +1880,15 @@ bindings, is on the bus until it reads them. It ignores `--engine` and `--engine
 it is there with the default settings of its engine.
 
 The `reiny` CLI watches `zenoh` deployments only, and refuses another `engine`.
+
+## The bundle of a version 5 deployment
+
+The root of the bundle is `deployment.yaml`, and each module has its `main.yaml` below
+`modules/`. A leaf is copied as it is; in a composite only the `source` of each call changes.
+The root says everything else: each call of the root that has binaries gets a `bin_dir`
+provider of its own at `bin/<call>`, and `config` and `engine_config` name the bundled copies
+under `configs/`.
+
+The modules below one composite call share that directory. A file they have alike is copied
+once. Two files of the same name that differ (a library of two workspaces, for example) make
+`bundle` fail, although `apply` runs the deployment: call those modules from the root.

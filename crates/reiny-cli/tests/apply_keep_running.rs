@@ -1414,6 +1414,55 @@ fn a_changed_engine_config_is_what_the_owner_watches() -> Result<()> {
     deployment.stop_leaves_nothing(again)
 }
 
+/// A bundle that was moved is a deployment like any other: the engine of its modules is
+/// checked, and `stop` ends it.
+#[test]
+fn a_moved_bundle_of_version_5_is_held_to_its_engine() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe_five(&[("healthy", Five::Reports(Some("zenoh")))], "report")?;
+    let elsewhere = tempfile::tempdir()?;
+    let made = elsewhere.path().join("made");
+    let bundled = reiny_in(&deployment, &["bundle", ".", "--out"])
+        .arg(&made)
+        .output()?;
+    ensure!(bundled.status.success(), "{}", stderr(&bundled));
+    let moved = elsewhere.path().join("moved");
+    std::fs::rename(&made, &moved)?;
+    let launcher = |arguments: &[&str]| {
+        Command::new(moved.join("reiny"))
+            .args(arguments)
+            .arg(&moved)
+            .output()
+    };
+
+    let applied = launcher(&["apply", "--detach", "--ready-timeout", READY])?;
+
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let pid = deployment.written_pid("healthy")?;
+    let arguments = std::fs::read_to_string(deployment.root.path().join("healthy.argv"))?;
+    let frozen = moved.canonicalize()?.join(".reiny/config");
+    assert!(
+        arguments.contains(&format!(
+            "--engine zenoh --engine-config {}",
+            frozen.display()
+        )),
+        "{arguments}"
+    );
+    let stopped = launcher(&["stop"])?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    wait_gone(pid)?;
+
+    let root = moved.join("deployment.yaml");
+    let text = std::fs::read_to_string(&root)?.replace(r#""engine":"zenoh""#, r#""engine":"link""#);
+    std::fs::write(&root, text)?;
+    let refused = launcher(&["apply", "--detach", "--ready-timeout", NEVER_READY])?;
+    let message = stderr(&refused);
+    let _ = launcher(&["stop"])?;
+    assert!(!refused.status.success(), "{message}");
+    assert!(message.contains("module reported `link`"), "{message}");
+    Ok(())
+}
+
 /// A host says why it ends in its own output only; `status` shows the last of it.
 #[test]
 fn a_host_that_ends_before_it_connects_shows_why() -> Result<()> {

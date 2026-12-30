@@ -8,6 +8,7 @@ use reiny_launch::{
     DeploymentPlan, ModuleManifest, ModuleSource, PreparedDeployment, ProviderKind, ProviderSpec,
 };
 
+mod calls;
 mod entry;
 mod files;
 mod manifest;
