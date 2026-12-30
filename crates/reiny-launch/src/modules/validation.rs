@@ -52,10 +52,7 @@ fn validate_calls(
     Ok(())
 }
 
-pub(super) fn validate_definition(
-    namespace: &str,
-    declaration: &Declaration,
-) -> Result<(), ModuleError> {
+fn validate_definition(namespace: &str, declaration: &Declaration) -> Result<(), ModuleError> {
     if [
         declaration.run.is_some(),
         declaration.component.is_some(),
@@ -68,7 +65,7 @@ pub(super) fn validate_definition(
     {
         return Err(invalid(
             namespace,
-            "module requires exactly one of run, component or nonempty modules",
+            "write at least one call under `modules`",
         ));
     }
     if declaration.build.is_some() && declaration.run.is_none() {

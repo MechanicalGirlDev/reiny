@@ -115,13 +115,22 @@ fn owner(cli: &str) -> Result<Owner> {
         root.join("z.json5"),
         "{ scouting: { multicast: { enabled: false } }, listen: { endpoints: [] } }",
     )?;
+    // The old CLI reads version 3, this release version 5: each prepares what it supervises.
     if cli == NEW {
         files(&root, 5)?;
+        let prepared = DeploymentPlan::load(&root, false)?.prepare()?;
+        std::fs::write(root.join("owner.json"), serde_json::to_vec(&prepared)?)?;
     } else {
         files(&root, 3)?;
+        let (code, said) = run(cli, &root, &["prepare", ".", "--out", "prepared.json"])?;
+        ensure!(code == Some(0), "{said}");
+        // `__supervise` takes the deployment without the envelope of a prepared file.
+        let envelope: Value = serde_json::from_slice(&std::fs::read(root.join("prepared.json"))?)?;
+        std::fs::write(
+            root.join("owner.json"),
+            serde_json::to_vec(&envelope["deployment"])?,
+        )?;
     }
-    let prepared = DeploymentPlan::load(&root, false)?.prepare()?;
-    std::fs::write(root.join("owner.json"), serde_json::to_vec(&prepared)?)?;
     let child = Command::new(cli)
         .arg("__supervise")
         .arg(root.join("owner.json"))
@@ -170,21 +179,36 @@ fn the_new_cli_with_a_released_owner() -> Result<()> {
     let mut owner = owner(&old()?)?;
     let root = owner.root.clone();
     let module = owner.module.clone().context("module")?;
-    files(&root, 5)?;
 
-    let (code, said) = run(NEW, &root, &["status", "--json"])?;
-    ensure!(code == Some(0) && said.contains("\"version\": 2"), "{said}");
-    let (code, said) = run(NEW, &root, &["apply", "--detach"])?;
-    ensure!(code == Some(1) && said.contains("stop it first"), "{said}");
-    ensure!(
-        signal("-0", &module) && owner.child.try_wait()?.is_none(),
-        "apply stopped or replaced something"
-    );
+    // The files are still the ones the old owner reads, then rewritten for this release: the
+    // running owner is judged before the files are read.
+    for version in [3, 5] {
+        files(&root, version)?;
+        let (code, said) = run(NEW, &root, &["status", "--json"])?;
+        ensure!(code == Some(0) && said.contains("\"version\": 2"), "{said}");
+        let (code, said) = run(NEW, &root, &["apply", "--detach"])?;
+        ensure!(
+            code == Some(1) && said.contains("stop it first"),
+            "{version}: {said}"
+        );
+        ensure!(
+            signal("-0", &module) && owner.child.try_wait()?.is_none(),
+            "apply stopped or replaced something"
+        );
+    }
+    // `stop` acts on the directory, whatever its files say.
+    files(&root, 3)?;
     let (_, said) = run(NEW, &root, &["status", "--json"])?;
     ensure!(said.contains(&format!("\"pid\": {module}")), "{said}");
     let (code, said) = run(NEW, &root, &["stop"])?;
     ensure!(code == Some(0), "{said}");
-    ended(&mut owner)
+    ended(&mut owner)?;
+    let (code, said) = run(NEW, &root, &["apply", "--detach"])?;
+    ensure!(
+        code == Some(1) && said.contains("this file is version 3"),
+        "{said}"
+    );
+    Ok(())
 }
 
 #[test]

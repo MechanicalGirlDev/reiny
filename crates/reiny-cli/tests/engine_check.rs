@@ -233,45 +233,6 @@ fn real_modules_and_their_owned_child_use_the_engine_of_a_version_5_deployment()
     Ok(())
 }
 
-/// Versions 3 and 4 name no engine, so their parents compare none.
-#[test]
-fn an_owned_child_of_a_version_3_deployment_is_not_held_to_an_engine() -> Result<()> {
-    let deployment = Deployment::new("parent-of-another")?;
-    let path = deployment.root.path();
-    let child = format!("{}/parent/owned/driver", deployment.name);
-    std::fs::write(
-        path.join("child.report"),
-        another_engine(&deployment, &child),
-    )?;
-    std::fs::write(
-        path.join("main.yaml"),
-        format!(
-            "version: 3\ndeployment: {}\n\
-             providers: {{local: {{type: process, bin_dir: bin, zenoh_config: engine.json}}}}\n\
-             modules: {{parent: {{source: parent}}}}\n",
-            deployment.name
-        ),
-    )?;
-    std::fs::write(
-        path.join("parent/main.yaml"),
-        "version: 3\nrun: {provider: local, bin: module, companions: [child]}\n\
-         owned_children: {driver: {}}\n",
-    )?;
-    let mut apply = Command::new(BIN)
-        .args(["apply", "--detach", "--ready-timeout", "25"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    deployment.read("child.pid")?;
-    let _alive = deployment.alive(&child)?;
-
-    // The parent ends by itself once it has heard of its child.
-    assert_eq!(deployment.read("child.ready")?, "ready");
-    apply.wait()?;
-    Ok(())
-}
-
 /// A report of a child that runs on another engine than `zenoh`.
 fn another_engine(deployment: &Deployment, child: &str) -> String {
     json!({

@@ -12,7 +12,7 @@ fn hosted_bundles_reject_changed_missing_and_extra_files() -> Result<()> {
         let files = [
             host.executable.clone(),
             host.bundle_dir.join("runtime.dll"),
-            host.provider.zenoh_config.clone().context("transport")?,
+            host.engine_config.clone().context("transport")?,
             component.component.config.clone().context("config")?,
             component
                 .config_dir

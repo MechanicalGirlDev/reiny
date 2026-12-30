@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use super::tests::{compare, expected, write};
+use super::tests::{example, write};
 use super::*;
 
 const LEAF_OUT: &str = "version: 5\nimpl: {bin: a}\nout: {x: a.A}\n";
@@ -26,38 +26,18 @@ fn refused(path: &Path) -> String {
 }
 
 #[test]
-fn ping_pong_relay_becomes_the_same_plan() {
+fn the_ping_pong_relay_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-relay", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-            "/nodes/2/build",
-            "/nodes/2/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-relay", "");
+    assert_eq!(loaded.plan.nodes.len(), 3);
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]
-fn the_local_project_of_the_relay_becomes_the_same_plan() {
+fn the_local_project_of_the_relay_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-relay", "projects/local");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-            "/nodes/2/build",
-            "/nodes/2/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-relay", "projects/local");
+    assert_eq!(loaded.plan.nodes.len(), 3);
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 

@@ -146,36 +146,21 @@ impl PreparedDeployment {
         let envelope: Envelope =
             serde_json::from_slice(bytes).with_context(|| format!("parse {source}"))?;
         ensure!(
-            matches!(
-                envelope.version,
-                1 | crate::PREPARED_FILE_VERSION | ENGINE_FILE_VERSION
-            ),
+            !matches!(envelope.version, 1 | crate::PREPARED_FILE_VERSION),
+            "{source} is version {}, prepared from a version 3 or 4 deployment, which this \
+             release does not read; see {}",
+            envelope.version,
+            crate::MIGRATION
+        );
+        ensure!(
+            envelope.version == ENGINE_FILE_VERSION,
             "unsupported prepared file version {}",
             envelope.version
         );
         ensure!(
-            envelope.version != 1
-                || (envelope.deployment.components.is_empty()
-                    && envelope.deployment.component_hosts.is_empty()),
-            "version 1 prepared files cannot contain hosted components"
+            envelope.deployment.engine.is_some(),
+            "a version {ENGINE_FILE_VERSION} prepared file names its engine"
         );
-        ensure!(
-            envelope.version != 2 || !envelope.deployment.components.is_empty(),
-            "version 2 prepared files require hosted components"
-        );
-        ensure!(
-            (envelope.version == ENGINE_FILE_VERSION) == envelope.deployment.engine.is_some(),
-            "only a version {ENGINE_FILE_VERSION} prepared file names an engine, and it must"
-        );
-        if envelope.version == 1 {
-            // New optional fields must not widen the original strict v1 shape.
-            let raw: serde_json::Value = serde_json::from_slice(bytes)?;
-            ensure!(
-                raw["deployment"].get("components").is_none()
-                    && raw["deployment"].get("component_hosts").is_none(),
-                "version 1 prepared files cannot declare hosted fields"
-            );
-        }
         ensure!(
             envelope.prepare_protocol == crate::PREPARE_PROTOCOL_VERSION,
             "unsupported prepare protocol {}",

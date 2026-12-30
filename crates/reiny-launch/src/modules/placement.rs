@@ -6,7 +6,7 @@ use super::{
 };
 
 pub(super) const UNUSED_HOST: &str = "every component host must have at least one instance";
-pub(super) const MIXED: &str = "mixed legacy run and hosted components are unsupported";
+pub(super) const MIXED: &str = "mixed binaries and hosted components are unsupported";
 
 impl Loader {
     pub(super) fn component_hosts(

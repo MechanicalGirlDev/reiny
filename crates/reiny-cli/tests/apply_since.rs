@@ -186,7 +186,7 @@ fn owner_silent_before_the_plan(root: &Path) -> Result<(Requests, mpsc::Receiver
 fn empty_plan(root: &Path) -> Result<PathBuf> {
     let plan = root.join("plan.json");
     PreparedDeployment {
-        engine: None,
+        engine: Some("zenoh".into()),
         root: root.to_owned(),
         deployment: "d".into(),
         domain: "d".into(),

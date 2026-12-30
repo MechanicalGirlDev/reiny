@@ -289,13 +289,12 @@ mod tests {
         )?;
         std::fs::write(
             root.join("node/main.yaml"),
-            "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+            "version: 5\nimpl: {bin: idle}\n",
         )?;
         std::fs::write(
             root.join("main.yaml"),
-            "version: 3\ndeployment: test-open\nproviders:\n  process:\n    type: process\n    \
-             bin_dir: bin\n    zenoh_config: alone.json5\nin: {}\nout: {}\nmodules:\n  node:\n    \
-             source: node\n    in: {}\n    out: {}\n",
+            "version: 5\ndeployment: test-open\nengine: zenoh\nengine_config: alone.json5\n\
+             providers: {process: {bin_dir: bin}}\nmodules: {node: {source: node}}\n",
         )?;
         reiny_launch::DeploymentPlan::load(root, false)?.prepare()
     }

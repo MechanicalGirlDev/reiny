@@ -1054,12 +1054,12 @@ mod tests {
         std::fs::write(root.join("bin/idle"), "#!/bin/sh\n")?;
         std::fs::write(
             root.join("node/main.yaml"),
-            "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+            "version: 5\nimpl: {bin: idle}\n",
         )?;
         std::fs::write(
             root.join("main.yaml"),
-            "version: 3\ndeployment: test-accepted\nproviders:\n  process:\n    type: process\n    \
-             bin_dir: bin\nin: {}\nout: {}\nmodules:\n  node:\n    source: node\n    in: {}\n    out: {}\n",
+            "version: 5\ndeployment: test-accepted\nengine: zenoh\n\
+             providers: {process: {bin_dir: bin}}\nmodules: {node: {source: node}}\n",
         )?;
         let prepared = reiny_launch::DeploymentPlan::load(&root, false)?.prepare()?;
         let owner = Owner::start(

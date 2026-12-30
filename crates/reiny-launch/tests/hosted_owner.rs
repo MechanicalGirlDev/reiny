@@ -48,11 +48,7 @@ enum Fault {
     Refuses,
 }
 
-impl Fault {
-    fn is_version_5(self) -> bool {
-        matches!(self, Self::OtherEngine | Self::FiveHealthy | Self::Refuses)
-    }
-}
+impl Fault {}
 
 #[derive(Deserialize, Serialize)]
 struct Fixture {

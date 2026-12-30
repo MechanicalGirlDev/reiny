@@ -1,5 +1,5 @@
 //! Semantic admission through real CLI ownership and actual SDK host processes.
-//! Version 5 has no `semantics`: the SDK tests cover the admission, this goes with version 4.
+//! No manifest writes `semantics`: a caller puts them on the resolved plan.
 
 use std::collections::BTreeMap;
 
@@ -31,44 +31,44 @@ fn assertions() -> BTreeMap<String, String> {
     .into()
 }
 
-async fn prepare(fixture: &Fixture, case: Case) -> Result<PreparedDeployment> {
-    if !matches!(case, Case::Legacy) {
-        for (role, direction) in [("sender", "out"), ("receiver", "in")] {
-            let path = fixture.path().join(role).join("main.yaml");
-            let mut leaf: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-            leaf[direction]["data"]["semantics"] = serde_json::to_value(assertions())?;
-            std::fs::write(path, serde_yaml::to_string(&leaf)?)?;
+fn prepare(fixture: &Fixture, case: Case) -> Result<PreparedDeployment> {
+    // Each binding stays valid: the process owner's admission of the compiled graph
+    // judges the edge, not the parser of a file.
+    let mut plan = DeploymentPlan::load(fixture.path(), false)?;
+    for component in &mut plan.components {
+        let port = if component.namespace == "placement/sender" {
+            component.bindings.outputs.get_mut("data")
+        } else {
+            None
+        };
+        if let Some(port) = port
+            && !matches!(case, Case::Legacy)
+        {
+            port.contract.semantics = assertions();
         }
     }
-    if matches!(case, Case::DifferentUnits | Case::MissingAssertions) {
-        // Public non-manifest callers can supply resolved plans. Keep each
-        // binding valid but make this exact edge incompatible, so the real
-        // process owner's compiled graph admission, not YAML parsing, rejects it.
-        let mut plan = DeploymentPlan::load(fixture.path(), false)?;
-        let receiver = plan
-            .components
-            .iter_mut()
-            .find(|component| component.namespace == "placement/receiver")
-            .context("receiver component")?;
-        let semantics = &mut receiver
-            .bindings
-            .inputs
-            .get_mut("data")
-            .context("data input")?
-            .contract
-            .semantics;
-        match case {
-            Case::DifferentUnits => {
-                semantics.insert("units".into(), "example.other-units.v1".into());
-            }
-            Case::MissingAssertions => semantics.clear(),
-            Case::Legacy | Case::Matching => unreachable!("rejection fixture"),
+    let receiver = plan
+        .components
+        .iter_mut()
+        .find(|component| component.namespace == "placement/receiver")
+        .context("receiver component")?;
+    let semantics = &mut receiver
+        .bindings
+        .inputs
+        .get_mut("data")
+        .context("data input")?
+        .contract
+        .semantics;
+    match case {
+        Case::Matching => *semantics = assertions(),
+        Case::DifferentUnits => {
+            *semantics = assertions();
+            semantics.insert("units".into(), "example.other-units.v1".into());
         }
-        plan.prepare()?
-            .write_file(&fixture.path().join("prepared.json"))?;
-    } else {
-        fixture.prepare().await?;
+        Case::Legacy | Case::MissingAssertions => {}
     }
+    plan.prepare()?
+        .write_file(&fixture.path().join("prepared.json"))?;
     PreparedDeployment::load_file(&fixture.path().join("prepared.json"))
 }
 
@@ -114,8 +114,8 @@ pub(super) async fn admission(hosts: &Hosts, endpoint: &str) -> Result<()> {
         Case::MissingAssertions,
     ] {
         let mut events = Events::listen().await?;
-        let fixture = Fixture::four(hosts, endpoint, &events.address, false, "1")?;
-        let prepared = prepare(&fixture, case).await?;
+        let fixture = Fixture::new(hosts, endpoint, &events.address, false, "1")?;
+        let prepared = prepare(&fixture, case)?;
         let sender = prepared
             .components
             .iter()

@@ -194,3 +194,29 @@ fn the_nested_workspace_failure_names_the_exclude() {
         "fetched"
     );
 }
+
+/// Elsewhere than in a cache, and below the workspace of the checkout itself, the `exclude`
+/// would be the wrong advice.
+#[test]
+fn a_nested_workspace_elsewhere_is_not_answered_with_the_exclude() {
+    for (checkout, package_directory) in [
+        // Not fetched at all.
+        (None, "plain"),
+        (Some(".reiny/own"), ".reiny/own/package"),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let outer = directory.path().canonicalize().unwrap();
+        workspace(&outer, "");
+        let checkout = checkout.map(|checkout| outer.join(checkout));
+        if let Some(checkout) = &checkout {
+            workspace(checkout, "");
+        }
+        let at = outer.join(package_directory);
+        package(&at, "nested", &["node"], "");
+
+        let error = refused(&at, checkout.as_deref(), &["node"]);
+
+        assert!(error.contains("cargo metadata for"), "{error}");
+        assert!(!error.contains("add `exclude = [\".reiny\"]`"), "{error}");
+    }
+}
