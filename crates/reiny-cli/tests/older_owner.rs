@@ -92,6 +92,46 @@ fn sent(operations: &Operations) -> Result<Vec<String>> {
     Ok(operations.lock().ok().context("operations")?.clone())
 }
 
+/// A deployment of one module whose build runs `script`, from the root file and under the name
+/// of `root_file`.
+fn building_module(root: &Path, root_file: (&str, &str), script: &str) -> Result<()> {
+    let (file, deployment) = root_file;
+    let module = root.join("node");
+    std::fs::create_dir_all(module.join("src"))?;
+    let files = [
+        ("main.yaml", "version: 5\nimpl: {bin: idle}\n".to_owned()),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"idle\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"
+                .to_owned(),
+        ),
+        ("src/main.rs", "fn main() {}\n".to_owned()),
+        (
+            "build.rs",
+            format!(
+                "fn main() {{\n    std::process::Command::new(\"sh\").args([\"-c\", {script:?}])\
+                 .status().unwrap();\n}}\n"
+            ),
+        ),
+    ];
+    for (name, text) in files {
+        std::fs::write(module.join(name), text)?;
+    }
+    let locked = Command::new(env!("CARGO"))
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&module)
+        .output()?;
+    ensure!(locked.status.success(), "{}", said(&locked));
+    std::fs::write(
+        root.join(file),
+        format!(
+            "version: 5\ndeployment: {deployment}\nengine: zenoh\nproviders:\n  \
+             process: {{cargo: {{}}}}\nmodules:\n  node: {{source: node}}\n"
+        ),
+    )?;
+    Ok(())
+}
+
 #[test]
 fn status_and_stop_serve_an_older_owner() -> Result<()> {
     for version in [2, 3] {
@@ -131,27 +171,21 @@ fn apply_over_an_older_owner_starts_stops_and_replaces_nothing() -> Result<()> {
 #[test]
 fn apply_leaves_an_older_owner_that_appears_during_preparation() -> Result<()> {
     let (_directory, root) = directory()?;
-    std::fs::create_dir(root.join("node"))?;
     let (building, go) = (root.join("building"), root.join("go"));
-    std::fs::write(
-        root.join("node/main.yaml"),
-        format!(
-            "version: 3\nin: {{}}\nout: {{}}\nrun: {{provider: process, bin: idle}}\n\
-             build: {{type: command, argv: [sh, -c, \"touch '{}'; while [ ! -e '{}' ]; \
-             do sleep 0.05; done; touch idle; chmod +x idle\"], outputs: {{idle: idle}}}}\n",
+    building_module(
+        &root,
+        ("main.yaml", "late"),
+        &format!(
+            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done",
             building.display(),
             go.display()
         ),
-    )?;
-    std::fs::write(
-        root.join("main.yaml"),
-        "version: 3\ndeployment: late\nproviders:\n  process: {type: process}\n\
-         modules:\n  node: {source: node, in: {}, out: {}}\n",
     )?;
     let apply = Command::new(env!("CARGO_BIN_EXE_reiny"))
         .args(["apply", "--detach"])
         .current_dir(&root)
         .env("TMPDIR", &root)
+        .env_remove("CARGO_TARGET_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -237,26 +271,17 @@ fn a_dead_older_owner_leaves_its_record_and_nothing_to_stop() -> Result<()> {
 #[test]
 fn stop_cancels_an_apply_that_prepares_a_deployment_yaml_root() -> Result<()> {
     let (_directory, root) = directory()?;
-    std::fs::create_dir(root.join("node"))?;
     let building = root.join("building");
-    std::fs::write(
-        root.join("node/main.yaml"),
-        format!(
-            "version: 3\nin: {{}}\nout: {{}}\nrun: {{provider: process, bin: idle}}\n\
-             build: {{type: command, argv: [sh, -c, \"touch '{}'; exec sleep 60\"], \
-             outputs: {{idle: idle}}}}\n",
-            building.display()
-        ),
-    )?;
-    std::fs::write(
-        root.join("deployment.yaml"),
-        "version: 3\ndeployment: cancelled\nproviders:\n  process: {type: process}\n\
-         modules:\n  node: {source: node, in: {}, out: {}}\n",
+    building_module(
+        &root,
+        ("deployment.yaml", "cancelled"),
+        &format!("touch '{}'; exec sleep 60", building.display()),
     )?;
     let mut apply = Command::new(env!("CARGO_BIN_EXE_reiny"))
         .args(["apply", "--detach"])
         .current_dir(&root)
         .env("TMPDIR", &root)
+        .env_remove("CARGO_TARGET_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

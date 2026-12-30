@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
 
-/// A root that is its own module, so that nothing needs to be built or started.
+/// A root with one prebuilt module, so that nothing needs to be built or started.
 fn root(directory: &Path) -> Result<()> {
     std::fs::create_dir(directory.join("bin"))?;
     std::fs::copy(
@@ -18,8 +18,13 @@ fn root(directory: &Path) -> Result<()> {
     )?;
     std::fs::write(
         directory.join("deployment.yaml"),
-        "version: 3\ndeployment: d\nproviders: {p: {type: process, bin_dir: bin}}\n\
-         run: {provider: p, bin: worker}\n",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+         modules: {node: {source: node}}\n",
+    )?;
+    std::fs::create_dir(directory.join("node"))?;
+    std::fs::write(
+        directory.join("node/main.yaml"),
+        "version: 5\nimpl: {bin: worker}\n",
     )?;
     Ok(())
 }
@@ -61,7 +66,7 @@ fn a_renamed_binary_serves_the_deployment_yaml_beside_it() -> Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("deployment.yaml"),
-        "version: 3\ndeployment: d\nmodules: {x: {source: absent-source, in: {}, out: {}}}\n",
+        "version: 5\ndeployment: d\nengine: zenoh\nmodules: {x: {source: absent-source}}\n",
     )?;
     let robot = directory
         .path()
@@ -118,7 +123,7 @@ fn a_bundle_of_a_deployment_yaml_root_has_one_root() -> Result<()> {
             .output()?,
     )?;
 
-    assert!(!out.join("deployment.yaml").exists());
+    assert!(!out.join("main.yaml").exists());
     reiny_launch::DeploymentPlan::load(&out, false)?;
     Ok(())
 }

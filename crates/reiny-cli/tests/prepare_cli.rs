@@ -16,6 +16,26 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const BIN: &str = env!("CARGO_BIN_EXE_reiny");
 const DEADLINE: Duration = Duration::from_secs(45);
+
+fn reiny() -> Command {
+    let mut command = Command::new(BIN);
+    command.env_remove("CARGO_TARGET_DIR");
+    command
+}
+
+/// `Cargo.lock` of the package in `directory`, which a `cargo` provider builds as it is.
+fn lock(directory: &std::path::Path) -> Result<()> {
+    let output = Command::new(env!("CARGO"))
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(directory)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
 const FIXTURE: &str = r#"
 use std::{env,fs,io::{Read,Write},net::TcpStream,process::Command};
 fn main() {
@@ -29,7 +49,7 @@ fn main() {
     if let Some(output) = value("--build") {
         println!("builder stdout is not protocol");
         eprintln!("builder stderr");
-        let mut marker = fs::OpenOptions::new().create(true).append(true).open("invocations").unwrap();
+        let mut marker = fs::OpenOptions::new().create(true).append(true).open(format!("{}/invocations", value("--in").unwrap())).unwrap();
         writeln!(marker, "build").unwrap();
         if let Some(address) = value("--gate") {
             Command::new(env::current_exe().unwrap()).args(["--child", &address]).spawn().unwrap();
@@ -105,36 +125,60 @@ impl Fixture {
         })
     }
 
+    /// The program is the fixture itself. Its build script runs the builder every time, with
+    /// `flags` beyond the gate.
     fn manifest(&self, gate: Option<String>, runtime: Option<(&str, &str)>) -> Result<()> {
-        let mut argv = vec![
-            self.builder.display().to_string(),
-            "--build".into(),
-            format!("app{}", std::env::consts::EXE_SUFFIX),
-        ];
-        if let Some(gate) = gate {
-            argv.extend(["--gate".into(), gate]);
-        }
-        let runtime_args = runtime.map_or_else(Vec::new, |(address, _)| vec![
-            "--address".to_owned(), address.to_owned(), "--report".to_owned(),
-            json!({"version":3,"fingerprint_version":2,"namespace":"cli","endpoint_namespace":"cli","inputs":{},"outputs":{}}).to_string(),
-        ]);
-        let provider = runtime.map_or(json!({"type":"process"}), |(_, endpoint)| {
-            json!({"type":"process","connect":[endpoint],"zenoh_config":"zenoh.json"})
+        self.builds(gate, &[])?;
+        let report = json!({"version":4,"engine":"zenoh","fingerprint_version":2,"namespace":"cli/app","endpoint_namespace":"cli/app","inputs":{},"outputs":{}}).to_string();
+        let mut call = json!({"source":"."});
+        let mut root = json!({
+            "version":5, "deployment":"cli", "domain":self.domain, "engine":"zenoh",
+            "providers":{"process":{"cargo":{"profile":"dev"}}},
         });
+        if let Some((address, endpoint)) = runtime {
+            call["args"] = json!(["--address", address, "--report", report]);
+            root["engine_config"] = "zenoh.json".into();
+            std::fs::write(
+                self.root.path().join("zenoh.json"),
+                json!({"connect":{"endpoints":[endpoint]},"listen":{"endpoints":[]},"scouting":{"multicast":{"enabled":false}}}).to_string(),
+            )?;
+        }
+        root["modules"] = json!({ "app": call });
         std::fs::write(
-            self.root.path().join("zenoh.json"),
-            r#"{"listen":{"endpoints":[]},"scouting":{"multicast":{"enabled":false}}}"#,
-        )?;
-        std::fs::write(
-            self.root.path().join("main.yaml"),
-            serde_yaml::to_string(&json!({
-            "version":3, "deployment":"cli", "domain":self.domain,
-                "providers":{"process":provider},
-            "run":{"provider":"process","bin":"app","args":runtime_args},
-                "build":{"type":"command","argv":argv,"outputs":{"app":format!("app{}",std::env::consts::EXE_SUFFIX)}}
-            }))?,
+            self.root.path().join("deployment.yaml"),
+            serde_yaml::to_string(&root)?,
         )?;
         Ok(())
+    }
+
+    fn builds(&self, gate: Option<String>, flags: &[&str]) -> Result<()> {
+        let package = self.root.path();
+        std::fs::create_dir_all(package.join("src"))?;
+        std::fs::write(package.join("main.yaml"), "version: 5\nimpl: {bin: app}\n")?;
+        std::fs::write(
+            package.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = \"app\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+        )?;
+        std::fs::write(package.join("src/main.rs"), FIXTURE)?;
+        let mut arguments = vec!["--build".to_owned(), "built".to_owned()];
+        if let Some(gate) = gate {
+            arguments.extend(["--gate".to_owned(), gate]);
+        }
+        arguments.extend(flags.iter().map(|&flag| flag.to_owned()));
+        // A file that is never there makes Cargo run the script again every time.
+        std::fs::write(
+            package.join("build.rs"),
+            format!(
+                "fn main() {{\n    println!(\"cargo:rerun-if-changed=never\");\n    \
+                 let out = std::env::var(\"OUT_DIR\").unwrap();\n    \
+                 let status = std::process::Command::new({builder:?}).args({arguments:?})\n        \
+                 .arg(\"--in\").arg({package:?}).current_dir(out).status().unwrap();\n    \
+                 std::process::exit(status.code().unwrap_or(1));\n}}\n",
+                builder = self.builder.display().to_string(),
+                package = package.display().to_string(),
+            ),
+        )?;
+        lock(package)
     }
 
     fn prepared(&self) -> PathBuf {
@@ -142,11 +186,11 @@ impl Fixture {
     }
 
     fn ready_key(&self) -> String {
-        format!("reiny/v3/{}/cli/@ready", self.domain)
+        format!("reiny/v3/{}/cli/app/@ready", self.domain)
     }
 
     fn prepare(&self) -> Result<Vec<Value>> {
-        let output = Command::new(BIN)
+        let output = reiny()
             .arg("prepare")
             .arg(self.root.path())
             .arg("--out")
@@ -213,7 +257,7 @@ impl Cli {
         configure: impl FnOnce(&mut tokio::process::Command),
     ) -> Result<Self> {
         let stderr = tempfile::NamedTempFile::new()?;
-        let mut process = tokio::process::Command::new(BIN);
+        let mut process = tokio::process::Command::from(reiny());
         configure(&mut process);
         process.arg(if command.starts_with("apply-") {
             "apply"
@@ -533,25 +577,14 @@ async fn sigint_cancels_and_reaps_the_running_builder_tree() -> Result<()> {
 
 #[test]
 fn failed_command_cannot_publish_a_previous_output() -> Result<()> {
-    // Given a previous mutable build output and a command that fails after starting.
+    // Given a previous build and a builder that now fails after starting.
     let fixture = Fixture::new()?;
     fixture.manifest(None, None)?;
-    let manifest = fixture.root.path().join("main.yaml");
-    let mut value: Value = serde_yaml::from_slice(&std::fs::read(&manifest)?)?;
-    value["build"]["argv"]
-        .as_array_mut()
-        .context("argv")?
-        .extend([json!("--fail"), json!("23")]);
-    std::fs::write(manifest, serde_yaml::to_string(&value)?)?;
-    std::fs::copy(
-        &fixture.builder,
-        fixture
-            .root
-            .path()
-            .join(format!("app{}", std::env::consts::EXE_SUFFIX)),
-    )?;
+    fixture.prepare()?;
+    std::fs::remove_file(fixture.prepared())?;
+    fixture.builds(None, &["--fail", "23"])?;
     // When the command exits nonzero.
-    let output = Command::new(BIN)
+    let output = reiny()
         .arg("prepare")
         .arg(fixture.root.path())
         .arg("--out")
@@ -574,7 +607,7 @@ fn tampered_prepared_apply_fails_without_repair_or_owner_start() -> Result<()> {
     let prepared = PreparedDeployment::load_file(&fixture.prepared())?;
     std::fs::write(&prepared.nodes[0].executable, b"tampered")?;
     // When apply consumes the public file.
-    let output = Command::new(BIN)
+    let output = reiny()
         .args(["apply", "--prepared"])
         .arg(fixture.prepared())
         .args(["--events", "jsonl", "--detach"])
@@ -598,7 +631,7 @@ fn resolution_failure_and_existing_output_have_one_terminal() -> Result<()> {
     std::fs::write(&out, "preserve")?;
     // When either resolution or output validation fails.
     for output in [&out, &root.path().join("new.json")] {
-        let result = Command::new(BIN)
+        let result = reiny()
             .arg("prepare")
             .arg(root.path())
             .arg("--out")
@@ -647,12 +680,9 @@ async fn prepared_apply_reaches_ready_without_builders_and_eof_reaps_owner() -> 
     )?;
     fixture.prepare()?;
     std::fs::remove_file(&fixture.builder)?;
-    std::fs::remove_file(
-        fixture
-            .root
-            .path()
-            .join(format!("app{}", std::env::consts::EXE_SUFFIX)),
-    )?;
+    for source in ["src/main.rs", "build.rs"] {
+        std::fs::remove_file(fixture.root.path().join(source))?;
+    }
     let mut cli = Cli::spawn("apply", &fixture)?;
     let app = connection(&listener).await?;
     let ready = session
@@ -876,14 +906,20 @@ fn cargo_prepare_reports_real_artifacts_and_reuses_its_cache() -> Result<()> {
     )?;
     std::fs::write(
         root.path().join("main.yaml"),
-        "version: 3\ndeployment: cli\nproviders: {process: {type: process}}\nrun: {provider: process, bin: cli-cargo}\nbuild: {type: cargo, profile: dev, locked: false}\n",
+        "version: 5\nimpl: {bin: cli-cargo}\n",
     )?;
+    std::fs::write(
+        root.path().join("deployment.yaml"),
+        "version: 5\ndeployment: cli\nengine: zenoh\nproviders: {process: {cargo: {profile: dev}}}\n\
+         modules: {app: {source: .}}\n",
+    )?;
+    lock(root.path())?;
     let cache = root.path().join("cache");
     // When the same declaration is prepared twice into distinct public files.
     let mut compiled = BTreeMap::new();
     for index in 0..2 {
         let out = root.path().join(format!("prepared-{index}.json"));
-        let result = Command::new(BIN)
+        let result = reiny()
             .arg("prepare")
             .arg(root.path())
             .arg("--out")
@@ -932,7 +968,7 @@ fn prepared_apply_rejects_build_flags_and_invalid_control_modes() -> Result<()> 
         ],
         vec!["prepare", ".", "--out", "p.json", "--jobs", "0"],
     ] {
-        let output = Command::new(BIN).args(args).output()?;
+        let output = reiny().args(args).output()?;
         // Then clap rejects usage before any build or owner startup.
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(output.stdout, Vec::<u8>::new());
@@ -941,7 +977,7 @@ fn prepared_apply_rejects_build_flags_and_invalid_control_modes() -> Result<()> 
 }
 
 async fn stop(fixture: &Fixture) -> Result<std::process::Output> {
-    Ok(tokio::process::Command::new(BIN)
+    Ok(tokio::process::Command::from(reiny())
         .arg("stop")
         .arg(fixture.root.path())
         .output()
@@ -1022,10 +1058,10 @@ enum Ends {
 /// Set one `run` field of the manifest that `Fixture::manifest` wrote.
 #[cfg(unix)]
 fn set_run(fixture: &Fixture, field: &str, value: &str) -> Result<()> {
-    let path = fixture.root.path().join("main.yaml");
-    let mut manifest: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-    manifest["run"][field] = value.into();
-    std::fs::write(path, serde_yaml::to_string(&manifest)?)?;
+    let path = fixture.root.path().join("deployment.yaml");
+    let mut root: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    root["modules"]["app"][field] = value.into();
+    std::fs::write(path, serde_yaml::to_string(&root)?)?;
     Ok(())
 }
 
@@ -1139,7 +1175,7 @@ async fn apply_overtaken_by(ends: Ends) -> Result<()> {
     ensure!(error.contains("nothing was started"), "{error}");
     if matches!(ends, Ends::Suspended) {
         ensure!(error.contains("suspended"), "{error}");
-        ensure!(error.contains("module cli:"), "{error}");
+        ensure!(error.contains("module cli/app:"), "{error}");
         ensure!(
             client.status()?.phase == reiny_launch::DeploymentPhase::Suspended,
             "the refused apply changed the deployment"
