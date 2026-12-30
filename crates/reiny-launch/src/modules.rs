@@ -15,8 +15,10 @@ use crate::artifacts::BuildSpec;
 
 mod bindings;
 mod connect;
+mod declaration;
 mod hosted;
 mod load;
+mod manifest;
 mod model;
 mod placement;
 mod plan;
@@ -24,13 +26,15 @@ mod types;
 mod v5;
 mod validation;
 
+use declaration::Declaration;
 pub(crate) use hosted::{
     ComponentHost, ComponentHostSpec, ComponentModule, ComponentSpec, ComponentTransport,
 };
+pub use manifest::ModuleManifest;
 pub use model::*;
 pub use plan::check_manifest;
 pub use types::*;
-use validation::{validate_definition, validate_manifest};
+use validation::{validate_definition, validate_module};
 
 #[derive(Clone)]
 struct ResolvedRoute {
@@ -53,7 +57,7 @@ impl std::fmt::Display for PortAddress {
 
 struct Instance {
     dir: PathBuf,
-    manifest: ModuleManifest,
+    declaration: Declaration,
     providers: BTreeMap<String, ProviderSpec>,
 }
 

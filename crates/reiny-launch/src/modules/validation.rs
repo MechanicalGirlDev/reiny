@@ -1,30 +1,16 @@
 use super::{
-    BTreeMap, MODULE_MANIFEST_VERSION, ModuleCall, ModuleError, ModuleManifest, PortConnection,
-    ProviderKind, ProviderSpec, ReceiveBuffer, Replay, invalid, validate_contract, validate_name,
-    validate_port_names,
+    BTreeMap, Declaration, ModuleCall, ModuleError, PortConnection, ProviderKind, ProviderSpec,
+    ReceiveBuffer, Replay, invalid, validate_contract, validate_name, validate_port_names,
 };
 use reiny_core::bindings::misdelegated_port;
 
-pub(super) fn validate_manifest(
+pub(super) fn validate_module(
     namespace: &str,
-    manifest: &ModuleManifest,
+    declaration: &Declaration,
     providers: &BTreeMap<String, ProviderSpec>,
-    root: bool,
 ) -> Result<(), ModuleError> {
-    if !root
-        && (manifest.deployment.is_some()
-            || manifest.domain.is_some()
-            || !manifest.providers.is_empty()
-            || manifest.component_hosts.is_some()
-            || manifest.placement.is_some())
-    {
-        return Err(invalid(
-            namespace,
-            "deployment, domain, providers, component_hosts and placement belong to the root",
-        ));
-    }
-    validate_definition(namespace, manifest)?;
-    if let Some(run) = &manifest.run {
+    validate_definition(namespace, declaration)?;
+    if let Some(run) = &declaration.run {
         run.validate(namespace)?;
         providers
             .get(&run.provider)
@@ -68,28 +54,12 @@ fn validate_calls(
 
 pub(super) fn validate_definition(
     namespace: &str,
-    manifest: &ModuleManifest,
+    declaration: &Declaration,
 ) -> Result<(), ModuleError> {
-    if manifest.version != MODULE_MANIFEST_VERSION && manifest.version != 4 {
-        return Err(invalid(
-            namespace,
-            format!("unsupported module version {}", manifest.version),
-        ));
-    }
-    if manifest.version == MODULE_MANIFEST_VERSION
-        && (manifest.component.is_some()
-            || manifest.component_hosts.is_some()
-            || manifest.placement.is_some())
-    {
-        return Err(invalid(
-            namespace,
-            "component, component_hosts and placement require version 4",
-        ));
-    }
     if [
-        manifest.run.is_some(),
-        manifest.component.is_some(),
-        !manifest.modules.is_empty(),
+        declaration.run.is_some(),
+        declaration.component.is_some(),
+        !declaration.modules.is_empty(),
     ]
     .into_iter()
     .filter(|present| *present)
@@ -101,13 +71,13 @@ pub(super) fn validate_definition(
             "module requires exactly one of run, component or nonempty modules",
         ));
     }
-    if manifest.build.is_some() && manifest.run.is_none() {
+    if declaration.build.is_some() && declaration.run.is_none() {
         return Err(invalid(namespace, "build requires run"));
     }
-    validate_calls(namespace, &manifest.modules)?;
-    validate_port_names(&manifest.inputs)?;
-    validate_port_names(&manifest.outputs)?;
-    for port in manifest.inputs.values() {
+    validate_calls(namespace, &declaration.modules)?;
+    validate_port_names(&declaration.inputs)?;
+    validate_port_names(&declaration.outputs)?;
+    for port in declaration.inputs.values() {
         validate_contract(namespace, &port.contract(), true)?;
         if port.from.is_some() {
             return Err(invalid(
@@ -116,16 +86,16 @@ pub(super) fn validate_definition(
             ));
         }
     }
-    if let Some(run) = &manifest.run {
+    if let Some(run) = &declaration.run {
         run.validate_names(namespace)?;
     }
-    if let Some(component) = &manifest.component {
+    if let Some(component) = &declaration.component {
         component.validate(namespace)?;
     }
-    if manifest.run.is_some() || manifest.component.is_some() {
-        validate_executable_outputs(namespace, manifest)?;
+    if declaration.run.is_some() || declaration.component.is_some() {
+        validate_executable_outputs(namespace, declaration)?;
     } else {
-        for port in manifest.inputs.values() {
+        for port in declaration.inputs.values() {
             if port.replay != Replay::Live || port.buffer != ReceiveBuffer::Fifo {
                 return Err(invalid(
                     namespace,
@@ -133,23 +103,23 @@ pub(super) fn validate_definition(
                 ));
             }
         }
-        for port in manifest.outputs.values() {
+        for port in declaration.outputs.values() {
             if port.from.is_none() {
                 return Err(invalid(namespace, "composite outputs require from"));
             }
             PortConnection::try_from(port.clone())?;
         }
     }
-    if !manifest.owned_children.is_empty() && manifest.run.is_none() {
+    if !declaration.owned_children.is_empty() && declaration.run.is_none() {
         return Err(invalid(namespace, "owned_children requires run"));
     }
-    for name in manifest.owned_children.keys() {
+    for name in declaration.owned_children.keys() {
         validate_name(name, "owned child")?;
     }
     if let Some((name, port)) = misdelegated_port(
-        &manifest.owned_children,
-        &manifest.inputs,
-        &manifest.outputs,
+        &declaration.owned_children,
+        &declaration.inputs,
+        &declaration.outputs,
     ) {
         return Err(invalid(
             namespace,
@@ -161,9 +131,9 @@ pub(super) fn validate_definition(
 
 fn validate_executable_outputs(
     namespace: &str,
-    manifest: &ModuleManifest,
+    declaration: &Declaration,
 ) -> Result<(), ModuleError> {
-    for port in manifest.outputs.values() {
+    for port in declaration.outputs.values() {
         validate_contract(namespace, &port.contract(), false)?;
         if port.from.is_some() {
             return Err(invalid(

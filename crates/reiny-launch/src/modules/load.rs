@@ -1,7 +1,7 @@
 use super::{
     BTreeMap, BTreeSet, BUNDLE_SLOT_PREFIX, Instance, Loader, ModuleCall, ModuleError,
     ModuleManifest, ModuleSource, Path, PortAddress, ProviderSpec, absolute, check_type, invalid,
-    read_manifest, validate_manifest, validate_name,
+    read_manifest, validate_module, validate_name,
 };
 
 impl Loader {
@@ -9,7 +9,7 @@ impl Loader {
         &mut self,
         namespace: &str,
         dir: &Path,
-        mut manifest: ModuleManifest,
+        manifest: ModuleManifest,
         providers: BTreeMap<String, ProviderSpec>,
         root: bool,
     ) -> Result<(), ModuleError> {
@@ -20,13 +20,20 @@ impl Loader {
         if self.source_stack.contains(&dir) {
             return Err(ModuleError::Cycle(format!("source {}", dir.display())));
         }
-        validate_manifest(namespace, &manifest, &providers, root)?;
+        if !root && manifest.has_root_settings() {
+            return Err(invalid(
+                namespace,
+                "deployment, domain, providers, component_hosts and placement belong to the root",
+            ));
+        }
+        let mut declaration = manifest.declaration(namespace)?;
+        validate_module(namespace, &declaration, &providers)?;
         self.resolver.check_cancelled()?;
-        if let Some(build) = &mut manifest.build {
+        if let Some(build) = &mut declaration.build {
             build.resolve_paths(&dir);
         }
         self.source_stack.push(dir.clone());
-        for (name, call) in &manifest.modules {
+        for (name, call) in &declaration.modules {
             let child_namespace = format!("{namespace}/{name}");
             let child_dir = match &call.source {
                 ModuleSource::Local(path) => absolute(&dir, path),
@@ -101,7 +108,7 @@ impl Loader {
             namespace.to_string(),
             Instance {
                 dir,
-                manifest,
+                declaration,
                 providers,
             },
         );
@@ -141,14 +148,19 @@ impl Loader {
     /// The slots a resolved module looks up in what its caller gives it: its own and,
     /// under the caller's names, those of the modules below it.
     fn used_slots(&self, namespace: &str) -> BTreeSet<&str> {
-        let manifest = &self.instances[namespace].manifest;
-        let mut slots: BTreeSet<&str> = manifest
+        let declaration = &self.instances[namespace].declaration;
+        let mut slots: BTreeSet<&str> = declaration
             .run
             .iter()
             .map(|run| run.provider.as_str())
-            .chain(manifest.resources.values().map(|res| res.provider.as_str()))
+            .chain(
+                declaration
+                    .resources
+                    .values()
+                    .map(|res| res.provider.as_str()),
+            )
             .collect();
-        for (name, call) in &manifest.modules {
+        for (name, call) in &declaration.modules {
             for slot in self.used_slots(&format!("{namespace}/{name}")) {
                 slots.insert(call.providers.get(slot).map_or(slot, String::as_str));
             }
@@ -179,7 +191,7 @@ impl Loader {
             .get(namespace)
             .ok_or_else(|| error("unknown module"))?;
         if owner == "in" {
-            if !instance.manifest.inputs.contains_key(name) {
+            if !instance.declaration.inputs.contains_key(name) {
                 return Err(error("input is not declared"));
             }
             Ok(PortAddress {
@@ -189,7 +201,7 @@ impl Loader {
             })
         } else {
             instance
-                .manifest
+                .declaration
                 .modules
                 .get(owner)
                 .ok_or_else(|| error("sibling module is not declared"))?;
@@ -197,7 +209,7 @@ impl Loader {
                 .instances
                 .get(&format!("{namespace}/{owner}"))
                 .ok_or_else(|| error("sibling module is not resolved"))?;
-            if !child.manifest.outputs.contains_key(name) {
+            if !child.declaration.outputs.contains_key(name) {
                 return Err(error("sibling output is not declared by its app"));
             }
             Ok(PortAddress {

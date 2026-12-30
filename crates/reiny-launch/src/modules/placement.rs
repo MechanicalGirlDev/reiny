@@ -1,8 +1,8 @@
 //! Root placement validation does not synthesize ports or executable grants.
 
 use super::{
-    BTreeMap, BTreeSet, ComponentHost, Loader, ModuleError, ProviderKind, RestartPolicy, invalid,
-    validate_name,
+    BTreeMap, BTreeSet, ComponentHost, ComponentHostSpec, Loader, ModuleError, ProviderKind,
+    RestartPolicy, invalid, validate_name,
 };
 
 pub(super) const UNUSED_HOST: &str = "every component host must have at least one instance";
@@ -12,52 +12,51 @@ impl Loader {
     pub(super) fn component_hosts(
         &self,
         deployment: &str,
+        specs: &BTreeMap<String, ComponentHostSpec>,
     ) -> Result<BTreeMap<String, ComponentHost>, ModuleError> {
         let root = &self.instances[deployment];
         let mut hosts = BTreeMap::new();
-        if let Some(specs) = &root.manifest.component_hosts {
-            for (name, spec) in specs {
-                validate_name(name, "component host")?;
-                validate_name(&spec.bin, "host binary")?;
-                validate_name(&spec.provider, "host provider")?;
-                match spec.restart {
-                    RestartPolicy::Manual => {}
-                    RestartPolicy::OnFailure | RestartPolicy::Always => {
-                        return Err(invalid(
-                            name,
-                            "hosted restart and rolling replacement are unsupported; use manual whole-graph recovery",
-                        ));
-                    }
+        for (name, spec) in specs {
+            validate_name(name, "component host")?;
+            validate_name(&spec.bin, "host binary")?;
+            validate_name(&spec.provider, "host provider")?;
+            match spec.restart {
+                RestartPolicy::Manual => {}
+                RestartPolicy::OnFailure | RestartPolicy::Always => {
+                    return Err(invalid(
+                        name,
+                        "hosted restart and rolling replacement are unsupported; use manual whole-graph recovery",
+                    ));
                 }
-                let provider = root
-                    .providers
-                    .get(&spec.provider)
-                    .filter(|provider| provider.kind == ProviderKind::Process)
-                    .ok_or_else(|| {
-                        invalid(
-                            name,
-                            format!("unknown process provider '{}'", spec.provider),
-                        )
-                    })?;
-                if spec.transport == super::ComponentTransport::Local
-                    && (!provider.connect.is_empty() || provider.zenoh_config.is_some())
-                {
-                    return Err(invalid(name, "local host forbids Zenoh provider settings"));
-                }
-                let mut spec = spec.clone();
-                if let Some(build) = &mut spec.build {
-                    build.resolve_paths(&root.dir);
-                }
-                hosts.insert(
-                    name.clone(),
-                    ComponentHost {
-                        engine_config: None,
-                        module_dir: root.dir.clone(),
-                        spec,
-                        provider: provider.clone(),
-                    },
-                );
             }
+            let provider = root
+                .providers
+                .get(&spec.provider)
+                .filter(|provider| provider.kind == ProviderKind::Process)
+                .ok_or_else(|| {
+                    invalid(
+                        name,
+                        format!("unknown process provider '{}'", spec.provider),
+                    )
+                })?;
+            if spec.transport == super::ComponentTransport::Local
+                && (!provider.connect.is_empty() || provider.zenoh_config.is_some())
+            {
+                return Err(invalid(name, "local host forbids Zenoh provider settings"));
+            }
+            let mut spec = spec.clone();
+            if let Some(build) = &mut spec.build {
+                build.resolve_paths(&root.dir);
+            }
+            hosts.insert(
+                name.clone(),
+                ComponentHost {
+                    engine_config: None,
+                    module_dir: root.dir.clone(),
+                    spec,
+                    provider: provider.clone(),
+                },
+            );
         }
         Ok(hosts)
     }
@@ -66,15 +65,14 @@ impl Loader {
         &self,
         deployment: &str,
         hosts: &BTreeMap<String, ComponentHost>,
+        placement: BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, String>, ModuleError> {
-        let root = &self.instances[deployment];
         let expected: BTreeSet<_> = self
             .instances
             .iter()
-            .filter(|(_, instance)| instance.manifest.component.is_some())
+            .filter(|(_, instance)| instance.declaration.component.is_some())
             .map(|(namespace, _)| namespace.clone())
             .collect();
-        let placement = root.manifest.placement.clone().unwrap_or_default();
         if placement.keys().cloned().collect::<BTreeSet<_>>() != expected {
             return Err(invalid(
                 deployment,
@@ -100,7 +98,7 @@ impl Loader {
             && self
                 .instances
                 .values()
-                .any(|instance| instance.manifest.run.is_some())
+                .any(|instance| instance.declaration.run.is_some())
         {
             return Err(invalid(deployment, MIXED));
         }

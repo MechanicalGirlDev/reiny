@@ -21,7 +21,7 @@ impl Loader {
         let mut port_types = BTreeMap::new();
         let mut terminals = BTreeMap::new();
         for (namespace, instance) in &self.instances {
-            for (name, port) in &instance.manifest.inputs {
+            for (name, port) in &instance.declaration.inputs {
                 port_types.insert(
                     PortAddress {
                         namespace: namespace.clone(),
@@ -31,21 +31,21 @@ impl Loader {
                     port.contract(),
                 );
             }
-            for (name, port) in &instance.manifest.outputs {
+            for (name, port) in &instance.declaration.outputs {
                 let address = PortAddress {
                     namespace: namespace.clone(),
                     input: false,
                     name: name.clone(),
                 };
                 port_types.insert(address.clone(), port.contract());
-                if instance.manifest.run.is_some() || instance.manifest.component.is_some() {
+                if instance.declaration.run.is_some() || instance.declaration.component.is_some() {
                     terminals.insert(address, port.contract());
                 } else if let Some(from) = &port.from {
                     let sources = self.references(namespace, &address, from)?;
                     edges.insert(address, sources);
                 }
             }
-            for (child, call) in &instance.manifest.modules {
+            for (child, call) in &instance.declaration.modules {
                 for (name, port) in &call.inputs {
                     let from = port
                         .from
@@ -93,7 +93,7 @@ impl Loader {
             if let Some(node) = instance.executable(namespace, &resolved, connections)? {
                 nodes.push(node);
             }
-            if let Some(spec) = &instance.manifest.component {
+            if let Some(spec) = &instance.declaration.component {
                 let mut component = spec.clone();
                 instance.resolve_config(&mut component.config, namespace)?;
                 components.push(ComponentModule {
