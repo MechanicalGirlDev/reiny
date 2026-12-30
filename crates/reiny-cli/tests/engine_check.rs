@@ -284,11 +284,28 @@ fn another_engine(deployment: &Deployment, child: &str) -> String {
 
 #[test]
 fn an_owned_child_that_reports_another_engine_is_stopped() -> Result<()> {
+    a_child_is_stopped_for(Some("link"), "`link`")
+}
+
+/// A report that names no engine is told by that, not by what else is wrong with it.
+#[test]
+fn an_owned_child_that_reports_no_engine_is_stopped() -> Result<()> {
+    a_child_is_stopped_for(None, "`none`")
+}
+
+fn a_child_is_stopped_for(engine: Option<&str>, named: &str) -> Result<()> {
     let deployment = Deployment::new("parent-of-another")?;
     let child = format!("{}/parent/owned/driver", deployment.name);
+    let mut report: Value = serde_json::from_str(&another_engine(&deployment, &child))?;
+    match engine {
+        Some(engine) => report["engine"] = engine.into(),
+        None => {
+            report.as_object_mut().context("report")?.remove("engine");
+        }
+    }
     std::fs::write(
         deployment.root.path().join("child.report"),
-        another_engine(&deployment, &child),
+        report.to_string(),
     )?;
     let apply = Command::new(BIN)
         .args(["apply", "--detach", "--ready-timeout", "25"])
@@ -309,10 +326,7 @@ fn an_owned_child_that_reports_another_engine_is_stopped() -> Result<()> {
         stderr(&applied)
     );
     let said = deployment.read("child.ready")?;
-    assert!(
-        said.contains("`zenoh`") && said.contains("`link`"),
-        "{said}"
-    );
+    assert!(said.contains("`zenoh`") && said.contains(named), "{said}");
     deployment.read("parent.refused")?;
     let gone = Instant::now() + PATIENCE;
     while Path::new(&format!("/proc/{}", pid.trim())).exists() {

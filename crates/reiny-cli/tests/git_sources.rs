@@ -756,6 +756,12 @@ fn leaf_workspace(directory: &Path, prefix: &str) {
              std::fs::write(file, std::env::var(\"PROFILE\").unwrap()).unwrap();\n}\n",
         );
     }
+    // Version 5 builds with `--locked`.
+    let locked = command(env!("CARGO"), directory)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(locked.status.success(), "{}", output_text(&locked));
 }
 
 /// Cargo finds the binaries of a leaf, and only a build from a fetched checkout is told to
@@ -889,4 +895,41 @@ fn preparing_version_5_builds_a_host_outside_the_default_members() {
         .unwrap();
 
     assert!(output.status.success(), "{}", output_text(&output));
+}
+
+/// Version 5 never writes a lock file: a package without one is not built.
+#[test]
+fn preparing_version_5_needs_the_lock_file() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    write(
+        dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"unlocked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+    );
+    write(dir.path(), "src/main.rs", "fn main() {}\n");
+    write(
+        dir.path(),
+        "main.yaml",
+        "version: 5\nimpl: {bin: unlocked}\n",
+    );
+    write(
+        dir.path(),
+        "deployment.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {cargo: {profile: dev}}}\n\
+         modules: {a: {source: .}}\n",
+    );
+
+    let output = command(REINY, dir.path())
+        .args(["prepare", ".", "--out", "plan.json"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        output_text(&output).contains("--locked"),
+        "{}",
+        output_text(&output)
+    );
+    assert!(!dir.path().join("Cargo.lock").exists());
 }

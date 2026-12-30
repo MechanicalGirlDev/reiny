@@ -153,7 +153,7 @@ impl Session {
         );
         ensure!(
             proof.compatibility == Compatibility::current(3),
-            "host compatibility mismatch"
+            "host compatibility mismatch: rebuild it with this release of reiny"
         );
         ensure!(
             proof.registrations.len() <= 1024

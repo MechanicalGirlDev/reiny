@@ -149,7 +149,10 @@ fn rejected_before_run() -> Result<()> {
         (Fault::Digest, "identity"),
         (Fault::Generation, "identity"),
         (Fault::Sequence, "sequence"),
-        (Fault::Compatibility, "compatibility"),
+        (
+            Fault::Compatibility,
+            "rebuild it with this release of reiny",
+        ),
         (Fault::DuplicateJson, "duplicate"),
         (Fault::NestedDuplicateJson, "duplicate"),
         (Fault::Oversize, "frame"),

@@ -133,6 +133,7 @@ fn init_goes_on_where_both_files_are() -> Result<()> {
 
     let output = Command::new(BIN)
         .args(["init", "--name", "demo"])
+        .env("CARGO", "true")
         .current_dir(directory.path())
         .output()?;
 

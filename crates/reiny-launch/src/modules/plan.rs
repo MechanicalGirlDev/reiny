@@ -333,6 +333,9 @@ impl DeploymentPlan {
 /// without building artifacts or starting processes. Schema catalogs are not read.
 pub fn check_manifest(path: &Path) -> Result<Option<DeploymentPlan>, ModuleError> {
     let path = manifest_path(path)?;
+    if v5::declares_version_5(&path) {
+        return v5::check(&path);
+    }
     let manifest = read_manifest(&path)?;
     if manifest.deployment.is_some() {
         DeploymentPlan::resolve(path, manifest, false, None).map(Some)

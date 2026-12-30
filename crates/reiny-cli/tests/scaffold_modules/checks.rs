@@ -121,3 +121,79 @@ fn schema_check_discovers_catalog_when_nearest_module_is_runtime_only() {
     // Then
     assert!(!sandbox.0.join(".reiny/build").exists());
 }
+
+/// The files of a version 5 project: a root, a composite and a leaf.
+fn five(sandbox: &Sandbox, engine: &str) {
+    for directory in ["pair", "one"] {
+        std::fs::create_dir(sandbox.0.join(directory)).unwrap();
+    }
+    for (file, text) in [
+        (
+            "deployment.yaml",
+            format!(
+                "version: 5\ndeployment: demo\nengine: {engine}\n\
+                 providers: {{p: {{cargo: {{}}}}}}\nmodules: {{pair: {{source: pair}}}}\n"
+            ),
+        ),
+        (
+            "pair/main.yaml",
+            "version: 5\nmodules: {a: {source: ../one}}\n".into(),
+        ),
+        (
+            "one/main.yaml",
+            "version: 5\nimpl: {bin: absent}\nout: {state: test.State}\n".into(),
+        ),
+    ] {
+        std::fs::write(sandbox.0.join(file), text).unwrap();
+    }
+}
+
+#[test]
+fn check_reads_version_5_roots_composites_and_leaves() {
+    let sandbox = Sandbox::new();
+    five(&sandbox, "zenoh");
+
+    for path in [".", "deployment.yaml", "pair/main.yaml", "one/main.yaml"] {
+        sandbox.success(&["check", path]);
+    }
+    let output = sandbox.run(&["check"]);
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        said.contains("deployment: demo (1 executable modules"),
+        "{said}"
+    );
+    assert!(!sandbox.0.join(".reiny/build").exists());
+}
+
+#[test]
+fn check_refuses_what_the_other_commands_refuse() {
+    let sandbox = Sandbox::new();
+    five(&sandbox, "link");
+    let said = |path: &str| {
+        let output = sandbox.run(&["check", path]);
+        assert!(!output.status.success(), "{path}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert!(said(".").contains("only watch `zenoh`"));
+
+    // Two roots in one directory.
+    std::fs::write(
+        sandbox.0.join("main.yaml"),
+        "version: 5\ndeployment: demo\n",
+    )
+    .unwrap();
+    assert!(said(".").contains("main.yaml"));
+
+    let leaf = sandbox.0.join("one/main.yaml");
+    for (text, named) in [
+        ("version: 5\nimpl: {bin: a}\nrestart: always\n", "restart"),
+        (
+            "version: 5\nimpl: {bin: a}\nout: {'a b': test.State}\n",
+            "a b",
+        ),
+    ] {
+        std::fs::write(&leaf, text).unwrap();
+        let message = said("one/main.yaml");
+        assert!(message.contains(named), "{named}: {message}");
+    }
+}

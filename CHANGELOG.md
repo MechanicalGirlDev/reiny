@@ -35,6 +35,12 @@ are new required methods.
   the prepared file of a version 5 deployment has version 3.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.
 - `reiny init` refuses a directory that has a `deployment.yaml` and no `main.yaml`.
+- **Breaking:** `reiny new` and `init` write a version 5 project: `deployment.yaml` (the
+  root) and `main.yaml` (the module), and run `cargo fetch` for the `Cargo.lock`. The module
+  is then `<name>/<name>` in keys and status. `init` refuses a directory whose `main.yaml`
+  has `deployment`.
+- `reiny check` reads version 5.
+- A version 5 `cargo` provider builds with `--locked`.
 - The readiness report is version 4 and names the engine in its new field `engine`; nothing
   compares it yet. Code that builds a `ModuleReport` has to set `engine`.
 - **Stop every deployment with `reiny stop` before you update.** A running 0.12 owner stays

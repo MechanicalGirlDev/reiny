@@ -251,8 +251,12 @@ fn init_of_a_locked_package_stays_buildable() {
     write(&dir, "src/main.rs", "fn main() {}\n");
     succeed(env!("CARGO"), &dir, &["generate-lockfile", "--offline"]);
     succeed(REINY, &dir, &["init"]);
-    let manifest = std::fs::read_to_string(dir.join("main.yaml")).unwrap();
-    assert!(manifest.contains("locked: false"), "{manifest}");
+    // What a version 5 `cargo` provider asks of the lock file.
+    succeed(
+        env!("CARGO"),
+        &dir,
+        &["metadata", "--locked", "--offline", "--format-version", "1"],
+    );
 }
 
 #[test]
