@@ -553,6 +553,28 @@ fn another_engine_is_refused_before_a_session_is_opened() -> Result<()> {
             "{command:?}: {said}"
         );
     }
+    // `bridge` has a subcommand: one flag may stand before it and the other behind it.
+    for [before, behind] in [
+        ["--zenoh-config", "--engine-config"],
+        ["--engine-config", "--zenoh-config"],
+    ] {
+        let output = Command::new(BIN)
+            .args([
+                "bridge",
+                "--connect",
+                &endpoint,
+                "--module-bindings",
+                "none.json",
+            ])
+            .args([before, "a.json", "udp", "127.0.0.1:0", behind, "b.json"])
+            .stdin(Stdio::null())
+            .output()?;
+        let said = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.code() == Some(2) && said.contains("cannot be used with"),
+            "bridge {before} udp {behind}: {said}"
+        );
+    }
     ensure!(
         bus.accept().is_err(),
         "a refused command reached for the bus"

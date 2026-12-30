@@ -12,7 +12,7 @@ fn write(root: &Path, relative: &str, text: &str) {
 }
 
 const PROVIDERS: &str =
-    "version: 3\ndeployment: robot\nproviders:\n  process: {type: process, bin_dir: bin}\n";
+    "version: 5\ndeployment: robot\nengine: zenoh\nproviders:\n  process: {bin_dir: bin}\n";
 
 /// Load a deployment of `main.yaml` next to a source and a sink, and require an error
 /// that names `file` and `key`.
@@ -22,12 +22,12 @@ fn rejects(main: &str, file: &str, key: &str) {
     write(
         root,
         "source/main.yaml",
-        "version: 3\nout: {state: {type: a.State}}\nrun: {provider: process, bin: source}\n",
+        "version: 5\nimpl: {bin: source}\nout: {state: a.State}\n",
     );
     write(
         root,
         "sink/main.yaml",
-        "version: 3\nin: {state: {type: a.State}}\nrun: {provider: process, bin: sink}\n",
+        "version: 5\nimpl: {bin: sink}\nin: {state: a.State}\n",
     );
     write(root, "main.yaml", main);
     let error = DeploymentPlan::load(root, false)
@@ -53,21 +53,35 @@ fn a_module_name() {
 fn an_input_connection() {
     rejects(
         &format!(
-            "{PROVIDERS}modules:\n  real: {{source: source}}\n  sim: {{source: source}}\n  sink:\n    source: sink\n    in:\n      state: {{from: real.state}}\n      state: {{from: sim.state}}\n"
+            "{PROVIDERS}modules:\n  real: {{source: source}}\n  sim: {{source: source}}\n  sink:\n    source: sink\n    in:\n      state: real.state\n      state: sim.state\n"
         ),
         "main.yaml",
         "state",
     );
 }
 
+/// A port is declared in the leaf, which has its own words for it.
 #[test]
 fn a_port_declaration() {
-    rejects(
-        &format!(
-            "{PROVIDERS}run: {{provider: process, bin: node}}\nout:\n  state: {{type: a.State, retention: last}}\n  state: {{type: a.State}}\n"
-        ),
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path();
+    write(
+        root,
         "main.yaml",
-        "state",
+        &format!("{PROVIDERS}modules:\n  node: {{source: node}}\n"),
+    );
+    write(
+        root,
+        "node/main.yaml",
+        "version: 5\nimpl: {bin: node}\nout:\n  state: {type: a.State, retention: last}\n  state: a.State\n",
+    );
+    let error = DeploymentPlan::load(root, false)
+        .map(|plan| format!("accepted: {:?}", plan.connections))
+        .expect_err("two ports of one name")
+        .to_string();
+    assert!(
+        error.contains("node/main.yaml") && error.contains(r#"duplicate entry with key "state""#),
+        "{error}"
     );
 }
 
@@ -92,7 +106,7 @@ fn a_git_lock_entry() {
     write(
         dir.path(),
         "main.yaml",
-        &format!("{PROVIDERS}run: {{provider: process, bin: node}}\n"),
+        &format!("{PROVIDERS}modules:\n  cam: {{source: source}}\n"),
     );
     write(
         dir.path(),

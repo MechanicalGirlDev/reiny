@@ -126,6 +126,32 @@ fn refused(apply: Result<String>, reason: &str) -> Result<()> {
     Ok(())
 }
 
+/// Only version 4 has resources.
+pub(super) fn changed_resources_alone_restart_nothing() -> Result<()> {
+    let net = Net::new()?;
+    let main = Deployment::new(&net, "resources")?;
+    let live = Live {
+        net: &net,
+        deployment: &main,
+    };
+    let mut layout = Layout::new(&HOSTS, false);
+    layout.four = true;
+    live.change(&layout)?;
+    net.events.grows(&ALL, 3)?;
+
+    let before = live.processes()?;
+    layout.resource = true;
+    live.change(&layout)?;
+    live.replaced(&before, &[])?;
+    let resources = main.status()?["resources"].clone();
+    ensure!(
+        resources.as_object().is_some_and(|shown| shown.len() == 1),
+        "the new resources are not shown: {resources}"
+    );
+    println!("changed resources alone restart nothing and are adopted: passed");
+    Ok(())
+}
+
 pub(super) fn only_the_affected_hosts_are_replaced() -> Result<()> {
     let net = Net::new()?;
     let main = Deployment::new(&net, "main")?;
@@ -145,16 +171,6 @@ pub(super) fn only_the_affected_hosts_are_replaced() -> Result<()> {
     println!("a changed host is replaced alone: passed");
 
     let before = live.processes()?;
-    layout.resource = true;
-    live.change(&layout)?;
-    live.replaced(&before, &[])?;
-    let resources = main.status()?["resources"].clone();
-    ensure!(
-        resources.as_object().is_some_and(|shown| shown.len() == 1),
-        "the new resources are not shown: {resources}"
-    );
-    println!("changed resources alone restart nothing and are adopted: passed");
-
     signal(net.events.pid("source").context("source")?, "-KILL")?;
     wait("the crash to be seen", || {
         Ok(!live.processes()?.contains_key(PRODUCER))

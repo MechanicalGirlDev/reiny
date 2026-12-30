@@ -53,7 +53,7 @@ fn module(root: &Path) -> Result<()> {
     std::fs::create_dir(root.join("node"))?;
     std::fs::write(
         root.join("node/main.yaml"),
-        "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+        "version: 5\nimpl: {bin: idle}\n",
     )?;
     std::fs::write(root.join("bin/idle"), "#!/bin/sh\nexec sleep 90\n")?;
     std::fs::set_permissions(
@@ -68,9 +68,8 @@ fn manifest(root: &Path, zenoh: &str) -> Result<()> {
     std::fs::write(
         root.join("main.yaml"),
         format!(
-            "version: 3\ndeployment: test-signal-{}\nproviders:\n  process:\n    type: process\n    \
-             bin_dir: bin\n    zenoh_config: {zenoh}\nin: {{}}\nout: {{}}\nmodules:\n  node:\n    \
-             source: node\n    in: {{}}\n    out: {{}}\n",
+            "version: 5\ndeployment: test-signal-{}\nengine: zenoh\nengine_config: {zenoh}\n\
+             providers:\n  process: {{bin_dir: bin}}\nmodules:\n  node: {{source: node}}\n",
             name.trim_start_matches('.')
         ),
     )?;

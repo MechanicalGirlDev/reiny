@@ -52,7 +52,7 @@ pub(super) async fn cargo_built_hosts(hosts: &Hosts, hub: &str) -> Result<()> {
     drop((first, second));
     let domain = format!("five-{}", std::process::id());
     write(
-        "main.yaml",
+        "deployment.yaml",
         format!(
             "version: 5\ndeployment: placement\ndomain: {domain}\nengine: zenoh\n\
              providers: {{p: {{cargo: {{profile: dev}}}}}}\n\

@@ -8,21 +8,34 @@ use super::fixture::{Events, Fixture, Hosts, success};
 pub(super) async fn delivery_and_rejection(hosts: &Hosts, endpoint: &str) -> Result<()> {
     for local in [false, true] {
         let mut events = Events::listen().await?;
-        let fixture = Fixture::new(hosts, endpoint, &events.address, false, "1")?;
-        let path = fixture.path().join("main.yaml");
+        // Version 5 has no `transport`: the isolated host stays version 4.
+        let fixture = if local {
+            Fixture::four(hosts, endpoint, &events.address, false, "1")?
+        } else {
+            Fixture::new(hosts, endpoint, &events.address, false, "1")?
+        };
+        let path = fixture.path().join(if local {
+            "main.yaml"
+        } else {
+            "deployment.yaml"
+        });
         let mut manifest: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-        manifest["providers"] = json!({
-            "combined": {"type": "process", "bin_dir": hosts.binaries}
-        });
-        manifest["component_hosts"] = json!({
-            "combined": {"provider": "combined", "bin": "placement-local"}
-        });
         if local {
-            manifest["component_hosts"]["combined"]["transport"] = "local".into();
+            manifest["providers"] = json!({
+                "combined": {"type": "process", "bin_dir": hosts.binaries}
+            });
+            manifest["component_hosts"] = json!({
+                "combined": {"provider": "combined", "bin": "placement-local", "transport": "local"}
+            });
+            manifest["placement"] = json!({
+                "placement/sender": "combined", "placement/receiver": "combined"
+            });
+        } else {
+            manifest["hosts"] = json!({"combined": {"bin": "placement-local"}});
+            for role in ["sender", "receiver"] {
+                manifest["modules"][role]["host"] = "combined".into();
+            }
         }
-        manifest["placement"] = json!({
-            "placement/sender": "combined", "placement/receiver": "combined"
-        });
         std::fs::write(&path, serde_yaml::to_string(&manifest)?)?;
         fixture.prepare().await?;
         success(&fixture.apply().await?, "same-host shared delivery")?;
@@ -63,7 +76,7 @@ pub(super) async fn delivery_and_rejection(hosts: &Hosts, endpoint: &str) -> Res
 
     for isolated in ["producer", "consumer"] {
         let mut events = Events::listen().await?;
-        let fixture = Fixture::new(hosts, endpoint, &events.address, false, "1")?;
+        let fixture = Fixture::four(hosts, endpoint, &events.address, false, "1")?;
         let path = fixture.path().join("main.yaml");
         let mut manifest: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
         manifest["component_hosts"][isolated]["transport"] = "local".into();

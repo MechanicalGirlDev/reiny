@@ -143,7 +143,7 @@ async fn normal_delivery(hosts: &Hosts, endpoint: &str) -> Result<()> {
     fixture.prepare().await?;
     let prepared: Value =
         serde_json::from_slice(&std::fs::read(fixture.path().join("prepared.json"))?)?;
-    assert_eq!(prepared["version"], 2);
+    assert_eq!(prepared["version"], 3);
     let (applied, released) = tokio::join!(fixture.apply(), async {
         let _sender = events.wait("sender", "prepared").await?;
         let _receiver = events.wait("receiver", "prepared").await?;

@@ -70,16 +70,42 @@ fn run(cli: &str, root: &Path, args: &[&str]) -> Result<(Option<i32>, String)> {
     Ok((status.code(), said))
 }
 
+/// The files of the deployment, in `version`.
+fn files(root: &Path, version: u32) -> Result<()> {
+    // Each test runs its own deployment, also beside the others.
+    let name = root
+        .file_name()
+        .context("temporary directory")?
+        .to_string_lossy()
+        .trim_start_matches('.')
+        .to_owned();
+    let (leaf, rest) = if version == 3 {
+        (
+            "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
+            "providers:\n  process: {type: process, bin_dir: bin, zenoh_config: z.json5}\n\
+             modules:\n  node: {source: node, in: {}, out: {}}\n",
+        )
+    } else {
+        (
+            "version: 5\nimpl: {bin: idle}\n",
+            "engine: zenoh\nengine_config: z.json5\nproviders:\n  process: {bin_dir: bin}\n\
+             modules:\n  node: {source: node}\n",
+        )
+    };
+    std::fs::write(root.join("node/main.yaml"), leaf)?;
+    std::fs::write(
+        root.join("main.yaml"),
+        format!("version: {version}\ndeployment: released-{name}\n{rest}"),
+    )?;
+    Ok(())
+}
+
 /// An owner of one idle module, run by `cli`.
 fn owner(cli: &str) -> Result<Owner> {
     let directory = tempfile::tempdir()?;
     let root = std::fs::canonicalize(directory.path())?;
     std::fs::create_dir(root.join("bin"))?;
     std::fs::create_dir(root.join("node"))?;
-    std::fs::write(
-        root.join("node/main.yaml"),
-        "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
-    )?;
     std::fs::write(root.join("bin/idle"), "#!/bin/sh\nexec sleep 300\n")?;
     std::fs::set_permissions(
         root.join("bin/idle"),
@@ -89,21 +115,11 @@ fn owner(cli: &str) -> Result<Owner> {
         root.join("z.json5"),
         "{ scouting: { multicast: { enabled: false } }, listen: { endpoints: [] } }",
     )?;
-    // Each test runs its own deployment, also beside the others.
-    let name = root
-        .file_name()
-        .context("temporary directory")?
-        .to_string_lossy()
-        .trim_start_matches('.')
-        .to_owned();
-    std::fs::write(
-        root.join("main.yaml"),
-        format!(
-            "version: 3\ndeployment: released-{name}\nproviders:\n  process: {{type: process, \
-             bin_dir: bin, zenoh_config: z.json5}}\nmodules:\n  node: {{source: node, in: {{}}, \
-             out: {{}}}}\n",
-        ),
-    )?;
+    if cli == NEW {
+        files(&root, 5)?;
+    } else {
+        files(&root, 3)?;
+    }
     let prepared = DeploymentPlan::load(&root, false)?.prepare()?;
     std::fs::write(root.join("owner.json"), serde_json::to_vec(&prepared)?)?;
     let child = Command::new(cli)
@@ -154,6 +170,7 @@ fn the_new_cli_with_a_released_owner() -> Result<()> {
     let mut owner = owner(&old()?)?;
     let root = owner.root.clone();
     let module = owner.module.clone().context("module")?;
+    files(&root, 5)?;
 
     let (code, said) = run(NEW, &root, &["status", "--json"])?;
     ensure!(code == Some(0) && said.contains("\"version\": 2"), "{said}");
@@ -177,9 +194,12 @@ fn a_released_cli_with_the_new_owner() -> Result<()> {
     let mut owner = owner(NEW)?;
     let root = owner.root.clone();
     let module = owner.module.clone().context("module")?;
+    // It reads version 3 only: past its parser, it meets the owner.
+    files(&root, 3)?;
 
     run(&old, &root, &["status", "--json"])?;
-    run(&old, &root, &["apply", "--detach"])?;
+    let (_, said) = run(&old, &root, &["apply", "--detach"])?;
+    ensure!(said.contains("already has an owner"), "{said}");
     ensure!(
         signal("-0", &module) && owner.child.try_wait()?.is_none(),
         "the old apply stopped something"
@@ -195,6 +215,7 @@ fn a_hung_or_dead_released_owner() -> Result<()> {
     let root = owner.root.clone();
     let pid = owner.child.id().to_string();
     let module = owner.module.clone().context("module")?;
+    files(&root, 5)?;
 
     ensure!(signal("-STOP", &pid), "stopping the owner");
     let (code, said) = run(NEW, &root, &["status", "--json"])?;

@@ -191,7 +191,8 @@ impl Deployment {
             .context("Zenoh listener")?;
         std::fs::write(
             root.path().join("zenoh.json"),
-            json!({ "mode": "client", "scouting": scouting }).to_string(),
+            json!({ "mode": "client", "scouting": scouting, "connect": { "endpoints": [endpoint] } })
+                .to_string(),
         )?;
         std::fs::create_dir(root.path().join("bin"))?;
         let script = root.path().join("bin/module");
@@ -205,16 +206,16 @@ impl Deployment {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         std::fs::create_dir(root.path().join(mode))?;
         std::fs::write(
+            root.path().join(mode).join("main.yaml"),
+            "version: 5\nimpl: {bin: module}\nout: {value: t.Sample}\n",
+        )?;
+        std::fs::write(
             root.path().join("main.yaml"),
             serde_yaml::to_string(&json!({
-                "version": 3, "deployment": name,
-                "providers": { "local": {
-                    "type": "process", "bin_dir": "bin",
-                    "zenoh_config": "zenoh.json", "connect": [endpoint],
-                }},
-                "modules": Value::Object(
-                    [(mode.to_owned(), json!({ "source": mode }))].into_iter().collect()
-                ),
+                "version": 5, "deployment": name,
+                "engine": "zenoh", "engine_config": "zenoh.json",
+                "providers": { "local": { "bin_dir": "bin" }},
+                "modules": {},
             }))?,
         )?;
         let deployment = Self {
@@ -227,27 +228,23 @@ impl Deployment {
         Ok(deployment)
     }
 
-    /// Write the module's manifest; another `revision` is another fingerprint.
+    /// Write how the root calls the module; another `revision` is another fingerprint.
     fn manifest(&self, on_failure: &str, revision: &str) -> Result<()> {
-        let mut manifest = json!({
-            "version": 3,
-            "run": {
-                "provider": "local", "bin": "module", "on_failure": on_failure,
-                "args": [
-                    format!("mode={}", self.mode),
-                    format!("root={}", self.root.path().display()),
-                    format!("revision={revision}"),
-                ],
-            },
-            "out": { "value": { "type": "t.Sample" } },
+        let mut call = json!({
+            "source": self.mode, "on_failure": on_failure,
+            "args": [
+                format!("mode={}", self.mode),
+                format!("root={}", self.root.path().display()),
+                format!("revision={revision}"),
+            ],
         });
         if on_failure == "report" {
-            manifest["run"]["restart"] = json!("on_failure");
+            call["restart"] = json!("on_failure");
         }
-        std::fs::write(
-            self.root.path().join(self.mode).join("main.yaml"),
-            serde_yaml::to_string(&manifest)?,
-        )?;
+        let path = self.root.path().join("main.yaml");
+        let mut root: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        root["modules"][self.mode] = call;
+        std::fs::write(path, serde_yaml::to_string(&root)?)?;
         Ok(())
     }
 
@@ -562,13 +559,15 @@ fn what_is_left_after_a_stop_refuses_the_next_apply_as_a_whole() -> Result<()> {
 fn with_another(deployment: &Deployment) -> Result<()> {
     let root = deployment.root.path();
     let mut main: Value = serde_yaml::from_str(&std::fs::read_to_string(root.join("main.yaml"))?)?;
-    main["modules"]["lingers"] = json!({ "source": "lingers" });
+    let mut call = main["modules"][deployment.mode].clone();
+    call["source"] = json!("lingers");
+    call["args"][0] = json!("mode=lingers");
+    main["modules"]["lingers"] = call;
     std::fs::write(root.join("main.yaml"), serde_yaml::to_string(&main)?)?;
-    let manifest = std::fs::read_to_string(root.join(deployment.mode).join("main.yaml"))?;
     std::fs::create_dir(root.join("lingers"))?;
-    std::fs::write(
+    std::fs::copy(
+        root.join(deployment.mode).join("main.yaml"),
         root.join("lingers/main.yaml"),
-        manifest.replace("mode=keeps", "mode=lingers"),
     )?;
     Ok(())
 }

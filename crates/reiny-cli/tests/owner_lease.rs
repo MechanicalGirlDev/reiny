@@ -100,11 +100,13 @@ mod unix {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("owner-lease-{}-{nanos}", std::process::id());
         std::fs::write(
-            root.join("main.yaml"),
+            root.join("deployment.yaml"),
             format!(
-                "version: 3\ndeployment: {name}\ndomain: {name}\nproviders:\n  process: {{type: process, bin_dir: bin, zenoh_config: zenoh.json5}}\nrun: {{provider: process, bin: module}}\n"
+                "version: 5\ndeployment: {name}\ndomain: {name}\nengine: zenoh\nengine_config: zenoh.json5\n\
+                 providers:\n  process: {{bin_dir: bin}}\nmodules:\n  module: {{source: .}}\n"
             ),
         )?;
+        std::fs::write(root.join("main.yaml"), "version: 5\nimpl: {bin: module}\n")?;
         let (reserved, port) = reserve()?;
         let endpoint =
             format!("{{ exit_on_failure: false, endpoints: [\"tcp/127.0.0.1:{port}\"] }}");
