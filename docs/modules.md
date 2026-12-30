@@ -1859,3 +1859,22 @@ answer `status`.
   update), hosts over SSH (an unresolved remote run refuses the start already), a
   container that shares neither directory, and Windows, where the job object ends the
   modules with their owner. On file systems without `flock` semantics this is untried.
+
+## The engine of a version 5 deployment
+
+A version 5 deployment names its engine (`engine`) and, per call or host, the settings file
+of it (`engine_config`). The launcher starts every program with `--engine <id>` and, where
+there is a file, `--engine-config <path>`, and an owned child is given the same.
+
+- A program built on another engine ends before it opens it.
+- A readiness report that names another engine, or none, is an invalid report: the module
+  is stopped, not restarted, and `on_failure` decides what happens to the rest. An owned
+  child is checked by its parent in the same way.
+- The bindings of such a deployment have version 4. A program built with reiny 0.12 refuses
+  them before it opens its engine. Rebuild every program before you move to version 5.
+
+One case is not covered: a program that opens its engine itself, before it reads the
+bindings, is on the bus until it reads them. It ignores `--engine` and `--engine-config`, so
+it is there with the default settings of its engine.
+
+The `reiny` CLI watches `zenoh` deployments only, and refuses another `engine`.

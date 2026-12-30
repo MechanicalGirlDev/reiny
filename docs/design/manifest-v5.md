@@ -549,6 +549,10 @@ The engine is compared before the general validation, so the module error reads:
 
 `ProcessStepOwner` also reads reports (`component/process/stepping/step_owner/preparation.rs:42`); it is a Rust API without a deployment engine and does not compare ids. HS and AP neither construct nor parse `ModuleReport`, and no consumer implements Reiny's `Engine` trait. character-engine's `docker/smoke-runtime.sh:50` asserts `.report.version == 3` and has to change.
 
+### What the owner checks of a plan
+
+The owner checks a plan (`validate_prepared`) before it starts its first process and before a new plan stops or replaces one: the frozen files and fingerprints, and, where the plan names an engine, that its process modules have bindings of version 4. A check that has to come before anything is stopped belongs there.
+
 ### Failed starts
 
 This rule knows nothing about engines and is implemented for today's version 3 deployments (PR 0). Before it, a module that exited, under `on_failure: report` with `restart: on_failure` or `always`, was restarted without limit, with a delay doubling from 200 ms to 25.6 s (`deployment/owner.rs:886-923`).
@@ -862,7 +866,7 @@ Decided by nop on 2026-12-22:
 | restart behaviour | changes for every manifest version (section 8) |
 | `plan --json` | node `run.*` / `provider.type` / `bin_dir` / `bindings` / `connections` keep their names; `provider.zenoh_config` / `connect` disappear and nodes gain `engine_config` |
 | `lock.yaml`, `reiny update` | unchanged (version 1, same fields and pinning rules) |
-| `prepare` / prepared file | stored types change, so `PREPARED_FILE_VERSION` goes 2 to 3; the fingerprint includes the engine id and config content. Git sources resolve from the lock as today |
+| `prepare` / prepared file | stored types change, so the prepared file of a version 5 deployment has version 3, from a constant of its own (`PREPARED_FILE_VERSION` stays 2 for versions 3 and 4); the fingerprint includes the engine id and config content. Git sources resolve from the lock as today |
 | `bundle` | section 6 |
 | `reiny new` / `init` / `check` / `build` | two files and the root lookup of section 5 |
 | `docs/modules.md`, `docs/main.schema.yaml`, CHANGELOG | rewritten |
