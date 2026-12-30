@@ -18,9 +18,9 @@ and `reiny-launch` only.
 ### Drivers: `latest: 1` does not keep old commands away after a freeze
 
 This is not new, but the documentation said otherwise. When a whole process or its host has
-stood still (SIGSTOP, a debugger, a suspended machine), the commands sent meanwhile arrive
-afterwards in a burst, also with `buffer: { latest: 1 }`, and they are as old as the stop was
-long. A driver must check the age of a command itself and not act on an old one; see
+stood still (SIGSTOP, a debugger, a suspended machine), the commands sent meanwhile can
+arrive afterwards in a burst, also with `buffer: { latest: 1 }`, the oldest as old as the stop
+was long. A driver must check the age of a command itself and not act on an old one; see
 `docs/modules.md`.
 
 ### Fixed: a stop right after a fault, on a bus that loses answers, ends the driver last
@@ -75,7 +75,8 @@ as before.
 
 ### Known limits
 
-Those of 0.12.4 stay, besides the gaps named above.
+Those of 0.12.4 stay, besides the gaps named above. One of them, taken over from 0.12.3, is
+fixed here: a stop right after a fault on a bus that loses only the answers.
 
 ## 0.12.4 - 2026-12-30
 
