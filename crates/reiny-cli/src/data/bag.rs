@@ -31,8 +31,8 @@ use reiny::bindings::{PortKind, Replay};
 use reiny_engine_zenoh::zenoh::{self, Wait};
 
 use crate::bus::{
-    BusArgs, KEY_ROOT, KeyParts, contract_schema, input_keys, input_policy, key_source, output_key,
-    schema_fingerprint, verify_fingerprint,
+    BusArgs, KEY_ROOT, KeyParts, contract_schemas, input_keys, input_policy, key_source,
+    output_key, schema_fingerprint, verify_fingerprint,
 };
 
 #[derive(Args)]
@@ -110,14 +110,43 @@ fn record(args: &RecordArgs) -> Result<()> {
     let domain = args.bus.domain();
     let contracts = record_contracts(args, &bindings, &domain)?;
     let (session, _) = args.bus.open()?;
-    let mut schemas = BTreeMap::new();
-    let mut fingerprints = BTreeMap::new();
-    for (key, contract) in &contracts {
-        let (fqn, set) = contract_schema(&session, key, contract)?;
-        fingerprints.insert(key.clone(), schema_fingerprint(&set, &fqn)?);
-        schemas.insert(key.clone(), (fqn, set));
+    // Before the wait for the publishers, so that a signal or a stop of the module ends it.
+    let (runtime, cloudy) = args.bus.context(session.clone(), bindings.clone())?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let signalled = Arc::new(std::sync::OnceLock::new());
+    crate::signals::on_stop({
+        let stop = Arc::clone(&stop);
+        let signalled = Arc::clone(&signalled);
+        move |signal| {
+            let _ = signalled.set(signal);
+            stop.store(true, Ordering::SeqCst);
+        }
+    })?;
+    // Leave on a signal, --duration or a stop of the module.
+    let module_stopping = Arc::new(AtomicBool::new(false));
+    {
+        let cloudy = Arc::clone(&cloudy);
+        let stop = Arc::clone(&stop);
+        let module_stopping = Arc::clone(&module_stopping);
+        runtime.spawn(async move {
+            cloudy.shutdown().await;
+            module_stopping.store(true, Ordering::SeqCst);
+            stop.store(true, Ordering::SeqCst);
+        });
     }
-    let (runtime, cloudy) = args.bus.context(session, bindings.clone())?;
+    let found = contract_schemas(&session, &contracts, &|| stop.load(Ordering::SeqCst))?;
+    drop(session);
+    let Some(schemas) = found.filter(|_| !stop.load(Ordering::SeqCst)) else {
+        anyhow::ensure!(
+            !cloudy.transport_closed(),
+            "the transport closed before recording; no file written"
+        );
+        return stopped_before_recording(signalled.get().copied());
+    };
+    let mut fingerprints = BTreeMap::new();
+    for (key, (fqn, set)) in &schemas {
+        fingerprints.insert(key.clone(), schema_fingerprint(set, fqn)?);
+    }
     // Before the inputs: what arrives from their declaration on goes into it.
     let queue = queue::Queue::new(queue::QUEUE_BYTES);
     let inputs = record_inputs(&cloudy, &bindings, &domain, &fingerprints, &queue.intake)?;
@@ -131,12 +160,6 @@ fn record(args: &RecordArgs) -> Result<()> {
     let created = file
         .try_clone()
         .with_context(|| format!("creating {}", out.display()))?;
-    let stop = Arc::new(AtomicBool::new(false));
-    // As soon as there is a file, so that no signal leaves it unfinished.
-    crate::signals::on_stop({
-        let stop = Arc::clone(&stop);
-        move |_| stop.store(true, Ordering::SeqCst)
-    })?;
     let file = std::io::BufWriter::new(file);
     let writer = mcap::Writer::with_options(
         file,
@@ -154,18 +177,6 @@ fn record(args: &RecordArgs) -> Result<()> {
         filter: Filter::new(&args.types, &args.from, &args.exclude_types),
     };
 
-    // Leave on a signal, --duration or a stop of the module.
-    let module_stopping = Arc::new(AtomicBool::new(false));
-    {
-        let cloudy = Arc::clone(&cloudy);
-        let stop = Arc::clone(&stop);
-        let module_stopping = Arc::clone(&module_stopping);
-        runtime.spawn(async move {
-            cloudy.shutdown().await;
-            module_stopping.store(true, Ordering::SeqCst);
-            stop.store(true, Ordering::SeqCst);
-        });
-    }
     // Only an owner kills soon after its stop: by hand there is the full time.
     let owner_stops = move || managed && module_stopping.load(Ordering::SeqCst);
     let deadline = args
@@ -206,6 +217,19 @@ fn record(args: &RecordArgs) -> Result<()> {
     say(&format!("{out} — {ending}"));
     // Not all that was sent is in the file: a script must be able to tell.
     ensure_whole(&ending, &out)
+}
+
+/// The end of a recorder that was told to stop while it still waited for its publishers.
+fn stopped_before_recording(signal: Option<crate::signals::Signal>) -> Result<()> {
+    const SAID: &str = "stopped before recording; no file written";
+    let Some(signal) = signal else {
+        // The stop of its module, which it has followed.
+        say(SAID);
+        return Ok(());
+    };
+    // Ends as the signal asks for, as it did before there was anything to clean up.
+    crate::signals::note_end(signal);
+    Err(anyhow::Error::new(reiny_launch::PrepareError::Cancelled).context(SAID))
 }
 
 /// How a recording with a completed file ended.

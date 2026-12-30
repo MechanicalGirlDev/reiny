@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -257,6 +258,99 @@ pub(crate) fn contract_schema(
     Ok((fqn, set))
 }
 
+/// How long [`contract_schemas`] goes on asking for a publisher it has not seen.
+const SEEN_WITHIN: Duration = Duration::from_secs(5);
+/// The pause before it asks again.
+const ASK_AGAIN_AFTER: Duration = Duration::from_millis(100);
+/// How soon a wait for publishers notices a stop.
+const LOOK_AT_STOP: Duration = Duration::from_millis(20);
+
+/// [`contract_schema`] for every endpoint of `contracts`. In zenoh's peer mode a publisher that
+/// already runs may not be seen yet, so those without an answer are asked again for up to
+/// [`SEEN_WITHIN`]. `None` if `stopped` turned true first.
+pub(crate) fn contract_schemas(
+    session: &zenoh::Session,
+    contracts: &BTreeMap<String, EndpointContract>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<BTreeMap<String, (String, Vec<u8>)>>> {
+    let deadline = Instant::now() + SEEN_WITHIN;
+    let mut found = BTreeMap::new();
+    let mut missed = false;
+    loop {
+        for (key, contract) in contracts {
+            if found.contains_key(key) {
+                continue;
+            }
+            // The answer of a first round may take as long as zenoh lets it; once something
+            // is missing, no question outlasts the time left.
+            let limit = missed.then(|| deadline.saturating_duration_since(Instant::now()));
+            if limit == Some(Duration::ZERO) {
+                break;
+            }
+            let Some(mut answered) = ask_schema(session, key, limit, stopped) else {
+                return Ok(None);
+            };
+            match answered.remove(key) {
+                Some((fqn, set)) => {
+                    ensure!(
+                        fqn == contract.type_name,
+                        "descriptor type differs from endpoint contract for {key}"
+                    );
+                    found.insert(key.clone(), (fqn, set));
+                }
+                None => missed = true,
+            }
+        }
+        if stopped() {
+            return Ok(None);
+        }
+        let Some(key) = contracts.keys().find(|key| !found.contains_key(*key)) else {
+            return Ok(Some(found));
+        };
+        let again = Instant::now() + ASK_AGAIN_AFTER;
+        ensure!(
+            again < deadline,
+            "no descriptor for declared endpoint {key}"
+        );
+        while Instant::now() < again {
+            if stopped() {
+                return Ok(None);
+            }
+            std::thread::sleep(LOOK_AT_STOP);
+        }
+    }
+}
+
+/// [`collect_schemas`] of one key, given up as soon as `stopped` turns true.
+fn ask_schema(
+    session: &zenoh::Session,
+    key: &str,
+    limit: Option<Duration>,
+    stopped: &dyn Fn() -> bool,
+) -> Option<BTreeMap<String, (String, Vec<u8>)>> {
+    let mut schemas = BTreeMap::new();
+    let selector = format!("{key}/{SCHEMA_CHUNK}/*");
+    let mut get = session.get(&selector);
+    if let Some(limit) = limit {
+        get = get.timeout(limit);
+    }
+    match get.wait() {
+        Ok(replies) => loop {
+            if stopped() {
+                return None;
+            }
+            match replies.recv_timeout(LOOK_AT_STOP) {
+                Ok(Some(reply)) => add_schema(&mut schemas, &reply),
+                Ok(None) => {}
+                // Every answer is in.
+                Err(_) => break,
+            }
+        },
+        Err(error) => tracing::warn!(%error, "schema get failed"),
+    }
+    Some(own_schemas(schemas))
+}
+
 pub(crate) fn schema_fingerprint(set: &[u8], fqn: &str) -> Result<u64> {
     reiny_build::message_fingerprint(set, fqn)?
         .with_context(|| format!("descriptor set lacks the schema fingerprint for {fqn}"))
@@ -447,7 +541,14 @@ pub(crate) fn collect_schemas(
     session: &zenoh::Session,
     pattern: &str,
 ) -> BTreeMap<String, (String, Vec<u8>)> {
-    collect_schemas_all(session, pattern)
+    own_schemas(collect_schemas_all(session, pattern))
+}
+
+/// Of each key's descriptors the one of its own type.
+fn own_schemas(
+    schemas: BTreeMap<String, Vec<(String, Vec<u8>)>>,
+) -> BTreeMap<String, (String, Vec<u8>)> {
+    schemas
         .into_iter()
         .filter_map(|(base, named)| {
             let ty = KeyParts::base_parts(&base).map(|p| p.ty.to_string());
@@ -478,29 +579,34 @@ pub(crate) fn collect_schemas_all(
         }
     };
     for reply in &replies {
-        let Ok(sample) = reply.result() else { continue };
-        let full = sample.key_expr().as_str();
-        if reiny::engine::Key::parse(full).is_none() {
-            continue;
-        }
-        // reiny/v3/<domain>/<namespace>/@out/<port>/<TYPE_NAME>/@schema/<fqn>
-        let Some((base, fqn)) = full.split_once(&format!("/{SCHEMA_CHUNK}/")) else {
-            continue;
-        };
-        let file_set = sample.payload().to_bytes();
-        match reiny_build::descriptor_subset(&file_set, fqn) {
-            Ok(Some(subset)) => {
-                schemas
-                    .entry(base.to_string())
-                    .or_default()
-                    .push((fqn.to_string(), subset));
-            }
-            Ok(None) => tracing::warn!(fqn, "@schema payload lacks the named message"),
-            Err(e) => tracing::warn!(fqn, error = %e, "undecodable @schema payload"),
-        }
+        add_schema(&mut schemas, &reply);
     }
     tracing::debug!(schemas = schemas.len(), "collected schemas");
     schemas
+}
+
+/// Add the descriptor a reply to an `@schema` query carries.
+fn add_schema(schemas: &mut BTreeMap<String, Vec<(String, Vec<u8>)>>, reply: &zenoh::query::Reply) {
+    let Ok(sample) = reply.result() else { return };
+    let full = sample.key_expr().as_str();
+    if reiny::engine::Key::parse(full).is_none() {
+        return;
+    }
+    // reiny/v3/<domain>/<namespace>/@out/<port>/<TYPE_NAME>/@schema/<fqn>
+    let Some((base, fqn)) = full.split_once(&format!("/{SCHEMA_CHUNK}/")) else {
+        return;
+    };
+    let file_set = sample.payload().to_bytes();
+    match reiny_build::descriptor_subset(&file_set, fqn) {
+        Ok(Some(subset)) => {
+            schemas
+                .entry(base.to_string())
+                .or_default()
+                .push((fqn.to_string(), subset));
+        }
+        Ok(None) => tracing::warn!(fqn, "@schema payload lacks the named message"),
+        Err(e) => tracing::warn!(fqn, error = %e, "undecodable @schema payload"),
+    }
 }
 
 #[cfg(test)]
