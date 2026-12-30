@@ -1346,3 +1346,14 @@ async fn a_fixture_takes_its_peer_after_a_stranger() -> Result<()> {
     assert_eq!(next.as_deref(), Some("again"));
     Ok(())
 }
+
+#[test]
+fn capabilities_name_the_builds_that_exist() -> anyhow::Result<()> {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .args(["capabilities", "--json"])
+        .output()?;
+    anyhow::ensure!(output.status.success(), "{output:?}");
+    let capabilities: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(capabilities["build_kinds"], serde_json::json!(["cargo"]));
+    Ok(())
+}

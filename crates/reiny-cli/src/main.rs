@@ -327,7 +327,7 @@ fn capabilities(json: bool) -> Result<()> {
         prepare_protocol: u32,
         prepared_file: u32,
         apply_protocol: u32,
-        build_kinds: [&'static str; 2],
+        build_kinds: [&'static str; 1],
         controlled_apply: bool,
     }
     let capabilities = Capabilities {
@@ -335,7 +335,7 @@ fn capabilities(json: bool) -> Result<()> {
         prepare_protocol: reiny_launch::PREPARE_PROTOCOL_VERSION,
         prepared_file: reiny_launch::PREPARED_FILE_VERSION,
         apply_protocol: reiny_launch::APPLY_PROTOCOL_VERSION,
-        build_kinds: ["cargo", "command"],
+        build_kinds: ["cargo"],
         controlled_apply: true,
     };
     if json {
