@@ -1892,3 +1892,9 @@ under `configs/`.
 The modules below one composite call share that directory. A file they have alike is copied
 once. Two files of the same name that differ (a library of two workspaces, for example) make
 `bundle` fail, although `apply` runs the deployment: call those modules from the root.
+
+Besides the manifests, the bundle carries the directory of each module that has a binary, the
+configs with their assets, and the engine settings. Nothing else is carried: not the other
+files in the directory of a composite, not a directory outside of every module, and not the
+files in the directory of the root. A program that reads one of them by a relative path
+bundles well and fails when it runs.

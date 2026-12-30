@@ -926,10 +926,13 @@ fn preparing_version_5_needs_the_lock_file() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(
-        output_text(&output).contains("--locked"),
-        "{}",
-        output_text(&output)
+    let said = output_text(&output);
+    assert!(said.contains("--locked"), "{said}");
+    // Cargo advises `--offline`, which does not help: we say what does.
+    let ours = format!(
+        "no or outdated Cargo.lock in {}: run `cargo fetch` there",
+        dir.path().canonicalize().unwrap().display()
     );
+    assert!(said.contains(&ours), "{said}");
     assert!(!dir.path().join("Cargo.lock").exists());
 }

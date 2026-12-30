@@ -260,6 +260,26 @@ pub(crate) fn nested_workspace_hint(cached: bool, said: &str) -> &'static str {
     }
 }
 
+/// What reiny adds to the failure of a build, after what Cargo said.
+fn build_hints(cached: bool, manifest: &Path, said: &str) -> String {
+    nested_workspace_hint(cached, said).to_owned() + &lock_hint(manifest, said)
+}
+
+/// Cargo answers `--locked` with the advice to use `--offline`, which gives no lock file.
+fn lock_hint(manifest: &Path, said: &str) -> String {
+    let Some(directory) = manifest
+        .parent()
+        .filter(|_| said.contains("--locked was passed"))
+    else {
+        return String::new();
+    };
+    format!(
+        "\nno or outdated Cargo.lock in {}: run `cargo fetch` there; for a fetched checkout, \
+         commit the Cargo.lock in its repository",
+        directory.display()
+    )
+}
+
 impl BuildRequest {
     pub(crate) fn new(
         spec: &BuildSpec,
@@ -567,7 +587,7 @@ impl BuildRequest {
         ensure!(
             status.success(),
             "Cargo build failed with {status}{}",
-            nested_workspace_hint(cached, &said)
+            build_hints(cached, &build.manifest, &said)
         );
         for bin in bins {
             ensure!(
