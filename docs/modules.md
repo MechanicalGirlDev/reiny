@@ -1479,9 +1479,12 @@ does not show:
   same stop, so it cancels another `apply` that is being prepared. Ending the owner
   of tasks that completed is not such a stop, and nor is the cleanup after the owner
   is gone.
-- With `--prepared`, the deployment is known only once the plan has been read. A
-  stop before that is not seen, and the `apply` may start the deployment again. For
-  a file that is a short moment; in `prepare | apply` it is the whole preparation.
+- With `--prepared`, the deployment is known only once the plan has been read, which
+  in `prepare | apply` takes the whole preparation. A stop since the `apply` began
+  counts then, going by the modification time of `.reiny/stop-request`. It is missed
+  within some ms of that beginning, or where the file system is dated by a clock
+  behind the one of `apply`. A request dated later than now, after a clock was set
+  back, refuses every such `apply` until `reiny stop` is run once more.
 - While the owner verifies the new plan, the running deployment is served as
   usual. A `suspend_deployment` failure in that time refuses the `apply`.
 - While the owner stops the processes that the plan replaces, it answers nothing

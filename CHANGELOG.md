@@ -13,6 +13,21 @@ controller had parked: 14 of 36 stops right after the fault in one measurement,
 bus that loses the answers or is silent it takes about 0.1 s longer (medians of
 2.39 s before, 2.47 s and 2.49 s after). Only `reiny` itself changes.
 
+### Fixed: a `reiny stop` before the plan file of `apply --prepared` arrives
+
+A `reiny stop` that came while `apply --prepared` still waited for its plan, as in
+`prepare | apply`, was not seen: the `apply` started the deployment again. It now
+cancels that `apply` (exit 130).
+
+The stop is judged by the modification time of `.reiny/stop-request`, so gaps
+remain:
+
+- A stop within some ms of the start of the `apply` can still be missed.
+- Where the file system is dated by another clock (a network file system), a stop
+  can be missed, or an earlier one can cancel the `apply`.
+- A request dated later than now (a clock that was set back) refuses every
+  `apply --prepared`. The error says so; running `reiny stop` once more renews it.
+
 ## 0.12.4 - 2026-12-30
 
 A component in a component host can no longer send before its `run`, Ctrl+C ends an `apply`
