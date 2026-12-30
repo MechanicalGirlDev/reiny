@@ -73,8 +73,7 @@ pub(super) fn groups(
             |(spec, packages)| (Some(spec), packages),
         );
         let (id, kind, work) = if let Some(spec) = &spec {
-            let mut request = BuildRequest::new(spec, &host.module_dir, base, environment)?;
-            request.confine(None);
+            let request = BuildRequest::new(spec, &host.module_dir, base, environment)?;
             ensure!(
                 request.declares_output(&host.spec.bin),
                 "host {name}: command output does not declare {}",

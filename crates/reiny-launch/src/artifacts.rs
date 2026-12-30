@@ -243,8 +243,16 @@ pub(crate) struct Built {
 }
 
 /// Cargo searches for a workspace above a package by itself, also above a fetched checkout.
+/// The advice holds only where the workspace that Cargo names is none of the cache's own.
 pub(crate) fn nested_workspace_hint(cached: bool, said: &str) -> &'static str {
-    if cached && said.contains("believes it's in a workspace when it's not") {
+    let outside = said
+        .split_once("believes it's in a workspace when it's not")
+        .and_then(|(_, rest)| {
+            rest.lines()
+                .find_map(|line| line.strip_prefix("workspace:"))
+        })
+        .is_some_and(|path| !Path::new(path.trim()).iter().any(|part| part == ".reiny"));
+    if cached && outside {
         "\nthe checkout lies inside the deployment's Cargo workspace: add \
          `exclude = [\".reiny\"]` to the [workspace] of that Cargo.toml"
     } else {
@@ -490,7 +498,8 @@ impl BuildRequest {
         let mut fresh = true;
         let mut done = 0_u32;
         let cached = build.manifest.iter().any(|part| part == ".reiny");
-        let mut hint = "";
+        // The start of what Cargo says on stderr, where it names the workspace.
+        let mut said = String::new();
         let status = runner::run(command, cancel, |stream, text| {
             let message = if stream == Stream::Stdout {
                 serde_json::from_str::<serde_json::Value>(text).ok()
@@ -547,14 +556,19 @@ impl BuildRequest {
                     });
                 }
             } else {
-                if hint.is_empty() {
-                    hint = nested_workspace_hint(cached, text);
+                if said.len() < 4096 {
+                    said.push_str(text);
+                    said.push('\n');
                 }
                 diagnostic(events, id, stream, text);
             }
             Ok(())
         })?;
-        ensure!(status.success(), "Cargo build failed with {status}{hint}");
+        ensure!(
+            status.success(),
+            "Cargo build failed with {status}{}",
+            nested_workspace_hint(cached, &said)
+        );
         for bin in bins {
             ensure!(
                 executables.contains_key(bin),

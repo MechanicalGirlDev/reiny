@@ -822,9 +822,17 @@ fn preparing_version_5_builds_each_leaf_within_its_own_bounds() {
 /// the `exclude` would be the wrong advice.
 #[test]
 fn a_failing_build_in_a_nested_workspace_names_the_exclude() {
-    for (place, named) in [(".reiny/fetched", true), ("plain", false)] {
+    for (place, own, named) in [
+        (".reiny/fetched", None, true),
+        ("plain", None, false),
+        // The workspace of a checkout itself, which the `exclude` would not reach.
+        (".reiny/own/package", Some(".reiny/own/Cargo.toml"), false),
+    ] {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         write(dir.path(), "Cargo.toml", "[workspace]\nmembers = []\n");
+        if let Some(own) = own {
+            write(dir.path(), own, "[workspace]\nmembers = []\n");
+        }
         let package = dir.path().join(place);
         write(
             &package,
