@@ -98,6 +98,7 @@ impl Instance {
             .ok_or_else(|| invalid(namespace, "unknown executable provider"))?
             .clone();
         Ok(Some(ExecutableModule {
+            engine_config: None,
             namespace: namespace.to_string(),
             module_dir: self.dir.clone(),
             run,

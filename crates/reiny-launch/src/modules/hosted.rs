@@ -88,6 +88,9 @@ pub struct ComponentHost {
     pub spec: ComponentHostSpec,
     /// Resolved process provider and transport settings.
     pub provider: ProviderSpec,
+    /// The settings file of the engine, from version 5 on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_config: Option<PathBuf>,
 }
 
 /// An explicitly assigned component with unchanged exact endpoint authority.

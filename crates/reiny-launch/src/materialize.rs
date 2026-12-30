@@ -102,6 +102,8 @@ impl DeploymentPlan {
         &self,
         options: &PrepareOptions<'_>,
     ) -> Result<PreparedDeployment, PrepareError> {
+        self.ensure_preparable()
+            .map_err(|error| PrepareError::Failed(error.into()))?;
         prepare(
             &Inputs {
                 root: &self.root,

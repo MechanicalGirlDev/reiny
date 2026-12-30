@@ -473,6 +473,37 @@ fn an_older_definition_says_which_of_its_keys_move_to_the_root() {
     assert!(!error.contains("to the call in the root"), "{error}");
 }
 
+#[test]
+fn the_public_loader_reads_version_5_and_prepares_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(
+        path,
+        "main.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nengine_config: z.json5\n\
+         providers: {p: {bin_dir: bin}, c: {cargo: {}}}\n\
+         modules: {a: {source: a, provider: p}, b: {source: a, provider: c}}\n",
+    );
+    write(path, "a/main.yaml", BIN);
+
+    let plan = DeploymentPlan::load(path, false).unwrap();
+
+    assert_eq!(plan.engine.as_deref(), Some("zenoh"));
+    let config = plan.nodes[0].engine_config.as_ref().unwrap();
+    assert!(config.ends_with("z.json5"));
+    let json = serde_json::to_value(&plan).unwrap();
+    assert!(json["nodes"][0]["provider"].get("bin_dir").is_some());
+    // A `cargo` provider has no directory of binaries to report.
+    assert!(json["nodes"][1]["provider"].get("bin_dir").is_none());
+    assert!(plan.native_processes().any(|(_, _, builds, _)| builds));
+    let error = plan.prepare().unwrap_err().to_string();
+    assert!(
+        error.contains("version 5") && error.contains("reiny plan"),
+        "{error}"
+    );
+    assert!(!path.join(".reiny/prepare.lock").exists());
+}
+
 const ROOT: &str = "version: 5\ndeployment: d\nengine: zenoh\n\
     providers: {p: {bin_dir: bin}}\nmodules: {a: {source: a}}\n";
 const BIN: &str = "version: 5\nimpl: {bin: a}\n";

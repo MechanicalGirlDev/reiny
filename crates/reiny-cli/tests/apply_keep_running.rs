@@ -1100,6 +1100,63 @@ fn a_stop_request_dated_later_than_now_says_how_to_renew_it() -> Result<()> {
     Ok(())
 }
 
+/// Version 5 can be loaded and planned only: everything else says so and does nothing, also
+/// to the version 3 deployment that runs from the same directory.
+#[test]
+fn a_version_5_manifest_builds_starts_stops_and_replaces_nothing() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    let owner = deployment.status()?.owner_pid;
+    let root = deployment.root.path().to_owned();
+    let name = deployment.status()?.deployment;
+    std::fs::write(
+        root.join("main.yaml"),
+        format!(
+            "version: 5\ndeployment: {name}\nengine: zenoh\nproviders: {{p: {{cargo: {{}}}}}}\n\
+             modules: {{healthy: {{source: five}}}}\n"
+        ),
+    )?;
+    std::fs::create_dir_all(root.join("five"))?;
+    std::fs::write(
+        root.join("five/main.yaml"),
+        "version: 5\nimpl: {bin: healthy}\n",
+    )?;
+
+    let planned = reiny_in(&deployment, &["plan", "."]).output()?;
+    ensure!(planned.status.success(), "{}", stderr(&planned));
+    for arguments in [
+        &["apply", "--detach", "."] as &[&str],
+        &["apply", "."],
+        &["run", "."],
+        &["prepare", ".", "--out", "plan.json"],
+        &["build"],
+        &["bundle", ".", "--out", "bundled"],
+    ] {
+        let refused = reiny_in(&deployment, arguments).output()?;
+        let message = stderr(&refused);
+        assert!(!refused.status.success(), "{arguments:?}");
+        assert!(
+            message.contains("version 5") && message.contains("reiny plan"),
+            "{arguments:?}: {message}"
+        );
+        let status = deployment.status()?;
+        assert_eq!(status.owner_pid, owner, "{arguments:?}");
+        assert!(
+            std::path::Path::new(&format!("/proc/{healthy}")).exists(),
+            "{arguments:?}"
+        );
+    }
+    assert!(!root.join("plan.json").exists() && !root.join("bundled").exists());
+
+    // Neither reads the version.
+    let status = deployment.command(&["status"]).output()?;
+    ensure!(status.status.success(), "{}", stderr(&status));
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    wait_gone(healthy)?;
+    Ok(())
+}
+
 /// The message of an `apply` that a `reiny stop` overtook.
 fn assert_cancelled_by_stop(code: Option<i32>, message: &str) {
     assert_eq!(code, Some(130), "{message}");

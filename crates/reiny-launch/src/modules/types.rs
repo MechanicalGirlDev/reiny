@@ -210,8 +210,9 @@ pub struct ProviderSpec {
     /// The implementation used by this configuration.
     #[serde(rename = "type")]
     pub kind: ProviderKind,
-    /// Prebuilt executable search directory, relative to the declaring root.
-    #[serde(default = "current_dir")]
+    /// Prebuilt executable search directory, relative to the declaring root. Empty, and
+    /// not written, for a version 5 `cargo` provider, which has none.
+    #[serde(default = "current_dir", skip_serializing_if = "is_unset")]
     pub bin_dir: PathBuf,
     /// Optional Zenoh configuration passed through without wrapping its schema.
     #[serde(default)]
@@ -219,6 +220,10 @@ pub struct ProviderSpec {
     /// Explicit transport endpoints passed to the executable modules.
     #[serde(default)]
     pub connect: Vec<String>,
+}
+
+fn is_unset(path: &std::path::Path) -> bool {
+    path.as_os_str().is_empty()
 }
 
 fn current_dir() -> PathBuf {

@@ -25,6 +25,10 @@ are new required methods.
   `[package.metadata.reiny]` is an error, and a change of `Cargo.toml` or of the
   package's `main.yaml` now runs the build script again.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
+- `reiny plan` and `DeploymentPlan::load` read version 5 deployments. `prepare`, `apply`,
+  `run`, `build` and `bundle` refuse them for now. `DeploymentPlan` has a new field
+  `engine`, `ExecutableModule` and `ComponentHost` a new field `engine_config`.
+- `reiny init` refuses a directory that has a `deployment.yaml` and no `main.yaml`.
 - The readiness report is version 4 and names the engine in its new field `engine`; nothing
   compares it yet. Code that builds a `ModuleReport` has to set `engine`.
 - **Stop every deployment with `reiny stop` before you update.** A running 0.12 owner stays

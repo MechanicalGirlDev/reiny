@@ -6,6 +6,7 @@ pub(crate) fn load(
     control: &Control,
 ) -> Result<DeploymentPlan> {
     let mut plan = control.resolve_deployment(path)?;
+    plan.ensure_preparable()?;
     let bin_dir = options
         .bin_dir
         .as_ref()

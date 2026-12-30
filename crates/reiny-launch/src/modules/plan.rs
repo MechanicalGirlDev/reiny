@@ -1,7 +1,7 @@
 use super::{
     BTreeMap, BuildSpec, DeploymentPlan, EndpointContract, Loader, ModuleBindings, ModuleError,
     ModuleManifest, Path, PathBuf, PortAddress, ProviderSpec, ResolvedConnection, SourceResolver,
-    absolute, invalid, manifest_path, read_manifest, validate_definition, validate_name,
+    absolute, invalid, manifest_path, read_manifest, v5, validate_definition, validate_name,
 };
 
 impl DeploymentPlan {
@@ -28,6 +28,9 @@ impl DeploymentPlan {
         cancel.check()?;
         let result = (|| {
             let path = manifest_path(path)?;
+            if v5::declares_version_5(&path) {
+                return v5::read_deployment(&path, update, Some(cancel)).map(v5::Loaded::into_plan);
+            }
             let manifest = read_manifest(&path)?;
             Self::resolve(path, manifest, update, Some(cancel))
         })();
@@ -138,6 +141,7 @@ impl Loader {
             root_manifest,
             deployment,
             domain,
+            engine: None,
             module_sources,
             nodes: connected.nodes,
             components: connected.components,
@@ -257,10 +261,26 @@ impl DeploymentPlan {
             (
                 node.namespace.as_str(),
                 node.run.bin.as_str(),
-                node.build.is_some(),
+                // A version 5 `cargo` provider has no directory to find the binary in.
+                node.build.is_some() || node.provider.bin_dir.as_os_str().is_empty(),
                 &node.bindings,
             )
         })
+    }
+
+    /// Fail for a version 5 deployment, which can only be loaded and planned so far:
+    /// nothing of it may be built or started.
+    /// Shared with `reiny-cli`, not part of the API.
+    #[doc(hidden)]
+    pub fn ensure_preparable(&self) -> Result<(), ModuleError> {
+        if self.engine.is_none() {
+            return Ok(());
+        }
+        Err(invalid(
+            self.root_manifest.display().to_string(),
+            "this is a version 5 deployment, which this build of reiny can load and show \
+             with `reiny plan`, but not prepare, build, bundle, apply or run yet",
+        ))
     }
 
     /// Describe the root-owned hosts by name and declared binary.
