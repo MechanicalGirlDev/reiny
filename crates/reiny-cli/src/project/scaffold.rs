@@ -39,6 +39,15 @@ fn check_names(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<
             );
         }
     }
+    // A `main.yaml` written beside it would make two roots, which is refused.
+    let [deployment, main] = reiny_launch::ROOT_MANIFESTS.map(|file| dir.join(file));
+    if deployment.is_file() && !main.is_file() {
+        bail!(
+            "{} is the root of this directory already, and `init` would write a main.yaml \
+             beside it; run it in another directory",
+            deployment.display()
+        );
+    }
     // Existing files are kept, so the name matters only where one is still to be written.
     let packaged = std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|text| {
         toml::from_str::<toml::Table>(&text).is_ok_and(|cargo| cargo.contains_key("package"))
