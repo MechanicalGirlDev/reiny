@@ -228,8 +228,7 @@ impl OwnedChild {
                 &std::fs::read(&self.report_path).context("reading owned child report")?,
             )
             .context("parsing owned child report")?;
-            reiny_core::bindings::validate_report(&self.bindings, &report)
-                .context("invalid owned child report")?;
+            // First, so that a report without an engine id is told by that.
             let reported = report.engine.as_deref();
             if self.bindings.version == ENGINE_BINDINGS_VERSION && reported != Some(&self.engine) {
                 self.request_kill(Termination::Forced);
@@ -240,6 +239,8 @@ impl OwnedChild {
                     self.engine
                 );
             }
+            reiny_core::bindings::validate_report(&self.bindings, &report)
+                .context("invalid owned child report")?;
             let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
             let child = ports
                 .children
