@@ -109,7 +109,7 @@ fn bus_args(domain: &str) -> Vec<String> {
 
 fn prepare_recording_bindings(path: &std::path::Path) -> reiny::bindings::ModuleBindings {
     let bindings: reiny::bindings::ModuleBindings = serde_yaml::from_str(
-        "version: 3\nnamespace: bag\nendpoint_namespace: bag\ninputs:\n  probe:\n    contract: {type: bag.Probe}\n    sources: [{namespace: ctrl, port: probe}]\n  config:\n    contract: {type: bag.Config, replay: last}\n    sources: [{namespace: cfg, port: config}]\noutputs:\n  probe:\n    contract: {type: bag.Probe}\n  config:\n    contract: {type: bag.Config, retention: last}\n",
+        "version: 4\nnamespace: bag\nendpoint_namespace: bag\ninputs:\n  probe:\n    contract: {type: bag.Probe}\n    sources: [{namespace: ctrl, port: probe}]\n  config:\n    contract: {type: bag.Config, replay: last}\n    sources: [{namespace: cfg, port: config}]\noutputs:\n  probe:\n    contract: {type: bag.Probe}\n  config:\n    contract: {type: bag.Config, retention: last}\n",
     ).unwrap();
     let mut recording_bindings = bindings.clone();
     recording_bindings.outputs.clear();

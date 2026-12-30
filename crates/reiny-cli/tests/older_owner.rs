@@ -179,7 +179,7 @@ fn apply_leaves_an_older_owner_that_appears_during_preparation() -> Result<()> {
 
 #[test]
 fn stop_and_status_go_by_the_directory_alone() -> Result<()> {
-    let root_file = "version: 3\ndeployment: d\n";
+    let root_file = "version: 5\ndeployment: d\n";
     for files in [
         &[("deployment.yaml", root_file), ("main.yaml", root_file)][..],
         &[("deployment.yaml", "["), ("main.yaml", "[")],

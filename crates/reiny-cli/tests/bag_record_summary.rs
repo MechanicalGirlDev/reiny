@@ -78,7 +78,7 @@ impl Launch {
         let bindings = dir.path().join("bindings.json");
         std::fs::write(
             &bindings,
-            r#"{"version":3,"namespace":"bag","endpoint_namespace":"bag","outputs":{},
+            r#"{"version":4,"namespace":"bag","endpoint_namespace":"bag","outputs":{},
                 "inputs":{"probe":{"contract":{"type":"bag.Probe"},
                                    "sources":[{"namespace":"ctrl","port":"probe"}]}}}"#,
         )

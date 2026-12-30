@@ -129,11 +129,8 @@ fn session_of_the_arguments() -> zenoh::Session {
             .map(|pair| pair[1].clone())
             .collect::<Vec<_>>()
     };
-    let file = values("--zenoh-config").pop().expect("zenoh config");
-    let mut config = zenoh::Config::from_file(file).expect("config");
-    config
-        .insert_json5("connect/endpoints", &json!(values("--connect")).to_string())
-        .expect("endpoints");
+    let file = values("--engine-config").pop().expect("engine config");
+    let config = zenoh::Config::from_file(file).expect("config");
     zenoh::open(config).wait().expect("session")
 }
 
@@ -369,7 +366,8 @@ impl Deployment {
             .context("Zenoh listener")?;
         std::fs::write(
             root.path().join("zenoh.json"),
-            json!({ "mode": "client", "scouting": scouting }).to_string(),
+            json!({ "mode": "client", "scouting": scouting, "connect": { "endpoints": [endpoint] } })
+                .to_string(),
         )?;
         std::fs::create_dir(root.path().join("bin"))?;
         let test_binary = std::env::current_exe()?;
@@ -378,40 +376,33 @@ impl Deployment {
 
         let mut modules = serde_json::Map::new();
         for mode in modes {
-            let contract = json!({ "type": "t.Sample" });
-            let mut manifest = json!({
-                "version": 3,
-                "run": {
-                    "provider": "local", "bin": EXECUTABLE, "on_failure": on_failure,
-                    "args": [format!("mode={mode}"), format!("root={}", root.path().display())],
-                },
-                "out": { "value": contract },
+            let mut leaf = json!({
+                "version": 5,
+                "impl": { "bin": EXECUTABLE },
+                "out": { "value": "t.Sample" },
             });
-            let mut call = json!({ "source": mode, "out": { "value": contract } });
+            let mut call = json!({
+                "source": mode, "on_failure": on_failure,
+                "args": [format!("mode={mode}"), format!("root={}", root.path().display())],
+            });
             if mode.starts_with("own-") && *mode != "own-stops-then-closes" {
-                manifest["run"]["kind"] = json!("task");
+                call["kind"] = json!("task");
             }
             if mode.ends_with("host") {
-                manifest["run"]["companions"] = json!(["child"]);
-                manifest["owned_children"] = json!({ "driver": { "outputs": ["value"] } });
+                leaf["impl"]["companions"] = json!(["child"]);
+                leaf["impl"]["owned_children"] = json!({ "driver": { "outputs": ["value"] } });
             }
-            call.as_object_mut().context("call")?.remove("out");
             modules.insert((*mode).to_owned(), call);
             let directory = root.path().join(mode);
             std::fs::create_dir(&directory)?;
-            std::fs::write(
-                directory.join("main.yaml"),
-                serde_yaml::to_string(&manifest)?,
-            )?;
+            std::fs::write(directory.join("main.yaml"), serde_yaml::to_string(&leaf)?)?;
         }
         std::fs::write(
             root.path().join("main.yaml"),
             serde_yaml::to_string(&json!({
-                "version": 3, "deployment": name,
-                "providers": { "local": {
-                    "type": "process", "bin_dir": "bin",
-                    "zenoh_config": "zenoh.json", "connect": [endpoint],
-                }},
+                "version": 5, "deployment": name,
+                "engine": "zenoh", "engine_config": "zenoh.json",
+                "providers": { "local": { "bin_dir": "bin" }},
                 "modules": Value::Object(modules),
             }))?,
         )?;
