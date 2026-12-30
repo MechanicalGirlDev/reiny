@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A `reiny stop` that comes while `apply --prepared` still waits for its plan file now
+  cancels that `apply`; it used to start the deployment again. If the clock has gone back
+  since the last `reiny stop`, `apply --prepared` is cancelled; run `reiny stop` again.
 **Breaking for code that implements an engine:** `Engine::id` and `EngineSource::engine_id`
 are new required methods.
 
@@ -36,6 +39,15 @@ are new required methods.
 - `reiny-build` ends its search for `schema.yaml` at the directory `REINY_SOURCE_ROOT`
   names, for packages inside it, and refuses a `dependencies.<name>.path` of such a package
   that leads out of it. Nothing of reiny sets the variable yet.
+- A directory stands for its `deployment.yaml` if it has one, and for its `main.yaml`
+  otherwise. **A directory with a `deployment.yaml` that is no deployment root, or with two
+  files that both declare a `deployment`, is now refused** by `apply`, `plan`, `prepare`,
+  `build` and, on the way up, `check`; name the file instead. `stop` and `status` read
+  neither. `bundle` leaves a `deployment.yaml` of the root directory out of its output.
+- The status version is now 4, and 5 for a hosted deployment. `stop` and `status` still
+  serve a deployment that 0.12 runs; `apply` refuses it and changes nothing: stop it first.
+  A 0.12 CLI stops a newer deployment too, but reports a failure, and cannot read its status
+  or apply to it, so update the CLI before you use it on such a deployment.
 
 ## 0.12.4 - 2026-12-30
 

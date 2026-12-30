@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use process_wrap::tokio::{ChildWrapper, CommandWrap};
@@ -58,13 +58,14 @@ pub(crate) fn apply_path(
 }
 
 pub(crate) fn apply_args(args: crate::StartArgs) -> Result<()> {
+    let began = SystemTime::now();
     let control = Control::install_for_apply(args.control_stdin)?;
-    let result = start(args, &control);
+    let result = start(args, &control, began);
     crate::signals::note_end(control.ended_by());
     result
 }
 
-fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
+fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result<()> {
     let protocol = Protocol::new(args.events);
     let timeout = Duration::try_from_secs_f64(args.ready_timeout)
         .context("invalid readiness deadline")
@@ -95,8 +96,13 @@ fn start(args: crate::StartArgs, control: &Control) -> Result<()> {
         Some(Err(_)) => None,
         None => stopped::root(args.path.as_deref(), None),
     };
-    let watch = StopWatch::start(root.as_deref(), control)?;
-    let running = Running::at(root.as_deref(), control);
+    // Before any owner is asked anything, so that no `stop` goes unnoticed. A plan file may
+    // have taken long to name the deployment, so a stop since this command began counts.
+    let watch = StopWatch::start(root.as_deref(), control, file.is_some().then_some(began))?;
+    let running = match Running::at(root.as_deref(), control) {
+        Ok(running) => running,
+        Err(error) => return failed(&protocol, error),
+    };
     let prepared = (|| {
         if let Some(bytes) = file {
             PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
@@ -177,6 +183,10 @@ fn apply(
             );
         }
         watch.check()?;
+        // Before it is held as `client`, so that nothing of this failure stops it.
+        if let Some(existing) = &existing {
+            existing.require_current()?;
+        }
         running.check(&prepared.root, existing.as_ref())?;
         client = existing;
         if let Some(existing) = &client {

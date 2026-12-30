@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use reiny_launch::{DeploymentPhase, StopNotice};
@@ -55,10 +55,18 @@ impl Note {
 }
 
 impl StopWatch {
-    /// Watch the deployment of `root`, when the arguments name one.
-    pub(super) fn start(root: Option<&Path>, control: &Control) -> Result<Self> {
+    /// Watch the deployment of `root`, when the arguments name one; with `since`, a stop
+    /// asked for after that time counts too.
+    pub(super) fn start(
+        root: Option<&Path>,
+        control: &Control,
+        since: Option<SystemTime>,
+    ) -> Result<Self> {
         let note = Arc::new(Note {
-            notice: root.map(StopNotice::watch),
+            notice: root.map(|root| match since {
+                Some(since) => StopNotice::watch_since(root, since),
+                None => StopNotice::watch(root),
+            }),
             stopped: AtomicBool::new(false),
             watching: Mutex::new(true),
         });
@@ -116,6 +124,20 @@ impl StopWatch {
         if !self.stopped() {
             return error;
         }
+        let error = if self
+            .note
+            .notice
+            .as_ref()
+            .is_some_and(StopNotice::dated_ahead)
+        {
+            error.context(
+                "`.reiny/stop-request` is dated later than now, so it counts as a stop asked \
+                 for just now; run `reiny stop` once more to renew it (also if it then finds nothing \
+                 to stop)",
+            )
+        } else {
+            error
+        };
         // Kept as context so that the error still reads as a cancellation.
         match self.root.as_deref().filter(|root| may_run(root)) {
             Some(root) => error.context(format!(
@@ -164,7 +186,12 @@ pub(super) fn root(path: Option<&Path>, plan: Option<&[u8]>) -> Option<PathBuf> 
     } else {
         let path = path.unwrap_or_else(|| Path::new("."));
         let root = crate::modulecmd::root_dir(path).ok()?;
-        if !path.is_file() && !root.join("main.yaml").is_file() {
+        let has_root = || {
+            reiny_launch::ROOT_MANIFESTS
+                .iter()
+                .any(|name| root.join(name).is_file())
+        };
+        if !path.is_file() && !has_root() {
             return None;
         }
         root
@@ -200,7 +227,7 @@ mod tests {
     fn settle_looks_at_once() -> Result<()> {
         let directory = tempfile::tempdir()?;
         std::fs::create_dir(directory.path().join(".reiny"))?;
-        let watch = StopWatch::start(Some(directory.path()), &Control::default())?;
+        let watch = StopWatch::start(Some(directory.path()), &Control::default(), None)?;
         // Past the watcher's first look, well before its next one.
         std::thread::sleep(POLL / 5);
         std::fs::write(directory.path().join(".reiny/stop-request"), "stop")?;
@@ -208,6 +235,17 @@ mod tests {
         watch.settle();
 
         assert!(watch.stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn either_root_manifest_makes_a_root_to_stop_in() -> Result<()> {
+        for name in ["main.yaml", "deployment.yaml"] {
+            let directory = tempfile::tempdir()?;
+            std::fs::write(directory.path().join(name), "[")?;
+
+            assert!(root(Some(directory.path()), None).is_some(), "{name}");
+        }
         Ok(())
     }
 

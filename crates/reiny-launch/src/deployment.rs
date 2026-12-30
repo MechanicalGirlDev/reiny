@@ -41,7 +41,12 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const UNSAVED: &str = "stopped, but the state could not be saved";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
-const STATUS_VERSION: u32 = 2;
+/// The status an owner writes, and the one of a hosted deployment.
+const STATUS_VERSION: u32 = 4;
+const HOSTED_STATUS_VERSION: u32 = 5;
+/// Owners of 0.12 write 2, and 3 when hosted. Their status is still read, so that they can be
+/// looked at and stopped, but they are sent no plan.
+const OLDEST_STATUS_VERSION: u32 = 2;
 
 /// The communication adapter implemented by the embedding CLI.
 ///

@@ -3,10 +3,12 @@
 This is the normative guide for describing and running a reiny deployment.
 A module definition is reusable; an instance is one invocation of it. Each
 executable instance is a graph node whose process belongs to a runtime generation.
-Directory inputs and child module sources use `main.yaml`. A root can instead
-be selected by an explicit filename, such as `runtime/simulation/deployment.yaml`;
-the loader reads that exact file, even beside a different `main.yaml`. The same
-file format covers three roles:
+A directory given as the deployment stands for its `deployment.yaml`, or without one its
+`main.yaml`; two that both declare a `deployment` are refused. Child module sources use
+`main.yaml`. A root can also be selected by an explicit filename, such as
+`runtime/simulation/deployment.yaml`; the loader reads that exact file, even beside a
+different `main.yaml`. `stop` and `status` take only the directory from this and read
+neither file. The same file format covers three roles:
 
 - a **root**, which names the deployment and configures providers,
 - a **composite module**, which calls child modules and wires their ports,

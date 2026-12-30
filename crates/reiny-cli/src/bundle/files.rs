@@ -18,7 +18,7 @@ pub(super) fn copy_tree(
     source: &Path,
     destination: &Path,
     output: &Path,
-    omit_manifest: bool,
+    omit: &[&str],
     left_out: &mut BTreeSet<PathBuf>,
 ) -> Result<()> {
     std::fs::create_dir_all(destination)?;
@@ -26,7 +26,7 @@ pub(super) fn copy_tree(
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let name = entry.file_name();
-        if name == ".git" || name == ".reiny" || (omit_manifest && name == "main.yaml") {
+        if name == ".git" || name == ".reiny" || omit.iter().any(|omit| name == *omit) {
             continue;
         }
         let path = entry.path();
@@ -48,7 +48,7 @@ pub(super) fn copy_tree(
         );
         let target = destination.join(name);
         if path.is_dir() {
-            copy_tree(&path, &target, output, false, left_out)?;
+            copy_tree(&path, &target, output, &[], left_out)?;
         } else {
             copy_file(&path, &target)?;
         }

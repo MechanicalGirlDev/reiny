@@ -13,12 +13,12 @@ use super::lifelines::Lifelines;
 use super::state_writer::StateWriter;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
-    Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
-    ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
-    PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
-    STOP_GRACE, SshTarget, StopNotice, TICK, UNSAVED, Waiter, atomic_json, authenticated, digest,
-    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
-    validate_prepared,
+    Duration, ErrorKind, FailurePolicy, FileLock, HOSTED_STATUS_VERSION, IO_TIMEOUT, Instant,
+    MAX_CONNECTIONS, ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf,
+    PreparedDeployment, PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind,
+    START_GRACE, STATUS_VERSION, STOP_GRACE, SshTarget, StopNotice, TICK, UNSAVED, Waiter,
+    atomic_json, authenticated, digest, disconnected, ensure, hosted, lock_file, nonce,
+    private_directory, receive, remote, reply, validate_prepared,
 };
 use crate::CancelToken;
 
@@ -221,7 +221,7 @@ impl<'a> Owner<'a> {
     fn install_desired_status(&mut self) {
         self.status.resources.clone_from(&self.desired.resources);
         if !self.desired.components.is_empty() {
-            self.status.version = 3;
+            self.status.version = HOSTED_STATUS_VERSION;
             self.status.modules.clear();
             hosted::install(&self.desired, &mut self.status);
             return;

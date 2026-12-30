@@ -6,6 +6,21 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use reiny_launch::DeploymentPlan;
 
+/// The directory has two roots, so it stands for neither.
+fn assert_refused_as_two_roots(root: &std::path::Path) -> Result<()> {
+    let refused = Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .current_dir(root)
+        .args(["plan", "."])
+        .output()?;
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(
+        said.contains("deployment.yaml") && said.contains("main.yaml"),
+        "{said}"
+    );
+    Ok(())
+}
+
 #[test]
 fn selected_root_controls_plan_check_and_bundle() -> Result<()> {
     let workspace = tempfile::tempdir()?;
@@ -35,9 +50,9 @@ fn selected_root_controls_plan_check_and_bundle() -> Result<()> {
     let mut declaration = fs::read_to_string(&alternative)?;
     declaration.push_str("build: {type: cargo, manifest: never-build.toml}\n");
     fs::write(alternative, declaration)?;
-    // Distinct documents in one directory cannot fall back to main.yaml.
+    assert_refused_as_two_roots(&root)?;
+    // Distinct documents in one directory cannot fall back to one another.
     for (input, selected) in [
-        (".", "main"),
         ("main.yaml", "main"),
         ("deployment.yaml", "deployment"),
         ("alternative.yaml", "alternative"),

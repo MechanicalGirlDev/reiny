@@ -1370,7 +1370,7 @@ fn cyclic_connections_start_without_a_readiness_dependency_order() -> Result<()>
     let status = client.wait_ready(DEADLINE)?;
     assert_eq!(status.phase, DeploymentPhase::Ready);
     assert_eq!(status.modules.len(), 2);
-    assert_eq!(status.version, 2);
+    assert_eq!(status.version, 4);
     assert!(
         status
             .modules
