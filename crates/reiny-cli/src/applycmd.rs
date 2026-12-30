@@ -83,6 +83,16 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
         .is_none()
         .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
     // Read once: a pipe gives its bytes only once.
+    let loading = args
+        .prepared
+        .as_ref()
+        .map(|path| format!("loading the prepared file {}", path.display()))
+        .unwrap_or_default();
+    let load = |bytes: Result<Vec<u8>>| {
+        bytes
+            .and_then(|bytes| PreparedDeployment::from_slice(&bytes))
+            .context(loading.clone())
+    };
     let file = args.prepared.map(|path| {
         control
             .unless_cancelled(move || {
@@ -105,9 +115,7 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
         // afterwards that the files are refused: say that first. Nothing is built or sent.
         Err(older) => {
             let read = if let Some(bytes) = file {
-                bytes
-                    .and_then(|bytes| PreparedDeployment::from_slice(&bytes).map(drop))
-                    .context("loading the prepared file")
+                load(bytes).map(drop)
             } else {
                 let path = args.path.as_deref().unwrap_or(Path::new("."));
                 preparecmd::load(path, &args.build, control).map(drop)
@@ -121,7 +129,7 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
     };
     let prepared = (|| {
         if let Some(bytes) = file {
-            PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
+            load(bytes)
         } else {
             let path = args.path.as_deref().unwrap_or(Path::new("."));
             let plan = preparecmd::load(path, &args.build, control)?;

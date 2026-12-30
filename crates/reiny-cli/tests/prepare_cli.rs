@@ -1370,3 +1370,30 @@ fn capabilities_name_the_version_of_the_file_that_prepare_writes() -> Result<()>
     assert_eq!(capabilities["prepared_file"], file["version"]);
     Ok(())
 }
+
+#[test]
+fn a_refused_prepared_file_is_named() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.manifest(None, None)?;
+    fixture.prepare()?;
+    let prepared = fixture.prepared();
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&prepared)?)?;
+    old["version"] = 1.into();
+    std::fs::write(&prepared, serde_json::to_vec(&old)?)?;
+
+    let output = reiny()
+        .args(["apply", "--detach", "--prepared"])
+        .arg(&prepared)
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let expected = format!(
+        "loading the prepared file {}: prepared file is version 1, prepared from a version 3 or \
+         4 deployment, which this release does not read; see {}",
+        prepared.display(),
+        reiny_launch::MIGRATION
+    );
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.lines().any(|line| line == expected), "{stderr}");
+    Ok(())
+}
