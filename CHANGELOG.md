@@ -34,7 +34,7 @@ are new required methods.
 - The bundle of a version 5 deployment carries the directory of each module that has a
   binary, the configs with their assets and the engine settings. Other files are not carried:
   those in the directory of a composite, in a directory outside of every module, or in the
-  directory of the root.
+  directory of the root unless it is the directory of a module.
 - `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher, for versions
   3 and 4 as well.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.

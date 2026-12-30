@@ -1,0 +1,28 @@
+version: 5
+deployment: ping-pong-fanout
+engine: zenoh
+providers:
+  process:
+    cargo: {profile: dev}
+modules:
+  pong-1:
+    source: pong
+    restart: always
+    in:
+      ping: ping.ping
+  pong-2:
+    source: pong
+    restart: always
+    in:
+      ping: ping.ping
+  pong-3:
+    source: pong
+    restart: always
+    in:
+      ping: ping.ping
+  ping:
+    source: ping
+    in:
+      pong_1: pong-1.pong
+      pong_2: pong-2.pong
+      pong_3: pong-3.pong

@@ -1,17 +1,7 @@
-version: 3
-in:
-  ping: { type: ping.Ping }
-out:
-  pong: { type: pong.Pong }
-run:
-  provider: process
+version: 5
+impl:
   bin: pong
-build:
-  type: cargo
-  manifest: Cargo.toml
-  package: pong
-  profile: debug
-  features: []
-  default_features: true
-  # A freshly generated project has no Cargo.lock yet.
-  locked: false
+in:
+  ping: ping.Ping
+out:
+  pong: pong.Pong

@@ -1,0 +1,16 @@
+version: 5
+deployment: ping-pong-schema
+engine: zenoh
+providers:
+  process:
+    cargo: {profile: dev}
+modules:
+  pong:
+    source: pong
+    restart: always
+    in:
+      ping: ping.ping
+  ping:
+    source: ping
+    in:
+      pong: pong.pong

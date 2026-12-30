@@ -28,7 +28,7 @@ fn refused(path: &Path) -> String {
 #[test]
 fn ping_pong_relay_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, _, found) = compare(directory.path(), "ping-pong-relay", "");
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-relay", "");
     assert_eq!(
         found,
         expected(&[
@@ -40,12 +40,13 @@ fn ping_pong_relay_becomes_the_same_plan() {
             "/nodes/2/provider/bin_dir",
         ])
     );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]
 fn the_local_project_of_the_relay_becomes_the_same_plan() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, _, found) = compare(directory.path(), "ping-pong-relay", "projects/local");
+    let (_, loaded, found) = compare(directory.path(), "ping-pong-relay", "projects/local");
     assert_eq!(
         found,
         expected(&[
@@ -57,6 +58,7 @@ fn the_local_project_of_the_relay_becomes_the_same_plan() {
             "/nodes/2/provider/bin_dir",
         ])
     );
+    assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]

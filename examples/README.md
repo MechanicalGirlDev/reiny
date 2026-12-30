@@ -1,7 +1,7 @@
 # reiny examples
 
-Modules use `main.yaml` for executable definitions and composition. A deployment root is
-`deployment.yaml`, or `main.yaml` in the examples that are still written in version 3.
+Modules use `main.yaml` for executable definitions and composition, and a deployment root
+is `deployment.yaml`.
 Build-time type catalogs live separately in `schema.yaml`; catalogs grant no communication.
 Rust examples are independent Cargo workspaces with their own locks.
 
@@ -19,9 +19,9 @@ Rust examples are independent Cargo workspaces with their own locks.
 
 ## Contracts
 
-The root `modules` mapping names instances and imports relative directories. Caller
-contracts match child `in` and `out` types. An input selects one exact output with
-`from: sibling.port`; composition outputs forward child outputs with `from`.
+The root `modules` mapping names instances and imports relative directories. Each module's
+`main.yaml` declares its ports and their types; a call only wires an input to an output, as
+`<port>: <sibling>.<port>`. A composite forwards child outputs in its `out`.
 Communication cycles do not imply startup dependencies.
 
 Applications use `cloudy.input::<T>("port")` and `cloudy.output::<T>("port")`, then

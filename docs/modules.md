@@ -1896,5 +1896,5 @@ once. Two files of the same name that differ (a library of two workspaces, for e
 Besides the manifests, the bundle carries the directory of each module that has a binary, the
 configs with their assets, and the engine settings. Nothing else is carried: not the other
 files in the directory of a composite, not a directory outside of every module, and not the
-files in the directory of the root. A program that reads one of them by a relative path
+files in the directory of the root unless it is the directory of a module. A program that reads one of them by a relative path
 bundles well and fails when it runs.
