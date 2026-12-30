@@ -95,6 +95,8 @@ fn compare_copy(directory: &Path, example: &str, root: &str) -> (Value, Loaded, 
     differences(&old, &new, "", &mut found);
     // The root is another file now.
     assert!(found.remove("/root_manifest"));
+    // The settings of an engine are not in the plan, and no module of an example had any.
+    assert!(loaded.node_engine_configs.is_empty());
     (old, loaded, found)
 }
 
