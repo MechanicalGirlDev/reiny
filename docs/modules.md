@@ -946,6 +946,9 @@ finally:
     motor.release()
 ```
 
+`latest: 1` does not keep old commands away after a freeze; check the age of each command before
+driving.
+
 - A stop from the deployment (`reiny stop`, Ctrl+C on `apply`, the loss of the
   owner) wakes a blocked `receive` at once, whatever its timeout, and it keeps
   returning nothing even while messages arrive. The release has to be finished two
