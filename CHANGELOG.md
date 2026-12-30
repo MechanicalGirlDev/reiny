@@ -46,7 +46,8 @@ are new required methods.
   `DeploymentPlan::resource_origins`, the third value of `DeploymentPlan::summary`,
   `ChildEngineConfig::flag` and `reiny_core::bindings::MODULE_MANIFEST_VERSION`. An owned
   child is always given its engine settings as `--engine-config`. `capabilities --json` names
-  `cargo` as the only one of `build_kinds`.
+  `cargo` as the only one of `build_kinds`, and 3 as `prepared_file`, the value of
+  `reiny_launch::PREPARED_FILE_VERSION`.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.
 - `reiny init` refuses a directory that has a `deployment.yaml` and no `main.yaml`.
 - **Breaking: versions 3 and 4 are no longer read.** `check`, `plan`, `prepare`, `build`,

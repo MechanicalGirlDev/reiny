@@ -180,17 +180,22 @@ fn the_new_cli_with_a_released_owner() -> Result<()> {
     let root = owner.root.clone();
     let module = owner.module.clone().context("module")?;
 
-    // The files are still the ones the old owner reads, then rewritten for this release: the
-    // running owner is judged before the files are read.
-    for version in [3, 5] {
+    let generation = || -> Result<Value> {
+        let record = std::fs::read(root.join(".reiny/state.json"))?;
+        let record: Value = serde_json::from_slice(&record)?;
+        let modules = record["modules"].as_object().context("modules")?;
+        Ok(modules.values().next().context("module")?["generation"].clone())
+    };
+    let first = generation()?;
+    // The files are still the ones the old owner reads, then rewritten for this release:
+    // files that are refused are told of first, else the old owner is.
+    for (version, told) in [(3, "this file is version 3"), (5, "stop it first")] {
         files(&root, version)?;
         let (code, said) = run(NEW, &root, &["status", "--json"])?;
         ensure!(code == Some(0) && said.contains("\"version\": 2"), "{said}");
         let (code, said) = run(NEW, &root, &["apply", "--detach"])?;
-        ensure!(
-            code == Some(1) && said.contains("stop it first"),
-            "{version}: {said}"
-        );
+        ensure!(code == Some(1) && said.contains(told), "{version}: {said}");
+        assert_eq!(generation()?, first, "{version}");
         ensure!(
             signal("-0", &module) && owner.child.try_wait()?.is_none(),
             "apply stopped or replaced something"
