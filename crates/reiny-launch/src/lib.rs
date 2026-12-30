@@ -34,10 +34,12 @@ pub use deployment::{
 };
 pub use modules::{
     ArtifactResource, BUNDLE_SLOT_PREFIX, DeploymentPlan, ExecutableModule, FailurePolicy,
-    ModuleCall, ModuleError, ModuleManifest, ModuleSource, PortAddress, PortConnection,
-    PortSources, PortSpec, ProviderKind, ProviderSpec, ROOT_MANIFESTS, ResolvedConnection,
-    ResourceSpec, RestartPolicy, RunKind, RunSpec, check_manifest, root_manifest,
+    ModuleError, PortAddress, ProviderKind, ProviderSpec, ROOT_MANIFESTS, ResolvedConnection,
+    RestartPolicy, RunKind, RunSpec, check_manifest, root_manifest,
 };
+// The file of versions 3 and 4, for `reiny-cli`, which rewrites it in a bundle of those.
+#[doc(hidden)]
+pub use modules::{ModuleManifest, ModuleSource, PortSources};
 pub use prepared::{PreparedComponent, PreparedComponentHost, PreparedDeployment, PreparedModule};
 /// A registered component declaration with factory identity and configuration.
 pub type ComponentSpec = modules::ComponentSpec;

@@ -17,7 +17,7 @@ impl Instance {
         connections: &mut Vec<ResolvedConnection>,
     ) -> Result<ModuleBindings, ModuleError> {
         let mut inputs = BTreeMap::new();
-        for (name, port) in &self.manifest.inputs {
+        for (name, port) in &self.declaration.inputs {
             let address = PortAddress {
                 namespace: namespace.to_string(),
                 input: true,
@@ -51,7 +51,7 @@ impl Instance {
             inputs.insert(name.clone(), InputBinding { sources, contract });
         }
         let outputs = self
-            .manifest
+            .declaration
             .outputs
             .iter()
             .map(|(name, port)| {
@@ -69,9 +69,9 @@ impl Instance {
             endpoint_namespace: namespace.to_string(),
             inputs,
             outputs,
-            children: self.manifest.owned_children.clone(),
+            children: self.declaration.owned_children.clone(),
             executables: self
-                .manifest
+                .declaration
                 .run
                 .iter()
                 .flat_map(|run| {
@@ -87,7 +87,7 @@ impl Instance {
         resolved: &BTreeMap<PortAddress, Vec<ResolvedRoute>>,
         connections: &mut Vec<ResolvedConnection>,
     ) -> Result<Option<ExecutableModule>, ModuleError> {
-        let Some(run) = &self.manifest.run else {
+        let Some(run) = &self.declaration.run else {
             return Ok(None);
         };
         let mut run = run.clone();
@@ -102,7 +102,7 @@ impl Instance {
             namespace: namespace.to_string(),
             module_dir: self.dir.clone(),
             run,
-            build: self.manifest.build.clone(),
+            build: self.declaration.build.clone(),
             provider,
             bindings: self.bindings(namespace, resolved, connections)?,
         }))
@@ -127,7 +127,7 @@ impl Instance {
 
     pub(super) fn resources(&self, namespace: &str) -> Result<Vec<ArtifactResource>, ModuleError> {
         let mut resources = Vec::new();
-        for (name, resource) in &self.manifest.resources {
+        for (name, resource) in &self.declaration.resources {
             validate_name(name, "resource")?;
             let provider = self.providers.get(&resource.provider).ok_or_else(|| {
                 invalid(

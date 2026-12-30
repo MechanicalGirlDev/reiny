@@ -16,9 +16,9 @@ mod source;
 use grammar::{Host, Root, read_root};
 
 use super::{
-    ComponentHostSpec, ComponentTransport, DeploymentPlan, Instance, Loader, ModuleCall,
-    ModuleError, ModuleManifest, ProviderKind, ProviderSpec, RestartPolicy, SourceResolver,
-    absolute, invalid, manifest_path, validate_manifest, validate_name,
+    ComponentHostSpec, ComponentTransport, Declaration, DeploymentPlan, Instance, Loader,
+    ModuleCall, ModuleError, ProviderKind, ProviderSpec, RestartPolicy, SourceResolver, absolute,
+    invalid, manifest_path, validate_module, validate_name,
 };
 use crate::CancelToken;
 
@@ -331,19 +331,17 @@ impl<'a> Translation<'a> {
         engine: String,
     ) -> Result<Loaded, ModuleError> {
         let deployment = self.declared.deployment.clone();
-        let hosted = !self.hosts.is_empty() || !self.placement.is_empty();
-        let mut declared = manifest(if hosted { 4 } else { 3 });
-        declared.deployment = Some(deployment.clone());
-        declared.modules = std::mem::take(&mut self.calls);
-        declared.component_hosts = hosted.then(|| std::mem::take(&mut self.hosts));
-        declared.placement = hosted.then(|| std::mem::take(&mut self.placement));
-        validate_manifest(&deployment, &declared, &self.providers, true)
+        let declared = Declaration {
+            modules: std::mem::take(&mut self.calls),
+            ..Declaration::default()
+        };
+        validate_module(&deployment, &declared, &self.providers)
             .map_err(|error| explain::explain(error, &self.files, root_manifest))?;
         self.instances.insert(
             deployment.clone(),
             Instance {
                 dir: self.root.to_path_buf(),
-                manifest: declared,
+                declaration: declared,
                 providers: self.providers,
             },
         );
@@ -358,6 +356,8 @@ impl<'a> Translation<'a> {
                 root_manifest.to_path_buf(),
                 deployment,
                 domain,
+                &self.hosts,
+                self.placement,
             )
             .map_err(|error| explain::explain(error, &self.files, root_manifest))?;
         Ok(Loaded {
@@ -368,25 +368,6 @@ impl<'a> Translation<'a> {
             cargo_profiles: self.cargo_profiles,
             checkouts: self.checkouts,
         })
-    }
-}
-
-fn manifest(version: u32) -> ModuleManifest {
-    ModuleManifest {
-        version,
-        deployment: None,
-        domain: None,
-        providers: BTreeMap::new(),
-        modules: BTreeMap::new(),
-        run: None,
-        component: None,
-        component_hosts: None,
-        placement: None,
-        build: None,
-        inputs: BTreeMap::new(),
-        outputs: BTreeMap::new(),
-        resources: BTreeMap::new(),
-        owned_children: BTreeMap::new(),
     }
 }
 

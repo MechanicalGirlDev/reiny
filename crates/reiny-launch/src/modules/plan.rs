@@ -1,7 +1,8 @@
 use super::{
-    BTreeMap, BuildSpec, DeploymentPlan, EndpointContract, Loader, ModuleBindings, ModuleError,
-    ModuleManifest, Path, PathBuf, PortAddress, ProviderSpec, ResolvedConnection, SourceResolver,
-    absolute, invalid, manifest_path, read_manifest, v5, validate_definition, validate_name,
+    BTreeMap, BuildSpec, ComponentHostSpec, DeploymentPlan, EndpointContract, Loader,
+    ModuleBindings, ModuleError, ModuleManifest, Path, PathBuf, PortAddress, ProviderSpec,
+    ResolvedConnection, SourceResolver, absolute, invalid, manifest_path, read_manifest, v5,
+    validate_definition, validate_name,
 };
 
 impl DeploymentPlan {
@@ -89,8 +90,17 @@ impl DeploymentPlan {
             instances: BTreeMap::new(),
             source_stack: Vec::new(),
         };
+        let component_hosts = manifest.component_hosts.clone().unwrap_or_default();
+        let placement = manifest.placement.clone().unwrap_or_default();
         loader.visit(&deployment, &root, manifest, providers, true)?;
-        loader.assemble(root, root_manifest, deployment, domain)
+        loader.assemble(
+            root,
+            root_manifest,
+            deployment,
+            domain,
+            &component_hosts,
+            placement,
+        )
     }
 }
 
@@ -102,10 +112,12 @@ impl Loader {
         root_manifest: PathBuf,
         deployment: String,
         domain: String,
+        component_hosts: &BTreeMap<String, ComponentHostSpec>,
+        placement: BTreeMap<String, String>,
     ) -> Result<DeploymentPlan, ModuleError> {
         let loader = &mut self;
-        let component_hosts = loader.component_hosts(&deployment)?;
-        let placement = loader.components(&deployment, &component_hosts)?;
+        let component_hosts = loader.component_hosts(&deployment, component_hosts)?;
+        let placement = loader.components(&deployment, &component_hosts, placement)?;
         let mut connections = Vec::new();
         let connected = loader.connect(&placement, &mut connections)?;
         for component in &connected.components {
@@ -341,14 +353,10 @@ pub fn check_manifest(path: &Path) -> Result<Option<DeploymentPlan>, ModuleError
         DeploymentPlan::resolve(path, manifest, false, None).map(Some)
     } else {
         let name = path.display().to_string();
-        if manifest.domain.is_some()
-            || !manifest.providers.is_empty()
-            || manifest.component_hosts.is_some()
-            || manifest.placement.is_some()
-        {
+        if manifest.has_root_settings() {
             return Err(invalid(&name, "root settings require deployment"));
         }
-        validate_definition(&name, &manifest)?;
+        validate_definition(&name, &manifest.declaration(&name)?)?;
         Ok(None)
     }
 }

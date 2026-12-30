@@ -8,10 +8,10 @@ use reiny_core::bindings::{EndpointContract, Leaf, LeafImpl, PortKind};
 use serde_yaml::Value;
 
 use super::grammar::{Call, Composite, Definition, read_definition};
-use super::{Scope, Translation, manifest};
+use super::{Scope, Translation};
 use crate::modules::{
-    ComponentSpec, Instance, ModuleCall, ModuleError, ModuleManifest, ModuleSource, PortConnection,
-    PortSources, PortSpec, RunSpec, absolute, invalid, validate_manifest, validate_name,
+    ComponentSpec, Declaration, Instance, ModuleCall, ModuleError, ModuleSource, PortConnection,
+    PortSources, PortSpec, RunSpec, absolute, invalid, validate_module, validate_name,
 };
 
 impl Translation<'_> {
@@ -130,19 +130,19 @@ impl Translation<'_> {
         let (dir, path) = (scope.dir.clone(), scope.file.clone());
         self.open.push(path.clone());
         let outer = std::mem::replace(&mut self.scope, scope);
-        let mut manifest = manifest(3);
+        let mut declaration = Declaration::default();
         for (name, call) in &composite.modules {
             let call = self.call(name, call)?;
-            manifest.modules.insert(name.clone(), call);
+            declaration.modules.insert(name.clone(), call);
         }
         for (port, written) in &composite.out {
-            manifest
+            declaration
                 .outputs
                 .insert(port.clone(), self.forwarded(&namespace, port, written)?);
         }
         self.scope = outer;
         self.open.pop();
-        self.insert(namespace, dir, manifest, &path)
+        self.insert(namespace, dir, declaration, &path)
     }
 
     /// One `out` of a composite, which only forwards. Called while its file is the scope.
@@ -190,7 +190,7 @@ impl Translation<'_> {
         let port = self
             .instances
             .get(&namespace)
-            .and_then(|instance| instance.manifest.outputs.get(port));
+            .and_then(|instance| instance.declaration.outputs.get(port));
         port.is_some_and(|port| match &port.from {
             Some(from) => from
                 .references()
@@ -209,9 +209,11 @@ impl Translation<'_> {
         dir: PathBuf,
         leaf_path: &Path,
     ) -> Result<(), ModuleError> {
-        let mut manifest = manifest(3);
-        manifest.inputs = ports(&leaf.inputs);
-        manifest.outputs = ports(&leaf.outputs);
+        let mut declaration = Declaration {
+            inputs: ports(&leaf.inputs),
+            outputs: ports(&leaf.outputs),
+            ..Declaration::default()
+        };
         // Paths of a call are the root's; `config_assets` stay beside the chosen config.
         let config = call
             .config
@@ -230,9 +232,9 @@ impl Translation<'_> {
                 companions,
                 owned_children,
             } => {
-                manifest.owned_children = owned_children;
+                declaration.owned_children = owned_children;
                 let run = self.run(at, &namespace, call, leaf_path)?;
-                manifest.run = Some(RunSpec {
+                declaration.run = Some(RunSpec {
                     bin,
                     companions,
                     config,
@@ -252,8 +254,7 @@ impl Translation<'_> {
                 }
                 let host = self.assigned_host(at, call)?;
                 self.placement.insert(namespace.clone(), host);
-                manifest.version = 4;
-                manifest.component = Some(ComponentSpec {
+                declaration.component = Some(ComponentSpec {
                     factory: component,
                     factory_revision: revision,
                     config,
@@ -261,7 +262,7 @@ impl Translation<'_> {
                 });
             }
         }
-        self.insert(namespace, dir, manifest, leaf_path)
+        self.insert(namespace, dir, declaration, leaf_path)
     }
 
     /// What a call of a binary says about running it.
@@ -382,17 +383,17 @@ impl Translation<'_> {
         &mut self,
         namespace: String,
         dir: PathBuf,
-        manifest: ModuleManifest,
+        declaration: Declaration,
         definition: &Path,
     ) -> Result<(), ModuleError> {
-        validate_manifest(&namespace, &manifest, &self.providers, false)
+        validate_module(&namespace, &declaration, &self.providers)
             .map_err(|error| invalid(definition.display().to_string(), error.to_string()))?;
         let providers = self.providers.clone();
         self.instances.insert(
             namespace,
             Instance {
                 dir,
-                manifest,
+                declaration,
                 providers,
             },
         );
