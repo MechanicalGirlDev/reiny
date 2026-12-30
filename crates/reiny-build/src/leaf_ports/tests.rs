@@ -170,3 +170,55 @@ fn ports_are_snake_case_functions_and_keywords_are_raw() {
         "{generated}"
     );
 }
+
+/// A fetched package may not have its leaves read from outside its checkout.
+#[cfg(unix)]
+#[test]
+fn leaves_do_not_leave_the_checkout() {
+    let directory = Fixture::new("leaf-boundary");
+    let (checkout, outside) = (directory.path("checkout"), directory.path("outside"));
+    let leaf = "version: 5\nimpl: {bin: a}\n";
+    for (name, main, listed) in [
+        ("linked", true, None),
+        ("listed", false, Some("../../outside/leaf.yaml")),
+        ("link-listed", false, Some("leaf.yaml")),
+    ] {
+        let package = checkout.join(name);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("leaf.yaml"), leaf).unwrap();
+        if let Some(listed) = listed {
+            std::fs::write(
+                package.join("Cargo.toml"),
+                format!("[package.metadata.reiny]\nleaves = [\"{listed}\"]\n"),
+            )
+            .unwrap();
+        }
+        let link = match (main, listed) {
+            (true, _) => Some("main.yaml"),
+            (false, Some("leaf.yaml")) => Some("leaf.yaml"),
+            _ => None,
+        };
+        if let Some(link) = link {
+            std::os::unix::fs::symlink(outside.join("leaf.yaml"), package.join(link)).unwrap();
+        }
+
+        let error = find_leaves_within(&package, Some(&checkout)).unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("leaves the Git checkout"),
+            "{name}: {error:#}"
+        );
+        // Without a boundary, and for a package outside the checkout, they are read.
+        assert_eq!(
+            find_leaves_within(&package, None).unwrap().len(),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            find_leaves_within(&package, Some(&outside)).unwrap().len(),
+            1,
+            "{name}"
+        );
+    }
+}

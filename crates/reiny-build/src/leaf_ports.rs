@@ -14,6 +14,7 @@ use serde::Deserialize;
 
 use super::ports::port_type_path;
 use super::{RUST_KEYWORDS, Resolution, parse_yaml, rerun_if_changed};
+use crate::discovery::{keep_in_checkout, source_root};
 
 /// `[package.metadata.reiny]`.
 #[derive(Deserialize)]
@@ -24,10 +25,20 @@ struct Metadata {
 
 /// The leaves of the package: those listed in `Cargo.toml`, else a `main.yaml` with `impl`.
 pub(super) fn find_leaves(package_dir: &Path) -> Result<Vec<(PathBuf, Leaf)>> {
+    find_leaves_within(package_dir, source_root().as_deref())
+}
+
+/// [`find_leaves`] for a build from the Git checkout at `checkout`, if any: what a package
+/// inside it names as a leaf stays inside.
+fn find_leaves_within(package_dir: &Path, checkout: Option<&Path>) -> Result<Vec<(PathBuf, Leaf)>> {
     if let Some(listed) = listed_leaves(package_dir)? {
         return listed
             .into_iter()
-            .map(|path| read_leaf(package_dir.join(path)))
+            .map(|path| {
+                let path = package_dir.join(path);
+                keep_in_checkout(checkout, package_dir, &path)?;
+                read_leaf(path)
+            })
             .collect();
     }
     let path = package_dir.join("main.yaml");
@@ -36,6 +47,7 @@ pub(super) fn find_leaves(package_dir: &Path) -> Result<Vec<(PathBuf, Leaf)>> {
         return Ok(Vec::new());
     }
     rerun_if_changed(&path);
+    keep_in_checkout(checkout, package_dir, &path)?;
     // `main.yaml` is also the name of a root and of older manifests, which codegen
     // never read, so one without `impl` is left alone.
     let text = std::fs::read_to_string(&path);
