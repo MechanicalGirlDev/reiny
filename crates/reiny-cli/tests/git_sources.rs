@@ -750,7 +750,9 @@ fn leaf_workspace(directory: &Path, prefix: &str) {
             "build.rs",
             "fn main() {\n    let told = std::env::var(\"REINY_SOURCE_ROOT\");\n    \
              let file = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../told\");\n    \
-             std::fs::write(file, told.unwrap_or_else(|_| \"nothing\".into())).unwrap();\n}\n",
+             std::fs::write(file, told.unwrap_or_else(|_| \"nothing\".into())).unwrap();\n    \
+             let file = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../profile\");\n    \
+             std::fs::write(file, std::env::var(\"PROFILE\").unwrap()).unwrap();\n}\n",
         );
     }
 }
@@ -803,4 +805,15 @@ fn preparing_version_5_builds_each_leaf_within_its_own_bounds() {
     for bin in ["near-one", "near-two", "far-one", "far-two"] {
         assert!(plan.contains(bin), "{bin}: {plan}");
     }
+
+    // `build` does the same, and `--release` reaches the `cargo` provider.
+    let profile = || std::fs::read_to_string(root.join("near/profile")).unwrap();
+    assert_eq!(profile(), "debug");
+    let output = command(REINY, &root)
+        .args(["build", "--release"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(profile(), "release");
 }
