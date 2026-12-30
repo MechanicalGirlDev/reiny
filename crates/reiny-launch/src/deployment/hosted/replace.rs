@@ -272,7 +272,6 @@ mod tests {
                 .map(|(name, fingerprint)| ((*name).to_owned(), host(fingerprint)))
                 .collect(),
             components: BTreeMap::new(),
-            resources: BTreeMap::new(),
             error: None,
         }
     }
@@ -303,7 +302,6 @@ mod tests {
             nodes: Vec::new(),
             components: Vec::new(),
             component_hosts: planned,
-            resources: BTreeMap::new(),
         })
     }
 

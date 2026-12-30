@@ -446,7 +446,6 @@ mod tests {
             modules: std::collections::BTreeMap::new(),
             component_hosts: [(HOST.to_owned(), host)].into(),
             components: std::collections::BTreeMap::new(),
-            resources: std::collections::BTreeMap::new(),
             error: None,
         }
     }
@@ -468,7 +467,6 @@ mod tests {
             nodes: Vec::new(),
             components: Vec::new(),
             component_hosts: std::collections::BTreeMap::new(),
-            resources: std::collections::BTreeMap::new(),
         };
         let mut hosted = Hosted::new(&prepared, 1, Arc::clone(&writer))?;
         let launcher = ProcessLauncher::new(path.join(".reiny/generations"))?;

@@ -21,10 +21,29 @@ pub(crate) fn init(path: Option<&Path>, publish: Option<&str>, name: Option<&str
         Some(path) => path.to_path_buf(),
         None => std::env::current_dir().context("resolving current directory")?,
     };
+    refuse_earlier_version(&dir.join("main.yaml"))?;
     check_names(&dir, publish, name)?;
     std::fs::create_dir_all(&dir)?;
     scaffold(&dir, publish, name)?;
     out!("initialized module in {}", dir.display());
+    Ok(())
+}
+
+/// `init` keeps the files it finds, and a version 5 root beside an earlier `main.yaml` would
+/// describe no deployment.
+fn refuse_earlier_version(main: &Path) -> Result<()> {
+    let version = std::fs::read_to_string(main)
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("version").and_then(Value::as_u64));
+    if let Some(version @ (3 | 4)) = version {
+        bail!(
+            "{} is a version {version} manifest and `init` writes version 5, so nothing was \
+             written: see {}",
+            main.display(),
+            reiny_launch::MIGRATION
+        );
+    }
     Ok(())
 }
 

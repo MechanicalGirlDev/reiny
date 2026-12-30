@@ -11,9 +11,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::artifacts::{self, BuildRequest, Built, Environment};
 use crate::file_lock::FileLock;
-use crate::modules::{
-    ArtifactResource, ComponentHost, ComponentModule, DeploymentPlan, ExecutableModule,
-};
+use crate::modules::{ComponentHost, ComponentModule, DeploymentPlan, ExecutableModule};
 use crate::prepared::{self, PreparedDeployment, PreparedModule};
 use crate::progress::{
     Events, GroupKind, GroupState, PrepareError, PrepareEvent, PrepareOptions, PreparePhase,
@@ -24,7 +22,6 @@ use crate::progress::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Slot {
     App,
-    Zenoh,
     Engine,
 }
 
@@ -52,7 +49,6 @@ enum Work {
         entry: PathBuf,
         slot: Slot,
     },
-    Resource(ArtifactResource),
 }
 
 enum Output {
@@ -61,10 +57,6 @@ enum Output {
         path: PathBuf,
         bundle: PathBuf,
         slot: Slot,
-    },
-    Resource {
-        address: String,
-        path: PathBuf,
     },
 }
 
@@ -80,7 +72,6 @@ struct Inputs<'a> {
     nodes: &'a [ExecutableModule],
     components: &'a [ComponentModule],
     component_hosts: &'a BTreeMap<String, ComponentHost>,
-    resources: &'a [ArtifactResource],
     /// Set for version 5, whose binaries without a `bin_dir` Cargo is asked about.
     engine: Option<&'a str>,
     cargo_profiles: &'a BTreeMap<String, String>,
@@ -123,7 +114,6 @@ impl DeploymentPlan {
                 nodes: &self.nodes,
                 components: &self.components,
                 component_hosts: &self.component_hosts,
-                resources: &self.resources,
                 engine: self.engine.as_deref(),
                 cargo_profiles: &self.cargo_profiles,
                 checkouts: &self.checkouts,

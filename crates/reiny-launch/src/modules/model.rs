@@ -23,17 +23,6 @@ pub struct ExecutableModule {
     pub engine_config: Option<PathBuf>,
 }
 
-/// One file artifact to materialize.
-#[derive(Clone, Debug, Serialize)]
-pub struct ArtifactResource {
-    /// Stable deployment-relative resource address.
-    pub address: String,
-    /// Absolute source path.
-    pub source: PathBuf,
-    /// Optional expected content digest.
-    pub sha256: Option<String>,
-}
-
 /// A validated deployment, before any build or process start.
 #[derive(Clone, Debug, Serialize)]
 pub struct DeploymentPlan {
@@ -45,7 +34,7 @@ pub struct DeploymentPlan {
     pub deployment: String,
     /// Shared communication domain.
     pub domain: String,
-    /// The engine id of a version 5 deployment; versions 3 and 4 name none.
+    /// The engine id that the deployment names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     /// The profile of each version 5 `cargo` provider, by name.
@@ -65,8 +54,6 @@ pub struct DeploymentPlan {
     /// Concrete connections sorted by destination namespace and input name,
     /// preserving declared fan-in order within each input.
     pub connections: Vec<ResolvedConnection>,
-    /// Managed immutable files.
-    pub resources: Vec<ArtifactResource>,
 }
 
 /// One named input or output of a module instance.

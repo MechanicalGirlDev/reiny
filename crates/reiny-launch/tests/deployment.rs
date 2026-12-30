@@ -387,8 +387,6 @@ impl Harness {
                 provider: ProviderSpec {
                     kind: ProviderKind::Process,
                     bin_dir: root.clone(),
-                    zenoh_config: None,
-                    connect: Vec::new(),
                 },
                 bindings,
                 fingerprint: format!("initial-{index}"),
@@ -402,7 +400,6 @@ impl Harness {
             nodes,
             components: Vec::new(),
             component_hosts: BTreeMap::new(),
-            resources: BTreeMap::new(),
         })
     }
 

@@ -39,12 +39,11 @@ impl ZenohSource {
 /// A launch's zenoh options: a configuration source with overrides on top.
 ///
 /// What the program sets here wins over the launcher's flags. A flag's override is applied before
-/// the program's, and `--engine-config` or `--zenoh-config` fills `source` only while it is `None`.
+/// the program's, and `--engine-config` fills `source` only while it is `None`.
 #[derive(Default)]
 pub struct ZenohOptions {
     /// Where the zenoh session configuration comes from. `None` leaves it to the launcher's
-    /// `--engine-config` / `--zenoh-config` (one of the two), and means [`ZenohSource::Default`]
-    /// without one.
+    /// `--engine-config`, and means [`ZenohSource::Default`] without one.
     pub source: Option<ZenohSource>,
     /// The (key, json5) pairs applied with `Config::insert_json5` after `source` is assembled.
     /// The launcher's `--connect` / `--zenoh-mode` are put in front of the program's.
@@ -87,7 +86,6 @@ impl EngineSource for ZenohOptions {
     fn take_arguments(&mut self, args: &mut Vec<String>) -> Result<()> {
         let mut rest = Vec::new();
         let mut file = None;
-        let mut engine_file = None;
         let mut flags = Vec::new();
         let mut connect: Vec<String> = Vec::new();
         let mut missing = Vec::new();
@@ -100,25 +98,26 @@ impl EngineSource for ZenohOptions {
                 rest.push(arg);
                 continue;
             }
-            let Some(value) = incoming.next_if(|value| !value.starts_with("--")) else {
+            let value = incoming.next_if(|value| !value.starts_with("--"));
+            if arg == "--zenoh-config" {
+                missing.push(
+                    "`--zenoh-config` is no longer taken: give the file as `--engine-config`"
+                        .into(),
+                );
+                continue;
+            }
+            let Some(value) = value else {
                 missing.push(format!("{arg} requires a value"));
                 continue;
             };
             match arg.as_str() {
-                "--engine-config" => engine_file = Some(PathBuf::from(value)),
-                "--zenoh-config" => file = Some(PathBuf::from(value)),
+                "--engine-config" => file = Some(PathBuf::from(value)),
                 "--connect" => connect.push(value),
                 // The enclosing check limits this arm to --zenoh-mode.
                 _ => flags.push(("mode".to_string(), format!("\"{value}\""))),
             }
         }
         *args = rest;
-        if file.is_some() && engine_file.is_some() {
-            missing.push(
-                "--engine-config and --zenoh-config name the same setting: give only one".into(),
-            );
-        }
-        let file = engine_file.or(file);
         if self.source.is_none() {
             self.use_zenoh_file(file);
         }
@@ -146,7 +145,6 @@ impl EngineSource for ZenohOptions {
 
     fn child_config(&self) -> Result<Option<ChildEngineConfig>> {
         Ok(Some(ChildEngineConfig {
-            flag: "--zenoh-config",
             file_name: "zenoh.json",
             contents: child_zenoh_config(self.zenoh_config()?)?,
         }))
@@ -224,29 +222,34 @@ mod tests {
     }
 
     #[test]
-    fn engine_config_flag_selects_the_file_and_excludes_zenoh_config() {
+    fn engine_config_flag_selects_the_file_source() {
         let (options, rest) = parse(&["--engine-config", "e.json5", "--app"]);
         assert!(matches!(&options.source, Some(ZenohSource::File(p)) if p == Path::new("e.json5")));
         assert_eq!(rest, ["--app"]);
-
-        // Two names for one file: neither wins silently, whatever the order or the values.
-        for args in [
-            ["--engine-config", "a.json5", "--zenoh-config", "b.json5"],
-            ["--zenoh-config", "a.json5", "--engine-config", "a.json5"],
-        ] {
-            let mut args = args.map(String::from).to_vec();
-            let error = ZenohOptions::default()
-                .take_arguments(&mut args)
-                .expect_err("both flags");
-            assert_eq!(
-                error.to_string(),
-                "--engine-config and --zenoh-config name the same setting: give only one"
-            );
-        }
         let error = ZenohOptions::default()
             .take_arguments(&mut vec!["--engine-config".into()])
             .expect_err("no value");
         assert_eq!(error.to_string(), "--engine-config requires a value");
+    }
+
+    /// What a launcher of 0.12 passed. Passed over, the module would open the default fabric.
+    #[test]
+    fn zenoh_config_flag_is_refused_and_names_the_one_that_replaces_it() {
+        for args in [
+            &["--zenoh-config", "a.json5"][..],
+            &["--zenoh-config"],
+            &["--engine-config", "b.json5", "--zenoh-config", "a.json5"],
+            &["--zenoh-config", "a.json5", "--engine-config", "b.json5"],
+        ] {
+            let mut args = args.iter().map(|s| (*s).to_string()).collect();
+            let error = ZenohOptions::default()
+                .take_arguments(&mut args)
+                .expect_err("the old flag");
+            assert_eq!(
+                error.to_string(),
+                "`--zenoh-config` is no longer taken: give the file as `--engine-config`"
+            );
+        }
     }
 
     #[test]
@@ -269,12 +272,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn zenoh_config_flag_selects_file_source() {
-        let (o, _) = parse(&["--zenoh-config", "z.json5"]);
-        assert!(matches!(o.source, Some(ZenohSource::File(p)) if p == *Path::new("z.json5")));
     }
 
     /// Write a config that would join a robot's bus, for flags to point at.
@@ -314,7 +311,7 @@ mod tests {
             "tcp/192.0.2.2:7447",
             "--zenoh-mode",
             "client",
-            "--zenoh-config",
+            "--engine-config",
             file.to_str().expect("UTF-8 path"),
         ]
         .map(String::from)
@@ -335,7 +332,7 @@ mod tests {
     fn program_file_source_wins_over_the_config_flag() {
         let mut options = ZenohOptions::default();
         options.use_zenoh_file(Some(PathBuf::from("program.json5")));
-        let mut args = ["--zenoh-config", "flag.json5"].map(String::from).to_vec();
+        let mut args = ["--engine-config", "flag.json5"].map(String::from).to_vec();
         options.take_arguments(&mut args).expect("flags");
         assert_eq!(args, Vec::<String>::new());
         assert!(
@@ -351,7 +348,7 @@ mod tests {
             source: Some(ZenohSource::Default),
             ..ZenohOptions::default()
         };
-        let mut args = ["--zenoh-config", file.to_str().expect("UTF-8 path")]
+        let mut args = ["--engine-config", file.to_str().expect("UTF-8 path")]
             .map(String::from)
             .to_vec();
         options.take_arguments(&mut args).expect("flags");
@@ -368,9 +365,9 @@ mod tests {
     fn flags_apply_when_the_program_set_nothing() {
         let file = robot_file("flags");
         let (options, _) = parse(&[
-            "--zenoh-config",
+            "--engine-config",
             "missing.json5",
-            "--zenoh-config",
+            "--engine-config",
             file.to_str().expect("UTF-8 path"),
             "--connect",
             "tcp/192.0.2.2:7447",
@@ -406,7 +403,7 @@ mod tests {
     /// isolated would otherwise join the default (multicast scouting) fabric.
     #[test]
     fn a_transport_flag_without_a_value_is_an_error() {
-        for flag in ["--zenoh-config", "--connect", "--zenoh-mode"] {
+        for flag in ["--engine-config", "--connect", "--zenoh-mode"] {
             for args in [vec![flag], vec![flag, "--other"]] {
                 let mut args: Vec<String> = args.into_iter().map(String::from).collect();
                 let kept: Vec<String> = args[1..].to_vec();
@@ -425,7 +422,7 @@ mod tests {
     #[test]
     fn a_value_that_starts_with_a_single_dash_is_a_value() {
         for value in ["-", "-dir/zenoh.json5"] {
-            let (options, rest) = parse(&["--zenoh-config", value, "--connect", value]);
+            let (options, rest) = parse(&["--engine-config", value, "--connect", value]);
             assert_eq!(rest, Vec::<String>::new());
             assert!(matches!(&options.source, Some(ZenohSource::File(p)) if p == Path::new(value)));
             assert_eq!(options.overrides.len(), 1);

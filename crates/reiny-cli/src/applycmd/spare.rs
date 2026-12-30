@@ -181,7 +181,7 @@ mod tests {
         let mut status = json!({
             "version": 2, "root": "/d", "deployment": "d", "domain": "d",
             "owner_generation": "g", "owner_pid": 1, "owner_alive": true, "revision": 1,
-            "phase": phase, "modules": { "d/m": module }, "resources": {}, "error": null,
+            "phase": phase, "modules": { "d/m": module }, "error": null,
         });
         if let Some(pid) = host_pid {
             let host: Value = json!({

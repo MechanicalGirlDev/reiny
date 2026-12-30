@@ -246,16 +246,14 @@ fn config_assets_follow_the_selected_config_origin() -> anyhow::Result<()> {
 }
 
 #[test]
-fn caller_assets_replace_defaults_and_freeze_from_selected_config_parent() -> anyhow::Result<()> {
+fn caller_assets_freeze_from_the_selected_config_parent() -> anyhow::Result<()> {
     let root = fixture()?;
-    // Defaults of an app's own are in no leaf of version 5.
-    fs::remove_file(root.path().join("deployment.yaml"))?;
     fs::create_dir(root.path().join("app"))?;
     fs::rename(root.path().join("config"), root.path().join("app/config"))?;
     fs::write(root.path().join("app/config/override.bin"), b"app override")?;
     fs::write(
         root.path().join("app/main.yaml"),
-        "version: 3\nrun: {provider: process, bin: app, config: config/app.yaml, config_assets: [nested/input.bin]}\n",
+        "version: 5\nimpl: {bin: app}\n",
     )?;
     fs::create_dir_all(root.path().join("settings/nested"))?;
     fs::create_dir(root.path().join("assets"))?;
@@ -266,19 +264,21 @@ fn caller_assets_replace_defaults_and_freeze_from_selected_config_parent() -> an
     )?;
     fs::write(root.path().join("assets/override.bin"), b"caller override")?;
     fs::write(
-        root.path().join("main.yaml"),
-        r"version: 3
+        root.path().join("deployment.yaml"),
+        r"version: 5
 deployment: frozen
+engine: zenoh
 providers:
-  process: {type: process, bin_dir: bin}
+  process: {bin_dir: bin}
 modules:
-  a: {source: app}
-  b: {source: app, config_assets: [override.bin]}
-  c: {source: app, config_assets: []}
-  d: {source: app, config: settings/instance.yaml}
+  a: {source: app, config: app/config/app.yaml, config_assets: [nested/input.bin]}
+  b: {source: app, config: app/config/app.yaml, config_assets: [override.bin]}
+  c: {source: app, config: app/config/app.yaml, config_assets: []}
+  d: {source: app, config: settings/instance.yaml, config_assets: [nested/input.bin]}
   e: {source: app, config: settings/instance.yaml, config_assets: [../assets/override.bin]}
 ",
     )?;
+    fs::remove_file(root.path().join("main.yaml"))?;
     let plan = DeploymentPlan::load(root.path(), false)?;
     let prepared = plan.prepare()?;
     // Unselected app assets must not enter the caller's fingerprint or bundle.

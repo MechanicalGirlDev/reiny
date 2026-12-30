@@ -54,7 +54,7 @@ impl PreparedDeployment {
                 "prepared executable declarations do not match bindings"
             );
             for bin in requested {
-                artifacts::validate_executable_name(bin)?;
+                crate::bins::validate_executable_name(bin)?;
                 contained_file(
                     &node.bundle_dir,
                     &node.bundle_dir.join(artifacts::executable_name(bin)),
@@ -93,19 +93,6 @@ impl PreparedDeployment {
                 node.namespace
             );
         }
-        for (address, resource) in &self.resources {
-            reiny_core::bindings::validate_namespace(address)
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            ensure!(
-                address.starts_with(&format!("{}/", self.deployment)),
-                "resource outside deployment"
-            );
-            let bundle = resource
-                .parent()
-                .context("resource has no bundle directory")?;
-            contained_file(bundle, resource)?;
-            directories.insert(bundle.to_owned());
-        }
         for directory in directories {
             artifacts::verify_directory(&directory, cancel)?;
         }
@@ -118,10 +105,7 @@ fn engine_files(
     node: &super::PreparedModule,
     directories: &mut std::collections::BTreeSet<std::path::PathBuf>,
 ) -> Result<()> {
-    for config in [&node.provider.zenoh_config, &node.engine_config]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(config) = &node.engine_config {
         let bundle = config
             .parent()
             .context("engine config has no bundle directory")?;

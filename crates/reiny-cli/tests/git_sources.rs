@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 const REINY: &str = env!("CARGO_BIN_EXE_reiny");
 
 const ROOT: &str =
-    "version: 3\ndeployment: robot\nproviders:\n  process: {type: process, bin_dir: bin}\n";
+    "version: 5\ndeployment: robot\nengine: zenoh\nproviders:\n  process: {bin_dir: bin}\n";
 
 fn write(root: &Path, relative: &str, text: &str) {
     let path = root.join(relative);
@@ -60,11 +60,7 @@ impl Fixture {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let fixture = Self { dir };
         let remote = fixture.remote();
-        write(
-            &remote,
-            "main.yaml",
-            "version: 3\nrun: {provider: process, bin: node}\n",
-        );
+        write(&remote, "main.yaml", "version: 5\nimpl: {bin: node}\n");
         git(&remote, &["init", "-q", "-b", "main"]);
         git(&remote, &["add", "."]);
         git(&remote, &["commit", "-qm", "one"]);
@@ -357,7 +353,7 @@ impl Fixture {
     /// The deployment `name` in `file`, with one instance of the remote per `(module, path)`.
     fn deployment(&self, file: &str, name: &str, modules: &[(&str, &str)]) {
         let mut text = format!(
-            "version: 3\ndeployment: {name}\nproviders:\n  process: {{type: process, bin_dir: bin}}\nmodules:\n"
+            "version: 5\ndeployment: {name}\nengine: zenoh\nproviders:\n  process: {{bin_dir: bin}}\nmodules:\n"
         );
         for (module, path) in modules {
             std::fmt::Write::write_fmt(
@@ -381,7 +377,7 @@ impl Fixture {
         write(
             &fixture.remote(),
             "sub/main.yaml",
-            "version: 3\nrun: {provider: process, bin: node}\n",
+            "version: 5\nimpl: {bin: node}\n",
         );
         fixture.advance_remote();
         let first = fixture.head();
@@ -570,11 +566,7 @@ fn a_failed_cache_initialisation_reports_why() {
 fn a_name_reused_for_another_repository_keeps_the_old_pin_for_the_others() {
     let (fixture, first, _) = Fixture::two_commits();
     let other = fixture.dir.path().join("other");
-    write(
-        &other,
-        "main.yaml",
-        "version: 3\nrun: {provider: process, bin: node}\n",
-    );
+    write(&other, "main.yaml", "version: 5\nimpl: {bin: node}\n");
     git(&other, &["init", "-q", "-b", "main"]);
     git(&other, &["add", "."]);
     git(&other, &["commit", "-qm", "one"]);
@@ -600,7 +592,7 @@ fn a_path_younger_than_the_pin_names_the_commit_and_the_way_out() {
     write(
         &fixture.remote(),
         "sub/main.yaml",
-        "version: 3\nrun: {provider: process, bin: node}\n",
+        "version: 5\nimpl: {bin: node}\n",
     );
     fixture.advance_remote();
     fixture.deployment("main.yaml", "robot", &[("cam", "."), ("lidar", "sub")]);
@@ -825,52 +817,7 @@ fn preparing_version_5_builds_each_leaf_within_its_own_bounds() {
     assert_eq!(profile(), "release");
 }
 
-/// The same for a `build:` whose package lies in a cache below a Cargo workspace. Elsewhere
-/// the `exclude` would be the wrong advice.
-#[test]
-fn a_failing_build_in_a_nested_workspace_names_the_exclude() {
-    for (place, own, named) in [
-        (".reiny/fetched", None, true),
-        ("plain", None, false),
-        // The workspace of a checkout itself, which the `exclude` would not reach.
-        (".reiny/own/package", Some(".reiny/own/Cargo.toml"), false),
-    ] {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-        write(dir.path(), "Cargo.toml", "[workspace]\nmembers = []\n");
-        if let Some(own) = own {
-            write(dir.path(), own, "[workspace]\nmembers = []\n");
-        }
-        let package = dir.path().join(place);
-        write(
-            &package,
-            "Cargo.toml",
-            "[package]\nname = \"nested\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
-        );
-        write(&package, "src/main.rs", "fn main() {}\n");
-        write(
-            &package,
-            "main.yaml",
-            "version: 3\ndeployment: d\nproviders: {p: {type: process}}\n\
-             run: {provider: p, bin: nested}\nbuild: {type: cargo, manifest: Cargo.toml}\n",
-        );
-
-        let output = command(REINY, &package)
-            .args(["prepare", ".", "--out", "plan.json"])
-            .env_remove("CARGO_TARGET_DIR")
-            .output()
-            .unwrap();
-
-        assert!(!output.status.success(), "{place}");
-        let said = output_text(&output);
-        assert!(said.contains("Cargo build failed"), "{place}: {said}");
-        assert_eq!(
-            said.contains("add `exclude = [\".reiny\"]`"),
-            named,
-            "{place}: {said}"
-        );
-    }
-}
-
+/// The same for a build whose package lies in a cache below a Cargo workspace. Elsewhere
 /// A host whose binary is in no default member of its workspace is built as well.
 #[test]
 fn preparing_version_5_builds_a_host_outside_the_default_members() {

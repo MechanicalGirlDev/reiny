@@ -31,7 +31,7 @@ fn main() {
 }
 "#;
 
-fn fixture(source: &Path, relative: bool) -> Result<PathBuf> {
+fn fixture(source: &Path) -> Result<PathBuf> {
     let package = source.join("package");
     write(
         &package.join("Cargo.toml"),
@@ -50,14 +50,15 @@ fn fixture(source: &Path, relative: bool) -> Result<PathBuf> {
         &package.join("src/main.rs"),
         "unsafe extern \"C\" { fn fixture_value() -> u32; }\nfn main() { println!(\"native value {}\", unsafe { fixture_value() }); }\n",
     )?;
-    let launch = source.join("launch");
-    std::fs::create_dir_all(source.join("invocation"))?;
     write(
-        &launch.join("main.yaml"),
-        &format!(
-            "version: 3\ndeployment: native-library\nproviders: {{process: {{type: process}}}}\nrun: {{provider: process, bin: worker}}\nbuild:\n  type: cargo\n  manifest: ../package/Cargo.toml\n  cwd: ../invocation\n  profile: dev\n  env: {{FIXTURE_RELATIVE_LINK: '{}'}}\n",
-            u8::from(relative),
-        ),
+        &package.join("main.yaml"),
+        "version: 5\nimpl: {bin: worker}\n",
+    )?;
+    let launch = source.join("launch");
+    write(
+        &launch.join("deployment.yaml"),
+        "version: 5\ndeployment: native-library\nengine: zenoh\n\
+         providers: {process: {cargo: {profile: dev}}}\nmodules: {app: {source: ../package}}\n",
     )?;
     Ok(launch)
 }
@@ -67,7 +68,7 @@ fn cargo_linked_native_runtime_survives_source_and_cache_removal() -> Result<()>
     for relative in [false, true] {
         let workspace = tempfile::tempdir()?;
         let source = workspace.path().join("source");
-        let launch = fixture(&source, relative)?;
+        let launch = fixture(&source)?;
         let cache = workspace.path().join("compiler-cache");
         let output = workspace.path().join("bundle");
         let bundled = Command::new(env!("CARGO_BIN_EXE_reiny"))
@@ -76,6 +77,7 @@ fn cargo_linked_native_runtime_survives_source_and_cache_removal() -> Result<()>
             .arg("--out")
             .arg(&output)
             .env("CARGO_TARGET_DIR", &cache)
+            .env("FIXTURE_RELATIVE_LINK", if relative { "1" } else { "0" })
             .output()?;
         ensure!(
             bundled.status.success(),

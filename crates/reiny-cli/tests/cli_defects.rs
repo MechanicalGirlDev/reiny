@@ -7,7 +7,8 @@ use std::process::{Command, Output};
 
 const REINY: &str = env!("CARGO_BIN_EXE_reiny");
 
-const ROOT: &str = "version: 3\ndeployment: robot\nproviders:\n  process: {type: process, bin_dir: bin}\n  files: {type: artifact}\n";
+const ROOT: &str =
+    "version: 5\ndeployment: robot\nengine: zenoh\nproviders:\n  process: {bin_dir: bin}\n";
 
 fn scratch() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
@@ -46,17 +47,13 @@ fn succeed(program: impl AsRef<std::ffi::OsStr>, cwd: &Path, args: &[&str]) {
 }
 
 /// A prebuilt one-module deployment; `/bin/true` stands in for the executable.
-fn prebuilt(app: &Path, node_manifest: &str) {
+fn prebuilt(app: &Path, call: &str) {
     write(
         app,
         "main.yaml",
-        &format!("{ROOT}modules:\n  node: {{source: node}}\n"),
+        &format!("{ROOT}modules:\n  node: {{source: node{call}}}\n"),
     );
-    write(
-        app,
-        "node/main.yaml",
-        &format!("version: 3\nrun: {{provider: process, bin: node}}\n{node_manifest}"),
-    );
+    write(app, "node/main.yaml", "version: 5\nimpl: {bin: node}\n");
     std::fs::create_dir_all(app.join("bin")).unwrap();
     // A subprocess copy keeps this process from holding a write descriptor (ETXTBSY).
     succeed("cp", app, &["/bin/true", "bin/node"]);
@@ -68,55 +65,38 @@ fn bundle_leaves_out_only_cargo_output() {
     let app = dir.path().join("app");
     prebuilt(
         &app,
-        "resources:\n  goal: {type: artifact.file, provider: files, source: assets/target/pose.yaml}\n",
+        ", config: node/config.yaml, config_assets: [assets/target/pose.yaml]",
     );
+    write(&app, "node/config.yaml", "x: 1\n");
     write(&app, "node/assets/target/pose.yaml", "x: 1\n");
+    // Below the module's directory, which alone of the deployment's files goes into a bundle.
     write(
         &app,
-        "target/CACHEDIR.TAG",
+        "node/tagged/CACHEDIR.TAG",
         "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n",
     );
-    write(&app, "target/debug/big", "");
+    write(&app, "node/tagged/debug/big", "");
     // A target directory that existed before Cargo used it has no tag.
     write(&app, "node/target/.rustc_info.json", "{}");
     write(&app, "node/target/debug/big", "");
     // With CARGO_TARGET_DIR=out, reiny builds in out/cargo/<digest> and only that
     // directory gets Cargo's tag.
-    let cache = "out/cargo/0123456789abcdef0123456789abcdef";
+    let cache = "node/out/cargo/0123456789abcdef0123456789abcdef";
     write(&app, &format!("{cache}/.rustc_info.json"), "{}");
     write(&app, &format!("{cache}.lock"), "");
     write(&app, "node/cargo/manifest.yaml", "x: 1\n");
     succeed(REINY, &app, &["bundle", ".", "--out", "../dist"]);
     let dist = dir.path().join("dist");
-    assert!(dist.join("modules/node/assets/target/pose.yaml").is_file());
-    assert!(
-        dist.join("sources/0/node/assets/target/pose.yaml")
-            .is_file()
-    );
-    assert!(!dist.join("sources/0/target").exists());
-    assert!(!dist.join("sources/0/node/target").exists());
+    let configs: Vec<_> = std::fs::read_dir(dist.join("configs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(configs.len(), 1, "{configs:?}");
+    assert!(configs[0].join("assets/target/pose.yaml").is_file());
+    assert!(!dist.join("modules/node/tagged").exists());
     assert!(!dist.join("modules/node/target").exists());
-    assert!(!dist.join("sources/0/out/cargo").exists());
-    assert!(dist.join("sources/0/node/cargo/manifest.yaml").is_file());
-}
-
-#[test]
-fn a_resource_inside_cargo_output_is_still_refused() {
-    let dir = scratch();
-    let app = dir.path().join("app");
-    prebuilt(
-        &app,
-        "resources:\n  goal: {type: artifact.file, provider: files, source: target/pose.yaml}\n",
-    );
-    write(&app, "node/target/pose.yaml", "x: 1\n");
-    write(&app, "node/target/.rustc_info.json", "{}");
-    let output = run(REINY, &app, &["bundle", ".", "--out", "../dist"]);
-    assert!(!output.status.success(), "{}", output_text(&output));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("excluded build/cache directory"),
-        "{}",
-        output_text(&output)
-    );
+    assert!(!dist.join("modules/node/out/cargo").exists());
+    assert!(dist.join("modules/node/cargo/manifest.yaml").is_file());
 }
 
 #[test]
@@ -125,7 +105,7 @@ fn a_positional_launch_rejects_further_arguments() {
     write(
         dir.path(),
         "app/main.yaml",
-        &format!("{ROOT}run: {{provider: process, bin: absent}}\n"),
+        &format!("{ROOT}modules:\n  absent: {{source: absent}}\n"),
     );
     for args in [
         &["app", "--detach"][..],
@@ -325,13 +305,12 @@ fn bundle_holds_exactly_the_sources(target: &TargetDir, cargo_build_first: bool)
     write(
         &app,
         "main.yaml",
-        &format!("{ROOT}modules:\n  node: {{source: node}}\n"),
+        &format!(
+            "{}modules:\n  node: {{source: node}}\n",
+            ROOT.replace("{bin_dir: bin}", "{cargo: {}}")
+        ),
     );
-    write(
-        &app,
-        "node/main.yaml",
-        "version: 3\nrun: {provider: process, bin: node}\nbuild: {type: cargo, locked: false}\n",
-    );
+    write(&app, "node/main.yaml", "version: 5\nimpl: {bin: node}\n");
     write(
         &app,
         "node/Cargo.toml",
@@ -340,6 +319,11 @@ fn bundle_holds_exactly_the_sources(target: &TargetDir, cargo_build_first: bool)
     write(&app, "node/src/main.rs", "fn main() {}\n");
     write(&app, "node/assets/target/pose.yaml", "x: 1\n");
     write(&app, "node/cargo/notes.txt", "not a cache\n");
+    succeed(
+        env!("CARGO"),
+        &app.join("node"),
+        &["generate-lockfile", "--offline"],
+    );
     if let TargetDir::Config(path) = target {
         write(
             &app,
@@ -348,7 +332,8 @@ fn bundle_holds_exactly_the_sources(target: &TargetDir, cargo_build_first: bool)
         );
     }
     let mut expected = std::collections::BTreeSet::new();
-    files(&app, &app, &mut expected);
+    let node = app.join("node");
+    files(&node, &node, &mut expected);
     let environment = |command: &mut Command| {
         command
             .env_remove("CARGO_TARGET_DIR")
@@ -374,11 +359,9 @@ fn bundle_holds_exactly_the_sources(target: &TargetDir, cargo_build_first: bool)
     let output = command.output().unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
 
-    let sources = dir.path().join("dist/sources/0");
+    let sources = dir.path().join("dist/modules/node");
     let mut bundled = std::collections::BTreeSet::new();
     files(&sources, &sources, &mut bundled);
-    // Cargo writes the lockfile next to the manifest; it is a source file.
-    bundled.remove("node/Cargo.lock");
     assert_eq!(bundled, expected);
 }
 
@@ -389,13 +372,13 @@ fn bundle_with_the_default_target_directory() {
 
 #[test]
 fn bundle_with_a_target_directory_variable_inside_the_deployment() {
-    bundle_holds_exactly_the_sources(&TargetDir::Env("../out"), true);
+    bundle_holds_exactly_the_sources(&TargetDir::Env("node/out"), true);
 }
 
 #[test]
 fn bundle_with_only_reinys_own_cache_inside_the_deployment() {
     // Relative to reiny's working directory, the deployment.
-    bundle_holds_exactly_the_sources(&TargetDir::Env("out"), false);
+    bundle_holds_exactly_the_sources(&TargetDir::Env("node/out"), false);
 }
 
 #[test]
@@ -405,7 +388,7 @@ fn bundle_with_a_target_directory_variable_outside_the_deployment() {
 
 #[test]
 fn bundle_with_a_configured_target_directory_inside_the_deployment() {
-    bundle_holds_exactly_the_sources(&TargetDir::Config("../out"), true);
+    bundle_holds_exactly_the_sources(&TargetDir::Config("out"), true);
 }
 
 #[test]
@@ -458,7 +441,7 @@ fn a_target_symlink_does_not_stop_a_bundle() {
         );
         assert!(
             dir.path()
-                .join("dist/sources/0/node/target")
+                .join("dist/modules/node/target")
                 .symlink_metadata()
                 .is_err()
         );
@@ -477,12 +460,12 @@ fn bundle_names_the_directories_it_leaves_out() {
     prebuilt(&app, "");
     write(&app, "node/assets/.rustc_info.json", "{}");
     write(&app, "node/assets/pose.yaml", "x: 1\n");
-    let cache = "out/cargo/0123456789abcdef0123456789abcdef";
+    let cache = "node/out/cargo/0123456789abcdef0123456789abcdef";
     write(&app, &format!("{cache}/.rustc_info.json"), "{}");
     let output = run(REINY, &app, &["bundle", ".", "--out", "../dist"]);
     assert!(output.status.success(), "{}", output_text(&output));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    for left_out in ["app/node/assets", "app/out/cargo"] {
+    for left_out in ["app/node/assets", "app/node/out/cargo"] {
         let lines = stderr
             .lines()
             .filter(|line| line.ends_with(left_out))

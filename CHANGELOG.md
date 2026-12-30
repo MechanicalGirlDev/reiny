@@ -17,8 +17,8 @@ files that the running programs cannot take.
 6. **`reiny check`** in the directory of the root.
 7. **`reiny apply`**.
 
-`new` and `init` write version 5. TODO(nop): what `init` does over a `main.yaml` of version 3
-is open; today it writes a `deployment.yaml` beside it, and `check` then fails.
+`new` and `init` write version 5. In a directory with a `main.yaml` of version 3 or 4, `init`
+writes nothing and fails: rewrite the files by hand first.
 
 #### One deployment, before and after
 
@@ -144,7 +144,9 @@ What to watch for:
 | `in` of a composite | nothing: call the module that needs an outside input from the root |
 | a component below a composite | call it from the root |
 
-TODO(nop): what `--zenoh-config` does when a program is still given it by hand is open.
+A program that is still given `--zenoh-config` by hand refuses it before it opens a session
+and names `--engine-config`. The commands of the CLI that are used by hand (`topic`, `bag`, ...)
+keep `--zenoh-config`.
 
 ### Changes
 
@@ -157,8 +159,9 @@ are new required methods.
 - A binary given `--engine <id>` refuses to start when it runs on another engine, before it
   opens the engine or a port; a component host refuses before it connects to its owner. The
   ids are `zenoh`, `link`, `iceoryx2` and `local`.
-- `--engine-config <path>` is taken by the zenoh engine like `--zenoh-config`; giving both is
-  an error. An owned child of a module that was given `--engine` receives `--engine` and
+- **Breaking:** the zenoh engine takes its settings file as `--engine-config <path>`, and a
+  program now **refuses `--zenoh-config`**, before it opens a session. The commands of the CLI
+  that are used by hand (`topic`, `bag`, ...) still take it. An owned child of a module that was given `--engine` receives `--engine` and
   `--engine-config` instead of `--zenoh-config`, so build it with this release as well: a
   child built with 0.12 ignores both and opens zenoh with its **default settings**. An
   `EngineSource` of your own has to take `--engine-config` if its modules own children.
@@ -172,7 +175,7 @@ are new required methods.
 - `reiny::PortHost`, implemented by `ModuleContext` and `ComponentContext`.
 - `reiny plan`, `prepare`, `build`, `apply`, `run` and `bundle` read version 5 deployments,
   and the launcher starts them; **Breaking:** versions 3 and 4 are no longer read (see above). The launcher gives a module
-  `--engine` and `--engine-config` and a host `--engine` alone (none on `local` transport; its settings go through the host
+  `--engine` and `--engine-config` and a host `--engine` alone (its settings go through the host
   protocol), and stops a program that reports another engine or none. Its bindings have version 4, which the SDK accepts beside
   3 and a program built with reiny 0.12 refuses. `DeploymentPlan` and `PreparedDeployment` have
   a new field `engine`, their modules and component hosts a new field `engine_config`, and
@@ -181,10 +184,23 @@ are new required methods.
   binary, the configs with their assets and the engine settings. Other files are not carried:
   those in the directory of a composite, in a directory outside of every module, or in the
   directory of the root unless it is the directory of a module.
-- `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher, for versions
-  3 and 4 as well.
+- `bundle` refuses `deployment.yaml` and `configs` as the name of the launcher.
+- **Breaking:** `ModuleCall`, `PortConnection`, `PortSpec` and `ResourceSpec` are no longer
+  public.
+- **Breaking:** what only versions 3 and 4 used is gone from the public API:
+  `ModuleManifest`, `ModuleSource`, `PortSources`, `ArtifactResource`, `CommandBuild`,
+  `ComponentTransport` (with the `local` transport of a component host), `BUNDLE_SLOT_PREFIX`,
+  `ProviderSpec::{zenoh_config, connect}`, `ProviderKind::Artifact`, `BuildSpec::Command`,
+  `BuildKind::Command`, `GroupKind::{Command, Resource}`, the `resources` of `DeploymentPlan`,
+  `PreparedDeployment` and `DeploymentStatus` (also in `status --json`),
+  `DeploymentPlan::resource_origins`, the third value of `DeploymentPlan::summary`,
+  `ChildEngineConfig::flag` and `reiny_core::bindings::MODULE_MANIFEST_VERSION`. An owned
+  child is always given its engine settings as `--engine-config`.
 - A build that `prepare` runs no longer inherits `REINY_SOURCE_ROOT`.
 - `reiny init` refuses a directory that has a `deployment.yaml` and no `main.yaml`.
+- **Breaking: versions 3 and 4 are no longer read.** `check`, `plan`, `prepare`, `build`,
+  `apply`, `run` and `bundle` refuse such a file, and a prepared file made from one, and leave
+  what runs as it is. `stop` and `status` still serve a deployment that 0.12 runs.
 - **Breaking:** `reiny new` and `init` write a version 5 project: `deployment.yaml` (the
   root) and `main.yaml` (the module), and run `cargo fetch` for the `Cargo.lock`. The module
   is then `<name>/<name>` in keys and status. `init` refuses a directory whose `main.yaml`
@@ -213,6 +229,11 @@ are new required methods.
   serve a deployment that 0.12 runs; `apply` refuses it and changes nothing: stop it first.
   A 0.12 CLI stops a newer deployment too, but reports a failure, and cannot read its status
   or apply to it, so update the CLI before you use it on such a deployment.
+- `spawn_owned_child` fails at once, `owned child '<name>' is already running`, while a child of
+  that name runs, also one of a context made anew: await `wait()` of the old child first. With
+  zenoh the call could hang there. A child that another program runs is noticed only as far as
+  the engine knows of it at the call.
+- `reiny init` in a directory with a version 3 or 4 `main.yaml` writes nothing and fails.
 
 ## 0.12.4 - 2026-12-30
 

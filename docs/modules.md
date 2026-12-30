@@ -186,8 +186,7 @@ session and their reports.
 
 - A host is affected if its fingerprint or one of its components' differs, or if
   it is not running without error. Repeating the same plan therefore restarts only
-  failed hosts. A change to `resources` alone restarts nothing; the owner still
-  adopts the new plan.
+  failed hosts.
 - A namespace that is added or moves, and so an added host, restarts every host:
   a host is told the placement of all components only when it starts. `apply`
   says so before it stops anything.
@@ -327,31 +326,6 @@ not add step execution to manifests or provide remote process supervision.
 - A host that hangs stays `ready`, and another `apply` keeps it. Recover with
   `reiny stop`, then `apply`.
 
-### Explicit Local-only hosts
-
-A manifest of version 5 has no key for a host's transport: every host is started with
-`routed_zenoh`. The Rust type `ComponentTransport` keeps `Local`, one isolated Local data bus:
-every input edge of such a host has its source and destination on that host, planning and
-prepared-file verification reject crossing edges, and the host validates the placement it is
-given before it constructs components.
-
-TODO(nop): whether a manifest can say `transport: local`, or the Local transport is removed
-from the launcher, is open.
-
-Local-only data, presence and RPC endpoints are deliberately **not visible to
-network bus tools or other hosts**. Owner control uses its existing private
-channel. This explicit isolation is not automatic route thinning. Local-only
-ProcessHosts need no engine crate (`ProcessHost::run(.., None)`) and never open a
-network session. Older host binaries reject the protocol's `local` variant; no fallback
-or capability negotiation is attempted.
-
-Within such a host, matching native SDK `send_shared` / `recv_shared` types can
-retain the same immutable Arc without protobuf serialization. Owned sends,
-byte readers, or incompatible Rust representations still require encoding.
-The public process fixture proves the shared two-component path with both Arc
-identity and an instrumented zero encoding count; the identical default-routed
-fixture encodes its two publications as a positive control.
-
 A provider says where a binary comes from, with exactly one of two keys:
 
 ```yaml
@@ -374,10 +348,9 @@ target directory is `CARGO_TARGET_DIR` when set, otherwise `<deployment-root>/.r
 `--jobs` bounds independent builds; work that shares a target directory is serialized. `plan`
 builds nothing.
 
-`reiny bundle` preserves declared command `files` when the distribution is
-prepared again as prebuilt. Each bundled binary directory contains a private
-`.reiny-bundle.json` file list for its frozen executables, companions, runtime
-libraries and declared files. That name is reserved at the binary directory
+A binary directory of a bundle contains a private
+`.reiny-bundle.json` file list for its frozen executables, companions and runtime
+libraries. That name is reserved at the binary directory
 root. Preparation rejects invalid versions, unsafe paths, missing executables
 or files, and does not copy unrelated neighbors from the binary directory.
 
@@ -389,7 +362,7 @@ directory, not an inventory: unrelated compiler proc-macro DLLs are not bundled.
 Resolution uses these local files only, never the host's `PATH` or Windows system
 directories. Libraries supplied only by the target environment remain its
 responsibility. Dynamically loaded libraries kept only in `deps` must instead be
-placed beside the executable or declared through the bundle/command inventory.
+placed beside the executable.
 Malformed PE imports fail preparation. Non-PE inputs retain the existing sibling
 and `deps` runtime-library discovery.
 
@@ -410,12 +383,12 @@ values instead of inferring support from the version string alone.
 For this CLI, `reiny capabilities --json` returns:
 
 ```json
-{"reiny_version":"0.12.4","prepare_protocol":1,"prepared_file":1,"apply_protocol":1,"build_kinds":["cargo","command"],"controlled_apply":true}
+{"reiny_version":"0.12.4","prepare_protocol":1,"prepared_file":2,"apply_protocol":1,"build_kinds":["cargo"],"controlled_apply":true}
 ```
 
 The prepared output must be new; Reiny does not replace an existing file.
 Apply verifies the versioned envelope, payload hash, bindings, frozen
-executables, companions, configuration/assets and resources before starting
+executables, companions and configuration/assets before starting
 the owner. It does not resolve sources or rebuild. This SHA-256 integrity
 check detects changed or missing bytes; it is not a signature. Frozen files
 are independent of later source or Cargo-output changes, while the declared
@@ -429,8 +402,8 @@ and reaps builder descendants before prepare exits. `prepare` without
 JSONL records are UTF-8 objects with `v: 1`, a strictly increasing `seq`, and
 an event payload. Preparation emits `started`, phase changes, `planned`, group
 state transitions, Cargo `compiled` records, diagnostics, and exactly one
-terminal `finished` record. Groups cover Cargo, command, prebuilt executable,
-configuration, and resource work; Cargo progress reports observed compiler
+terminal `finished` record. Groups cover Cargo, prebuilt executable and
+configuration work; Cargo progress reports observed compiler
 artifacts rather than an estimated total. A controlled apply stays attached to
 the owner for its lifetime and reports owner/readiness/status events through
 the same sequence envelope. Its cancel control is the same JSON line; EOF
@@ -563,7 +536,7 @@ the Zenoh policy, so a `command` put can block as described above. Readers on
 the same host are served by the Local queue, which `qos` does not affect: it is
 unbounded, and `sensor` does not drop there. One thread delivers it and does not
 wait for a reader: a slow one with `fifo` loses its oldest samples, as described
-above. The same holds in a host that is started with a Local transport.
+above.
 
 ### What `retention: last` and `replay: last` promise
 
@@ -699,6 +672,25 @@ For a cycle whose first publication is volatile, register
 `cloudy.watch_input_ready("port")` before calling `ready()`. The watch replays
 readiness only for that input's exact configured source modules.
 
+### Typed ports from a leaf
+
+`reiny_build::compile()` in `build.rs` also reads the leaves of the package: its `main.yaml`
+if that has `impl`, or the files listed in `[package.metadata.reiny] leaves`. Each port of a
+leaf becomes a function that opens it, so a misspelt port name or another payload type does
+not compile. For the leaf of the binary `pong` with `in: {ping: ping.Ping}` and
+`out: {pong: pong.Pong}`:
+
+```rust,ignore
+let pongs = crate::ports::pong::output::pong(&cloudy)?;
+let mut pings = crate::ports::pong::input::ping(&cloudy)?;
+cloudy.ready()?;
+```
+
+The module is named after `impl.bin` or `impl.component`. An input with `response` gives an
+`RpcClient`, an output with `response` an `RpcServer`, and the response has to be the one
+of the schema's service. The functions take any `reiny::PortHost`, which `ModuleContext`
+and `ComponentContext` implement. The module of a component also has `REVISION`.
+
 Dynamic-language applications use `raw_input` / `raw_output` with the declared
 port name, actual protobuf type name and mandatory compiled fingerprint. Their
 handles participate in readiness just like typed ports.
@@ -769,12 +761,13 @@ again after a short delay while it answers `NoReply`, and give up when shutdown 
 requested. `NoReply` also means that a server dropped the request without answering:
 repeat only a request that may run twice, or ask with a harmless one first.
 
-TODO(nop): what happens when a child of the same name already runs on the bus is open. Today
-`spawn_owned_child` can hang in that case.
-
 For an `impl.owned_children` entry, resolve the helper with
 `cloudy.artifact("worker")?`, build a `tokio::process::Command`, and pass it to
 `cloudy.spawn_owned_child("worker", &mut command, runtime_directory)?`.
+
+While a child of that name runs, a second start fails at once with `owned child 'worker' is
+already running`, also from a context made anew: await `wait()` of the old child first. A child
+that another program runs is noticed only as far as the engine knows of it at the call.
 The runtime directory must be absolute and writable. Keep the returned
 `OwnedChild` alive, await `child.wait_ready()`, initialize the host, then call
 `cloudy.ready()`. The SDK creates dedicated bindings and report files and
@@ -1728,8 +1721,7 @@ answer `status`.
 A version 5 deployment names its engine (`engine`) and, per call or host, the settings file
 of it (`engine_config`). The launcher starts a module with `--engine <id>` and, where there is
 a file, `--engine-config <path>`, and an owned child is given the same. A host is given only
-`--engine <id>`, and none on `local` transport: its settings reach it through the host
-protocol.
+`--engine <id>`: its settings reach it through the host protocol.
 
 - A program built on another engine ends before it opens it.
 - A readiness report that names another engine, or none, is an invalid report: the module
@@ -1761,6 +1753,3 @@ configs with their assets, and the engine settings. Nothing else is carried: not
 files in the directory of a composite, not a directory outside of every module, and not the
 files in the directory of the root unless it is the directory of a module. A program that reads one of them by a relative path
 bundles well and fails when it runs.
-
-TODO(nop): whether `bundle` carries files outside of a module's directory is open. The above
-is what it does today.

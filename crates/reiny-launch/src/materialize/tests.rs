@@ -21,38 +21,38 @@ fn fixture() -> Result<(tempfile::TempDir, DeploymentPlan)> {
     write(
         root.path(),
         "main.yaml",
-        r"version: 4
+        r"version: 5
 deployment: robot
+engine: zenoh
+engine_config: zenoh.json5
 providers:
-  local: {type: process, bin_dir: bin, zenoh_config: zenoh.json5, connect: ['tcp/127.0.0.1:7447']}
-component_hosts:
-  sensors: {provider: local, bin: host}
-  control: {provider: local, bin: host}
-placement:
-  robot/sensor: sensors
-  robot/controller: control
+  local: {bin_dir: bin}
+hosts:
+  sensors: {bin: host}
+  control: {bin: host}
 modules:
-  sensor: {source: sensor, config: configs/sensor/config.yaml, config_assets: [data.bin]}
+  sensor: {source: sensor, host: sensors, config: configs/sensor/config.yaml, config_assets: [data.bin]}
   controller:
     source: controller
+    host: control
     config: configs/controller/config.yaml
     config_assets: [../assets/table.bin]
-    in: {state: {from: sensor.state}}
+    in: {state: sensor.state}
 ",
     )?;
     write(
         root.path(),
         "sensor/main.yaml",
-        r"version: 4
-component: {factory: sensor, factory_revision: 'sensor-v1'}
+        r"version: 5
+impl: {component: sensor, revision: 'sensor-v1'}
 out: {state: {type: robot.State, retention: last}}
 ",
     )?;
     write(
         root.path(),
         "controller/main.yaml",
-        r"version: 4
-component: {factory: controller, factory_revision: 'controller-v2'}
+        r"version: 5
+impl: {component: controller, revision: 'controller-v2'}
 in: {state: {type: robot.State, replay: last}}
 ",
     )?;
@@ -112,10 +112,9 @@ fn frozen_hosted_instances_survive_source_edits_and_removal() -> Result<()> {
             "runtime dependency"
         );
         assert_eq!(
-            fs::read_to_string(host.provider.zenoh_config.as_ref().context("transport")?)?,
+            fs::read_to_string(host.engine_config.as_ref().context("transport")?)?,
             "{}"
         );
-        assert_eq!(host.provider.connect, ["tcp/127.0.0.1:7447"]);
     }
     let controller = &loaded.components[0];
     let sensor = &loaded.components[1];
@@ -172,39 +171,27 @@ fn missing_current_sources_never_fall_back_to_old_host_artifacts() -> Result<()>
     Ok(())
 }
 
+/// What a release before version 5 prepared is refused as its manifests are.
 #[test]
-fn legacy_v1_envelope_keeps_its_original_payload_shape() -> Result<()> {
-    let (root, _) = fixture()?;
-    write(
-        root.path(),
-        "main.yaml",
-        r"version: 3
-deployment: robot
-providers:
-  local: {type: process, bin_dir: bin}
-run: {provider: local, bin: host}
-",
-    )?;
-    let prepared = DeploymentPlan::load(root.path(), false)?.prepare()?;
-    let path = root.path().join("legacy.json");
-    prepared.write_file(&path)?;
+fn a_prepared_file_of_version_3_or_4_is_refused_with_the_way_on() -> Result<()> {
+    let (root, plan) = fixture()?;
+    let path = root.path().join("prepared.json");
+    stage(&plan)?.write_file(&path)?;
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-
-    let loaded = PreparedDeployment::load_file(&path)?;
-
-    assert_eq!(envelope["version"], 1);
-    assert!(envelope["deployment"].get("components").is_none());
-    assert!(envelope["deployment"].get("component_hosts").is_none());
-    assert_eq!(loaded.nodes[0].fingerprint, prepared.nodes[0].fingerprint);
-    assert!(loaded.components.is_empty());
-    for (field, value) in [
-        ("components", serde_json::json!([])),
-        ("component_hosts", serde_json::json!({})),
-    ] {
-        let mut widened = envelope.clone();
-        widened["deployment"][field] = value;
-        fs::write(&path, serde_json::to_vec(&widened)?)?;
-        assert!(PreparedDeployment::load_file(&path).is_err());
+    for version in [1, 2] {
+        let mut old = envelope.clone();
+        old["version"] = version.into();
+        fs::write(&path, serde_json::to_vec(&old)?)?;
+        let error = PreparedDeployment::load_file(&path)
+            .err()
+            .context("an old prepared file was loaded")?
+            .to_string();
+        assert!(
+            error.contains(&format!("is version {version}"))
+                && error.contains("version 3 or 4 deployment")
+                && error.contains(crate::MIGRATION),
+            "{error}"
+        );
     }
     Ok(())
 }

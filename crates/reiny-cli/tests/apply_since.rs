@@ -72,7 +72,7 @@ fn owner(root: &Path, stand_in: Owner) -> Result<Requests> {
         "version": 4, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "stand-in", "owner_pid": std::process::id(),
         "owner_alive": true, "revision": REVISION, "phase": "ready",
-        "modules": {}, "resources": {}, "error": null,
+        "modules": {}, "error": null,
     });
     let requests = Requests::default();
     let seen = Arc::clone(&requests);
@@ -147,7 +147,7 @@ fn owner_silent_before_the_plan(root: &Path) -> Result<(Requests, mpsc::Receiver
         "version": 4, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "stand-in", "owner_pid": std::process::id(),
         "owner_alive": true, "revision": REVISION, "phase": "ready",
-        "modules": {}, "resources": {}, "error": null,
+        "modules": {}, "error": null,
     });
     let requests = Requests::default();
     let seen = Arc::clone(&requests);
@@ -186,14 +186,13 @@ fn owner_silent_before_the_plan(root: &Path) -> Result<(Requests, mpsc::Receiver
 fn empty_plan(root: &Path) -> Result<PathBuf> {
     let plan = root.join("plan.json");
     PreparedDeployment {
-        engine: None,
+        engine: Some("zenoh".into()),
         root: root.to_owned(),
         deployment: "d".into(),
         domain: "d".into(),
         nodes: Vec::new(),
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources: BTreeMap::new(),
     }
     .write_file(&plan)?;
     Ok(plan)

@@ -6,7 +6,7 @@ use super::{
 };
 
 pub(super) const UNUSED_HOST: &str = "every component host must have at least one instance";
-pub(super) const MIXED: &str = "mixed legacy run and hosted components are unsupported";
+pub(super) const MIXED: &str = "mixed binaries and hosted components are unsupported";
 
 impl Loader {
     pub(super) fn component_hosts(
@@ -39,11 +39,6 @@ impl Loader {
                         format!("unknown process provider '{}'", spec.provider),
                     )
                 })?;
-            if spec.transport == super::ComponentTransport::Local
-                && (!provider.connect.is_empty() || provider.zenoh_config.is_some())
-            {
-                return Err(invalid(name, "local host forbids Zenoh provider settings"));
-            }
             let mut spec = spec.clone();
             if let Some(build) = &mut spec.build {
                 build.resolve_paths(&root.dir);

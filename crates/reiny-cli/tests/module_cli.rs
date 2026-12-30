@@ -171,8 +171,6 @@ impl Call {
 struct Deployment {
     root: tempfile::TempDir,
     name: String,
-    version: u32,
-    endpoint: String,
     _router: zenoh::Session,
 }
 
@@ -183,7 +181,7 @@ impl Drop for Deployment {
 }
 
 impl Deployment {
-    fn new(version: u32) -> Result<Self> {
+    fn new() -> Result<Self> {
         let root = tempfile::tempdir()?;
         let name = format!(
             "module-{}",
@@ -236,8 +234,6 @@ impl Deployment {
         Ok(Self {
             root,
             name,
-            version,
-            endpoint,
             _router: router,
         })
     }
@@ -261,37 +257,24 @@ impl Deployment {
                 ("local", "publisher")
             };
             let mut call = json!({"source": module.name});
-            let mut leaf = if self.version == 3 {
-                json!({"version": 3, "run": {"provider": provider, "bin": bin, "args": module.args}})
-            } else {
-                call["provider"] = provider.into();
-                call["args"] = json!(module.args);
-                if module.task {
-                    call["kind"] = "task".into();
-                }
-                if module.restarts {
-                    call["restart"] = "on_failure".into();
-                }
-                json!({"version": 5, "impl": {"bin": bin}})
-            };
+            call["provider"] = provider.into();
+            call["args"] = json!(module.args);
+            if module.task {
+                call["kind"] = "task".into();
+            }
+            if module.restarts {
+                call["restart"] = "on_failure".into();
+            }
+            let mut leaf = json!({"version": 5, "impl": {"bin": bin}});
             for port in &module.ports {
                 let side = if port.from.is_some() { "in" } else { "out" };
-                if self.version == 3 {
-                    ensure!(!port.rpc, "no RPC in the version 3 cases");
-                    leaf[side][port.name] = json!({"type": "bag.Probe"});
-                    call[side][port.name] = leaf[side][port.name].clone();
-                    if let Some(from) = port.from {
-                        call["in"][port.name]["from"] = from.into();
-                    }
+                leaf[side][port.name] = if port.rpc {
+                    json!({"type": "bag.Probe", "response": "bag.Reply"})
                 } else {
-                    leaf[side][port.name] = if port.rpc {
-                        json!({"type": "bag.Probe", "response": "bag.Reply"})
-                    } else {
-                        "bag.Probe".into()
-                    };
-                    if let Some(from) = port.from {
-                        call["in"][port.name] = from.into();
-                    }
+                    "bag.Probe".into()
+                };
+                if let Some(from) = port.from {
+                    call["in"][port.name] = from.into();
                 }
             }
             modules.insert(module.name.into(), call);
@@ -302,24 +285,12 @@ impl Deployment {
             )?;
         }
         let cli = Path::new(BIN).parent().context("the CLI's directory")?;
-        let root = if self.version == 3 {
-            let provider = |bin_dir: &Path| {
-                json!({"type": "process", "bin_dir": bin_dir, "zenoh_config": "zenoh.json",
-                    "connect": [self.endpoint]})
-            };
-            json!({
-                "version": 3, "deployment": self.name, "domain": self.name,
-                "providers": {"local": provider(Path::new("bin")), "cli": provider(cli)},
-                "modules": modules,
-            })
-        } else {
-            json!({
-                "version": 5, "deployment": self.name, "domain": self.name,
-                "engine": "zenoh", "engine_config": "zenoh.json",
-                "providers": {"local": {"bin_dir": "bin"}, "cli": {"bin_dir": cli}},
-                "modules": modules,
-            })
-        };
+        let root = json!({
+            "version": 5, "deployment": self.name, "domain": self.name,
+            "engine": "zenoh", "engine_config": "zenoh.json",
+            "providers": {"local": {"bin_dir": "bin"}, "cli": {"bin_dir": cli}},
+            "modules": modules,
+        });
         std::fs::write(self.path("main.yaml"), serde_yaml::to_string(&root)?)?;
         Ok(())
     }
@@ -391,8 +362,9 @@ fn recorder(out: &str) -> Call {
     Call::cli("recorder", &["bag", "record", "--out", out]).takes("value", "producer.value")
 }
 
-fn records_until_stopped(version: u32) -> Result<()> {
-    let deployment = Deployment::new(version)?;
+#[test]
+fn a_recorder_records_until_stopped() -> Result<()> {
+    let deployment = Deployment::new()?;
     // The recorder asks once for the schema, so the publisher is up first.
     deployment.describe(&[])?;
     deployment.apply()?;
@@ -428,20 +400,10 @@ fn records_until_stopped(version: u32) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_recorder_in_version_3_records_until_stopped() -> Result<()> {
-    records_until_stopped(3)
-}
-
-#[test]
-fn a_recorder_in_version_5_records_until_stopped() -> Result<()> {
-    records_until_stopped(5)
-}
-
 /// Every command that opens the bus, each as a module of one deployment of version 5.
 #[test]
 fn every_bus_command_runs_as_a_module_of_version_5() -> Result<()> {
-    let deployment = Deployment::new(5)?;
+    let deployment = Deployment::new()?;
     let server = || Call::peer("server", &["serve"]).port("ask", None, true);
     deployment.describe(&[server()])?;
     deployment.apply()?;

@@ -14,8 +14,6 @@ mod report;
 pub use leaf::{Leaf, LeafImpl, is_manifest_name, misdelegated_port, repeated_executable};
 pub use report::{validate_graph, validate_report};
 
-/// Version of reusable module definitions and invocation manifests.
-pub const MODULE_MANIFEST_VERSION: u32 = 3;
 /// Version of resolved runtime module bindings.
 pub const MODULE_BINDINGS_VERSION: u32 = 3;
 /// The bindings of a deployment that names its engine: the shape of version 3, under a

@@ -5,9 +5,18 @@ fn runtime_plan_accepts_a_bare_manifest_filename_in_its_own_directory() {
     for filename in ["main.yaml", "deployment.yaml"] {
         // Given a deployment root in an isolated command working directory.
         let sandbox = Sandbox::new();
-        std::fs::write(sandbox.0.join(filename),
-        "version: 3\ndeployment: bare-manifest\nproviders:\n  process: {type: process}\nrun: {provider: process, bin: missing-on-purpose}\n"
-    ).unwrap();
+        std::fs::create_dir(sandbox.0.join("app")).unwrap();
+        std::fs::write(
+            sandbox.0.join("app/main.yaml"),
+            "version: 5\nimpl: {bin: missing-on-purpose}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sandbox.0.join(filename),
+            "version: 5\ndeployment: bare-manifest\nengine: zenoh\n\
+             providers: {process: {bin_dir: bin}}\nmodules: {app: {source: app}}\n",
+        )
+        .unwrap();
         // When the CLI receives the filename without a directory component.
         let output = sandbox.run(&["plan", filename, "--json"]);
         // Then it resolves the current directory without changing the test runner or building.
@@ -21,7 +30,7 @@ fn runtime_plan_accepts_a_bare_manifest_filename_in_its_own_directory() {
             PathBuf::from(plan["root"].as_str().unwrap()),
             sandbox.0.canonicalize().unwrap()
         );
-        assert_eq!(plan["nodes"][0]["namespace"], "bare-manifest");
+        assert_eq!(plan["nodes"][0]["namespace"], "bare-manifest/app");
         let recorded = reiny_launch::DeploymentStatus {
             version: 2,
             root: sandbox.0.canonicalize().unwrap(),
@@ -35,7 +44,6 @@ fn runtime_plan_accepts_a_bare_manifest_filename_in_its_own_directory() {
             modules: std::collections::BTreeMap::new(),
             component_hosts: std::collections::BTreeMap::new(),
             components: std::collections::BTreeMap::new(),
-            resources: std::collections::BTreeMap::new(),
             error: None,
         };
         std::fs::create_dir_all(sandbox.0.join(".reiny")).unwrap();
@@ -79,19 +87,21 @@ fn plan_json_retains_named_ports_and_alias_paths_without_building() {
     for (path, text) in [
         (
             "main.yaml",
-            "version: 3\ndeployment: demo\nproviders: {process: {type: process}}\nmodules:\n  exporter: {source: exporter}\n  consumer: {source: consumer, in: {incoming: {from: exporter.exposed}}}\n",
+            "version: 5\ndeployment: demo\nengine: zenoh\nproviders: {process: {bin_dir: bin}}\n\
+             modules:\n  exporter: {source: exporter}\n  \
+             consumer: {source: consumer, in: {incoming: exporter.exposed}}\n",
         ),
         (
             "exporter/main.yaml",
-            "version: 3\nmodules: {producer: {source: producer}}\nout: {exposed: {from: producer.sent}}\n",
+            "version: 5\nmodules: {producer: {source: producer}}\nout: {exposed: producer.sent}\n",
         ),
         (
             "exporter/producer/main.yaml",
-            "version: 3\nrun: {provider: process, bin: absent-producer}\nout: {sent: {type: test.State}}\n",
+            "version: 5\nimpl: {bin: absent-producer}\nout: {sent: test.State}\n",
         ),
         (
             "consumer/main.yaml",
-            "version: 3\nrun: {provider: process, bin: absent-consumer}\nin: {incoming: {type: test.State}}\n",
+            "version: 5\nimpl: {bin: absent-consumer}\nin: {incoming: test.State}\n",
         ),
     ] {
         std::fs::write(sandbox.0.join(path), text).unwrap();

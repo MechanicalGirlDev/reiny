@@ -77,8 +77,6 @@ pub struct DeploymentStatus {
     /// Hosted instance observations; shared hosts own their process lifecycle.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub components: BTreeMap<String, ComponentStatus>,
-    /// Managed resource addresses and paths.
-    pub resources: BTreeMap<String, PathBuf>,
     /// Last deployment-level failure.
     pub error: Option<String>,
 }

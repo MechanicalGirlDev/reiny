@@ -246,8 +246,6 @@ pub(in crate::deployment::owner) fn one_module(
         provider: ProviderSpec {
             kind: ProviderKind::Process,
             bin_dir: root.clone(),
-            zenoh_config: None,
-            connect: Vec::new(),
         },
         bindings: ModuleBindings {
             version: MODULE_BINDINGS_VERSION,
@@ -268,7 +266,6 @@ pub(in crate::deployment::owner) fn one_module(
         nodes: vec![node],
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources: BTreeMap::new(),
     })
 }
 

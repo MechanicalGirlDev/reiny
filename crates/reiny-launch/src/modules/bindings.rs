@@ -1,8 +1,7 @@
 use super::{
-    ArtifactResource, BTreeMap, EndpointAddress, ExecutableModule, InputBinding, Instance,
-    MODULE_BINDINGS_VERSION, ModuleBindings, ModuleError, OutputBinding, PathBuf, PortAddress,
-    PortKind, ProviderKind, Replay, ResolvedConnection, ResolvedRoute, Retention, absolute,
-    invalid, validate_name,
+    BTreeMap, EndpointAddress, ExecutableModule, InputBinding, Instance, MODULE_BINDINGS_VERSION,
+    ModuleBindings, ModuleError, OutputBinding, PathBuf, PortAddress, PortKind, Replay,
+    ResolvedConnection, ResolvedRoute, Retention, absolute, invalid,
 };
 
 pub(super) const ONE_ENDPOINT: &str = "RPC inputs require exactly one endpoint";
@@ -24,7 +23,7 @@ impl Instance {
                 name: name.clone(),
             };
             let endpoints = &resolved[&address];
-            let contract = port.contract();
+            let contract = port.contract.clone();
             if contract.kind == PortKind::Rpc && endpoints.len() != 1 {
                 return Err(invalid(address.to_string(), ONE_ENDPOINT));
             }
@@ -58,7 +57,7 @@ impl Instance {
                 (
                     name.clone(),
                     OutputBinding {
-                        contract: port.contract(),
+                        contract: port.contract.clone(),
                     },
                 )
             })
@@ -102,7 +101,7 @@ impl Instance {
             namespace: namespace.to_string(),
             module_dir: self.dir.clone(),
             run,
-            build: self.declaration.build.clone(),
+            build: None,
             provider,
             bindings: self.bindings(namespace, resolved, connections)?,
         }))
@@ -123,30 +122,5 @@ impl Instance {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn resources(&self, namespace: &str) -> Result<Vec<ArtifactResource>, ModuleError> {
-        let mut resources = Vec::new();
-        for (name, resource) in &self.declaration.resources {
-            validate_name(name, "resource")?;
-            let provider = self.providers.get(&resource.provider).ok_or_else(|| {
-                invalid(
-                    namespace,
-                    format!("unknown artifact provider '{}'", resource.provider),
-                )
-            })?;
-            if resource.kind != "artifact.file" || provider.kind != ProviderKind::Artifact {
-                return Err(invalid(
-                    namespace,
-                    "file resources require type artifact.file and an artifact provider",
-                ));
-            }
-            resources.push(ArtifactResource {
-                address: format!("{namespace}/{name}"),
-                source: absolute(&self.dir, &resource.source),
-                sha256: resource.sha256.clone(),
-            });
-        }
-        Ok(resources)
     }
 }

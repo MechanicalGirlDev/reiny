@@ -4,21 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use reiny_core::bindings::{
-    EndpointAddress, EndpointContract, InputBinding, MODULE_BINDINGS_VERSION,
-    MODULE_MANIFEST_VERSION, ModuleBindings, OutputBinding, PortDelegation, PortKind, QosProfile,
-    ReceiveBuffer, Replay, Retention,
+    EndpointAddress, EndpointContract, InputBinding, MODULE_BINDINGS_VERSION, ModuleBindings,
+    OutputBinding, PortDelegation, PortKind, Replay, Retention,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::acquire::{GitSource, SourceResolver};
+use crate::acquire::SourceResolver;
 use crate::artifacts::BuildSpec;
 
 mod bindings;
 mod connect;
 mod declaration;
 mod hosted;
-mod load;
-mod manifest;
 mod model;
 mod placement;
 mod plan;
@@ -27,14 +24,11 @@ mod v5;
 mod validation;
 
 use declaration::Declaration;
-pub(crate) use hosted::{
-    ComponentHost, ComponentHostSpec, ComponentModule, ComponentSpec, ComponentTransport,
-};
-pub use manifest::ModuleManifest;
+pub(crate) use hosted::{ComponentHost, ComponentHostSpec, ComponentModule, ComponentSpec};
 pub use model::*;
 pub use plan::check_manifest;
 pub use types::*;
-use validation::{validate_definition, validate_module};
+use validation::validate_module;
 
 #[derive(Clone)]
 struct ResolvedRoute {
@@ -64,8 +58,13 @@ struct Instance {
 struct Loader {
     resolver: SourceResolver,
     instances: BTreeMap<String, Instance>,
-    source_stack: Vec<PathBuf>,
 }
+
+/// Where the move from versions 3 and 4 is described. Every refusal of such a file names it.
+/// Shared with `reiny-cli`, not part of the API.
+#[doc(hidden)]
+pub const MIGRATION: &str = "\"Moving from versions 3 and 4 to version 5\" in \
+     https://github.com/MechanicalGirlDev/reiny/blob/main/CHANGELOG.md";
 
 /// The names a directory's deployment root may have, the preferred first.
 /// Shared with `reiny-cli`, not part of the API.
@@ -135,25 +134,6 @@ fn manifest_path(path: &Path) -> Result<PathBuf, ModuleError> {
     ))
 }
 
-/// `bundle` gives every executable a provider slot of its own that starts with this.
-/// Shared with `reiny-cli`, not part of the API.
-#[doc(hidden)]
-pub const BUNDLE_SLOT_PREFIX: &str = "__bundle_";
-
-fn read_manifest(path: &Path) -> Result<ModuleManifest, ModuleError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ModuleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    // A typed map keeps the last of two equal keys; reading a `Value` first rejects them.
-    serde_yaml::from_str::<serde_yaml::Value>(&text)
-        .and_then(|_| serde_yaml::from_str(&text))
-        .map_err(|source| ModuleError::Yaml {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
 fn invalid(module: impl Into<String>, message: impl Into<String>) -> ModuleError {
     ModuleError::Invalid {
         module: module.into(),
@@ -183,18 +163,6 @@ fn absolute(base: &Path, path: &Path) -> PathBuf {
         path.to_path_buf()
     } else {
         base.join(path)
-    }
-}
-
-fn check_type(port: &str, expected: &PortSpec, actual: &PortConnection) -> Result<(), ModuleError> {
-    if actual.type_name.is_empty() || expected.type_name == actual.type_name {
-        Ok(())
-    } else {
-        Err(ModuleError::TypeMismatch {
-            port: port.to_string(),
-            expected: expected.type_name.clone(),
-            actual: actual.type_name.clone(),
-        })
     }
 }
 
@@ -234,23 +202,6 @@ fn resolve_endpoint(
     }
     resolved.insert(address.clone(), routes.clone());
     Ok(routes)
-}
-
-fn validate_connection(namespace: &str, port: &PortSpec) -> Result<(), ModuleError> {
-    if !port.semantics.is_empty()
-        || port.kind != PortKind::Stream
-        || port.response.is_some()
-        || port.qos != QosProfile::Default
-        || port.retention != Retention::Volatile
-        || port.replay != Replay::Live
-        || port.buffer != ReceiveBuffer::Fifo
-    {
-        return Err(invalid(
-            namespace,
-            "callers connect app-owned endpoints; they cannot redefine endpoint policy",
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn validate_contract(

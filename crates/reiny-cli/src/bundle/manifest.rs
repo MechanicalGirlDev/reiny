@@ -1,53 +1,7 @@
 use super::{
-    BTreeMap, Context, DeploymentPlan, ModuleManifest, ModuleSource, Path, PathBuf, ProviderSpec,
-    Result, collect_libs, copy_config_tree, copy_executable, copy_file, ensure, instance_path,
-    is_runtime_library, relative_path, relocate,
+    Context, DeploymentPlan, Path, PathBuf, Result, collect_libs, copy_config_tree,
+    copy_executable, copy_file, ensure, is_runtime_library,
 };
-
-pub(super) fn write_manifests(
-    plan: &DeploymentPlan,
-    out: &Path,
-    origins: &[PathBuf],
-    manifests: &mut BTreeMap<String, ModuleManifest>,
-    providers: &BTreeMap<String, ProviderSpec>,
-) -> Result<()> {
-    for (namespace, source, _) in plan.module_instances() {
-        let manifest = manifests
-            .get_mut(namespace)
-            .context("instance manifest missing")?;
-        let instance = instance_path(namespace, &plan.deployment)?;
-        manifest.build = None;
-        for (name, call) in &mut manifest.modules {
-            let child = instance_path(&format!("{namespace}/{name}"), &plan.deployment)?;
-            call.source = ModuleSource::Local(relative_path(&instance, &child));
-            // Each bundled leaf already contains its resolved instance settings.
-            call.config = None;
-            call.args = None;
-        }
-        for resource in manifest.resources.values_mut() {
-            let path = if resource.source.is_absolute() {
-                resource.source.clone()
-            } else {
-                source.join(&resource.source)
-            };
-            resource.source = relative_path(&instance, &relocate(&path, origins)?);
-        }
-        if namespace == plan.deployment {
-            manifest.providers = providers.clone();
-        }
-        let path = out.join(&instance).join("main.yaml");
-        std::fs::create_dir_all(path.parent().context("manifest has no parent")?)?;
-        // Omit build-only keys entirely, rather than serializing null declarations.
-        let mut value = serde_yaml::to_value(&manifest)?;
-        let map = value
-            .as_mapping_mut()
-            .context("manifest is not a mapping")?;
-        map.remove(serde_yaml::Value::String("build".into()));
-        map.remove(serde_yaml::Value::String("schema".into()));
-        std::fs::write(path, serde_yaml::to_string(&value)?)?;
-    }
-    Ok(())
-}
 
 pub(super) fn bundle_config(config: &Path, cache: &Path, out: &Path) -> Result<PathBuf> {
     let relative = config
@@ -69,7 +23,7 @@ pub(super) fn finalize_bundle(
     launcher_name: &str,
     include_system: bool,
 ) -> Result<()> {
-    let bundled = DeploymentPlan::load(out, false).context("checking bundled main.yaml")?;
+    let bundled = DeploymentPlan::load(out, false).context("checking the bundle")?;
     ensure!(
         plan.same_runtime_bindings(&bundled),
         "bundle changed module namespaces or runtime bindings"

@@ -215,23 +215,14 @@ impl SourceResolver {
         git(cwd, args, &self.cancel)
     }
 
-    /// Resolve a source under an invocation namespace without moving a locked pin.
+    /// Resolve a source under an invocation namespace without moving a locked pin, giving
+    /// the root of the checkout that the module is in, then the module's directory.
     ///
     /// Relative repository locations are interpreted against `base`.
     ///
     /// # Errors
     /// Returns an error for an invalid source, failed Git operation, or path escape.
     /// Any failure prevents this transaction from writing its lockfile.
-    pub(crate) fn resolve(
-        &mut self,
-        namespace: &str,
-        base: &Path,
-        source: &GitSource,
-    ) -> Result<PathBuf> {
-        Ok(self.resolve_in_checkout(namespace, base, source)?.1)
-    }
-
-    /// [`Self::resolve`], with the root of the checkout that the module is in first.
     pub(crate) fn resolve_in_checkout(
         &mut self,
         namespace: &str,

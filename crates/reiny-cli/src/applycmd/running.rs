@@ -184,7 +184,7 @@ mod tests {
         Ok(serde_json::from_value(json!({
             "version": 2, "root": "/d", "deployment": "d", "domain": "d",
             "owner_generation": "g", "owner_pid": 1, "owner_alive": true, "revision": 1,
-            "phase": phase, "resources": {}, "error": null,
+            "phase": phase, "error": null,
             "modules": { "d/m": {
                 "namespace": "d/m", "desired_fingerprint": "f", "actual_fingerprint": null,
                 "pid": null, "generation": 1, "phase": module, "error": null, "report": null,

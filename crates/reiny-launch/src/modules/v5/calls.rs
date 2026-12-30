@@ -10,13 +10,17 @@ use serde_yaml::Value;
 use super::grammar::{Call, Composite, Definition, read_definition};
 use super::{Scope, Translation};
 use crate::modules::{
-    ComponentSpec, Declaration, Instance, ModuleCall, ModuleError, ModuleSource, PortConnection,
-    PortSources, PortSpec, RunSpec, absolute, invalid, validate_module, validate_name,
+    ComponentSpec, Declaration, Instance, ModuleError, PortSources, PortSpec, RunSpec, absolute,
+    invalid, validate_module, validate_name,
 };
 
 impl Translation<'_> {
     /// Read what a call names and keep its instances.
-    pub(super) fn call(&mut self, name: &str, call: &Call) -> Result<ModuleCall, ModuleError> {
+    pub(super) fn call(
+        &mut self,
+        name: &str,
+        call: &Call,
+    ) -> Result<BTreeMap<String, PortSources>, ModuleError> {
         validate_name(name, "module")?;
         let at = format!("modules.{name}");
         if self.scope.root_call.is_some() {
@@ -43,7 +47,6 @@ impl Translation<'_> {
         }
         let definition = read_definition(&path)?;
         self.files.insert(namespace.clone(), path.clone());
-        let source = ModuleSource::Local(dir.clone());
         match definition {
             Definition::Leaf(leaf) => {
                 self.connections(&at, call, &leaf.inputs.keys().collect(), &path)?;
@@ -66,15 +69,7 @@ impl Translation<'_> {
                 self.composite(&at, call, &composite, scope)?;
             }
         }
-        Ok(ModuleCall {
-            source,
-            providers: BTreeMap::new(),
-            inputs: self.sources(&at, call)?,
-            outputs: BTreeMap::new(),
-            config: None,
-            config_assets: None,
-            args: None,
-        })
+        self.sources(&at, call)
     }
 
     /// Refuse the keys of a call that do not apply where it is written.
@@ -166,17 +161,9 @@ impl Translation<'_> {
                 "out.{port}: an RPC output names one server; write one `child.port`, not a list"
             )));
         }
-        let contract = EndpointContract::default();
         Ok(PortSpec {
-            semantics: contract.semantics,
-            type_name: contract.type_name,
+            contract: EndpointContract::default(),
             from: Some(from),
-            kind: contract.kind,
-            response: contract.response,
-            qos: contract.qos,
-            retention: contract.retention,
-            replay: contract.replay,
-            buffer: contract.buffer,
         })
     }
 
@@ -196,7 +183,7 @@ impl Translation<'_> {
                 .references()
                 .iter()
                 .any(|reference| self.is_rpc(&namespace, reference)),
-            None => port.kind == PortKind::Rpc,
+            None => port.contract.kind == PortKind::Rpc,
         })
     }
 
@@ -356,11 +343,7 @@ impl Translation<'_> {
     }
 
     /// `port: child.port`, or a list of two or more of them.
-    fn sources(
-        &self,
-        at: &str,
-        call: &Call,
-    ) -> Result<BTreeMap<String, PortConnection>, ModuleError> {
+    fn sources(&self, at: &str, call: &Call) -> Result<BTreeMap<String, PortSources>, ModuleError> {
         call.r#in
             .iter()
             .map(|(port, value)| {
@@ -369,11 +352,7 @@ impl Translation<'_> {
                         "{at}.in.{port}: write `{port}: child.port`, or a list of two or more"
                     ))
                 })?;
-                let connection = PortConnection {
-                    type_name: String::new(),
-                    from: Some(from),
-                };
-                Ok((port.clone(), connection))
+                Ok((port.clone(), from))
             })
             .collect()
     }
@@ -419,15 +398,8 @@ fn ports(ports: &BTreeMap<String, EndpointContract>) -> BTreeMap<String, PortSpe
         .iter()
         .map(|(name, contract)| {
             let port = PortSpec {
-                semantics: contract.semantics.clone(),
-                type_name: contract.type_name.clone(),
+                contract: contract.clone(),
                 from: None,
-                kind: contract.kind,
-                response: contract.response.clone(),
-                qos: contract.qos,
-                retention: contract.retention,
-                replay: contract.replay,
-                buffer: contract.buffer,
             };
             (name.clone(), port)
         })

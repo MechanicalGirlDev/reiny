@@ -51,7 +51,6 @@ fn completed_revision_notifies_before_the_next_desired_state() -> Result<()> {
         nodes: Vec::new(),
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources: BTreeMap::new(),
     };
     let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -93,13 +92,12 @@ fn a_cancelled_token_ends_the_verification_of_a_component_plan() -> Result<()> {
     )?;
     std::fs::write(
         root.path().join("app/main.yaml"),
-        "version: 4\ncomponent: {factory: unit, factory_revision: '1'}\n",
+        "version: 5\nimpl: {component: unit, revision: '1'}\n",
     )?;
     std::fs::write(
         root.path().join("main.yaml"),
-        "version: 4\ndeployment: cancel\ndomain: cancel\nproviders:\n  local: {type: process, \
-         bin_dir: bin}\ncomponent_hosts:\n  host: {provider: local, bin: host}\nplacement:\n  \
-         cancel/app: host\nmodules:\n  app: {source: app}\n",
+        "version: 5\ndeployment: cancel\ndomain: cancel\nengine: zenoh\nproviders: {local: {bin_dir: bin}}\n\
+         hosts: {host: {bin: host}}\nmodules: {app: {source: app, host: host}}\n",
     )?;
     let prepared = crate::DeploymentPlan::load(root.path(), false)?.prepare()?;
     let cancel = crate::CancelToken::default();
@@ -108,60 +106,5 @@ fn a_cancelled_token_ends_the_verification_of_a_component_plan() -> Result<()> {
     cancel.cancel();
 
     assert!(crate::deployment::validate_prepared(&prepared, &cancel).is_err());
-    Ok(())
-}
-
-#[test]
-fn hosted_status_refreshes_changed_frozen_resources() -> Result<()> {
-    let root = tempfile::Builder::new()
-        .prefix("resource-status-")
-        .tempdir()?;
-    std::fs::create_dir(root.path().join("bin"))?;
-    std::fs::create_dir(root.path().join("app"))?;
-    std::fs::write(
-        root.path()
-            .join("bin")
-            .join(format!("host{}", std::env::consts::EXE_SUFFIX)),
-        "host bytes",
-    )?;
-    std::fs::write(
-        root.path().join("app/main.yaml"),
-        "version: 4\ncomponent: {factory: unit, factory_revision: '1'}\n",
-    )?;
-    std::fs::write(root.path().join("resource.bin"), "first")?;
-    let domain = root
-        .path()
-        .file_name()
-        .context("fixture root")?
-        .to_string_lossy();
-    std::fs::write(
-        root.path().join("main.yaml"),
-        format!(
-            r"version: 4
-deployment: resource-status
-domain: resource-{domain}
-providers:
-  local: {{type: process, bin_dir: bin}}
-  files: {{type: artifact}}
-component_hosts:
-  host: {{provider: local, bin: host}}
-placement:
-  resource-status/app: host
-modules:
-  app: {{source: app}}
-resources:
-  table: {{type: artifact.file, provider: files, source: resource.bin}}
-"
-        ),
-    )?;
-    let plan = crate::DeploymentPlan::load(root.path(), false)?;
-    let mut owner = Owner::new(plan.prepare()?, &NoProcesses, BTreeMap::new())?;
-    std::fs::write(root.path().join("resource.bin"), "second")?;
-    let desired = plan.prepare()?;
-    let expected = desired.resources.clone();
-    assert_ne!(owner.status.resources, expected);
-    owner.desired = desired;
-    owner.install_desired_status();
-    assert_eq!(owner.status.resources, expected);
     Ok(())
 }

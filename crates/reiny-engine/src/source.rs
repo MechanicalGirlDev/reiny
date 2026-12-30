@@ -11,8 +11,6 @@ use crate::{BoxFuture, Engine, Result};
 /// child's runtime directory and passed as `flag <path>`, or as `--engine-config <path>` when
 /// the module was itself given `--engine`. A source whose modules own children takes both.
 pub struct ChildEngineConfig {
-    /// The source's own flag for the file, used when the module was not given `--engine`.
-    pub flag: &'static str,
     /// The file name inside the child's runtime directory.
     pub file_name: &'static str,
     /// The file contents.

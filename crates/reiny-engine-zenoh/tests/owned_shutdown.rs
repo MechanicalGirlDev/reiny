@@ -164,7 +164,7 @@ fn attempt(root: &Path, variant: &str, run: usize) -> bool {
     let marker = dir.join("marker");
     let mut command = Command::new(std::env::current_exe().expect("exe"));
     command
-        .arg("--zenoh-config")
+        .arg("--engine-config")
         .arg(&config)
         .args(["--name", "host", "--domain"])
         .arg(format!("owned-{}-{variant}-{run}", std::process::id()))

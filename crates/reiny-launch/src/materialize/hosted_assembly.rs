@@ -2,7 +2,7 @@ use crate::prepared::{PreparedComponent, PreparedComponentHost};
 
 use super::{
     BTreeMap, Completed, Context, Inputs, Member, Output, PathBuf, PreparedDeployment, Result,
-    Slot, prepared,
+    prepared,
 };
 use std::path::Path;
 
@@ -51,7 +51,6 @@ pub(super) fn assemble(
             fingerprint: String::new(),
         })
         .collect();
-    let mut resources = BTreeMap::new();
     for Completed { members, output } in outputs {
         match output {
             Output::Build(built) => {
@@ -69,11 +68,8 @@ pub(super) fn assemble(
                     host.provider.bin_dir = host.bundle_dir.clone();
                 }
             }
-            Output::Config { path, bundle, slot } => {
-                assign_config(&mut hosts, &mut components, members, &path, &bundle, slot)?;
-            }
-            Output::Resource { address, path } => {
-                resources.insert(address, path);
+            Output::Config { path, bundle, .. } => {
+                assign_config(&mut hosts, &mut components, members, &path, &bundle)?;
             }
         }
     }
@@ -92,7 +88,6 @@ pub(super) fn assemble(
         nodes: Vec::new(),
         components,
         component_hosts: hosts,
-        resources,
         engine: inputs.engine.map(str::to_owned),
     })
 }
@@ -104,18 +99,12 @@ fn assign_config(
     members: &[Member],
     path: &Path,
     bundle: &Path,
-    slot: Slot,
 ) -> Result<()> {
     for member in members {
         match member {
             Member::Host(name) => {
                 let host = hosts.get_mut(name).context("unknown config host")?;
-                let into = if slot == Slot::Engine {
-                    &mut host.engine_config
-                } else {
-                    &mut host.provider.zenoh_config
-                };
-                *into = Some(path.to_owned());
+                host.engine_config = Some(path.to_owned());
             }
             Member::Component(index) => {
                 let component = &mut components[*index];

@@ -70,9 +70,6 @@ fn report(plan: &DeploymentPlan, json: bool) -> Result<()> {
                 );
             }
         }
-        for (address, source) in plan.resource_origins() {
-            result!("  artifact {address} ← {}", source.display());
-        }
         for (name, binary) in plan.host_executables() {
             result!("  host {name}: {binary}");
         }

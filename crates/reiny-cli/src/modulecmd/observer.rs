@@ -63,18 +63,7 @@ impl bounded::Bus for BusObserver {
                 continue;
             }
             let mut options = ZenohOptions::default();
-            let file = node
-                .provider
-                .zenoh_config
-                .as_ref()
-                .or(node.engine_config.as_ref());
-            options.use_zenoh_file(file.cloned());
-            if !node.provider.connect.is_empty() {
-                options.override_zenoh(
-                    "connect/endpoints",
-                    serde_json::to_string(&node.provider.connect)?,
-                );
-            }
+            options.use_zenoh_file(node.engine_config.clone());
             let session = zenoh::open(options.zenoh_config()?)
                 .wait()
                 .map_err(anyhow::Error::msg)?;
@@ -289,13 +278,12 @@ mod tests {
         )?;
         std::fs::write(
             root.join("node/main.yaml"),
-            "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+            "version: 5\nimpl: {bin: idle}\n",
         )?;
         std::fs::write(
             root.join("main.yaml"),
-            "version: 3\ndeployment: test-open\nproviders:\n  process:\n    type: process\n    \
-             bin_dir: bin\n    zenoh_config: alone.json5\nin: {}\nout: {}\nmodules:\n  node:\n    \
-             source: node\n    in: {}\n    out: {}\n",
+            "version: 5\ndeployment: test-open\nengine: zenoh\nengine_config: alone.json5\n\
+             providers: {process: {bin_dir: bin}}\nmodules: {node: {source: node}}\n",
         )?;
         reiny_launch::DeploymentPlan::load(root, false)?.prepare()
     }
@@ -359,7 +347,7 @@ mod tests {
                 .is_err(),
             "another domain"
         );
-        prepared.nodes[0].provider.zenoh_config = Some(root.join("absent.json5"));
+        prepared.nodes[0].engine_config = Some(root.join("absent.json5"));
         ensure!(
             bus.open(&prepared, &|| ()).is_err(),
             "the changed configuration"

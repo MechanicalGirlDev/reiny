@@ -1,10 +1,8 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use serde_json::Value;
-
 use super::*;
+use crate::{FailurePolicy, RunKind};
 
 pub(super) fn write(directory: &Path, name: &str, text: &str) {
     let path = directory.join(name);
@@ -13,7 +11,7 @@ pub(super) fn write(directory: &Path, name: &str, text: &str) {
 }
 
 /// The manifests and engine settings of an example, without its code.
-fn copy_example(name: &str, to: &Path) {
+pub(super) fn copy_example(name: &str, to: &Path) {
     copy_manifests(
         &Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples")
@@ -43,106 +41,30 @@ fn copy_manifests(from: &Path, to: &Path) {
     copy(from, to);
 }
 
-/// The JSON pointers at which two values differ.
-fn differences(old: &Value, new: &Value, at: &str, found: &mut BTreeSet<String>) {
-    match (old, new) {
-        (Value::Object(old), Value::Object(new)) => {
-            for key in old.keys().chain(new.keys()) {
-                let at = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
-                differences(
-                    old.get(key).unwrap_or(&Value::Null),
-                    new.get(key).unwrap_or(&Value::Null),
-                    &at,
-                    found,
-                );
-            }
-        }
-        (Value::Array(old), Value::Array(new)) if old.len() == new.len() => {
-            for (index, (old, new)) in old.iter().zip(new).enumerate() {
-                differences(old, new, &format!("{at}/{index}"), found);
-            }
-        }
-        _ if old == new => {}
-        _ => {
-            found.insert(at.to_owned());
-        }
-    }
-}
-
-/// Load an example as the tree has it, then the manifests it had before version 5 in the
-/// same directory. `root` is the directory of the deployment below the example.
-pub(super) fn compare(
-    directory: &Path,
-    example: &str,
-    root: &str,
-) -> (Value, Loaded, BTreeSet<String>) {
-    copy_example(example, directory);
-    compare_copy(directory, example, root)
-}
-
-/// [`compare`] for a copy of the example that is already in `directory`.
-fn compare_copy(directory: &Path, example: &str, root: &str) -> (Value, Loaded, BTreeSet<String>) {
-    let loaded = load(&directory.join(root), false).unwrap();
-    let new = serde_json::to_value(&loaded.plan).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/before-v5")
-        .join(example);
-    fs::remove_file(directory.join(root).join("deployment.yaml")).unwrap();
-    copy_manifests(&fixture, directory);
-    let old = DeploymentPlan::load(&directory.join(root), false).unwrap();
-    let old = serde_json::to_value(old).unwrap();
-    let mut found = BTreeSet::new();
-    differences(&old, &new, "", &mut found);
-    // The root is another file now.
-    assert!(found.remove("/root_manifest"));
-    // The settings of an engine are not in the plan, and no module of an example had any.
-    assert!(loaded.node_engine_configs.is_empty());
-    (old, loaded, found)
-}
-
-pub(super) fn expected(pointers: &[&str]) -> BTreeSet<String> {
-    pointers.iter().map(|&pointer| pointer.to_owned()).collect()
+/// Load an example as the tree has it. `root` is the directory of the deployment below it.
+pub(super) fn example(directory: &Path, name: &str, root: &str) -> Loaded {
+    copy_example(name, directory);
+    load(&directory.join(root), false).unwrap()
 }
 
 #[test]
-fn ping_pong_config_becomes_the_same_plan() {
+fn the_ping_pong_config_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (old, loaded, found) = compare(directory.path(), "ping-pong-config", "");
+    let loaded = example(directory.path(), "ping-pong-config", "");
+    let config = loaded.plan.nodes[1].run.config.as_ref().unwrap();
     assert_eq!(
-        found,
-        expected(&[
-            // Cargo is not asked while loading; preparation fills the build in.
-            "/nodes/0/build",
-            "/nodes/1/build",
-            // A cargo provider has no directory of binaries.
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/provider/bin_dir",
-            // Written from the root instead of from the leaf: `pong/../pong.config.yaml`.
-            "/nodes/1/run/config",
-        ])
+        fs::canonicalize(config).unwrap(),
+        fs::canonicalize(directory.path().join("pong.config.yaml")).unwrap()
     );
-    let same_file = |path: &str| fs::canonicalize(path).unwrap();
-    let old = old["nodes"][1]["run"]["config"].as_str().unwrap();
-    let new = loaded.plan.nodes[1].run.config.as_ref().unwrap();
-    assert_eq!(same_file(old), same_file(new.to_str().unwrap()));
     assert_eq!(loaded.engine, "zenoh");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
     assert!(loaded.node_engine_configs.is_empty());
 }
 
 #[test]
-fn owned_child_becomes_the_same_plan() {
+fn the_owned_child_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "owned-child", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "owned-child", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
     assert_eq!(
         loaded.plan.nodes[0].bindings.executables,
@@ -151,36 +73,18 @@ fn owned_child_becomes_the_same_plan() {
 }
 
 #[test]
-fn component_placement_becomes_the_same_plan() {
+fn the_component_placement_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "component-placement", "");
-    let mut pointers = Vec::new();
-    for host in ["consumer", "producer"] {
-        // Two providers that differed only in their engine settings become one, and the
-        // settings move to the hosts.
-        for field in ["spec/provider", "provider/zenoh_config"] {
-            pointers.push(format!("/component_hosts/{host}/{field}"));
-        }
-    }
-    assert_eq!(found, pointers.into_iter().collect());
+    let loaded = example(directory.path(), "component-placement", "");
     assert!(loaded.host_engine_configs["producer"].ends_with("sender-zenoh.json"));
     assert!(loaded.host_engine_configs["consumer"].ends_with("zenoh.json"));
     assert!(loaded.node_engine_configs.is_empty() && loaded.cargo_profiles.is_empty());
 }
 
 #[test]
-fn ping_pong_service_becomes_the_same_plan() {
+fn the_ping_pong_service_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-service", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-service", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
@@ -242,103 +146,49 @@ fn a_list_of_sources_is_a_fan_in() {
 }
 
 #[test]
-fn named_ports_becomes_the_same_plan() {
+fn the_named_ports_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "named-ports", "");
-    assert_eq!(
-        found,
-        expected(&["/nodes/0/build", "/nodes/0/provider/bin_dir",])
-    );
+    let loaded = example(directory.path(), "named-ports", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]
-fn ping_pong_fanout_becomes_the_same_plan() {
+fn the_ping_pong_fanout_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-fanout", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-            "/nodes/2/build",
-            "/nodes/2/provider/bin_dir",
-            "/nodes/3/build",
-            "/nodes/3/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-fanout", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]
-fn ping_pong_ring_becomes_the_same_plan() {
+fn the_ping_pong_ring_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-ring", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-ring", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]
-fn ping_pong_schema_becomes_the_same_plan() {
+fn the_ping_pong_schema_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-schema", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-schema", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]
-fn ping_pong_schema_split_becomes_the_same_plan() {
+fn the_ping_pong_schema_split_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-schema-split", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-schema-split", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
 #[test]
-fn ping_pong_workspace_becomes_the_same_plan() {
+fn the_ping_pong_workspace_example_loads() {
     let directory = tempfile::tempdir().unwrap();
-    let (_, loaded, found) = compare(directory.path(), "ping-pong-workspace", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-        ])
-    );
+    let loaded = example(directory.path(), "ping-pong-workspace", "");
     assert_eq!(loaded.cargo_profiles["process"], "dev");
 }
 
-/// The leaves of this example are templates, which `03-add.sh` puts into the projects.
 #[test]
-fn ping_pong_cli_becomes_the_same_plan() {
+fn the_ping_pong_cli_example_loads_with_its_templates() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     copy_example("ping-pong-cli", path);
@@ -350,96 +200,59 @@ fn ping_pong_cli_becomes_the_same_plan() {
         )
         .unwrap();
     }
-    let (_, loaded, found) = compare_copy(path, "ping-pong-cli", "");
-    assert_eq!(
-        found,
-        expected(&[
-            "/nodes/0/build",
-            "/nodes/0/provider/bin_dir",
-            "/nodes/1/build",
-            "/nodes/1/provider/bin_dir",
-        ])
-    );
+    let loaded = load(path, false).unwrap();
     assert_eq!(loaded.cargo_profiles["process"], "dev");
-}
-
-/// Load `old`, then `new` over it in the same directory, and expect the same plan.
-fn assert_same_plan(old: &[(&str, &str)], new: &[(&str, &str)]) {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    for (name, text) in old {
-        write(path, name, text);
-    }
-    let before = serde_json::to_value(DeploymentPlan::load(path, false).unwrap()).unwrap();
-    for (name, text) in new {
-        write(path, name, text);
-    }
-    let after = serde_json::to_value(load(path, false).unwrap().plan).unwrap();
-    let mut found = BTreeSet::new();
-    differences(&before, &after, "", &mut found);
-    assert_eq!(found, BTreeSet::new());
 }
 
 /// Every setting of a call with a value that is not its default, so that losing one shows.
 #[test]
-fn settings_of_a_call_that_are_not_the_default_become_the_same_plan() {
-    assert_same_plan(
-        &[
-            ("a/c.toml", ""),
-            ("a/asset.txt", ""),
-            (
-                "main.yaml",
-                "version: 3\ndeployment: d\nproviders: {p: {type: process, bin_dir: bin}}\n\
-                 modules: {a: {source: a}, b: {source: b}}\n",
-            ),
-            (
-                "a/main.yaml",
-                "version: 3\nrun: {provider: p, bin: a, kind: task, args: [--fast], \
-                 config: c.toml, config_assets: [asset.txt], on_failure: suspend_deployment}\n",
-            ),
-            (
-                "b/main.yaml",
-                "version: 3\nrun: {provider: p, bin: b, restart: always}\n",
-            ),
-        ],
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
-                 modules:\n  a: {source: a, kind: task, args: [--fast], config: a/c.toml, \
-                 config_assets: [asset.txt], on_failure: suspend_deployment}\n  \
-                 b: {source: b, restart: always}\n",
-            ),
-            ("a/main.yaml", "version: 5\nimpl: {bin: a}\n"),
-            ("b/main.yaml", "version: 5\nimpl: {bin: b}\n"),
-        ],
-    );
+fn settings_of_a_call_that_are_not_the_default_reach_the_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    for (name, text) in [
+        ("a/c.toml", ""),
+        ("a/asset.txt", ""),
+        (
+            "main.yaml",
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+             modules:\n  a: {source: a, kind: task, args: [--fast], config: a/c.toml, \
+             config_assets: [asset.txt], on_failure: suspend_deployment}\n  \
+             b: {source: b, restart: always}\n",
+        ),
+        ("a/main.yaml", "version: 5\nimpl: {bin: a}\n"),
+        ("b/main.yaml", "version: 5\nimpl: {bin: b}\n"),
+    ] {
+        write(path, name, text);
+    }
+    let plan = load(path, false).unwrap().plan;
+    let [a, b] = [&plan.nodes[0].run, &plan.nodes[1].run];
+    assert_eq!(a.kind, RunKind::Task);
+    assert_eq!(a.args, ["--fast"]);
+    assert!(a.config.as_ref().unwrap().ends_with("a/c.toml"));
+    assert_eq!(a.config_assets, [Path::new("asset.txt")]);
+    assert_eq!(a.on_failure, FailurePolicy::SuspendDeployment);
+    assert_eq!(a.restart, RestartPolicy::Manual);
+    assert_eq!(b.restart, RestartPolicy::Always);
+    assert_eq!(b.kind, RunKind::Service);
+    assert_eq!(b.on_failure, FailurePolicy::Report);
 }
 
 #[test]
-fn the_failure_policy_of_a_host_becomes_the_same_plan() {
-    assert_same_plan(
-        &[
-            (
-                "main.yaml",
-                "version: 4\ndeployment: d\nproviders: {p: {type: process, bin_dir: bin}}\n\
-                 component_hosts: {h: {provider: p, bin: h, on_failure: suspend_deployment}}\n\
-                 placement: {d/c: h}\nmodules: {c: {source: c}}\n",
-            ),
-            (
-                "c/main.yaml",
-                "version: 4\ncomponent: {factory: c, factory_revision: \"1\"}\n",
-            ),
-        ],
-        &[
-            (
-                "main.yaml",
-                "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
-                 hosts: {h: {bin: h, on_failure: suspend_deployment}}\n\
-                 modules: {c: {source: c, host: h}}\n",
-            ),
-            ("c/main.yaml", COMPONENT),
-        ],
+fn the_failure_policy_of_a_host_reaches_the_plan() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(
+        path,
+        "main.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+         hosts: {h: {bin: h, on_failure: suspend_deployment}}\n\
+         modules: {c: {source: c, host: h}}\n",
+    );
+    write(path, "c/main.yaml", COMPONENT);
+    let plan = load(path, false).unwrap().plan;
+    assert_eq!(
+        plan.component_hosts["h"].spec.on_failure,
+        FailurePolicy::SuspendDeployment
     );
 }
 
@@ -671,7 +484,7 @@ fn a_component_host_takes_its_engine_config_into_the_prepared_file() {
     );
     let file = path.join("plan.json");
     prepared.write_file(&file).unwrap();
-    let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let written: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(written["version"], 3);
     let read = crate::PreparedDeployment::load_file(&file).unwrap();
     assert_eq!(
@@ -695,10 +508,16 @@ fn a_manifest_that_is_a_pipe_is_read_once() {
         .unwrap();
     assert!(made.success());
     let writer = pipe.clone();
+    write(
+        directory.path(),
+        "w/main.yaml",
+        "version: 5\nimpl: {bin: w}\n",
+    );
     std::thread::spawn(move || {
         fs::write(
             writer,
-            "version: 3\ndeployment: d\nproviders: {p: {type: process}}\nrun: {provider: p, bin: w}\n",
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+             modules: {w: {source: w}}\n",
         )
     });
     let (sent, loaded) = std::sync::mpsc::channel();

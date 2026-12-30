@@ -111,12 +111,6 @@ impl ProcessLauncher {
         if let Some(config) = &node.run.config {
             command.arg("--config").arg(config);
         }
-        if let Some(config) = &node.provider.zenoh_config {
-            command.arg("--zenoh-config").arg(config);
-        }
-        for endpoint in &node.provider.connect {
-            command.arg("--connect").arg(endpoint);
-        }
         if let Some(engine) = engine {
             command.arg("--engine").arg(engine);
         }

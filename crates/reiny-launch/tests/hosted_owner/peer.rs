@@ -147,7 +147,7 @@ pub(super) fn run() -> Result<()> {
     } else {
         Fault::Healthy
     };
-    check_version_5(config.fault, fault)?;
+    check_version_5(fault)?;
     // Held open until the host ends.
     let _strangers = stranger::connect(fault, bootstrap.address, &bootstrap.identity)?;
     let mut peer = Peer {
@@ -235,10 +235,7 @@ pub(super) fn run() -> Result<()> {
 }
 
 /// What a version 5 host is started with.
-fn check_version_5(configured: Fault, mine: Fault) -> Result<()> {
-    if !configured.is_version_5() {
-        return Ok(());
-    }
+fn check_version_5(mine: Fault) -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     anyhow::ensure!(
         arguments == ["--engine", "zenoh"],

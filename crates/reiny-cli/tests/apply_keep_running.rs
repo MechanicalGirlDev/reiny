@@ -102,8 +102,6 @@ struct Deployment {
     endpoint: String,
     session: zenoh::Session,
     ready: Vec<zenoh::liveliness::LivelinessToken>,
-    /// `describe` writes version 3, for the tests that are about both.
-    three: bool,
     /// What an owner that `apply` starts inherits.
     preload: Option<PathBuf>,
 }
@@ -158,7 +156,6 @@ impl Deployment {
             endpoint,
             session,
             ready: Vec::new(),
-            three: false,
             preload: None,
         })
     }
@@ -193,60 +190,36 @@ impl Deployment {
         let mut calls = serde_json::Map::new();
         for (module, behaviour) in modules {
             let namespace = format!("{name}/{module}");
-            let (mut manifest, mut report) = ports(name, &namespace, *behaviour);
-            if !self.three {
-                report["version"] = 4.into();
-                report["engine"] = "zenoh".into();
-            }
+            let (manifest, mut report) = ports(name, &namespace, *behaviour);
+            report["version"] = 4.into();
+            report["engine"] = "zenoh".into();
             let script = self.script(module, *behaviour, &report);
-            let mut run = json!({
-                "provider": "local", "bin": "module", "args": ["-c", script], "restart": "manual",
+            let mut call = json!({
+                "source": *module, "args": ["-c", script], "restart": "manual",
             });
             if matches!(behaviour, Behaviour::BrokenOnce) {
-                run["restart"] = "on_failure".into();
+                call["restart"] = "on_failure".into();
             }
             if matches!(behaviour, Behaviour::BrokenAndSuspending) {
-                run["on_failure"] = "suspend_deployment".into();
+                call["on_failure"] = "suspend_deployment".into();
             }
-            let consumes = matches!(
+            if matches!(
                 behaviour,
                 Behaviour::Consumer(_) | Behaviour::GatedConsumer(_)
-            );
-            let call = if self.three {
-                let mut call = manifest.clone();
-                call["source"] = (*module).into();
-                if consumes {
-                    call["in"]["value"]["from"] = "producer.value".into();
+            ) {
+                call["in"]["value"] = "producer.value".into();
+            }
+            // The call says how it runs, the leaf what it is.
+            let mut leaf = json!({"version": 5, "impl": {"bin": "module"}});
+            for side in ["in", "out"] {
+                if manifest.get(side).is_some() {
+                    leaf[side]["value"] = manifest[side]["value"]["type"].clone();
                 }
-                manifest["version"] = 3.into();
-                manifest["run"] = run;
-                call
-            } else {
-                // The call says how it runs, the leaf what it is.
-                let mut leaf = json!({"version": 5, "impl": {"bin": "module"}});
-                for side in ["in", "out"] {
-                    if manifest.get(side).is_some() {
-                        leaf[side]["value"] = manifest[side]["value"]["type"].clone();
-                    }
-                }
-                manifest = leaf;
-                let mut call = run;
-                let keys = call.as_object_mut().context("call")?;
-                keys.remove("provider");
-                keys.remove("bin");
-                call["source"] = (*module).into();
-                if consumes {
-                    call["in"]["value"] = "producer.value".into();
-                }
-                call
-            };
+            }
             calls.insert((*module).into(), call);
             let directory = self.root.path().join(module);
             std::fs::create_dir_all(&directory)?;
-            std::fs::write(
-                directory.join("main.yaml"),
-                serde_yaml::to_string(&manifest)?,
-            )?;
+            std::fs::write(directory.join("main.yaml"), serde_yaml::to_string(&leaf)?)?;
             let key = format!("reiny/v3/{}/{namespace}/@ready", self.name);
             self.ready.push(
                 self.session
@@ -256,24 +229,13 @@ impl Deployment {
                     .map_err(anyhow::Error::msg)?,
             );
         }
-        let root = if self.three {
-            json!({
-                "version": 3, "deployment": name, "domain": self.name,
-                "providers": { "local": {
-                    "type": "process", "bin_dir": "bin",
-                    "zenoh_config": "zenoh.json", "connect": [self.endpoint],
-                }},
-                "modules": calls,
-            })
-        } else {
-            self.write_engine_settings()?;
-            json!({
-                "version": 5, "deployment": name, "domain": self.name,
-                "engine": "zenoh", "engine_config": "engine.json",
-                "providers": {"local": {"bin_dir": "bin"}},
-                "modules": calls,
-            })
-        };
+        self.write_engine_settings()?;
+        let root = json!({
+            "version": 5, "deployment": name, "domain": self.name,
+            "engine": "zenoh", "engine_config": "engine.json",
+            "providers": {"local": {"bin_dir": "bin"}},
+            "modules": calls,
+        });
         std::fs::write(
             self.root.path().join("main.yaml"),
             serde_yaml::to_string(&root)?,
@@ -1285,23 +1247,15 @@ impl Deployment {
     }
 }
 
-/// Every module is replaced both ways, since what it is given differs, and `status` and
-/// `stop` do not care which version runs.
 #[test]
-fn version_5_replaces_version_3_and_back() -> Result<()> {
+fn a_module_is_given_the_engine_its_settings_and_bindings_of_version_4() -> Result<()> {
     let mut deployment = Deployment::new()?;
-    deployment.three = true;
-    let three = deployment.start_healthy()?;
-    let owner = deployment.status()?.owner_pid;
-
     deployment.describe_five(&[("healthy", Five::Reports(Some("zenoh")))], "report")?;
     let applied = deployment.apply(READY)?;
 
     ensure!(applied.status.success(), "{}", stderr(&applied));
     let status = deployment.status()?;
-    let five = deployment.pid(&status, "healthy")?;
-    assert_eq!(status.owner_pid, owner);
-    assert!(five != three && !alive(three)? && alive(five)?);
+    let pid = deployment.pid(&status, "healthy")?;
     let root = deployment.root.path();
     let arguments = std::fs::read_to_string(root.join("healthy.argv"))?;
     assert!(
@@ -1316,14 +1270,7 @@ fn version_5_replaces_version_3_and_back() -> Result<()> {
         .context("bindings")?;
     let bindings: Value = serde_json::from_slice(&std::fs::read(bindings)?)?;
     assert_eq!(bindings["version"], 4);
-
-    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
-    let applied = deployment.apply(READY)?;
-
-    ensure!(applied.status.success(), "{}", stderr(&applied));
-    let again = deployment.pid(&deployment.status()?, "healthy")?;
-    assert!(again != five && !alive(five)? && alive(again)?);
-    deployment.stop_leaves_nothing(again)
+    deployment.stop_leaves_nothing(pid)
 }
 
 /// Another engine or none named: the module is stopped at once and not restarted, and what
@@ -1421,40 +1368,19 @@ fn a_program_that_refuses_the_bindings_is_told_to_be_rebuilt() -> Result<()> {
 #[test]
 fn only_a_refusal_of_version_5_bindings_is_told_to_be_rebuilt() -> Result<()> {
     let mut deployment = Deployment::new()?;
-    let refuses = "echo 'Error: unsupported module bindings version' >&2; exit 7";
-    // Version 5 ending otherwise, then version 3 saying the same words.
-    for (five, script) in [(true, "exit 7"), (false, refuses)] {
-        if five {
-            deployment.describe_five(&[("broken", Five::Silent)], "report")?;
-        } else {
-            deployment.three = true;
-            deployment.describe(&[("broken", Behaviour::Broken)])?;
-        }
-        let path = deployment.root.path().join("main.yaml");
-        let mut manifest: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
-        let call = &mut manifest["modules"]["broken"];
-        let args = if five {
-            &mut call["args"]
-        } else {
-            &mut call["run"]["args"]
-        };
-        if args.is_null() {
-            let definition = deployment.root.path().join("broken/main.yaml");
-            let mut leaf: Value = serde_yaml::from_slice(&std::fs::read(&definition)?)?;
-            leaf["run"]["args"] = json!(["-c", script]);
-            std::fs::write(definition, serde_yaml::to_string(&leaf)?)?;
-        } else {
-            *args = json!(["-c", script]);
-            std::fs::write(&path, serde_yaml::to_string(&manifest)?)?;
-        }
+    deployment.describe_five(&[("broken", Five::Silent)], "report")?;
+    let path = deployment.root.path().join("main.yaml");
+    let mut manifest: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    let script = "exit 7";
+    manifest["modules"]["broken"]["args"] = json!(["-c", script]);
+    std::fs::write(&path, serde_yaml::to_string(&manifest)?)?;
 
-        let applied = deployment.apply(READY)?;
+    let applied = deployment.apply(READY)?;
 
-        let message = stderr(&applied);
-        assert!(!applied.status.success(), "{script}");
-        assert!(message.contains("exit status: 7"), "{script}: {message}");
-        assert!(!message.contains("rebuild"), "{script}: {message}");
-    }
+    let message = stderr(&applied);
+    assert!(!applied.status.success(), "{script}");
+    assert!(message.contains("exit status: 7"), "{script}: {message}");
+    assert!(!message.contains("rebuild"), "{script}: {message}");
     Ok(())
 }
 

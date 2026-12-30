@@ -335,7 +335,6 @@ mod tests {
             nodes: Vec::new(),
             components: Vec::new(),
             component_hosts: BTreeMap::new(),
-            resources: BTreeMap::new(),
         })
     }
 
@@ -667,15 +666,15 @@ mod tests {
         )?;
         std::fs::write(
             root.join("app/main.yaml"),
-            "version: 4\ncomponent: {factory: unit, factory_revision: '1'}\n",
+            "version: 5\nimpl: {component: unit, revision: '1'}\n",
         )?;
         let name = empty(root)?.deployment;
         std::fs::write(
             root.join("main.yaml"),
             format!(
-                "version: 4\ndeployment: {name}\ndomain: {name}\nproviders:\n  local: \
-                 {{type: process, bin_dir: bin}}\ncomponent_hosts:\n  host: {{provider: local, \
-                 bin: host}}\nplacement:\n  {name}/app: host\nmodules:\n  app: {{source: app}}\n"
+                "version: 5\ndeployment: {name}\ndomain: {name}\nengine: zenoh\n\
+                 providers: {{local: {{bin_dir: bin}}}}\nhosts: {{host: {{bin: host}}}}\n\
+                 modules: {{app: {{source: app, host: host}}}}\n"
             ),
         )?;
         crate::DeploymentPlan::load(root, false)?.prepare()
