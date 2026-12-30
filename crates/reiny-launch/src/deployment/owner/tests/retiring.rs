@@ -1445,6 +1445,7 @@ fn the_last_look_waits_once_for_all_modules() -> Result<()> {
     let asked = beside.lock().unwrap_or_else(PoisonError::into_inner).len();
     assert_eq!(asked, EIGHTEEN.len() + 1);
     // 250 ms; one wait for each would be 4.5 s.
+    assert!(took >= Duration::from_millis(250), "the look took {took:?}");
     assert!(took < Duration::from_secs(1), "the look took {took:?}");
     deployment.owner.ask = super::super::asking::in_place(observer);
     deployment.owner.stop_all()
