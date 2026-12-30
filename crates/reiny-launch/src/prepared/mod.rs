@@ -63,8 +63,6 @@ pub struct PreparedDeployment {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub component_hosts: BTreeMap<String, PreparedComponentHost>,
-    /// Managed file artifacts keyed by stable address.
-    pub resources: std::collections::BTreeMap<String, PathBuf>,
     /// The engine id of a version 5 deployment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -197,7 +195,6 @@ pub(crate) fn fingerprint(
     engine: Option<&str>,
 ) -> Result<String> {
     let mut hash = Sha256::new();
-    // Added only where it is set, so that versions 3 and 4 hash as before.
     if let Some(engine) = engine {
         hash.update(engine);
     }
@@ -213,10 +210,6 @@ pub(crate) fn fingerprint(
     if let Some(config) = &node.run.config {
         hash.update(std::fs::read(config)?);
     }
-    if let Some(config) = &node.provider.zenoh_config {
-        hash.update(std::fs::read(config)?);
-    }
-    // Added only where it is set, so that versions 3 and 4 hash as before.
     if let Some(config) = &node.engine_config {
         hash.update(serde_json::to_vec(config)?);
         hash.update(std::fs::read(config)?);

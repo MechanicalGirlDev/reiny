@@ -63,18 +63,7 @@ impl bounded::Bus for BusObserver {
                 continue;
             }
             let mut options = ZenohOptions::default();
-            let file = node
-                .provider
-                .zenoh_config
-                .as_ref()
-                .or(node.engine_config.as_ref());
-            options.use_zenoh_file(file.cloned());
-            if !node.provider.connect.is_empty() {
-                options.override_zenoh(
-                    "connect/endpoints",
-                    serde_json::to_string(&node.provider.connect)?,
-                );
-            }
+            options.use_zenoh_file(node.engine_config.clone());
             let session = zenoh::open(options.zenoh_config()?)
                 .wait()
                 .map_err(anyhow::Error::msg)?;
@@ -358,7 +347,7 @@ mod tests {
                 .is_err(),
             "another domain"
         );
-        prepared.nodes[0].provider.zenoh_config = Some(root.join("absent.json5"));
+        prepared.nodes[0].engine_config = Some(root.join("absent.json5"));
         ensure!(
             bus.open(&prepared, &|| ()).is_err(),
             "the changed configuration"

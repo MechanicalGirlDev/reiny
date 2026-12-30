@@ -101,16 +101,6 @@ impl PreparedDeployment {
                     let source_component = instances
                         .get(source.namespace.as_str())
                         .context("hosted input source outside deployment")?;
-                    ensure!(
-                        source_component.host == component.host
-                            || [&source_component.host, &component.host]
-                                .iter()
-                                .all(|host| {
-                                    self.component_hosts[*host].spec.transport
-                                        != crate::ComponentTransport::Local
-                                }),
-                        "edge crosses a local-only host boundary"
-                    );
                     let output = source_component
                         .bindings
                         .outputs
@@ -138,11 +128,6 @@ fn verify_host(
     domain: &str,
     engine: Option<&str>,
 ) -> Result<BTreeSet<PathBuf>> {
-    ensure!(
-        host.spec.transport != crate::ComponentTransport::Local
-            || (host.provider.connect.is_empty() && host.provider.zenoh_config.is_none()),
-        "local host forbids Zenoh provider settings"
-    );
     for name in [name, &host.spec.bin, &host.spec.provider] {
         declaration_name(name)?;
     }
@@ -168,10 +153,7 @@ fn verify_host(
     );
     contained_file(&host.bundle_dir, &host.executable)?;
     let mut directories = BTreeSet::from([host.bundle_dir.clone()]);
-    for config in [&host.provider.zenoh_config, &host.engine_config]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(config) = &host.engine_config {
         let directory = config.parent().context("host transport config parent")?;
         contained_file(directory, config)?;
         directories.insert(directory.to_owned());

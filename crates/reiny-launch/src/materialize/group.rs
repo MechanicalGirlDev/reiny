@@ -2,7 +2,7 @@ use crate::CancelToken;
 
 use super::{
     BTreeMap, BTreeSet, Built, Completed, Context, Events, Group, GroupKind, GroupState, Member,
-    Output, Path, PathBuf, PrepareEvent, Result, Work, artifacts, ensure,
+    Output, Path, PrepareEvent, Result, Work, artifacts,
 };
 
 impl Group {
@@ -114,24 +114,6 @@ impl Group {
                     path,
                     bundle,
                     slot: *slot,
-                })
-            }
-            Work::Resource(resource) => {
-                let name = PathBuf::from(resource.source.file_name().context("resource filename")?);
-                let files = BTreeMap::from([(name.clone(), resource.source.clone())]);
-                let path =
-                    artifacts::stage_files_with(&files, &cache.join("artifacts"), &name, cancel)?;
-                if let Some(expected) = &resource.sha256 {
-                    let found = artifacts::integrity::digest_file(&path)?;
-                    ensure!(
-                        &found == expected,
-                        "artifact {} SHA-256 mismatch: expected {expected}, found {found}",
-                        resource.address,
-                    );
-                }
-                Ok(Output::Resource {
-                    address: resource.address.clone(),
-                    path,
                 })
             }
         }

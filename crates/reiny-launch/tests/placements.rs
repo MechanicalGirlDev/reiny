@@ -8,7 +8,6 @@ use reiny_launch::DeploymentPlan;
 
 mod placements {
     mod invalid;
-    mod local;
     mod preparation;
 }
 

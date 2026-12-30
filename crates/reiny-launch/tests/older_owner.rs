@@ -18,7 +18,7 @@ fn status(root: &Path, version: u32) -> Value {
         "version": version, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "older", "owner_pid": std::process::id(),
         "owner_alive": true, "revision": 1, "phase": "ready",
-        "modules": {}, "resources": {}, "error": null,
+        "modules": {}, "error": null,
     })
 }
 
@@ -80,7 +80,6 @@ fn an_older_owner_is_read_and_stopped_but_given_nothing() -> Result<()> {
             nodes: Vec::new(),
             components: Vec::new(),
             component_hosts: BTreeMap::new(),
-            resources: BTreeMap::new(),
             engine: None,
         };
         // Also one that has not asked anything yet.

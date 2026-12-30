@@ -4,9 +4,11 @@
 use serde_yaml::Value;
 
 use super::nodes::{needed_libs, write_bundle_files};
+use std::collections::BTreeMap;
+
 use super::{
-    BTreeMap, BTreeSet, Context, Path, PathBuf, Result, bundle_config, copy_config_tree,
-    copy_executable, copy_file, copy_tree, ensure, instance_path, relative_path, wrapped_native,
+    BTreeSet, Context, Path, PathBuf, Result, bundle_config, copy_config_tree, copy_executable,
+    copy_file, copy_tree, ensure, instance_path, relative_path, wrapped_native,
 };
 
 /// The files that the modules below one call of the root have beside their binaries, by

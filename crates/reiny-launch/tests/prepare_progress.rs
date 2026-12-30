@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reiny_launch::{
-    BuildSpec, CancelToken, CargoBuild, CommandBuild, DeploymentPlan, GroupKind, GroupState,
-    PrepareError, PrepareEvent, PrepareObserver, PrepareOptions, PrepareStatus, PreparedDeployment,
+    BuildSpec, CancelToken, CargoBuild, DeploymentPlan, GroupKind, GroupState, PrepareError,
+    PrepareEvent, PrepareObserver, PrepareOptions, PrepareStatus, PreparedDeployment,
 };
 
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -571,7 +571,9 @@ fn builder() -> Result<Arc<Builder>> {
         r#"
 use std::{env, fs, io::{Read,Write}, net::TcpStream, process::Command};
 fn main() {
-    let mode = env::args().nth(1).unwrap_or_default();
+    let mut mode = env::args().nth(1).unwrap_or_default();
+    let cargo = mode == "build";
+    if cargo { mode = env::var("MODE").unwrap(); }
     if mode == "app" { println!("command application"); return; }
     if mode == "descendant" {
         let mut socket = TcpStream::connect(env::var("GATE").unwrap()).unwrap();
@@ -596,7 +598,17 @@ fn main() {
     for name in ["app","helper"] {
         fs::copy(env::current_exe().unwrap(),format!("out/{name}{}",env::consts::EXE_SUFFIX)).unwrap();
     }
-    fs::write("out/data.bin",b"declared data").unwrap();
+    if cargo {
+        let here = env::current_dir().unwrap();
+        let path = |name: &str| here.join(name).display().to_string().replace('\\', "\\\\");
+        for name in ["app", "helper"] {
+            println!(
+                "{{\"reason\":\"compiler-artifact\",\"fresh\":false,\"target\":{{\"name\":\"{name}\",\"kind\":[\"bin\"]}},\"executable\":\"{}\",\"manifest_path\":\"{}\"}}",
+                path(&format!("out/{name}{}", env::consts::EXE_SUFFIX)),
+                path("Cargo.toml"),
+            );
+        }
+    }
 }
 "#,
     )?;
@@ -619,99 +631,42 @@ fn main() {
     Ok(builder)
 }
 
-fn command_plan(mode: &str) -> Result<(tempfile::TempDir, DeploymentPlan, Arc<Builder>)> {
-    let builder = builder()?;
-    let (root, mut plan) = prebuilt()?;
-    plan.nodes[0].build = Some(BuildSpec::Command(CommandBuild {
-        argv: vec![
-            builder.executable.to_string_lossy().into_owned(),
-            mode.into(),
-        ],
-        cwd: root.path().into(),
-        env: BTreeMap::new(),
-        outputs: ["app", "helper"]
-            .into_iter()
-            .map(|name| {
-                (
-                    name.into(),
-                    PathBuf::from(format!("out/{name}{}", std::env::consts::EXE_SUFFIX)),
-                )
-            })
-            .collect(),
-        files: BTreeMap::from([(
-            PathBuf::from("data/table.bin"),
-            PathBuf::from("out/data.bin"),
-        )]),
-    }));
-    Ok((root, plan, builder))
+/// The environment of the Cargo build of `node`.
+fn build_env(node: &mut reiny_launch::ExecutableModule) -> Result<&mut BTreeMap<String, String>> {
+    let Some(BuildSpec::Cargo(build)) = &mut node.build else {
+        anyhow::bail!("Cargo fixture")
+    };
+    Ok(&mut build.env)
 }
 
-#[test]
-fn command_runs_each_prepare_drains_both_pipes_and_freezes_declared_files() -> Result<()> {
-    let (root, mut plan, _builder) = command_plan("pipes")?;
-    let mut duplicate = plan.nodes[0].clone();
-    duplicate.namespace = "fixture/duplicate".into();
-    duplicate
-        .bindings
-        .namespace
-        .clone_from(&duplicate.namespace);
-    duplicate
-        .bindings
-        .endpoint_namespace
-        .clone_from(&duplicate.namespace);
-    plan.nodes.push(duplicate);
-    for _ in 0..2 {
-        let recorder = Recorder::default();
-        let prepared = plan.prepare_with(&PrepareOptions {
-            observer: Some(&recorder),
-            jobs: 3,
-            ..PrepareOptions::default()
-        })?;
-        recorder.complete(PrepareStatus::Success)?;
-        assert_eq!(
-            recorder
-                .events()
-                .iter()
-                .filter(|event| matches!(
-                    event,
-                    PrepareEvent::Group {
-                        kind: GroupKind::Command,
-                        state: GroupState::Running,
-                        ..
-                    }
-                ))
-                .count(),
-            1
-        );
-        assert!(!recorder.events().iter().any(|event| matches!(
-            event,
-            PrepareEvent::Group {
-                kind: GroupKind::Command,
-                state: GroupState::Cached,
-                ..
-            }
-        )));
-        assert_eq!(
-            fs::read(prepared.nodes[0].bundle_dir.join("data/table.bin"))?,
-            b"declared data"
-        );
-        assert_eq!(
-            Command::new(&prepared.nodes[0].executable)
-                .arg("app")
-                .output()?
-                .stdout,
-            b"command application\n"
-        );
-        fs::remove_dir_all(root.path().join("out"))?;
-        prepared.verify()?;
-    }
-    assert_eq!(
-        fs::read_to_string(root.path().join("invocations"))?
-            .lines()
-            .count(),
-        2
+/// Runs the builder again at every build, with `MODE` in the directory `RUN_IN`.
+const GATED_BUILD_SCRIPT: &str = r#"
+fn main() {
+    println!("cargo:rerun-if-changed=never");
+    let var = |name: &str| std::env::var(name).unwrap();
+    let status = std::process::Command::new(var("BUILDER"))
+        .arg(var("MODE"))
+        .current_dir(var("RUN_IN"))
+        .status()
+        .unwrap();
+    std::process::exit(status.code().unwrap_or(1));
+}
+"#;
+
+/// A plan of one module that Cargo builds, whose build script runs the gated builder.
+fn gated_plan(mode: &str) -> Result<(tempfile::TempDir, DeploymentPlan, Arc<Builder>)> {
+    let builder = builder()?;
+    let (root, mut plan) = cargo_plan()?;
+    plan.nodes.truncate(1);
+    fs::write(root.path().join("build.rs"), GATED_BUILD_SCRIPT)?;
+    let env = build_env(&mut plan.nodes[0])?;
+    env.insert(
+        "BUILDER".into(),
+        builder.executable.to_string_lossy().into_owned(),
     );
-    Ok(())
+    env.insert("MODE".into(), mode.into());
+    env.insert("RUN_IN".into(), root.path().to_string_lossy().into_owned());
+    Ok((root, plan, builder))
 }
 
 fn connect_gate(listener: TcpListener, count: usize) -> mpsc::Receiver<Result<Vec<TcpStream>>> {
@@ -745,15 +700,10 @@ fn connect_gate(listener: TcpListener, count: usize) -> mpsc::Receiver<Result<Ve
 }
 
 #[test]
-fn cancellation_reaps_command_and_grandchild_and_same_root_is_busy() -> Result<()> {
-    let (root, mut plan, _builder) = command_plan("tree")?;
+fn cancellation_reaps_the_builder_and_its_descendant_and_the_root_is_busy() -> Result<()> {
+    let (root, mut plan, _builder) = gated_plan("tree")?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let Some(BuildSpec::Command(build)) = &mut plan.nodes[0].build else {
-        anyhow::bail!("command fixture")
-    };
-    build
-        .env
-        .insert("GATE".into(), listener.local_addr()?.to_string());
+    build_env(&mut plan.nodes[0])?.insert("GATE".into(), listener.local_addr()?.to_string());
     let gate = connect_gate(listener, 2);
     let cancel = CancelToken::default();
     let recorder = Arc::new(Recorder::default());
@@ -802,53 +752,37 @@ fn cancellation_reaps_command_and_grandchild_and_same_root_is_busy() -> Result<(
 }
 
 #[test]
-fn declared_command_errors_never_return_stale_outputs() -> Result<()> {
-    let (root, plan, _builder) = command_plan("normal")?;
+fn a_failed_build_never_returns_stale_outputs() -> Result<()> {
+    let (root, plan, _builder) = gated_plan("normal")?;
     let first = plan.prepare()?;
-    for change in 0..6 {
-        let mut broken = plan.clone();
-        let Some(BuildSpec::Command(build)) = &mut broken.nodes[0].build else {
-            anyhow::bail!("command fixture")
-        };
-        match change {
-            0 => build.argv[1] = "fail".into(),
-            1 => {
-                build.outputs.remove("helper");
-            }
-            2 => {
-                build.outputs.insert("app".into(), "missing".into());
-            }
-            3 => {
-                build.outputs.insert("app".into(), "out".into());
-            }
-            4 => {
-                build
-                    .files
-                    .insert("../escape".into(), "out/data.bin".into());
-            }
-            _ => {
-                build.outputs.insert("APP".into(), "out/app".into());
-            }
-        }
-        let recorder = Recorder::default();
-        assert!(
-            broken
-                .prepare_with(&PrepareOptions {
-                    observer: Some(&recorder),
-                    ..PrepareOptions::default()
-                })
-                .is_err()
-        );
-        recorder.complete(PrepareStatus::Failed)?;
-        first.verify()?;
-    }
+    let mut broken = plan.clone();
+    build_env(&mut broken.nodes[0])?.insert("MODE".into(), "fail".into());
+    let recorder = Recorder::default();
+    let error = broken
+        .prepare_with(&PrepareOptions {
+            observer: Some(&recorder),
+            ..PrepareOptions::default()
+        })
+        .err()
+        .context("a failing build was accepted")?;
+    assert!(
+        format!("{error:#}").contains("Cargo build failed"),
+        "{error:#}"
+    );
+    recorder.complete(PrepareStatus::Failed)?;
+    first.verify()?;
     assert!(root.path().join("invocations").exists());
-    for yaml in [
-        "type: command\nargv: [tool]\noutputs: {app: a}\nunknown: true\n",
-        "type: command\nargv: [tool]\noutputs: {app: a, app: b}\n",
-        "type: cargo\nunknown: true\n",
+    for (yaml, why) in [
+        (
+            "type: command\nargv: [tool]\noutputs: {app: a}\n",
+            "unknown variant `command`",
+        ),
+        ("type: cargo\nunknown: true\n", "unknown field `unknown`"),
     ] {
-        assert!(serde_yaml::from_str::<BuildSpec>(yaml).is_err());
+        let error = serde_yaml::from_str::<BuildSpec>(yaml)
+            .err()
+            .context("accepted")?;
+        assert!(error.to_string().contains(why), "{yaml}: {error}");
     }
     Ok(())
 }
@@ -904,12 +838,12 @@ fn publication_and_cancel_share_one_terminal_decision() -> Result<()> {
 }
 
 #[test]
-fn bounded_jobs_run_independent_commands_but_serialize_shared_cwd() -> Result<()> {
-    for shared_cwd in [false, true] {
-        let (root, mut plan, _builder) = command_plan("gate")?;
+fn bounded_jobs_run_independent_builds_together() -> Result<()> {
+    {
+        let (root, mut plan, _builder) = gated_plan("gate")?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let address = listener.local_addr()?.to_string();
-        let count = if shared_cwd { 2 } else { 3 };
+        let count = 3;
         let template = plan.nodes[0].clone();
         plan.nodes.clear();
         for index in 0..count {
@@ -917,15 +851,11 @@ fn bounded_jobs_run_independent_commands_but_serialize_shared_cwd() -> Result<()
             node.namespace = format!("fixture/node{index}");
             node.bindings.namespace.clone_from(&node.namespace);
             node.bindings.endpoint_namespace.clone_from(&node.namespace);
-            let Some(BuildSpec::Command(build)) = &mut node.build else {
-                anyhow::bail!("command fixture")
-            };
-            build.env.insert("GATE".into(), address.clone());
-            build.env.insert("INSTANCE".into(), index.to_string());
-            if !shared_cwd {
-                build.cwd = root.path().join(format!("cwd{index}"));
-                fs::create_dir(&build.cwd)?;
-            }
+            let run_in = root.path().join(format!("run{index}"));
+            fs::create_dir(&run_in)?;
+            let env = build_env(&mut node)?;
+            env.insert("GATE".into(), address.clone());
+            env.insert("RUN_IN".into(), run_in.to_string_lossy().into_owned());
             plan.nodes.push(node);
         }
         let (accepted, sockets) = mpsc::channel();
@@ -955,41 +885,29 @@ fn bounded_jobs_run_independent_commands_but_serialize_shared_cwd() -> Result<()
                 }));
             })
         };
-        // Both scheduler workers have taken a group, but shared cwd has only
-        // one process. Independent cwd fills exactly the configured job bound.
+        // Both scheduler workers have taken a group; the third waits for one of them.
         started.recv_timeout(DEADLINE)?;
         started.recv_timeout(DEADLINE)?;
         let mut first = sockets.recv_timeout(DEADLINE)?;
-        if shared_cwd {
-            assert_eq!(
-                fs::read_to_string(root.path().join("invocations"))?
-                    .lines()
-                    .count(),
-                1
-            );
-            first.write_all(b"g")?;
-            sockets.recv_timeout(DEADLINE)?.write_all(b"g")?;
-        } else {
-            let mut second = sockets.recv_timeout(DEADLINE)?;
-            assert_eq!(
-                recorder
-                    .events()
-                    .iter()
-                    .filter(|event| matches!(
-                        event,
-                        PrepareEvent::Group {
-                            state: GroupState::Running,
-                            ..
-                        }
-                    ))
-                    .count(),
-                2
-            );
-            first.write_all(b"g")?;
-            let mut third = sockets.recv_timeout(DEADLINE)?;
-            second.write_all(b"g")?;
-            third.write_all(b"g")?;
-        }
+        let mut second = sockets.recv_timeout(DEADLINE)?;
+        assert_eq!(
+            recorder
+                .events()
+                .iter()
+                .filter(|event| matches!(
+                    event,
+                    PrepareEvent::Group {
+                        state: GroupState::Running,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        first.write_all(b"g")?;
+        let mut third = sockets.recv_timeout(DEADLINE)?;
+        second.write_all(b"g")?;
+        third.write_all(b"g")?;
         result.recv_timeout(DEADLINE)??.verify()?;
         worker
             .join()
@@ -1176,13 +1094,10 @@ fn closed(mut stream: TcpStream) -> Result<()> {
 
 #[test]
 fn failed_parallel_builder_reaps_other_groups_without_cancelling_the_caller() -> Result<()> {
-    let (root, mut plan, _builder) = command_plan("tree")?;
+    let (root, mut plan, _builder) = gated_plan("tree")?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let address = listener.local_addr()?.to_string();
-    let Some(BuildSpec::Command(build)) = &mut plan.nodes[0].build else {
-        anyhow::bail!("command fixture")
-    };
-    build.env.insert("GATE".into(), address.clone());
+    build_env(&mut plan.nodes[0])?.insert("GATE".into(), address.clone());
     let mut failing = plan.nodes[0].clone();
     failing.namespace = "fixture/failing".into();
     failing.bindings.namespace.clone_from(&failing.namespace);
@@ -1190,12 +1105,11 @@ fn failed_parallel_builder_reaps_other_groups_without_cancelling_the_caller() ->
         .bindings
         .endpoint_namespace
         .clone_from(&failing.namespace);
-    let Some(BuildSpec::Command(build)) = &mut failing.build else {
-        anyhow::bail!("command fixture")
-    };
-    build.argv[1] = "fail-gate".into();
-    build.cwd = root.path().join("failing");
-    fs::create_dir(&build.cwd)?;
+    let run_in = root.path().join("failing");
+    fs::create_dir(&run_in)?;
+    let env = build_env(&mut failing)?;
+    env.insert("MODE".into(), "fail-gate".into());
+    env.insert("RUN_IN".into(), run_in.to_string_lossy().into_owned());
     plan.nodes.push(failing);
     let (accepted, incoming) = mpsc::channel();
     let acceptor = std::thread::spawn(move || -> Result<()> {
@@ -1250,16 +1164,50 @@ fn failed_parallel_builder_reaps_other_groups_without_cancelling_the_caller() ->
     Ok(())
 }
 
+/// A plan of one module whose Cargo is the builder itself, run with `mode`.
+fn stand_in_cargo(mode: &str) -> Result<(tempfile::TempDir, DeploymentPlan, Arc<Builder>)> {
+    let (root, mut plan, builder) = gated_plan(mode)?;
+    build_env(&mut plan.nodes[0])?.insert(
+        "CARGO".into(),
+        builder.executable.to_string_lossy().into_owned(),
+    );
+    Ok((root, plan, builder))
+}
+
+#[test]
+fn a_builder_runs_each_prepare_and_both_its_pipes_are_drained() -> Result<()> {
+    let (root, plan, _builder) = stand_in_cargo("pipes")?;
+    for _ in 0..2 {
+        let recorder = Recorder::default();
+        let prepared = plan.prepare_with(&PrepareOptions {
+            observer: Some(&recorder),
+            ..PrepareOptions::default()
+        })?;
+        recorder.complete(PrepareStatus::Success)?;
+        assert_eq!(
+            Command::new(&prepared.nodes[0].executable)
+                .arg("app")
+                .output()?
+                .stdout,
+            b"command application\n"
+        );
+        fs::remove_dir_all(root.path().join("out"))?;
+        prepared.verify()?;
+    }
+    assert_eq!(
+        fs::read_to_string(root.path().join("invocations"))?
+            .lines()
+            .count(),
+        2
+    );
+    Ok(())
+}
+
 #[test]
 fn failed_leader_reaps_a_descendant_that_keeps_diagnostic_pipes_open() -> Result<()> {
-    let (_root, mut plan, _builder) = command_plan("tree-fail")?;
+    let (_root, mut plan, _builder) = stand_in_cargo("tree-fail")?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let Some(BuildSpec::Command(build)) = &mut plan.nodes[0].build else {
-        anyhow::bail!("command fixture")
-    };
-    build
-        .env
-        .insert("GATE".into(), listener.local_addr()?.to_string());
+    build_env(&mut plan.nodes[0])?.insert("GATE".into(), listener.local_addr()?.to_string());
     let gate = connect_gate(listener, 2);
     let (done, finished) = mpsc::channel();
     let worker = std::thread::spawn(move || {
@@ -1271,7 +1219,14 @@ fn failed_leader_reaps_a_descendant_that_keeps_diagnostic_pipes_open() -> Result
     for stream in &mut streams {
         stream.write_all(b"f")?;
     }
-    assert!(finished.recv_timeout(DEADLINE)?.is_err());
+    let error = finished
+        .recv_timeout(DEADLINE)?
+        .err()
+        .context("a failed builder was accepted")?;
+    assert!(
+        format!("{error:#}").contains("Cargo build failed"),
+        "{error:#}"
+    );
     worker
         .join()
         .map_err(|_| anyhow::anyhow!("preparer panicked"))?;
@@ -1283,14 +1238,9 @@ fn failed_leader_reaps_a_descendant_that_keeps_diagnostic_pipes_open() -> Result
 
 #[test]
 fn successful_leader_reaps_a_descendant_that_keeps_diagnostic_pipes_open() -> Result<()> {
-    let (_root, mut plan, _builder) = command_plan("tree-success")?;
+    let (_root, mut plan, _builder) = stand_in_cargo("tree-success")?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let Some(BuildSpec::Command(build)) = &mut plan.nodes[0].build else {
-        anyhow::bail!("command fixture")
-    };
-    build
-        .env
-        .insert("GATE".into(), listener.local_addr()?.to_string());
+    build_env(&mut plan.nodes[0])?.insert("GATE".into(), listener.local_addr()?.to_string());
     let gate = connect_gate(listener, 2);
     let cancel = CancelToken::default();
     let (done, finished) = mpsc::channel();
@@ -1330,13 +1280,21 @@ fn successful_leader_reaps_a_descendant_that_keeps_diagnostic_pipes_open() -> Re
 
 #[test]
 fn build_lock_contention_cancels_without_touching_another_transactions_partials() -> Result<()> {
-    let (root, plan, _builder) = command_plan("normal")?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(root.path().join(".reiny/command.lock"))?;
+    let (root, plan, _builder) = gated_plan("normal")?;
+    let cache = root.path().join(".private-build");
+    plan.prepare_with(&PrepareOptions {
+        build_cache: Some(cache.clone()),
+        ..PrepareOptions::default()
+    })?;
+    let held = fs::read_dir(cache.join("cargo"))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .context("no build lock")?;
+    let lock = fs::OpenOptions::new().read(true).write(true).open(held)?;
     lock.lock()?;
     let foreign = root.path().join(".reiny/build/.bundle-another-transaction");
     fs::create_dir_all(&foreign)?;
@@ -1355,6 +1313,7 @@ fn build_lock_contention_cancels_without_touching_another_transactions_partials(
             let _ = done.send(plan.prepare_with(&PrepareOptions {
                 cancel: token,
                 observer: Some(recorder.as_ref()),
+                build_cache: Some(cache),
                 ..PrepareOptions::default()
             }));
         })
@@ -1370,7 +1329,13 @@ fn build_lock_contention_cancels_without_touching_another_transactions_partials(
         .map_err(|_| anyhow::anyhow!("preparer panicked"))?;
     recorder.complete(PrepareStatus::Cancelled)?;
     lock.unlock()?;
-    assert!(!root.path().join("invocations").exists());
+    // Only the first preparation ran the builder.
+    assert_eq!(
+        fs::read_to_string(root.path().join("invocations"))?
+            .lines()
+            .count(),
+        1
+    );
     assert_eq!(
         fs::read(foreign.join("sentinel"))?,
         b"owned by another call"

@@ -43,7 +43,6 @@ impl EngineSource for FakeSource {
 
     fn child_config(&self) -> Result<Option<ChildEngineConfig>> {
         Ok(Some(ChildEngineConfig {
-            flag: "--fake-config",
             file_name: "fake.conf",
             contents: CHILD_CONFIG.into(),
         }))

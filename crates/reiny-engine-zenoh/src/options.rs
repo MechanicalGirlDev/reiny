@@ -145,7 +145,6 @@ impl EngineSource for ZenohOptions {
 
     fn child_config(&self) -> Result<Option<ChildEngineConfig>> {
         Ok(Some(ChildEngineConfig {
-            flag: "--engine-config",
             file_name: "zenoh.json",
             contents: child_zenoh_config(self.zenoh_config()?)?,
         }))

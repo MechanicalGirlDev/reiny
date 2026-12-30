@@ -197,9 +197,10 @@ async fn owned_child_receives_the_engine_source_configuration() {
     let args: Vec<_> = command.as_std().get_args().collect();
     let flag = args
         .iter()
-        .position(|arg| *arg == "--fake-config")
+        .position(|arg| *arg == "--engine-config")
         .expect("engine configuration flag");
     assert_eq!(args.get(flag + 1), Some(&path.as_os_str()));
+    assert!(!args.iter().any(|arg| *arg == "--engine"));
     assert_eq!(
         std::fs::read_to_string(&path).expect("child configuration"),
         CHILD_CONFIG
@@ -224,7 +225,7 @@ async fn a_host_given_engine_passes_both_engine_arguments_to_owned_children() {
 
     let (mut child, _stdin, command) = spawn_helper(&mut host, &directory);
 
-    // Then the child is given the id, and the configuration under the engine-neutral flag.
+    // Then the child is given the id and the configuration.
     let path = directory.0.join("driver/fake.conf");
     let args: Vec<_> = command.as_std().get_args().collect();
     let value = |flag: &str| {
@@ -233,7 +234,6 @@ async fn a_host_given_engine_passes_both_engine_arguments_to_owned_children() {
     };
     assert_eq!(value("--engine"), Some("local".as_ref()));
     assert_eq!(value("--engine-config"), Some(path.as_os_str()));
-    assert_eq!(value("--fake-config"), None);
     timeout(PATIENCE, child.kill())
         .await
         .expect("reap")

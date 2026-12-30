@@ -50,7 +50,7 @@ pub(super) fn groups(
     let mut builds: BTreeMap<String, Group> = BTreeMap::new();
     let mut configs = Vec::new();
     for (name, host) in inputs.component_hosts {
-        artifacts::validate_executable_name(&host.spec.bin)?;
+        crate::bins::validate_executable_name(&host.spec.bin)?;
         let bins = BTreeSet::from([host.spec.bin.clone()]);
         let found = match &host.spec.build {
             Some(_) => None,
@@ -74,11 +74,6 @@ pub(super) fn groups(
         );
         let (id, kind, work) = if let Some(spec) = &spec {
             let request = BuildRequest::new(spec, &host.module_dir, base, environment)?;
-            ensure!(
-                request.declares_output(&host.spec.bin),
-                "host {name}: command output does not declare {}",
-                host.spec.bin
-            );
             (
                 format!("host-build-{}", request.key),
                 request.kind(),
@@ -111,20 +106,15 @@ pub(super) fn groups(
         group.add_member(Member::Host(name.clone()), name);
         group.add_bins([host.spec.bin.clone()]);
         group.add_packages(packages);
-        for (config, slot, id) in [
-            (&host.provider.zenoh_config, Slot::Zenoh, "host-config"),
-            (&host.engine_config, Slot::Engine, "host-engine"),
-        ] {
-            if let Some(config) = config {
-                configs.push(config_group(
-                    config,
-                    &[],
-                    format!("{id}-{name}"),
-                    Member::Host(name.clone()),
-                    name,
-                    slot,
-                )?);
-            }
+        if let Some(config) = &host.engine_config {
+            configs.push(config_group(
+                config,
+                &[],
+                format!("host-engine-{name}"),
+                Member::Host(name.clone()),
+                name,
+                Slot::Engine,
+            )?);
         }
     }
     for (index, component) in inputs.components.iter().enumerate() {

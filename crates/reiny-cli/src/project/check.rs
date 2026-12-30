@@ -25,10 +25,8 @@ pub(crate) fn check(path: Option<&Path>) -> Result<()> {
     {
         if let Some(plan) = reiny_launch::check_manifest(&manifest)? {
             crate::control::ensure_watchable(plan.engine.as_deref())?;
-            let (deployment, executables, resources) = plan.summary();
-            result!(
-                "deployment: {deployment} ({executables} executable modules, {resources} resources)"
-            );
+            let (deployment, executables) = plan.summary();
+            result!("deployment: {deployment} ({executables} executable modules)");
         }
         if explicit_manifest
             || !schema_dir

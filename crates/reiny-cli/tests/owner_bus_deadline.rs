@@ -218,8 +218,6 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         provider: ProviderSpec {
             kind: ProviderKind::Process,
             bin_dir: root.clone(),
-            zenoh_config: None,
-            connect: Vec::new(),
         },
         bindings: ModuleBindings {
             version: MODULE_BINDINGS_VERSION,
@@ -240,7 +238,6 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         nodes: vec![node],
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources: BTreeMap::new(),
     })
 }
 

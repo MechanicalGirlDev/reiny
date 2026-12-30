@@ -335,7 +335,6 @@ mod tests {
             nodes: Vec::new(),
             components: Vec::new(),
             component_hosts: BTreeMap::new(),
-            resources: BTreeMap::new(),
         })
     }
 

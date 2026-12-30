@@ -1,7 +1,7 @@
 use super::{
     BTreeMap, BuildSpec, ComponentHostSpec, DeploymentPlan, EndpointContract, Loader,
     ModuleBindings, ModuleError, Path, PathBuf, PortAddress, ProviderSpec, ResolvedConnection,
-    invalid, manifest_path, v5,
+    manifest_path, v5,
 };
 
 impl DeploymentPlan {
@@ -51,28 +51,6 @@ impl Loader {
         let placement = loader.components(&deployment, &component_hosts, placement)?;
         let mut connections = Vec::new();
         let connected = loader.connect(&placement, &mut connections)?;
-        for component in &connected.components {
-            for source in component
-                .bindings
-                .inputs
-                .values()
-                .flat_map(|input| &input.sources)
-            {
-                let source_host = placement.get(&source.namespace).ok_or_else(|| {
-                    invalid(&component.namespace, "hosted source outside placement")
-                })?;
-                if source_host != &component.host
-                    && [source_host, &component.host].iter().any(|host| {
-                        component_hosts[*host].spec.transport == super::ComponentTransport::Local
-                    })
-                {
-                    return Err(invalid(
-                        &component.namespace,
-                        "edge crosses a local-only host boundary",
-                    ));
-                }
-            }
-        }
         let module_sources = loader
             .instances
             .iter()
@@ -92,7 +70,6 @@ impl Loader {
             components: connected.components,
             component_hosts,
             connections,
-            resources: connected.resources,
         })
     }
 }
@@ -168,10 +145,10 @@ impl DeploymentPlan {
         }
     }
 
-    /// The deployment name and its counts of native executables and resolved resources.
+    /// The deployment name and its count of native executables.
     #[must_use]
-    pub fn summary(&self) -> (&str, usize, usize) {
-        (&self.deployment, self.nodes.len(), self.resources.len())
+    pub fn summary(&self) -> (&str, usize) {
+        (&self.deployment, self.nodes.len())
     }
 
     /// Whether this plan declares component instances or process hosts.
@@ -235,13 +212,6 @@ impl DeploymentPlan {
                 component.host.as_str(),
             )
         })
-    }
-
-    /// Describe the file to materialize at each resource address.
-    pub fn resource_origins(&self) -> impl Iterator<Item = (&str, &Path)> {
-        self.resources
-            .iter()
-            .map(|resource| (resource.address.as_str(), resource.source.as_path()))
     }
 
     /// The concrete sources and alias hops for an input, in declared fan-in order.

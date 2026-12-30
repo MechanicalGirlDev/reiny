@@ -1,6 +1,6 @@
 use super::{
-    ArtifactResource, BTreeMap, BTreeSet, ComponentModule, ExecutableModule, Loader, ModuleError,
-    PortAddress, PortSources, ResolvedConnection, check_contract, invalid, resolve_endpoint,
+    BTreeMap, BTreeSet, ComponentModule, ExecutableModule, Loader, ModuleError, PortAddress,
+    PortSources, ResolvedConnection, check_contract, invalid, resolve_endpoint,
 };
 
 pub(super) const FAN_IN_TWICE: &str = "duplicate endpoint in fan-in";
@@ -8,7 +8,6 @@ pub(super) const FAN_IN_TWICE: &str = "duplicate endpoint in fan-in";
 pub(super) struct ConnectedModules {
     pub(super) nodes: Vec<ExecutableModule>,
     pub(super) components: Vec<ComponentModule>,
-    pub(super) resources: Vec<ArtifactResource>,
 }
 
 impl Loader {
@@ -24,7 +23,7 @@ impl Loader {
         };
         let (owner, name) = text
             .split_once('.')
-            .ok_or_else(|| error("use sibling.port or in.port"))?;
+            .ok_or_else(|| error("use sibling.port"))?;
         if name.contains('.') {
             return Err(error(
                 "module shared_types and absolute paths are not public references",
@@ -34,34 +33,23 @@ impl Loader {
             .instances
             .get(namespace)
             .ok_or_else(|| error("unknown module"))?;
-        if owner == "in" {
-            if !instance.declaration.inputs.contains_key(name) {
-                return Err(error("input is not declared"));
-            }
-            Ok(PortAddress {
-                namespace: namespace.to_string(),
-                input: true,
-                name: name.to_string(),
-            })
-        } else {
-            instance
-                .declaration
-                .modules
-                .get(owner)
-                .ok_or_else(|| error("sibling module is not declared"))?;
-            let child = self
-                .instances
-                .get(&format!("{namespace}/{owner}"))
-                .ok_or_else(|| error("sibling module is not resolved"))?;
-            if !child.declaration.outputs.contains_key(name) {
-                return Err(error("sibling output is not declared by its app"));
-            }
-            Ok(PortAddress {
-                namespace: format!("{namespace}/{owner}"),
-                input: false,
-                name: name.to_string(),
-            })
+        instance
+            .declaration
+            .modules
+            .get(owner)
+            .ok_or_else(|| error("sibling module is not declared"))?;
+        let child = self
+            .instances
+            .get(&format!("{namespace}/{owner}"))
+            .ok_or_else(|| error("sibling module is not resolved"))?;
+        if !child.declaration.outputs.contains_key(name) {
+            return Err(error("sibling output is not declared by its app"));
         }
+        Ok(PortAddress {
+            namespace: format!("{namespace}/{owner}"),
+            input: false,
+            name: name.to_string(),
+        })
     }
 
     pub(super) fn connect(
@@ -80,7 +68,7 @@ impl Loader {
                         input: true,
                         name: name.clone(),
                     },
-                    port.contract(),
+                    port.contract.clone(),
                 );
             }
             for (name, port) in &instance.declaration.outputs {
@@ -89,20 +77,16 @@ impl Loader {
                     input: false,
                     name: name.clone(),
                 };
-                port_types.insert(address.clone(), port.contract());
+                port_types.insert(address.clone(), port.contract.clone());
                 if instance.declaration.run.is_some() || instance.declaration.component.is_some() {
-                    terminals.insert(address, port.contract());
+                    terminals.insert(address, port.contract.clone());
                 } else if let Some(from) = &port.from {
                     let sources = self.references(namespace, &address, from)?;
                     edges.insert(address, sources);
                 }
             }
-            for (child, call) in &instance.declaration.modules {
-                for (name, port) in &call.inputs {
-                    let from = port
-                        .from
-                        .as_ref()
-                        .ok_or_else(|| invalid(namespace, "missing input reference"))?;
+            for (child, inputs) in &instance.declaration.modules {
+                for (name, from) in inputs {
                     let address = PortAddress {
                         namespace: format!("{namespace}/{child}"),
                         input: true,
@@ -139,9 +123,7 @@ impl Loader {
         }
         let mut nodes = Vec::new();
         let mut components = Vec::new();
-        let mut resources = Vec::new();
         for (namespace, instance) in &self.instances {
-            resources.extend(instance.resources(namespace)?);
             if let Some(node) = instance.executable(namespace, &resolved, connections)? {
                 nodes.push(node);
             }
@@ -160,11 +142,7 @@ impl Loader {
         if nodes.is_empty() && components.is_empty() {
             return Err(invalid("deployment", "no executable modules are declared"));
         }
-        Ok(ConnectedModules {
-            nodes,
-            components,
-            resources,
-        })
+        Ok(ConnectedModules { nodes, components })
     }
 
     fn references(

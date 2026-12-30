@@ -1,8 +1,4 @@
-use super::{
-    BTreeMap, Deserialize, EndpointContract, GitSource, PathBuf, PortKind, QosProfile,
-    ReceiveBuffer, Replay, Retention, Serialize, invalid, validate_connection, validate_contract,
-    validate_name,
-};
+use super::{Deserialize, EndpointContract, PathBuf, Serialize, invalid, validate_name};
 use reiny_core::bindings::repeated_executable;
 
 /// Failure to load or connect a module declaration.
@@ -60,44 +56,18 @@ pub enum ModuleError {
     Acquisition(#[from] anyhow::Error),
 }
 
-/// One declared input or output.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PortSpec {
-    /// Application-owned semantic assertions; invocations cannot replace these.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub semantics: BTreeMap<String, String>,
-    /// The expected message type.
-    #[serde(default, rename = "type", skip_serializing_if = "String::is_empty")]
-    pub type_name: String,
-    /// A sibling output or parent-supplied input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<PortSources>,
-    /// Endpoint operation, owned by the app definition.
-    #[serde(default)]
-    pub kind: PortKind,
-    /// RPC response message type.
-    #[serde(default)]
-    pub response: Option<String>,
-    /// Publication transport profile.
-    #[serde(default)]
-    pub qos: QosProfile,
-    /// Publisher retained history.
-    #[serde(default)]
-    pub retention: Retention,
-    /// Subscriber startup replay.
-    #[serde(default)]
-    pub replay: Replay,
-    /// Subscriber queue policy.
-    #[serde(default)]
-    pub buffer: ReceiveBuffer,
+/// What a module declares of one port.
+#[derive(Clone, Debug)]
+pub(super) struct PortSpec {
+    pub(super) contract: EndpointContract,
+    /// The outputs that a composite forwards.
+    pub(super) from: Option<PortSources>,
 }
 
 /// One exact endpoint reference, or an explicit fan-in set.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum PortSources {
-    /// One sibling output or parent input.
+#[derive(Clone, Debug)]
+pub(super) enum PortSources {
+    /// One sibling output.
     One(String),
     /// Explicit stream fan-in.
     Many(Vec<String>),
@@ -112,95 +82,12 @@ impl PortSources {
     }
 }
 
-impl PortSpec {
-    pub(super) fn contract(&self) -> EndpointContract {
-        EndpointContract {
-            semantics: self.semantics.clone(),
-            type_name: self.type_name.clone(),
-            kind: self.kind,
-            response: self.response.clone(),
-            qos: self.qos,
-            retention: self.retention,
-            replay: self.replay,
-            buffer: self.buffer,
-        }
-    }
-}
-
-/// A caller's connection or optional type assertion, without app-owned policies.
-///
-/// Existing explicit default policy fields are accepted when reading YAML, but
-/// nondefault policies are rejected rather than exposed on an invocation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(try_from = "PortSpec")]
-pub struct PortConnection {
-    /// Optional assertion against the app's declared type.
-    #[serde(rename = "type", skip_serializing_if = "String::is_empty")]
-    pub type_name: String,
-    /// Exact sibling outputs or a parent input; absent for output assertions.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from: Option<PortSources>,
-}
-
-impl TryFrom<PortSpec> for PortConnection {
-    type Error = ModuleError;
-
-    fn try_from(port: PortSpec) -> Result<Self, Self::Error> {
-        validate_connection("connection", &port)?;
-        if !port.type_name.is_empty() {
-            validate_contract("connection", &port.contract(), true)?;
-        }
-        Ok(Self {
-            type_name: port.type_name,
-            from: port.from,
-        })
-    }
-}
-
-/// A local module directory or a revision-pinned Git source.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum ModuleSource {
-    /// A directory relative to the declaring manifest.
-    Local(PathBuf),
-    /// A Git repository, reference and optional subdirectory.
-    Git(GitSource),
-}
-
-/// One named child module invocation.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModuleCall {
-    /// The module definition to instantiate.
-    pub source: ModuleSource,
-    /// Provider slots remapped to configurations visible in the parent.
-    #[serde(default)]
-    pub providers: BTreeMap<String, String>,
-    /// Input connections checked against the child's public contract.
-    #[serde(default, rename = "in")]
-    pub inputs: BTreeMap<String, PortConnection>,
-    /// Public outputs visible to the caller.
-    #[serde(default, rename = "out")]
-    pub outputs: BTreeMap<String, PortConnection>,
-    /// Instance configuration, relative to this caller, replacing the app default.
-    #[serde(default)]
-    pub config: Option<PathBuf>,
-    /// Instance assets replacing app defaults, relative to the selected config's parent.
-    #[serde(default)]
-    pub config_assets: Option<Vec<PathBuf>>,
-    /// Instance arguments replacing, not appending to, the app defaults.
-    #[serde(default)]
-    pub args: Option<Vec<String>>,
-}
-
 /// The supported provider implementations.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     /// Spawn and supervise native executable modules.
     Process,
-    /// Materialize immutable local file artifacts.
-    Artifact,
 }
 
 /// A root-level provider configuration.
@@ -214,12 +101,6 @@ pub struct ProviderSpec {
     /// not written, for a version 5 `cargo` provider, which has none.
     #[serde(default = "current_dir", skip_serializing_if = "is_unset")]
     pub bin_dir: PathBuf,
-    /// Optional Zenoh configuration passed through without wrapping its schema.
-    #[serde(default)]
-    pub zenoh_config: Option<PathBuf>,
-    /// Explicit transport endpoints passed to the executable modules.
-    #[serde(default)]
-    pub connect: Vec<String>,
 }
 
 fn is_unset(path: &std::path::Path) -> bool {
@@ -318,20 +199,4 @@ impl RunSpec {
         }
         Ok(())
     }
-}
-
-/// A file managed by an artifact provider.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResourceSpec {
-    /// Currently `artifact.file`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// The artifact provider slot.
-    pub provider: String,
-    /// The local source file.
-    pub source: PathBuf,
-    /// Optional expected SHA-256 digest.
-    #[serde(default)]
-    pub sha256: Option<String>,
 }

@@ -954,7 +954,7 @@ mod tests {
                 "version": 3, "root": root.path(), "deployment": "d", "domain": "d",
                 "owner_generation": "g", "owner_pid": 1, "owner_alive": true, "revision": 1,
                 "phase": "stopping", "modules": { "d/a": module, "d/b": module },
-                "resources": {}, "error": null,
+                "error": null,
             }))?,
         )?;
         let mut owner = owner(root.path(), 0)?;

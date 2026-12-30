@@ -64,7 +64,6 @@ pub(crate) fn host_fingerprint(
         &host.instances,
         domain,
     ))?;
-    // Added only where they are set, so that versions 3 and 4 hash as before.
     if let Some(engine) = engine {
         bytes.extend(engine.as_bytes());
     }

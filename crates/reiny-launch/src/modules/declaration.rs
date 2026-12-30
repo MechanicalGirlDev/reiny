@@ -1,24 +1,18 @@
-//! What one module declares, in whatever version of file it is written.
+//! What one module declares.
 
-use super::{
-    BTreeMap, BuildSpec, ComponentSpec, ModuleCall, PortDelegation, PortSpec, ResourceSpec, RunSpec,
-};
+use super::{BTreeMap, ComponentSpec, PortDelegation, PortSources, PortSpec, RunSpec};
 
-/// Neither a version nor a setting of the deployment root: those belong to the files.
+/// A composite, which has calls, or a leaf, which has one of `run` and `component`.
 #[derive(Default)]
 pub(super) struct Declaration {
-    /// Child module invocations.
-    pub(super) modules: BTreeMap<String, ModuleCall>,
-    /// Native executable, mutually exclusive with `component` and `modules`.
+    /// The calls by name, each with the sources of its inputs.
+    pub(super) modules: BTreeMap<String, BTreeMap<String, PortSources>>,
+    /// Native executable.
     pub(super) run: Option<RunSpec>,
     /// Registered component factory.
     pub(super) component: Option<ComponentSpec>,
-    /// Explicit build of the executable.
-    pub(super) build: Option<BuildSpec>,
     pub(super) inputs: BTreeMap<String, PortSpec>,
     pub(super) outputs: BTreeMap<String, PortSpec>,
-    /// Named file artifacts.
-    pub(super) resources: BTreeMap<String, ResourceSpec>,
     /// Endpoint subsets implemented by owned child processes.
     pub(super) owned_children: BTreeMap<String, PortDelegation>,
 }

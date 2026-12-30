@@ -51,7 +51,6 @@ fn completed_revision_notifies_before_the_next_desired_state() -> Result<()> {
         nodes: Vec::new(),
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources: BTreeMap::new(),
     };
     let mut owner = Owner::new(prepared, &NoProcesses, BTreeMap::new())?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;

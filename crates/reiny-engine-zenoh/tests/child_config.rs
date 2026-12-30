@@ -94,7 +94,6 @@ async fn child_zenoh_configuration_connects_to_host_without_rebinding_its_listen
         .child_config()
         .expect("child config")
         .expect("zenoh children get a config");
-    assert_eq!(child_config.flag, "--engine-config");
     assert_eq!(child_config.file_name, "zenoh.json");
     let child_config = &child_config.contents;
     let bus = options.open().await.expect("host engine");

@@ -22,8 +22,7 @@ pub(super) struct Member<'a> {
     pub(super) bins: &'a BTreeSet<String>,
 }
 
-/// The build and the package of each binary; `None` for versions 3 and 4, and where there
-/// is a `bin_dir`.
+/// The build and the package of each binary; `None` where there is a `bin_dir`.
 pub(super) fn build(
     inputs: &Inputs<'_>,
     member: &Member<'_>,

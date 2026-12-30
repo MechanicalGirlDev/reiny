@@ -1,6 +1,5 @@
 //! A version 5 deployment: a root and the leaves it calls, translated into the module
-//! declarations that the loader of versions 3 and 4 connects and checks, so that the two
-//! mean the same plan.
+//! declarations that are then connected and checked.
 //!
 //! `grammar` reads the files, `source` finds what a `source` names, `calls` says what a
 //! call means, `explain` says where a shared check failed; this module does the root.
@@ -16,16 +15,16 @@ mod source;
 use grammar::{Host, Root, read_root};
 
 use super::{
-    ComponentHostSpec, ComponentTransport, Declaration, DeploymentPlan, Instance, Loader,
-    ModuleCall, ModuleError, ProviderKind, ProviderSpec, RestartPolicy, SourceResolver, absolute,
-    invalid, manifest_path, validate_module, validate_name,
+    ComponentHostSpec, Declaration, DeploymentPlan, Instance, Loader, ModuleError, PortSources,
+    ProviderKind, ProviderSpec, RestartPolicy, SourceResolver, absolute, invalid, manifest_path,
+    validate_module, validate_name,
 };
 use crate::CancelToken;
 
 /// A version 5 deployment as far as loading takes it.
 #[derive(Debug)]
 pub(crate) struct Loaded {
-    /// What versions 3 and 4 also say. A module of a `cargo` provider has no build yet.
+    /// The plan. A module of a `cargo` provider has no build yet.
     pub(crate) plan: DeploymentPlan,
     /// The engine id every binary of the deployment has to be built with.
     pub(crate) engine: String,
@@ -175,7 +174,7 @@ struct Translation<'a> {
     providers: BTreeMap<String, ProviderSpec>,
     cargo_profiles: BTreeMap<String, String>,
     instances: BTreeMap<String, Instance>,
-    calls: BTreeMap<String, ModuleCall>,
+    calls: BTreeMap<String, BTreeMap<String, PortSources>>,
     hosts: BTreeMap<String, ComponentHostSpec>,
     placement: BTreeMap<String, String>,
     node_engine_configs: BTreeMap<String, PathBuf>,
@@ -210,8 +209,6 @@ impl<'a> Translation<'a> {
             let spec = ProviderSpec {
                 kind: ProviderKind::Process,
                 bin_dir: bin_dir.map_or_else(PathBuf::new, |bin_dir| absolute(root, bin_dir)),
-                zenoh_config: None,
-                connect: Vec::new(),
             };
             providers.insert(name.clone(), spec);
         }
@@ -303,7 +300,6 @@ impl<'a> Translation<'a> {
             ComponentHostSpec {
                 provider,
                 bin: host.bin.clone(),
-                transport: ComponentTransport::default(),
                 build: None,
                 restart: RestartPolicy::default(),
                 on_failure: host.on_failure.unwrap_or_default(),

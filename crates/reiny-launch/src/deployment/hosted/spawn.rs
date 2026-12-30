@@ -210,7 +210,7 @@ impl Hosted {
         desired: &PreparedDeployment,
         log: std::path::PathBuf,
     ) -> Session {
-        let engine = expected_engine(desired.engine.as_deref(), &transport);
+        let engine = desired.engine.clone();
         Session {
             door: Some(super::door::Door::new(listener)),
             channel: None,
@@ -340,34 +340,13 @@ fn endpoint() -> Result<(protocol::Nonce, Arc<TcpListener>)> {
     Ok((protocol::Nonce::new(secret), Arc::new(listener)))
 }
 
-/// The engine that the components on `transport` have to report, where one is named at all.
-fn expected_engine(
-    engine: Option<&str>,
-    transport: &protocol::TransportSettings,
-) -> Option<String> {
-    engine.map(|engine| match transport {
-        protocol::TransportSettings::Local { .. } => {
-            reiny_core::bindings::LOCAL_ENGINE_ID.to_owned()
-        }
-        _ => engine.to_owned(),
-    })
-}
-
-/// The engine a host is told of: none on `local` transport.
-fn host_engine<'a>(
-    host: &crate::PreparedComponentHost,
-    engine: Option<&'a str>,
-) -> Option<&'a str> {
-    engine.filter(|_| host.spec.transport != crate::ComponentTransport::Local)
-}
-
 fn local_command(
     host: &crate::PreparedComponentHost,
     directory: &Path,
     engine: Option<&str>,
 ) -> Result<Command> {
     let mut command = Command::new(&host.executable);
-    if let Some(engine) = host_engine(host, engine) {
+    if let Some(engine) = engine {
         command.arg("--engine").arg(engine);
     }
     command
@@ -432,7 +411,7 @@ fn launch(
             assignments,
             directory,
             local_port,
-            host_engine(host, desired.engine.as_deref()),
+            desired.engine.as_deref(),
         )?;
         let record = super::super::remote::RemoteOwnership {
             identity: identity.clone(),
@@ -461,46 +440,6 @@ fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The Rust API may give a host `local` transport: it is told of no engine, and its
-    /// components run on the engine of that name.
-    #[test]
-    fn a_host_on_local_transport_is_told_of_no_engine() -> Result<()> {
-        let host = |transport: &str| -> Result<crate::prepared::PreparedComponentHost> {
-            Ok(crate::prepared::PreparedComponentHost {
-                engine_config: None,
-                module_dir: ".".into(),
-                executable: "true".into(),
-                bundle_dir: ".".into(),
-                spec: serde_json::from_value(serde_json::json!({
-                    "provider": "p", "bin": "host", "transport": transport
-                }))?,
-                provider: serde_json::from_value(serde_json::json!({"type": "process"}))?,
-                instances: Vec::new(),
-                fingerprint: String::new(),
-            })
-        };
-        let logs = tempfile::tempdir()?;
-        let arguments = |transport: &str| -> Result<Vec<String>> {
-            let command = local_command(&host(transport)?, logs.path(), Some("zenoh"))?;
-            Ok(command
-                .get_args()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect())
-        };
-        assert_eq!(arguments("local")?, [] as [&str; 0]);
-        assert_eq!(arguments("routed_zenoh")?, ["--engine", "zenoh"]);
-        let local = protocol::TransportSettings::Local {
-            domain: "d".into(),
-            placement: std::collections::BTreeMap::new(),
-        };
-        assert_eq!(
-            expected_engine(Some("zenoh"), &local).as_deref(),
-            Some("local")
-        );
-        assert_eq!(expected_engine(None, &local), None);
-        Ok(())
-    }
 
     /// A host has no start of its own to tell a stop request by: an inherited one must not
     /// reach it, nor what it starts.

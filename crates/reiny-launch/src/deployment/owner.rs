@@ -169,7 +169,6 @@ impl<'a> Owner<'a> {
             modules: BTreeMap::new(),
             component_hosts: BTreeMap::new(),
             components: BTreeMap::new(),
-            resources: desired.resources.clone(),
             error: None,
         };
         let launcher =
@@ -219,7 +218,6 @@ impl<'a> Owner<'a> {
     }
 
     fn install_desired_status(&mut self) {
-        self.status.resources.clone_from(&self.desired.resources);
         if !self.desired.components.is_empty() {
             self.status.version = HOSTED_STATUS_VERSION;
             self.status.modules.clear();

@@ -61,7 +61,7 @@ fn owner(root: &Path, version: u32, phase: &str) -> Result<Operations> {
         "version": version, "root": root, "deployment": "d", "domain": "d",
         "owner_generation": "older", "owner_pid": std::process::id(),
         "owner_alive": true, "revision": 1, "phase": phase,
-        "modules": {}, "resources": {}, "error": null,
+        "modules": {}, "error": null,
     });
     let answer = json!({"status": status, "error": null}).to_string();
     let operations = Operations::default();
@@ -250,7 +250,7 @@ fn a_dead_older_owner_leaves_its_record_and_nothing_to_stop() -> Result<()> {
         json!({
             "version": 2, "root": root, "deployment": "d", "domain": "d",
             "owner_generation": "older", "owner_pid": 1, "owner_alive": true, "revision": 1,
-            "phase": "ready", "modules": {}, "resources": {}, "error": null,
+            "phase": "ready", "modules": {}, "error": null,
         })
         .to_string(),
     )?;

@@ -1,8 +1,8 @@
 //! Explicit component declarations and their resolved placement records.
 
 use super::{
-    BTreeMap, BuildSpec, Deserialize, FailurePolicy, ModuleBindings, ModuleError, PathBuf,
-    ProviderSpec, RestartPolicy, Serialize, invalid, validate_name,
+    BuildSpec, Deserialize, FailurePolicy, ModuleBindings, ModuleError, PathBuf, ProviderSpec,
+    RestartPolicy, Serialize, invalid, validate_name,
 };
 
 /// One registered application component; this declaration never loads code.
@@ -48,9 +48,6 @@ pub struct ComponentHostSpec {
     pub provider: String,
     /// Logical executable name in that provider's bundle.
     pub bin: String,
-    /// Explicit data visibility. Local is isolated from every other host and bus.
-    #[serde(default, skip_serializing_if = "ComponentTransport::is_default")]
-    pub transport: ComponentTransport,
     /// Optional explicit builder, resolved relative to the root.
     #[serde(default)]
     pub build: Option<BuildSpec>,
@@ -60,23 +57,6 @@ pub struct ComponentHostSpec {
     /// Behavior after a running host fails.
     #[serde(default)]
     pub on_failure: FailurePolicy,
-}
-
-/// Data transport for one process host, independent of its control channel.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ComponentTransport {
-    /// Placement-aware reads with publications mirrored to Local and Zenoh.
-    #[default]
-    RoutedZenoh,
-    /// An explicitly isolated Local bus, never visible on the network.
-    Local,
-}
-
-impl ComponentTransport {
-    fn is_default(&self) -> bool {
-        *self == Self::RoutedZenoh
-    }
 }
 
 /// A host with resolved root provider and build paths, without executing it.
@@ -106,39 +86,4 @@ pub struct ComponentModule {
     pub host: String,
     /// App-owned endpoint contracts, with exact source namespaces and ports.
     pub bindings: ModuleBindings,
-}
-
-pub(super) fn unique_map<'de, D, V>(
-    deserializer: D,
-) -> Result<Option<BTreeMap<String, V>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    V: Deserialize<'de>,
-{
-    struct UniqueMap<V>(std::marker::PhantomData<V>);
-    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for UniqueMap<V> {
-        type Value = BTreeMap<String, V>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a mapping with unique names")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut values = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry::<String, V>()? {
-                if values.insert(key.clone(), value).is_some() {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate assignment '{key}'"
-                    )));
-                }
-            }
-            Ok(values)
-        }
-    }
-    deserializer
-        .deserialize_map(UniqueMap(std::marker::PhantomData))
-        .map(Some)
 }
