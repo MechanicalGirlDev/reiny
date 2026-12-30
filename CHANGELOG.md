@@ -44,8 +44,12 @@ as before.
   once. A recorder in a deployment with `restart: on_failure` is given up after
   about 25 s instead of about 10 s. An `apply --ready-timeout` shorter than the
   wait ends with the timeout, not with the recorder's error.
+- A publisher that is seen but does not answer is reported after 10 s, as before.
 - Ctrl+C, SIGTERM, SIGHUP and `reiny stop` during the wait end it at once, without
-  a file, and it says `stopped before recording; no file written`.
+  a file, and it says `stopped before recording; no file written`. After Ctrl+C the
+  exit status is 130; before, the signal itself ended the process.
+- While `--out` does not open, such as a FIFO that nobody reads, these signals no
+  longer end the command; `kill -KILL` does.
 - `bag record --ready-json` asks no such question at its start and has not changed.
 
 ## 0.12.4 - 2026-12-30

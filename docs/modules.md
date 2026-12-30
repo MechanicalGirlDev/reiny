@@ -632,13 +632,13 @@ handles none of them.
 `latest: 1` does not help after the whole process or its host has stood still
 (SIGSTOP, a debugger, a suspended machine). The commands sent meanwhile have then
 not been received yet, so they arrive afterwards in a burst, oldest first, and a
-reader that is quick takes many of them before the newest is in. In one
-measurement at 100 Hz, a driver stopped for 8 s and reading in a tight loop still
-handled about 375 commands more than 0.5 s old with `latest: 1` (up to 670 with
-`fifo`), the first of them 8 s old; with a link that stays up, up to 8 to 9 s of
-commands can arrive this way. A driver must therefore check the age of a command
-itself, for instance from a send time in the message (between hosts their clocks
-must agree), and not act on an old one.
+reader that is quick takes many of them before the newest is in. In measurements
+at 100 Hz, a driver stopped for 8 s and reading in a tight loop still handled about
+375 to 750 commands more than 0.5 s old with `latest: 1`, the first of them 8 s old.
+After a stop of 30 s it was 841, the oldest 30 s old: expect commands as old as the
+stop was long. A driver must therefore check the age of a command itself, for
+instance from a send time in the message (between hosts their clocks must agree),
+and not act on an old one.
 
 `command` keeps a publisher from dropping under congestion on the way; it does
 not promise that the application sees the sample. A command that is sent once
