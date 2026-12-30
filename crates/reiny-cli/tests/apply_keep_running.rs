@@ -1463,6 +1463,108 @@ fn a_moved_bundle_of_version_5_is_held_to_its_engine() -> Result<()> {
     Ok(())
 }
 
+/// The modules below a composite share a directory of binaries, each in its wrapper: bundling
+/// that bundle wraps each native file again, and the result starts.
+#[test]
+fn a_bundle_of_a_bundle_of_two_binaries_starts() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe_five(&[], "report")?;
+    let root = deployment.root.path().to_owned();
+    let name = deployment.name.clone();
+    std::fs::write(
+        root.join("main.yaml"),
+        format!(
+            "version: 5\ndeployment: {name}\ndomain: {name}\nengine: zenoh\n\
+             engine_config: engine.json\nproviders: {{local: {{bin_dir: two}}}}\n\
+             modules: {{pair: {{source: pair}}}}\n"
+        ),
+    )?;
+    for directory in ["pair", "ping", "pong", "two"] {
+        std::fs::create_dir(root.join(directory))?;
+    }
+    std::fs::write(
+        root.join("pair/main.yaml"),
+        "version: 5\nmodules: {ping: {source: ../ping}, pong: {source: ../pong}}\n",
+    )?;
+    for bin in ["ping", "pong"] {
+        std::fs::write(
+            root.join(bin).join("main.yaml"),
+            format!("version: 5\nimpl: {{bin: {bin}}}\n"),
+        )?;
+        let namespace = format!("{name}/pair/{bin}");
+        let (_, mut report) = ports(&name, &namespace, Behaviour::Healthy);
+        report["version"] = 4.into();
+        report["engine"] = "zenoh".into();
+        let script = root.join("two").join(bin);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
+                 mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600\n",
+                root.join(format!("{bin}.pid")).display()
+            ),
+        )?;
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        deployment.ready.push(
+            deployment
+                .session
+                .liveliness()
+                .declare_token(format!("reiny/v3/{name}/{namespace}/@ready"))
+                .wait()
+                .map_err(anyhow::Error::msg)?,
+        );
+    }
+    let elsewhere = tempfile::tempdir()?;
+    let (once, twice) = (
+        elsewhere.path().join("once"),
+        elsewhere.path().join("twice"),
+    );
+    for (from, to) in [(&root, &once), (&once, &twice)] {
+        let bundled = Command::new(BIN)
+            .arg("bundle")
+            .arg(from)
+            .arg("--out")
+            .arg(to)
+            .output()?;
+        ensure!(bundled.status.success(), "{}", stderr(&bundled));
+    }
+    // Each is wrapped again, once: nothing of the wrapper of the first bundle is left over.
+    for bin in ["ping", "pong"] {
+        let native = twice.join("bin/pair").join(format!("{bin}.runtime.so"));
+        assert_eq!(
+            std::fs::read(native)?,
+            std::fs::read(root.join("two").join(bin))?
+        );
+        assert!(
+            !twice
+                .join("bin/pair")
+                .join(format!("{bin}.runtime.so.runtime.so"))
+                .exists()
+        );
+    }
+    std::fs::remove_file(root.join("ping.pid")).ok();
+    let launcher = |arguments: &[&str]| {
+        Command::new(twice.join("reiny"))
+            .args(arguments)
+            .arg(&twice)
+            .output()
+    };
+
+    let applied = launcher(&["apply", "--detach", "--ready-timeout", READY])?;
+
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let pids = [
+        deployment.written_pid("ping")?,
+        deployment.written_pid("pong")?,
+    ];
+    let stopped = launcher(&["stop"])?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    for pid in pids {
+        wait_gone(pid)?;
+    }
+    Ok(())
+}
+
 /// A host says why it ends in its own output only; `status` shows the last of it.
 #[test]
 fn a_host_that_ends_before_it_connects_shows_why() -> Result<()> {

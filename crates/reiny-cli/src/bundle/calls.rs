@@ -182,21 +182,29 @@ fn add_node(
         .executable
         .parent()
         .context("executable has no directory")?;
-    // Bundling a bundle: wrap its native file again instead of the old wrapper.
-    let wrapped = wrapped_native(&node.executable);
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        if wrapped.as_ref() == Some(&path) {
+    // Bundling a bundle: every wrapper in the directory, not only that of this node, stands
+    // for the native file beside it, which is wrapped again.
+    let entries = std::fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let natives: BTreeSet<_> = entries
+        .iter()
+        .filter_map(|path| wrapped_native(path))
+        .collect();
+    for path in entries {
+        if natives.contains(&path) {
             continue;
         }
-        let name = PathBuf::from(entry.file_name());
-        if path == node.executable {
-            files.add(name, wrapped.clone().unwrap_or(path), true)?;
+        let name = PathBuf::from(path.file_name().context("entry has no name")?);
+        if let Some(native) = wrapped_native(&path) {
+            files.add(name, native, true)?;
+        } else if path == node.executable {
+            files.add(name, path, true)?;
         } else {
             files.add_tree(&name, &path)?;
         }
     }
+    let wrapped = wrapped_native(&node.executable);
     for lib in needed_libs(&node.executable, wrapped.as_deref(), include_system)? {
         let name = lib.file_name().context("library has no name")?;
         files.add(name.into(), lib.clone(), false)?;
