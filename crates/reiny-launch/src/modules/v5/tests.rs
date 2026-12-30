@@ -474,7 +474,7 @@ fn an_older_definition_says_which_of_its_keys_move_to_the_root() {
 }
 
 #[test]
-fn the_public_loader_reads_version_5_and_prepares_nothing() {
+fn the_public_loader_reads_version_5() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     write(
@@ -496,12 +496,6 @@ fn the_public_loader_reads_version_5_and_prepares_nothing() {
     // A `cargo` provider has no directory of binaries to report.
     assert!(json["nodes"][1]["provider"].get("bin_dir").is_none());
     assert!(plan.native_processes().any(|(_, _, builds, _)| builds));
-    let error = plan.prepare().unwrap_err().to_string();
-    assert!(
-        error.contains("version 5") && error.contains("reiny plan"),
-        "{error}"
-    );
-    assert!(!path.join(".reiny/prepare.lock").exists());
 }
 
 const ROOT: &str = "version: 5\ndeployment: d\nengine: zenoh\n\
@@ -644,4 +638,101 @@ fn errors_name_the_file_the_key_and_the_way_on() {
             assert!(error.contains(part), "{part}: {error}\n{root}\n{leaf}");
         }
     }
+}
+
+#[test]
+fn a_component_host_takes_its_engine_config_into_the_prepared_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(
+        path,
+        "main.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+         hosts: {h: {bin: h, engine_config: z.json5}}\nmodules: {a: {source: a, host: h}}\n",
+    );
+    write(path, "a/main.yaml", COMPONENT);
+    write(path, "z.json5", "{}");
+    fs::create_dir_all(path.join("bin")).unwrap();
+    fs::copy(std::env::current_exe().unwrap(), path.join("bin/h")).unwrap();
+
+    let plan = DeploymentPlan::load(path, false).unwrap();
+    let declared = plan.component_hosts["h"].engine_config.as_ref().unwrap();
+    assert!(declared.ends_with("z.json5"));
+    let prepared = plan.prepare().unwrap();
+
+    let frozen = prepared.component_hosts["h"].engine_config.clone().unwrap();
+    assert!(
+        frozen.starts_with(path.canonicalize().unwrap().join(".reiny")),
+        "{frozen:?}"
+    );
+    let file = path.join("plan.json");
+    prepared.write_file(&file).unwrap();
+    let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(written["version"], 3);
+    let read = crate::PreparedDeployment::load_file(&file).unwrap();
+    assert_eq!(
+        read.component_hosts["h"].engine_config,
+        Some(frozen.clone())
+    );
+    // Its bytes are part of what is checked.
+    fs::write(&frozen, "{ }").unwrap();
+    assert!(read.verify().is_err());
+}
+
+/// The version is looked at only where looking takes nothing away from the loader.
+#[cfg(unix)]
+#[test]
+fn a_manifest_that_is_a_pipe_is_read_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let pipe = directory.path().join("pipe.yaml");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let writer = pipe.clone();
+    std::thread::spawn(move || {
+        fs::write(
+            writer,
+            "version: 3\ndeployment: d\nproviders: {p: {type: process}}\nrun: {provider: p, bin: w}\n",
+        )
+    });
+    let (sent, loaded) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sent.send(DeploymentPlan::load(&pipe, false).map(drop)));
+
+    let loaded = loaded.recv_timeout(std::time::Duration::from_secs(10));
+
+    assert!(matches!(loaded, Ok(Ok(()))), "{loaded:?}");
+}
+
+/// Also while another writer of the lock file is waited for.
+#[test]
+fn loading_version_5_can_be_cancelled() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().to_path_buf();
+    write(&path, "main.yaml", ROOT);
+    write(&path, "a/main.yaml", BIN);
+    fs::create_dir_all(path.join(".reiny")).unwrap();
+    let lock = fs::File::create(path.join(".reiny/source.lock")).unwrap();
+    lock.lock().unwrap();
+    let cancel = crate::CancelToken::default();
+    let (sent, loaded) = std::sync::mpsc::channel();
+    let token = cancel.clone();
+    std::thread::spawn(move || {
+        let outcome = DeploymentPlan::load_with(&path, false, &token);
+        sent.send(outcome.map(drop))
+    });
+    // It waits for the lock rather than failing.
+    let waited = loaded.recv_timeout(std::time::Duration::from_millis(500));
+    assert!(waited.is_err(), "{waited:?}");
+
+    cancel.cancel();
+
+    let outcome = loaded
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(crate::PrepareError::Cancelled)),
+        "{outcome:?}"
+    );
 }

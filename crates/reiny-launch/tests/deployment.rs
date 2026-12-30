@@ -355,6 +355,7 @@ impl Harness {
                 outputs: BTreeMap::new(),
             };
             nodes.push(PreparedModule {
+                engine_config: None,
                 namespace,
                 module_dir: root.clone(),
                 executable: self.binary.executable.clone(),
@@ -394,6 +395,7 @@ impl Harness {
             });
         }
         Ok(PreparedDeployment {
+            engine: None,
             root,
             deployment,
             domain: "deployment-tests".into(),

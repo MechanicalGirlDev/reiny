@@ -104,6 +104,12 @@ pub struct DeploymentPlan {
     /// The engine id of a version 5 deployment; versions 3 and 4 name none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    /// The profile of each version 5 `cargo` provider, by name.
+    #[serde(skip)]
+    pub(crate) cargo_profiles: BTreeMap<String, String>,
+    /// The root of the Git checkout of each version 5 instance that is in one.
+    #[serde(skip)]
+    pub(crate) checkouts: BTreeMap<String, PathBuf>,
     /// Definition directories of every instance, including composite modules.
     pub module_sources: BTreeMap<String, PathBuf>,
     /// Executable modules sorted by namespace.

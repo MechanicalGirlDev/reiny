@@ -20,6 +20,14 @@ use crate::progress::{
     PrepareStatus,
 };
 
+/// Which setting of a member a frozen config is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    App,
+    Zenoh,
+    Engine,
+}
+
 struct Group {
     id: String,
     kind: GroupKind,
@@ -42,7 +50,7 @@ enum Work {
     Config {
         files: BTreeMap<PathBuf, PathBuf>,
         entry: PathBuf,
-        zenoh: bool,
+        slot: Slot,
     },
     Resource(ArtifactResource),
 }
@@ -52,7 +60,7 @@ enum Output {
     Config {
         path: PathBuf,
         bundle: PathBuf,
-        zenoh: bool,
+        slot: Slot,
     },
     Resource {
         address: String,
@@ -73,9 +81,14 @@ struct Inputs<'a> {
     components: &'a [ComponentModule],
     component_hosts: &'a BTreeMap<String, ComponentHost>,
     resources: &'a [ArtifactResource],
+    /// Set for version 5, whose binaries without a `bin_dir` Cargo is asked about.
+    engine: Option<&'a str>,
+    cargo_profiles: &'a BTreeMap<String, String>,
+    checkouts: &'a BTreeMap<String, PathBuf>,
 }
 
 mod assembly;
+mod cargo;
 mod config;
 mod execution;
 mod group;
@@ -102,8 +115,6 @@ impl DeploymentPlan {
         &self,
         options: &PrepareOptions<'_>,
     ) -> Result<PreparedDeployment, PrepareError> {
-        self.ensure_preparable()
-            .map_err(|error| PrepareError::Failed(error.into()))?;
         prepare(
             &Inputs {
                 root: &self.root,
@@ -113,6 +124,9 @@ impl DeploymentPlan {
                 components: &self.components,
                 component_hosts: &self.component_hosts,
                 resources: &self.resources,
+                engine: self.engine.as_deref(),
+                cargo_profiles: &self.cargo_profiles,
+                checkouts: &self.checkouts,
             },
             options,
         )
@@ -185,7 +199,7 @@ fn transaction(
             .unwrap_or_else(|| cache.join("build"));
         std::fs::create_dir_all(&build_base)?;
         let build_base = build_base.canonicalize()?;
-        let groups = plan_groups(inputs, &build_base, &environment)?;
+        let groups = plan_groups(inputs, &build_base, &environment, &options.cancel)?;
         // Failure stops sibling builders without turning a build failure into
         // caller cancellation. Parent cancellation still propagates immediately.
         let work_cancel = options.cancel.child();

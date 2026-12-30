@@ -328,6 +328,7 @@ mod tests {
                 .trim_start_matches('.')
         );
         Ok(PreparedDeployment {
+            engine: None,
             root: std::fs::canonicalize(root)?,
             deployment: name.clone(),
             domain: name,

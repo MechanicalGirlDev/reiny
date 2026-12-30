@@ -194,6 +194,7 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         outputs: BTreeMap::new(),
     };
     let node = PreparedModule {
+        engine_config: None,
         namespace: namespace.clone(),
         module_dir: root.clone(),
         executable,
@@ -232,6 +233,7 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         fingerprint: "initial".into(),
     };
     Ok(PreparedDeployment {
+        engine: None,
         root,
         deployment,
         domain: "deployment-tests".into(),

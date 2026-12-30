@@ -425,6 +425,7 @@ mod tests {
     fn a_host_is_not_given_when_it_was_started() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let host = crate::prepared::PreparedComponentHost {
+            engine_config: None,
             module_dir: directory.path().to_owned(),
             executable: "true".into(),
             bundle_dir: directory.path().to_owned(),

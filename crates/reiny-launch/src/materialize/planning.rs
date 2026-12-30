@@ -1,12 +1,15 @@
 use super::{
     BTreeMap, BTreeSet, BuildRequest, Context, Environment, Group, GroupKind, Inputs, Member, Path,
-    Result, Work, artifacts, ensure,
+    Result, Slot, Work, artifacts, ensure,
 };
+use crate::CancelToken;
+use std::path::PathBuf;
 
 pub(super) fn plan_groups(
     inputs: &Inputs<'_>,
     base: &Path,
     environment: &Environment,
+    cancel: &CancelToken,
 ) -> Result<Vec<Group>> {
     let mut builds: BTreeMap<String, Group> = BTreeMap::new();
     let mut frozen = Vec::new();
@@ -17,8 +20,30 @@ pub(super) fn plan_groups(
             artifacts::validate_executable_name(bin)?;
             ensure!(bins.insert(bin.clone()), "duplicate executable name {bin}");
         }
-        let (id, kind, work) = if let Some(spec) = &node.build {
-            let build = BuildRequest::new(spec, &node.module_dir, base, environment)?;
+        let checkout = inputs.checkouts.get(&node.namespace);
+        let found = match &node.build {
+            Some(_) => None,
+            None => super::cargo::build(
+                inputs,
+                &super::cargo::Member {
+                    provider: &node.run.provider,
+                    bin_dir: &node.provider.bin_dir,
+                    from: &node.module_dir,
+                    checkout: checkout.map(PathBuf::as_path),
+                    bins: &bins,
+                },
+                environment,
+                cancel,
+            )
+            .with_context(|| format!("{}: finding its binaries", node.namespace))?,
+        };
+        let (spec, packages) = found.map_or_else(
+            || (node.build.clone(), BTreeMap::new()),
+            |(spec, packages)| (Some(spec), packages),
+        );
+        let (id, kind, work) = if let Some(spec) = &spec {
+            let mut build = BuildRequest::new(spec, &node.module_dir, base, environment)?;
+            build.confine(checkout.map(PathBuf::as_path));
             for bin in &bins {
                 ensure!(
                     build.declares_output(bin),
@@ -56,9 +81,10 @@ pub(super) fn plan_groups(
             .or_insert_with(|| Group::new(id, kind, work));
         group.add_member(Member::Module(index), &node.namespace);
         group.add_bins(bins);
+        group.add_packages(packages);
         frozen.extend(plan_configs(node, index)?);
     }
-    let (host_builds, host_configs) = super::hosted::groups(inputs, base, environment)?;
+    let (host_builds, host_configs) = super::hosted::groups(inputs, base, environment, cancel)?;
     builds.extend(host_builds);
     frozen.extend(host_configs);
     for resource in inputs.resources {
@@ -84,13 +110,25 @@ fn plan_configs(node: &crate::modules::ExecutableModule, index: usize) -> Result
         "{}: config_assets requires run.config",
         node.namespace
     );
-    for (config, assets, zenoh) in [
+    for (config, assets, slot, label) in [
         (
             node.run.config.as_ref(),
             node.run.config_assets.as_slice(),
-            false,
+            Slot::App,
+            "app",
         ),
-        (node.provider.zenoh_config.as_ref(), [].as_slice(), true),
+        (
+            node.provider.zenoh_config.as_ref(),
+            [].as_slice(),
+            Slot::Zenoh,
+            "zenoh",
+        ),
+        (
+            node.engine_config.as_ref(),
+            [].as_slice(),
+            Slot::Engine,
+            "engine",
+        ),
     ] {
         if let Some(config) = config {
             let (files, entry) =
@@ -104,17 +142,9 @@ fn plan_configs(node: &crate::modules::ExecutableModule, index: usize) -> Result
                     )
                 })?;
             let mut group = Group::new(
-                format!(
-                    "config-{}-{}",
-                    node.namespace,
-                    if zenoh { "zenoh" } else { "app" }
-                ),
+                format!("config-{}-{label}", node.namespace),
                 GroupKind::Config,
-                Work::Config {
-                    files,
-                    entry,
-                    zenoh,
-                },
+                Work::Config { files, entry, slot },
             );
             group.add_member(Member::Module(index), &node.namespace);
             frozen.push(group);

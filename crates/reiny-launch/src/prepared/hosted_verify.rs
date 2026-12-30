@@ -162,7 +162,10 @@ fn verify_host(
     );
     contained_file(&host.bundle_dir, &host.executable)?;
     let mut directories = BTreeSet::from([host.bundle_dir.clone()]);
-    if let Some(config) = &host.provider.zenoh_config {
+    for config in [&host.provider.zenoh_config, &host.engine_config]
+        .into_iter()
+        .flatten()
+    {
         let directory = config.parent().context("host transport config parent")?;
         contained_file(directory, config)?;
         directories.insert(directory.to_owned());

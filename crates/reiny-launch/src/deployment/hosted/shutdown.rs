@@ -448,6 +448,7 @@ mod tests {
         remote::persist(&path, &record(), true)?;
         let writer = Arc::new(StateWriter::new()?);
         let prepared = PreparedDeployment {
+            engine: None,
             root: path.clone(),
             deployment: "deployment".to_owned(),
             domain: "domain".to_owned(),

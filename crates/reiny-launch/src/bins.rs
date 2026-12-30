@@ -14,10 +14,6 @@ use crate::progress::CancelToken;
 use crate::runner::{self, Stream};
 
 /// What the provider of a leaf says about its binaries.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "version 5 providers are not there yet")
-)]
 pub(crate) enum Origin<'a> {
     /// Built by somebody else: Cargo is never asked.
     BinDir(&'a Path),
@@ -26,20 +22,18 @@ pub(crate) enum Origin<'a> {
 }
 
 /// Where [`locate`] found them.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "version 5 preparation is not there yet")
-)]
 pub(crate) enum Located {
-    Prebuilt(PathBuf),
+    Prebuilt(
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "preparation takes the directory as declared")
+        )]
+        PathBuf,
+    ),
     Cargo(Workspace),
 }
 
 /// One Cargo workspace holding every binary asked for.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "version 5 preparation is not there yet")
-)]
 pub(crate) struct Workspace {
     /// Its root `Cargo.toml`.
     pub(crate) manifest: PathBuf,
@@ -49,10 +43,6 @@ pub(crate) struct Workspace {
 
 /// Find `bins`, a leaf's binary and its companions, from the directory `from` of the leaf
 /// (of the root, for a component host). `checkout` is the Git checkout `from` is in.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "version 5 preparation is not there yet")
-)]
 pub(crate) fn locate(
     origin: &Origin<'_>,
     from: &Path,

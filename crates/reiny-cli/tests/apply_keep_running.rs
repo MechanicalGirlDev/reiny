@@ -1100,60 +1100,90 @@ fn a_stop_request_dated_later_than_now_says_how_to_renew_it() -> Result<()> {
     Ok(())
 }
 
-/// Version 5 can be loaded and planned only: everything else says so and does nothing, also
-/// to the version 3 deployment that runs from the same directory.
+/// Version 5 is prepared but not started yet: nothing of the version 3 deployment that
+/// runs from the same directory is stopped or replaced, by whichever way it is asked.
 #[test]
-fn a_version_5_manifest_builds_starts_stops_and_replaces_nothing() -> Result<()> {
+fn a_version_5_deployment_is_prepared_and_never_started() -> Result<()> {
     let mut deployment = Deployment::new()?;
     let healthy = deployment.start_healthy()?;
     let owner = deployment.status()?.owner_pid;
     let root = deployment.root.path().to_owned();
     let name = deployment.status()?.deployment;
+    std::fs::create_dir_all(root.join("five/bin"))?;
+    std::fs::copy(std::env::current_exe()?, root.join("five/bin/healthy"))?;
+    std::fs::write(root.join("five/z.json5"), "{}")?;
     std::fs::write(
         root.join("main.yaml"),
         format!(
-            "version: 5\ndeployment: {name}\nengine: zenoh\nproviders: {{p: {{cargo: {{}}}}}}\n\
-             modules: {{healthy: {{source: five}}}}\n"
+            "version: 5\ndeployment: {name}\nengine: zenoh\nengine_config: five/z.json5\n\
+             providers: {{p: {{bin_dir: five/bin}}}}\nmodules: {{healthy: {{source: five}}}}\n"
         ),
     )?;
-    std::fs::create_dir_all(root.join("five"))?;
     std::fs::write(
         root.join("five/main.yaml"),
         "version: 5\nimpl: {bin: healthy}\n",
     )?;
 
-    let planned = reiny_in(&deployment, &["plan", "."]).output()?;
-    ensure!(planned.status.success(), "{}", stderr(&planned));
+    let prepared = reiny_in(&deployment, &["prepare", ".", "--out", "plan.json"]).output()?;
+    ensure!(prepared.status.success(), "{}", stderr(&prepared));
+    let prepared = reiny_launch::PreparedDeployment::load_file(&root.join("plan.json"))?;
+    assert_eq!(prepared.engine.as_deref(), Some("zenoh"));
+    let frozen = prepared.nodes[0]
+        .engine_config
+        .clone()
+        .context("engine_config")?;
+    assert!(
+        frozen.starts_with(root.canonicalize()?.join(".reiny")),
+        "{frozen:?}"
+    );
+    let written: Value = serde_json::from_slice(&std::fs::read(root.join("plan.json"))?)?;
+    assert_eq!(written["version"], 3);
+
+    let unchanged = |what: &str, message: &str| -> Result<()> {
+        assert!(message.contains("version 5"), "{what}: {message}");
+        assert_eq!(deployment.status()?.owner_pid, owner, "{what}: {message}");
+        assert!(
+            std::path::Path::new(&format!("/proc/{healthy}")).exists(),
+            "{what}: {message}"
+        );
+        Ok(())
+    };
     for arguments in [
         &["apply", "--detach", "."] as &[&str],
         &["apply", "."],
         &["run", "."],
-        &["prepare", ".", "--out", "plan.json"],
-        &["build"],
         &["bundle", ".", "--out", "bundled"],
     ] {
         let refused = reiny_in(&deployment, arguments).output()?;
-        let message = stderr(&refused);
         assert!(!refused.status.success(), "{arguments:?}");
-        assert!(
-            message.contains("version 5") && message.contains("reiny plan"),
-            "{arguments:?}: {message}"
-        );
-        let status = deployment.status()?;
-        assert_eq!(status.owner_pid, owner, "{arguments:?}");
-        assert!(
-            std::path::Path::new(&format!("/proc/{healthy}")).exists(),
-            "{arguments:?}"
-        );
+        unchanged(&arguments.join(" "), &stderr(&refused))?;
     }
-    assert!(!root.join("plan.json").exists() && !root.join("bundled").exists());
+    let from_file = reiny_in(
+        &deployment,
+        &["apply", "--detach", "--prepared", "plan.json"],
+    )
+    .args(["--ready-timeout", READY])
+    .output()?;
+    assert!(!from_file.status.success());
+    unchanged("--prepared", &stderr(&from_file))?;
+    // The Rust API asks the owner, which refuses the plan.
+    let client = deployment.client()?.context("owner")?;
+    let refused = client.apply(&prepared).err().context("applied")?;
+    unchanged("DeploymentClient::apply", &format!("{refused:#}"))?;
+    assert!(!root.join("bundled").exists());
 
-    // Neither reads the version.
-    let status = deployment.command(&["status"]).output()?;
-    ensure!(status.status.success(), "{}", stderr(&status));
     let stopped = deployment.command(&["stop"]).output()?;
     ensure!(stopped.status.success(), "{}", stderr(&stopped));
     wait_gone(healthy)?;
+    // Nor is it started where nothing runs.
+    let refused = reiny_in(&deployment, &["apply", "--detach", "."]).output()?;
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("version 5"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(deployment.client()?.is_none());
     Ok(())
 }
 

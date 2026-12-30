@@ -36,6 +36,9 @@ pub struct PreparedModule {
     pub bindings: ModuleBindings,
     /// Content and startup fingerprint used for delta application.
     pub fingerprint: String,
+    /// The frozen settings file of the engine, from version 5 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_config: Option<PathBuf>,
 }
 
 /// A deployment whose artifacts and configurations have been checked.
@@ -62,7 +65,13 @@ pub struct PreparedDeployment {
     pub component_hosts: BTreeMap<String, PreparedComponentHost>,
     /// Managed file artifacts keyed by stable address.
     pub resources: std::collections::BTreeMap<String, PathBuf>,
+    /// The engine id of a version 5 deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
+
+/// The version of a prepared file of a version 5 deployment, which names its engine.
+const ENGINE_FILE_VERSION: u32 = 3;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +95,9 @@ impl PreparedDeployment {
         );
         self.verify()?;
         let envelope = Envelope {
-            version: if self.components.is_empty() {
+            version: if self.engine.is_some() {
+                ENGINE_FILE_VERSION
+            } else if self.components.is_empty() {
                 1
             } else {
                 crate::PREPARED_FILE_VERSION
@@ -135,7 +146,10 @@ impl PreparedDeployment {
         let envelope: Envelope =
             serde_json::from_slice(bytes).with_context(|| format!("parse {source}"))?;
         ensure!(
-            matches!(envelope.version, 1 | crate::PREPARED_FILE_VERSION),
+            matches!(
+                envelope.version,
+                1 | crate::PREPARED_FILE_VERSION | ENGINE_FILE_VERSION
+            ),
             "unsupported prepared file version {}",
             envelope.version
         );
@@ -148,6 +162,10 @@ impl PreparedDeployment {
         ensure!(
             envelope.version != 2 || !envelope.deployment.components.is_empty(),
             "version 2 prepared files require hosted components"
+        );
+        ensure!(
+            (envelope.version == ENGINE_FILE_VERSION) == envelope.deployment.engine.is_some(),
+            "only a version {ENGINE_FILE_VERSION} prepared file names an engine, and it must"
         );
         if envelope.version == 1 {
             // New optional fields must not widen the original strict v1 shape.
@@ -203,6 +221,11 @@ pub(crate) fn fingerprint(node: &PreparedModule, domain: &str) -> Result<String>
         hash.update(std::fs::read(config)?);
     }
     if let Some(config) = &node.provider.zenoh_config {
+        hash.update(std::fs::read(config)?);
+    }
+    // Added only where it is set, so that versions 3 and 4 hash as before.
+    if let Some(config) = &node.engine_config {
+        hash.update(serde_json::to_vec(config)?);
         hash.update(std::fs::read(config)?);
     }
     Ok(format!("{:x}", hash.finalize()))
