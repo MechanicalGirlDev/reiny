@@ -4,6 +4,7 @@
 
 - `reiny-build` builds without default features, with or without `descriptors`.
 - A failed fetch of an abbreviated Git commit ID now suggests using the full ID.
+- `reiny status <file>` warns on stderr if the file declares a different deployment from the state shown.
 
 ## 0.13.1 - 2026-12-31
 

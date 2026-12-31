@@ -2924,3 +2924,41 @@ fn a_signal_to_an_apply_of_a_plan_from_a_pipe_says_what_stays_running() -> Resul
     }
     deployment.stop_leaves_nothing(healthy)
 }
+
+#[test]
+fn status_with_another_deployments_manifest_warns() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.start_healthy()?;
+    let root = deployment.root.path();
+    std::fs::rename(root.join("main.yaml"), root.join("deployment.yaml"))?;
+    let main = std::fs::read_to_string(root.join("deployment.yaml"))?;
+    let mut other: Value = serde_yaml::from_str(&main)?;
+    other["deployment"] = "sim".into();
+    std::fs::write(root.join("sim.yaml"), serde_yaml::to_string(&other)?)?;
+    std::fs::write(root.join("broken.yaml"), "deployment: [\n")?;
+    std::fs::write(root.join("unnamed.yaml"), "version: 5\n")?;
+    for (argument, warns) in [
+        ("deployment.yaml", false),
+        ("broken.yaml", false),
+        ("unnamed.yaml", false),
+        (".", false),
+        ("sim.yaml", true),
+    ] {
+        let shown = Command::new(BIN)
+            .args(["status", argument, "--json"])
+            .current_dir(root)
+            .output()?;
+        let message = stderr(&shown);
+        assert!(shown.status.success(), "{argument}: {message}");
+        let state: DeploymentStatus = serde_json::from_slice(&shown.stdout)?;
+        assert_eq!(state.deployment, deployment.name, "{argument}");
+        if warns {
+            for part in ["warning:", "sim.yaml", "'sim'", deployment.name.as_str()] {
+                assert!(message.contains(part), "{part}: {message}");
+            }
+        } else {
+            assert!(message.is_empty(), "{argument}: {message}");
+        }
+    }
+    Ok(())
+}
