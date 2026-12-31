@@ -19,6 +19,8 @@ pub(super) fn needed_libs(
     Ok(libs)
 }
 
+pub(super) const BUNDLE_FILES: &str = ".reiny-bundle.json";
+
 /// Retain the exact runtime inventory when this distribution is prepared again.
 pub(super) fn write_bundle_files(directory: &Path) -> Result<()> {
     fn collect(root: &Path, directory: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -34,7 +36,7 @@ pub(super) fn write_bundle_files(directory: &Path) -> Result<()> {
         }
         Ok(())
     }
-    let metadata = directory.join(".reiny-bundle.json");
+    let metadata = directory.join(BUNDLE_FILES);
     ensure!(!metadata.try_exists()?, "reserved bundle metadata path");
     let mut files = BTreeSet::new();
     collect(directory, directory, &mut files)?;

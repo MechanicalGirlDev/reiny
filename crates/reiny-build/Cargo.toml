@@ -17,8 +17,8 @@ categories = ["development-tools::build-utils"]
 # available without pulling in prost-build or protoc.
 default = ["compile"]
 # Descriptor decoding and fingerprints do not require protoc.
-descriptors = ["dep:prost", "dep:prost-types", "dep:reiny-core"]
-compile = ["descriptors", "dep:prost-build", "dep:protoc-bin-vendored", "reiny-core/bindings"]
+descriptors = ["dep:prost", "dep:prost-types", "dep:reiny-core", "reiny-core/bindings"]
+compile = ["descriptors", "dep:prost-build", "dep:protoc-bin-vendored"]
 
 [dependencies]
 # The case conversion prost-build uses, to name its types the same way.

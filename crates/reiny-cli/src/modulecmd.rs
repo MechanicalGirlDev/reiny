@@ -144,6 +144,17 @@ fn timed_out(error: &anyhow::Error) -> bool {
 pub(crate) fn status(path: &Path, json: bool) -> Result<()> {
     let root = root_dir(path)?;
     let (state, unsure) = observe(&root)?;
+    // An explicit file does not select another state within the directory.
+    if path.is_file()
+        && let Ok(named) = declared_deployment(path)
+        && named != state.deployment
+    {
+        err!(
+            "warning: {} declares deployment '{named}', but the state shown is for '{}'",
+            path.display(),
+            state.deployment
+        );
+    }
     if json {
         print_json(&state)?;
     } else {

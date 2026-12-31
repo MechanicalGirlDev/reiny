@@ -48,12 +48,25 @@ pub(super) fn copy_tree(
         );
         let target = destination.join(name);
         if path.is_dir() {
+            if is_previous_bundle(&path) {
+                err!("warning: copying an earlier bundle: {}", path.display());
+            }
             copy_tree(&path, &target, output, &[], left_out)?;
         } else {
             copy_file(&path, &target)?;
         }
     }
     Ok(())
+}
+
+/// Recognize a bundle by its deployment root and per-call runtime inventory.
+fn is_previous_bundle(directory: &Path) -> bool {
+    directory.join("deployment.yaml").is_file()
+        && std::fs::read_dir(directory.join("bin")).is_ok_and(|calls| {
+            calls
+                .flatten()
+                .any(|call| call.path().join(super::nodes::BUNDLE_FILES).is_file())
+        })
 }
 
 /// Whether Cargo made this directory, whatever it is called. A directory merely

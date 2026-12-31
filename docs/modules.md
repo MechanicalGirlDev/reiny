@@ -98,9 +98,11 @@ own: it connects its modules to each other and forwards their outputs with `out`
   with `restart: manual`, `on_failure: report`, `kind: service`, no arguments or config and the
   root's `engine_config`.
 - A Git source is `{git: <url>, ref: <branch|tag|commit>, path: <subdir>}`.
+  Use the full commit ID; Git cannot fetch an abbreviated one.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
-  `reiny update` moves it. All instances of a deployment that name the same
+  `reiny update` moves it. Manifests in the same directory with the same
+  `deployment:` name share these pins. All instances of a deployment that name the same
   `git` URL and `ref` use one commit: a new or renamed instance, and one whose
   `path` alone changed, takes the pin the lock already has (so a `path` newer
   than that commit needs `reiny update`). `reiny update` moves every one of
@@ -1054,7 +1056,7 @@ foreground `run` or `apply` for the reader of its events.
 | `reiny apply [path] [--detach]` | Prepare artifacts (declared builds, staged files), start or reconcile managed processes, wait for explicit readiness and compare reported port schemas. |
 | `reiny apply --prepared <file> [--detach] [--ready-timeout <seconds>] [--events jsonl] [--control-stdin]` | Verify and apply frozen artifacts without resolving sources or running builders. This form is mutually exclusive with a source path and build options. |
 | `reiny run [path]` | Same contract as `apply`, in the foreground. Ctrl+C stops the deployment only if this command started it. |
-| `reiny status [path] [--json]` | Read state from the live owner. After 5 s without an answer it says so on stderr, and after 30 s it shows the last record and says what that is worth. Retained state may show `owner_alive: false`. It exits 1 when an owner runs, or may run, and did not answer. |
+| `reiny status [path] [--json]` | Read state from the live owner. After 5 s without an answer it says so on stderr, and after 30 s it shows the last record and says what that is worth. Retained state may show `owner_alive: false`. It exits 1 when an owner runs, or may run, and did not answer. A `<file>` that declares another deployment than the state shown gets a warning on stderr. |
 | `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
@@ -1068,7 +1070,9 @@ their caller's providers, sources, or executable files. Instance-dependent
 checks still run when the deployment is resolved. `reiny check schema.yaml`
 checks only the type catalog. Directory checks retain nearest-manifest
 discovery and describe an available ancestor catalog after checking runtime
-definitions.
+definitions. `reiny check` does not read the contents of `.proto` files.
+A catalog message name that is spelled correctly but does not exist in the
+proto is detected at build time.
 
 `reiny plan --json` includes resolved `connections`, with named executable
 `source` and `destination` addresses, intermediate alias addresses in `via`,

@@ -396,10 +396,9 @@ impl SourceResolver {
             }
             commit.to_owned()
         } else {
-            self.git(
-                &self.cache,
-                &[&git_dir, "fetch", "--no-tags", "--", url, reference],
-            )?;
+            let fetch = [&git_dir, "fetch", "--no-tags", "--", url, reference];
+            self.git(&self.cache, &fetch)
+                .map_err(|error| explain_ref(reference, error))?;
             let commit = self.git(
                 &self.cache,
                 &[&git_dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}"],
@@ -661,7 +660,29 @@ fn git_path(path: &Path) -> Result<String> {
     }
 }
 
+/// Git fetches a commit only by its full id, but reports that the ref is missing.
+fn explain_ref(reference: &str, error: anyhow::Error) -> anyhow::Error {
+    let abbreviated = (4..40).contains(&reference.len())
+        && reference.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if abbreviated {
+        error.context(format!(
+            "if '{reference}' is an abbreviated commit id, write the full 40-character id"
+        ))
+    } else {
+        error
+    }
+}
+
 fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
+    let ssh = std::env::var_os("GIT_SSH_COMMAND")
+        .filter(|command| !command.is_empty())
+        .map_or_else(
+            || "ssh -oBatchMode=yes".into(),
+            |mut command| {
+                command.push(" -oBatchMode=yes");
+                command
+            },
+        );
     let mut command = Command::new("git");
     command
         .args([
@@ -674,7 +695,7 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        .env("GIT_SSH_COMMAND", ssh);
     for name in REPOSITORY_VARIABLES {
         command.env_remove(name);
     }
