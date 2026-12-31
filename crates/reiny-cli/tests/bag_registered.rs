@@ -40,7 +40,7 @@ impl MessageType for Probe {
 
 fn publisher_bindings() -> Result<reiny::bindings::ModuleBindings> {
     Ok(serde_yaml::from_str(
-        "version: 3\nnamespace: producer\nendpoint_namespace: producer\ninputs: {}\noutputs:\n  first:\n    contract: {type: bag.Probe}\n  wrong:\n    contract: {type: bag.Probe}\n",
+        "version: 4\nnamespace: producer\nendpoint_namespace: producer\ninputs: {}\noutputs:\n  first:\n    contract: {type: bag.Probe}\n  wrong:\n    contract: {type: bag.Probe}\n",
     )?)
 }
 
@@ -173,7 +173,7 @@ async fn fabric() -> Result<(zenoh::Session, String)> {
 
 fn recording(path: &std::path::Path) -> Result<()> {
     let binding: reiny::bindings::ModuleBindings = serde_yaml::from_str(
-        "version: 3\nnamespace: recorder\nendpoint_namespace: recorder\ninputs:\n  sample:\n    contract: {type: bag.Probe}\n    sources: [{namespace: producer, port: first}]\noutputs: {}\n",
+        "version: 4\nnamespace: recorder\nendpoint_namespace: recorder\ninputs:\n  sample:\n    contract: {type: bag.Probe}\n    sources: [{namespace: producer, port: first}]\noutputs: {}\n",
     )?;
     std::fs::write(path, serde_json::to_vec(&binding)?)?;
     Ok(())
@@ -399,7 +399,7 @@ async fn bag_registered_replays_exact_retained_source_on_late_arrival() -> Resul
     let bindings = directory.path().join("bindings.json");
     let bag = directory.path().join("snapshot.mcap");
     let binding: reiny::bindings::ModuleBindings = serde_yaml::from_str(
-        "version: 3\nnamespace: recorder\nendpoint_namespace: recorder\ninputs:\n  sample:\n    contract: {type: bag.Probe, replay: last}\n    sources: [{namespace: producer, port: first}]\noutputs: {}\n",
+        "version: 4\nnamespace: recorder\nendpoint_namespace: recorder\ninputs:\n  sample:\n    contract: {type: bag.Probe, replay: last}\n    sources: [{namespace: producer, port: first}]\noutputs: {}\n",
     )?;
     std::fs::write(&bindings, serde_json::to_vec(&binding)?)?;
     let (session, endpoint) = fabric().await?;

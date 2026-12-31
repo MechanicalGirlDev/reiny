@@ -40,7 +40,15 @@ enum Fault {
     UnrequestedCancel,
     BlockPrepare,
     Healthy,
+    /// A version 5 host that reports another engine than the deployment configures.
+    OtherEngine,
+    /// A version 5 host that runs only if it is given `--engine` and its `engine_config`.
+    FiveHealthy,
+    /// A version 5 host that ends before it connects, and says why.
+    Refuses,
 }
+
+impl Fault {}
 
 #[derive(Deserialize, Serialize)]
 struct Fixture {
@@ -69,44 +77,7 @@ fn main() -> Result<()> {
     {
         return peer::run();
     }
-    for (fault, reason) in [
-        (Fault::Nonce, "authentication"),
-        (Fault::Digest, "identity"),
-        (Fault::Generation, "identity"),
-        (Fault::Sequence, "sequence"),
-        (Fault::Compatibility, "compatibility"),
-        (Fault::DuplicateJson, "duplicate"),
-        (Fault::NestedDuplicateJson, "duplicate"),
-        (Fault::Oversize, "frame"),
-        (Fault::UnknownField, "schema"),
-        (Fault::FirstStatus, "authenticate"),
-        (Fault::ReportIdentity, "report"),
-        (Fault::DuplicateReport, "report"),
-        (Fault::PrepareEof, "disconnected"),
-        (Fault::Commit, "Commit"),
-        (Fault::UnrequestedCancel, "Cancelled"),
-    ] {
-        let mut harness = support::Harness::start(fault, false)?;
-        let failed = harness.phase(reiny_launch::DeploymentPhase::Failed)?;
-        assert!(
-            failed
-                .error
-                .as_deref()
-                .context("missing admission failure")?
-                .contains(reason),
-            "wrong rejection: {:?}",
-            failed.error
-        );
-        assert!(
-            failed
-                .component_hosts
-                .values()
-                .all(|host| host.pid.is_none())
-        );
-        harness.stop()?;
-        assert!(harness.events().all(|event| event.kind != EventKind::Run));
-        println!("owner rejects {reason} before Run: passed");
-    }
+    rejected_before_run()?;
     {
         let mut harness = support::Harness::start(Fault::BlockPrepare, false)?;
         harness.event("failing", EventKind::Prepared)?;
@@ -162,9 +133,69 @@ fn main() -> Result<()> {
         );
         println!("a stop that cannot be recorded ends every host: passed");
     }
+    version_5_hosts()?;
     verification::a_failure_is_handled_meanwhile()?;
     verification::a_stop_cancels_it()?;
     strangers().and_then(|()| graph_schema_abort())
+}
+
+fn rejected_before_run() -> Result<()> {
+    for (fault, reason) in [
+        (Fault::Nonce, "authentication"),
+        (Fault::Digest, "identity"),
+        (Fault::Generation, "identity"),
+        (Fault::Sequence, "sequence"),
+        (
+            Fault::Compatibility,
+            "rebuild it with this release of reiny",
+        ),
+        (Fault::DuplicateJson, "duplicate"),
+        (Fault::NestedDuplicateJson, "duplicate"),
+        (Fault::Oversize, "frame"),
+        (Fault::UnknownField, "schema"),
+        (Fault::FirstStatus, "authenticate"),
+        (Fault::ReportIdentity, "report"),
+        (Fault::DuplicateReport, "report"),
+        (Fault::PrepareEof, "disconnected"),
+        (Fault::Commit, "Commit"),
+        (Fault::UnrequestedCancel, "Cancelled"),
+        (Fault::OtherEngine, "module reported `link`"),
+        (Fault::Refuses, "the fixture refuses to start"),
+    ] {
+        let mut harness = support::Harness::start(fault, false)?;
+        let failed = harness.phase(reiny_launch::DeploymentPhase::Failed)?;
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .context("missing admission failure")?
+                .contains(reason),
+            "wrong rejection: {:?}",
+            failed.error
+        );
+        assert!(
+            failed
+                .component_hosts
+                .values()
+                .all(|host| host.pid.is_none())
+        );
+        harness.stop()?;
+        assert!(harness.events().all(|event| event.kind != EventKind::Run));
+        println!("owner rejects {reason} before Run: passed");
+    }
+    Ok(())
+}
+
+fn version_5_hosts() -> Result<()> {
+    let mut harness = support::Harness::start(Fault::FiveHealthy, false)?;
+    harness.client.wait_ready(support::DEADLINE)?;
+    // Hosts that take the place of others are prepared by another path, and each peer
+    // checks what it was given.
+    harness.apply_other_engine_config()?;
+    harness.client.wait_ready(support::DEADLINE)?;
+    harness.stop()?;
+    println!("version 5 hosts get the engine and their engine_config: passed");
+    Ok(())
 }
 
 fn graph_schema_abort() -> Result<()> {

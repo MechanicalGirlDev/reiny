@@ -1,63 +1,7 @@
 use super::{
-    BTreeMap, BuildSpec, ComponentHost, ComponentHostSpec, ComponentModule, ComponentSpec,
-    Deserialize, EndpointContract, ModuleBindings, ModuleCall, PathBuf, PortDelegation, PortSpec,
-    ProviderSpec, ResourceSpec, RunSpec, Serialize, hosted,
+    BTreeMap, BuildSpec, ComponentHost, ComponentModule, EndpointContract, ModuleBindings, PathBuf,
+    ProviderSpec, RunSpec, Serialize,
 };
-
-/// The contents of one runtime manifest.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModuleManifest {
-    /// Module language version: three for legacy modules, four for hosted leaves.
-    pub version: u32,
-    /// Root deployment identity.
-    #[serde(default)]
-    pub deployment: Option<String>,
-    /// Root communication domain (defaults to the deployment name).
-    #[serde(default)]
-    pub domain: Option<String>,
-    /// Root provider configurations.
-    #[serde(default)]
-    pub providers: BTreeMap<String, ProviderSpec>,
-    /// Child module invocations.
-    #[serde(default)]
-    pub modules: BTreeMap<String, ModuleCall>,
-    /// Native executable declaration (mutually exclusive with child modules).
-    #[serde(default)]
-    pub run: Option<RunSpec>,
-    /// Registered component factory, mutually exclusive with run and modules.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub component: Option<ComponentSpec>,
-    /// Root-only process hosts for explicitly placed component instances.
-    #[serde(
-        default,
-        deserialize_with = "hosted::unique_map",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub component_hosts: Option<BTreeMap<String, ComponentHostSpec>>,
-    /// Root-only full canonical instance namespace to host name assignments.
-    #[serde(
-        default,
-        deserialize_with = "hosted::unique_map",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub placement: Option<BTreeMap<String, String>>,
-    /// Optional explicit build for the native executable.
-    #[serde(default)]
-    pub build: Option<BuildSpec>,
-    /// Public input contract.
-    #[serde(default, rename = "in")]
-    pub inputs: BTreeMap<String, PortSpec>,
-    /// Public output contract.
-    #[serde(default, rename = "out")]
-    pub outputs: BTreeMap<String, PortSpec>,
-    /// Named file artifacts.
-    #[serde(default)]
-    pub resources: BTreeMap<String, ResourceSpec>,
-    /// Exclusive endpoint subsets implemented by owned child processes.
-    #[serde(default)]
-    pub owned_children: BTreeMap<String, PortDelegation>,
-}
 
 /// A fully resolved executable module.
 #[derive(Clone, Debug, Serialize)]
@@ -74,17 +18,9 @@ pub struct ExecutableModule {
     pub provider: ProviderSpec,
     /// Exact runtime port bindings, without forwarding publishers.
     pub bindings: ModuleBindings,
-}
-
-/// One file artifact to materialize.
-#[derive(Clone, Debug, Serialize)]
-pub struct ArtifactResource {
-    /// Stable deployment-relative resource address.
-    pub address: String,
-    /// Absolute source path.
-    pub source: PathBuf,
-    /// Optional expected content digest.
-    pub sha256: Option<String>,
+    /// The settings file of the engine, from version 5 on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_config: Option<PathBuf>,
 }
 
 /// A validated deployment, before any build or process start.
@@ -98,6 +34,15 @@ pub struct DeploymentPlan {
     pub deployment: String,
     /// Shared communication domain.
     pub domain: String,
+    /// The engine id that the deployment names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// The profile of each version 5 `cargo` provider, by name.
+    #[serde(skip)]
+    pub(crate) cargo_profiles: BTreeMap<String, String>,
+    /// The root of the Git checkout of each version 5 instance that is in one.
+    #[serde(skip)]
+    pub(crate) checkouts: BTreeMap<String, PathBuf>,
     /// Definition directories of every instance, including composite modules.
     pub module_sources: BTreeMap<String, PathBuf>,
     /// Executable modules sorted by namespace.
@@ -109,8 +54,6 @@ pub struct DeploymentPlan {
     /// Concrete connections sorted by destination namespace and input name,
     /// preserving declared fan-in order within each input.
     pub connections: Vec<ResolvedConnection>,
-    /// Managed immutable files.
-    pub resources: Vec<ArtifactResource>,
 }
 
 /// One named input or output of a module instance.

@@ -272,7 +272,6 @@ mod tests {
                 .map(|(name, fingerprint)| ((*name).to_owned(), host(fingerprint)))
                 .collect(),
             components: BTreeMap::new(),
-            resources: BTreeMap::new(),
             error: None,
         }
     }
@@ -284,6 +283,7 @@ mod tests {
             planned.insert(
                 (*name).to_owned(),
                 PreparedComponentHost {
+                    engine_config: None,
                     module_dir: PathBuf::new(),
                     executable: PathBuf::new(),
                     bundle_dir: PathBuf::from(bundle),
@@ -295,13 +295,13 @@ mod tests {
             );
         }
         Ok(PreparedDeployment {
+            engine: None,
             root: PathBuf::new(),
             deployment: "deployment".to_owned(),
             domain: "domain".to_owned(),
             nodes: Vec::new(),
             components: Vec::new(),
             component_hosts: planned,
-            resources: BTreeMap::new(),
         })
     }
 

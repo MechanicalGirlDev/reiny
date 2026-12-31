@@ -125,9 +125,14 @@ impl Fabric {
     }
 
     fn record(&self) -> Recorder {
+        self.record_with(&["--zenoh-mode", "client", "--connect", &self.endpoint])
+    }
+
+    /// A recorder that reaches the router as `link` says.
+    fn record_with(&self, link: &[&str]) -> Recorder {
         let child = Command::new(BIN)
-            .args(["bag", "record", "--domain", "lab", "--zenoh-mode", "client"])
-            .args(["--connect", &self.endpoint, "--duration", "60"])
+            .args(["bag", "record", "--domain", "lab", "--duration", "60"])
+            .args(link)
             .arg("--module-bindings")
             .arg(&self.bindings)
             .arg("--out")
@@ -230,6 +235,33 @@ fn a_publisher_seen_late_is_recorded() {
     let output = recorder.finish(Duration::from_secs(10));
     let line = last_line(&output.stdout);
     assert!(line.ends_with("— 3 messages, 0 dropped"), "{output:?}");
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// As a module of a deployment is started: the engine and its settings, no other fabric flag.
+#[test]
+fn a_recorder_given_the_engine_settings_of_a_deployment_waits_too() {
+    let fabric = Fabric::new(&["ctrl"]);
+    let settings = fabric.dir.path().join("engine.json");
+    std::fs::write(
+        &settings,
+        format!(
+            r#"{{"mode":"client","connect":{{"endpoints":["{}"]}},"scouting":{{"multicast":{{"enabled":false}}}}}}"#,
+            fabric.endpoint
+        ),
+    )
+    .expect("settings");
+    let settings = settings.to_str().expect("path");
+    let mut recorder = fabric.record_with(&["--engine", "zenoh", "--engine-config", settings]);
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(recorder.running(), "it did not wait for the publisher");
+    fabric.announce(FIRST);
+    fabric.wait_ready();
+    fabric.publish(FIRST, 0);
+    fabric.stop();
+    let output = recorder.finish(Duration::from_secs(10));
+    let line = last_line(&output.stdout);
+    assert!(line.ends_with("— 1 messages, 0 dropped"), "{output:?}");
     assert!(output.status.success(), "{output:?}");
 }
 

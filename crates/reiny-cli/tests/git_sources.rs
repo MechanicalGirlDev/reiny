@@ -9,7 +9,7 @@ use std::process::{Command, Output};
 const REINY: &str = env!("CARGO_BIN_EXE_reiny");
 
 const ROOT: &str =
-    "version: 3\ndeployment: robot\nproviders:\n  process: {type: process, bin_dir: bin}\n";
+    "version: 5\ndeployment: robot\nengine: zenoh\nproviders:\n  process: {bin_dir: bin}\n";
 
 fn write(root: &Path, relative: &str, text: &str) {
     let path = root.join(relative);
@@ -60,11 +60,7 @@ impl Fixture {
         let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
         let fixture = Self { dir };
         let remote = fixture.remote();
-        write(
-            &remote,
-            "main.yaml",
-            "version: 3\nrun: {provider: process, bin: node}\n",
-        );
+        write(&remote, "main.yaml", "version: 5\nimpl: {bin: node}\n");
         git(&remote, &["init", "-q", "-b", "main"]);
         git(&remote, &["add", "."]);
         git(&remote, &["commit", "-qm", "one"]);
@@ -357,7 +353,7 @@ impl Fixture {
     /// The deployment `name` in `file`, with one instance of the remote per `(module, path)`.
     fn deployment(&self, file: &str, name: &str, modules: &[(&str, &str)]) {
         let mut text = format!(
-            "version: 3\ndeployment: {name}\nproviders:\n  process: {{type: process, bin_dir: bin}}\nmodules:\n"
+            "version: 5\ndeployment: {name}\nengine: zenoh\nproviders:\n  process: {{bin_dir: bin}}\nmodules:\n"
         );
         for (module, path) in modules {
             std::fmt::Write::write_fmt(
@@ -381,7 +377,7 @@ impl Fixture {
         write(
             &fixture.remote(),
             "sub/main.yaml",
-            "version: 3\nrun: {provider: process, bin: node}\n",
+            "version: 5\nimpl: {bin: node}\n",
         );
         fixture.advance_remote();
         let first = fixture.head();
@@ -570,11 +566,7 @@ fn a_failed_cache_initialisation_reports_why() {
 fn a_name_reused_for_another_repository_keeps_the_old_pin_for_the_others() {
     let (fixture, first, _) = Fixture::two_commits();
     let other = fixture.dir.path().join("other");
-    write(
-        &other,
-        "main.yaml",
-        "version: 3\nrun: {provider: process, bin: node}\n",
-    );
+    write(&other, "main.yaml", "version: 5\nimpl: {bin: node}\n");
     git(&other, &["init", "-q", "-b", "main"]);
     git(&other, &["add", "."]);
     git(&other, &["commit", "-qm", "one"]);
@@ -600,7 +592,7 @@ fn a_path_younger_than_the_pin_names_the_commit_and_the_way_out() {
     write(
         &fixture.remote(),
         "sub/main.yaml",
-        "version: 3\nrun: {provider: process, bin: node}\n",
+        "version: 5\nimpl: {bin: node}\n",
     );
     fixture.advance_remote();
     fixture.deployment("main.yaml", "robot", &[("cam", "."), ("lidar", "sub")]);
@@ -665,4 +657,229 @@ fn the_update_command_of_a_disagreement_names_the_manifest() {
     let manifest = manifest.to_str().unwrap();
     let output = fixture.reiny(&["update", manifest]).output().unwrap();
     assert!(output.status.success(), "{}", output_text(&output));
+}
+
+/// A fetched repository may name another one by an https URL only. Git rewrites it here to
+/// a repository on this machine.
+#[test]
+fn a_git_source_inside_a_git_source_is_loaded() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (inner, outer, root) = (
+        dir.path().join("inner"),
+        dir.path().join("outer"),
+        dir.path().join("root"),
+    );
+    write(&inner, "main.yaml", "version: 5\nimpl: {bin: a}\n");
+    write(
+        &outer,
+        "main.yaml",
+        "version: 5\nmodules: {deep: {source: {git: \"https://example.invalid/inner\", ref: main}}}\n",
+    );
+    for repository in [&inner, &outer] {
+        git(
+            repository,
+            &["init", "-q", "--initial-branch=main", "--template="],
+        );
+        git(repository, &["add", "-A"]);
+        git(repository, &["commit", "-q", "-m", "fixture"]);
+    }
+    write(
+        &root,
+        "main.yaml",
+        &format!(
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders: {{p: {{cargo: {{}}}}}}\n\
+             modules: {{out: {{source: {{git: \"{}\", ref: main}}}}}}\n",
+            outer.display()
+        ),
+    );
+
+    let output = command(REINY, &root)
+        .args(["plan", ".", "--json"])
+        .env("GIT_CONFIG_COUNT", "1")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("url.file://{}.insteadOf", inner.display()),
+        )
+        .env("GIT_CONFIG_VALUE_0", "https://example.invalid/inner")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("\"namespace\": \"d/out/deep\""),
+        "{}",
+        output_text(&output)
+    );
+    let lock = std::fs::read_to_string(root.join("lock.yaml")).unwrap();
+    assert!(lock.contains("https://example.invalid/inner"), "{lock}");
+}
+
+/// A workspace at `directory` with a leaf for two binaries of two packages. Each build
+/// script records what it was told to stay inside.
+fn leaf_workspace(directory: &Path, prefix: &str) {
+    write(
+        directory,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"one\", \"two\"]\ndefault-members = [\"one\"]\n\
+         resolver = \"2\"\n",
+    );
+    write(
+        directory,
+        "main.yaml",
+        &format!("version: 5\nimpl: {{bin: {prefix}-one, companions: [{prefix}-two]}}\n"),
+    );
+    for name in ["one", "two"] {
+        let package = directory.join(name);
+        write(
+            &package,
+            "Cargo.toml",
+            &format!(
+                "[package]\nname = \"{prefix}-{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
+            ),
+        );
+        write(&package, "src/main.rs", "fn main() {}\n");
+        write(
+            &package,
+            "build.rs",
+            "fn main() {\n    let told = std::env::var(\"REINY_SOURCE_ROOT\");\n    \
+             let file = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../told\");\n    \
+             std::fs::write(file, told.unwrap_or_else(|_| \"nothing\".into())).unwrap();\n    \
+             let file = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../profile\");\n    \
+             std::fs::write(file, std::env::var(\"PROFILE\").unwrap()).unwrap();\n}\n",
+        );
+    }
+    // Version 5 builds with `--locked`.
+    let locked = command(env!("CARGO"), directory)
+        .args(["generate-lockfile", "--offline"])
+        .output()
+        .unwrap();
+    assert!(locked.status.success(), "{}", output_text(&locked));
+}
+
+/// Cargo finds the binaries of a leaf, and only a build from a fetched checkout is told to
+/// stay inside one, whatever the caller's environment says.
+#[test]
+fn preparing_version_5_builds_each_leaf_within_its_own_bounds() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (remote, root) = (dir.path().join("remote"), dir.path().join("root"));
+    leaf_workspace(&remote, "far");
+    git(
+        &remote,
+        &["init", "-q", "--initial-branch=main", "--template="],
+    );
+    git(&remote, &["add", "-A"]);
+    git(&remote, &["commit", "-q", "-m", "fixture"]);
+    leaf_workspace(&root.join("near"), "near");
+    write(
+        &root,
+        "main.yaml",
+        &format!(
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders: {{p: {{cargo: {{profile: dev}}}}}}\n\
+             modules: {{near: {{source: near}}, far: {{source: {{git: \"{}\", ref: main}}}}}}\n",
+            remote.display()
+        ),
+    );
+
+    let output = command(REINY, &root)
+        .args(["prepare", ".", "--out", "plan.json"])
+        .env("REINY_SOURCE_ROOT", "/inherited")
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", output_text(&output));
+    let told = |directory: &Path| std::fs::read_to_string(directory.join("told")).unwrap();
+    assert_eq!(told(&root.join("near")), "nothing");
+    let checkouts = root.join(".reiny/cache/git/checkouts");
+    let checkout = std::fs::read_dir(checkouts)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_dir())
+        .unwrap();
+    assert_eq!(
+        Path::new(&told(&checkout)),
+        checkout.canonicalize().unwrap()
+    );
+    let plan = std::fs::read_to_string(root.join("plan.json")).unwrap();
+    for bin in ["near-one", "near-two", "far-one", "far-two"] {
+        assert!(plan.contains(bin), "{bin}: {plan}");
+    }
+
+    // `build` does the same, and `--release` reaches the `cargo` provider.
+    let profile = || std::fs::read_to_string(root.join("near/profile")).unwrap();
+    assert_eq!(profile(), "debug");
+    let output = command(REINY, &root)
+        .args(["build", "--release"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    assert_eq!(profile(), "release");
+}
+
+/// The same for a build whose package lies in a cache below a Cargo workspace. Elsewhere
+/// A host whose binary is in no default member of its workspace is built as well.
+#[test]
+fn preparing_version_5_builds_a_host_outside_the_default_members() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    leaf_workspace(dir.path(), "near");
+    write(
+        dir.path(),
+        "main.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {cargo: {profile: dev}}}\n\
+         hosts: {h: {bin: near-two}}\nmodules: {c: {source: c, host: h}}\n",
+    );
+    write(
+        dir.path(),
+        "c/main.yaml",
+        "version: 5\nimpl: {component: c, revision: \"1\"}\n",
+    );
+
+    let output = command(REINY, dir.path())
+        .args(["prepare", ".", "--out", "plan.json"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", output_text(&output));
+}
+
+/// Version 5 never writes a lock file: a package without one is not built.
+#[test]
+fn preparing_version_5_needs_the_lock_file() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    write(
+        dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"unlocked\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+    );
+    write(dir.path(), "src/main.rs", "fn main() {}\n");
+    write(
+        dir.path(),
+        "main.yaml",
+        "version: 5\nimpl: {bin: unlocked}\n",
+    );
+    write(
+        dir.path(),
+        "deployment.yaml",
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {p: {cargo: {profile: dev}}}\n\
+         modules: {a: {source: .}}\n",
+    );
+
+    let output = command(REINY, dir.path())
+        .args(["prepare", ".", "--out", "plan.json"])
+        .env_remove("CARGO_TARGET_DIR")
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let said = output_text(&output);
+    assert!(said.contains("--locked"), "{said}");
+    // Cargo advises `--offline`, which does not help: we say what does.
+    let ours = format!(
+        "no or outdated Cargo.lock in {}: run `cargo fetch` there",
+        dir.path().canonicalize().unwrap().display()
+    );
+    assert!(said.contains(&ours), "{said}");
+    assert!(!dir.path().join("Cargo.lock").exists());
 }

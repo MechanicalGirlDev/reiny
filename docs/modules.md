@@ -3,170 +3,101 @@
 This is the normative guide for describing and running a reiny deployment.
 A module definition is reusable; an instance is one invocation of it. Each
 executable instance is a graph node whose process belongs to a runtime generation.
-Directory inputs and child module sources use `main.yaml`. A root can instead
-be selected by an explicit filename, such as `runtime/simulation/deployment.yaml`;
-the loader reads that exact file, even beside a different `main.yaml`. The same
-file format covers three roles:
+A directory given as the deployment stands for its `deployment.yaml`, or without one its
+`main.yaml`; two that both declare a `deployment` are refused. Child module sources use
+`main.yaml`. A root can also be selected by an explicit filename, such as
+`runtime/simulation/deployment.yaml`; the loader reads that exact file, even beside a
+different `main.yaml`. `stop` and `status` take only the directory from this and read
+neither file. There are three kinds of file:
 
-- a **root**, which names the deployment and configures providers,
-- a **composite module**, which calls child modules and wires their ports,
-- a **leaf module**, which declares one native executable with `run`, or a
-  registered hosted component with `component` in version 4.
+- a **root** (`deployment.yaml`), which names the deployment, its engine and providers and
+  calls modules,
+- a **composite module** (`main.yaml`), which calls child modules and wires their ports,
+- a **leaf module** (`main.yaml`), which declares one executable or hosted component and its
+  ports.
 
 Relative paths and source acquisition state (`lock.yaml` and `.reiny`) stay
 anchored to the selected manifest's directory. `plan`, `check`, `prepare`,
 `apply`, `run`, `update`, and `bundle` accept explicit runtime files; schema
-catalogs remain separate. Bundles write their resolved root as `main.yaml`.
+catalogs remain separate. Every file says `version: 5`; how to move from versions 3 and 4 is in
+the [changelog](../CHANGELOG.md).
 `DeploymentPlan.root` and `module_sources` remain directory paths;
 `root_manifest` and `manifest_path(namespace)` preserve the selected declaration.
 
 A machine-readable description of the fields lives in
 [`main.schema.yaml`](main.schema.yaml) (JSON Schema written as YAML). The Rust
-structs in `crates/reiny-launch/src/modules.rs`, `acquire.rs` and
-`artifacts.rs` are the source of truth if the two ever disagree.
+structs in `crates/reiny-launch/src/modules/v5/grammar.rs`,
+`crates/reiny-core/src/bindings/leaf.rs` and `acquire.rs` are the source of truth if the two ever disagree.
 
 Older design records under [`design/`](design) describe `Reiny.toml` and
 `launch.yaml` launch configs. Those formats are gone; read those files as
 history only.
 
-## Application-owned endpoint semantics
+## Endpoint semantics
 
-Executable definitions may add `semantics` to an input or output. It is a map
-of nonblank strings to nonblank strings, not discovery metadata:
-
-```yaml
-out:
-  observation:
-    type: example.Observation
-    semantics:
-      example.units: example.si.v1
-      example.identity: example.target-a.v1
-      example.ordering: example.xy.v1
-      example.time: example.monotonic-observation.v1
-      example.update: example.every-step.v1
-```
-
-The application owns the meaning and immutable revision of every assertion.
-These keys are examples, not core vocabulary. A value may identify an
-application specification covering per-field units, a concrete target, ordered
-elements, clock/epoch/timestamp meaning, or freshness and update requirements.
-Change the value when that meaning changes. RPC assertions describe the complete
-request/response interaction; applications can use distinct request/response keys.
-No implicit unit conversion, clock conversion, reordering or compatibility
-negotiation occurs. An explicit application component must implement conversions
-and declare the respective input and output contracts.
-
-The resolver compares assertions on declared typed boundaries. Compiled graph
-admission compares the entire map on every exact input-source edge, including
-each fan-in member. A same-type, same-semantics alternative endpoint is never
-selected instead. Caller connections and composite output aliases cannot
-replace assertions. Composite input declarations must agree with their source;
-output aliases preserve the original executable contract.
-
-Opened-port reports retain these declarations alongside independently compiled
-protobuf names and fingerprints. Admission rejects a report that erases or
-changes its binding's assertions. This proves agreement of declarations, not
-application correctness: the SDK does not inspect payload units, target IDs,
-array order, timestamps, freshness or actual update frequency. Authors remain
-responsible for those behaviors, and for choosing truthful contract revisions.
-Existing transport policies and step execution rules remain independent.
-
-This is an additive field in manifest versions 3/4 and bindings/report version 3,
-not a change to protobuf fingerprints or wire keys. An absent or empty map means
-unspecified and is compatible only with another empty map; one-sided semantics
-are rejected. Empty maps are omitted when serialized, preserving legacy files.
-Older binaries' strict endpoint parsers reject nonempty `semantics` as an unknown
-field. Upgrade every owner and endpoint consuming such contracts together; do
-not strip the field for mixed-version operation. Rust callers constructing a
-complete struct literal must add the field or use the existing default.
-
-The static `compile_ports`/Link port-table format does not support this field and
-rejects it rather than claiming semantic admission. This contract applies to
-resolved module bindings and their compiled-report graph admission.
+A manifest of version 5 has no key for `semantics`. The endpoint contract of the Rust API keeps
+the field, a map of application-owned assertions about an endpoint (units, frames, clock), and
+graph admission compares it on every connected edge: an empty map is compatible only with an
+empty map. Core attaches no meaning to the values and converts nothing.
 
 ## Root
 
 ```yaml
-version: 3
-deployment: "ping-pong-relay"      # deployment identity
-# domain: "lab"                    # optional, defaults to the deployment name
+version: 5
+deployment: ping-pong-relay        # deployment identity
+# domain: lab                      # optional, defaults to the deployment name
+engine: zenoh
+# engine_config: zenoh.json5       # optional default settings file of the engine
 providers:
-  process:
-    type: "process"
-    bin_dir: "target/debug"        # prebuilt executable search dir, root-relative
-    # zenoh_config: zenoh.json5     # optional, passed through unchanged
-    # connect: ["tcp/10.0.0.2:7447"]
-in: {}
-out:
-  relay_relayed: { from: "relay.relayed" }
+  process: {bin_dir: target/debug}
 modules:
-  ping:
-    source: "ping"
+  ping: {source: ping}
   relay:
-    source: "relay"
-    in:
-      ping: { from: "ping.ping" }
+    source: relay
+    in: {ping: ping.ping}
 ```
 
-Legacy manifests use `version: 3`; `version: 4` also supports explicit hosted
-component planning and execution. A version 4 root may reuse version 3 modules. Version 3
-rejects `component`, `component_hosts` and `placement`. Only the root sets `deployment`, `domain` and
-`providers`. The logical domain is a Reiny key-space segment, independent of
-`ROS_DOMAIN_ID`; it is not an ACL or an authorization boundary.
+A file with `deployment` is a root; it has no `impl`, `in` or `out`, so a root and a leaf are two
+files, also for a single module. `engine` is the engine every module runs on. The logical domain
+is a Reiny key-space segment, independent of `ROS_DOMAIN_ID`; it is not an ACL or an
+authorization boundary.
 
 ### Providers
 
-Two built-in provider types ship today:
-
-| `type` | What it does |
-| --- | --- |
-| `process` | Spawns and supervises native executable modules. Fields: `bin_dir` (default `.`), `zenoh_config`, `connect`. |
-| `artifact` | Materializes immutable local files declared under `resources` with `type: artifact.file`. |
-
-There is no plugin mechanism for external providers. A child module may rename
-the root's provider slots through its call's `providers` map
-(`child_slot: root_slot`), but it can't define new providers. `child_slot` has to
-be a slot the called module uses, itself or through a module below it (`run`
-or `resources`); any other is an error, so a misspelling can't leave a module
-on the provider it inherits. A `component` runs on the root's `component_hosts`
-and names no slot; `resources` beside it do. `bundle` renames the executables'
-slots to `__bundle_N` and leaves the mappings as they were, so a call whose
-module uses such a slot is not checked.
+A provider has exactly one of `bin_dir` (prebuilt) or `cargo` (built); see
+the builds below. With one provider, no call has to name it. With two or more,
+every call of the root that has a binary at or below it, and every host, writes `provider:`.
 
 ## Composite modules
 
-A module call has this shape:
+A composite is a definition made of calls:
 
 ```yaml
+version: 5
 modules:
-  <name>:
-    source: "relative/dir"          # or { git, ref, path }
-    providers: { process: process } # optional slot aliases
-    in:
-      <port>: { from: "<sibling>.<port>" }  # or "in.<port>"
-    config: "instances/robot.yaml"  # optional, caller-relative
-    config_assets: ["assets/model.bin"] # optional replacement, config-parent-relative
-    args: ["--mode", "lab"]         # optional replacement, not append
+  ping: {source: ../ping}
+  relay:
+    source: ../relay
+    in: {ping: ping.ping}
+out:
+  relayed: relay.relayed
 ```
 
-- A local `source` string is resolved relative to the `main.yaml` that
-  contains the call, not to the root.
-- The app's own `main.yaml` defines its ports, policies, executable and build.
-  A call supplies connections and optional instance values. Input `type` may
-  be omitted; if supplied, it must match the app. Every declared child output
-  is visible by default, so callers need not repeat `out`. Calls cannot
-  redefine endpoint policies.
-- Invocation ports are connections and optional type assertions, not endpoint
-  definitions. Previously serialized default policy fields remain accepted,
-  but nondefault policies are rejected during parsing. Rust `ModuleCall` input
-  and output maps use `PortConnection`; app definitions use `PortSpec`.
-- Call `config` paths are relative to the caller; default `run.config` paths
-  are relative to the app. Call `config_assets` and `args` replace their app
-  lists, including with `[]`; omission retains the app defaults.
-  Asset paths are relative to the selected config's parent, whether that config
-  comes from the app or caller. Nonempty assets require a selected config.
-  These overrides apply only to a called executable, not descendants of a composite.
-- A Git source is `{ git: <url>, ref: <branch|tag|commit>, path: <subdir> }`.
+A call in a composite has only `source` and `in`. A composite has neither `impl` nor `in` of its
+own: it connects its modules to each other and forwards their outputs with `out`.
+
+- A local `source` is resolved relative to the file that writes it. A directory always means its
+  `main.yaml`.
+- `in` connects exactly the inputs of the called module, each as `port: child.port` or a list of
+  two or more. Wiring is always explicit; Reiny doesn't guess a connection from matching types.
+- Every output of a child can be connected by its siblings; `out` chooses what the parent sees.
+- A call of the root may also write `provider`, `restart`, `on_failure`, `kind`, `config`,
+  `config_assets`, `args`, `engine_config` and `host`. `config` is relative to the root,
+  `config_assets` to the directory of the chosen config, and nonempty assets need a config. A
+  root call of a **composite** writes only `source` and `provider`; below it every module runs
+  with `restart: manual`, `on_failure: report`, `kind: service`, no arguments or config and the
+  root's `engine_config`.
+- A Git source is `{git: <url>, ref: <branch|tag|commit>, path: <subdir>}`.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
   `reiny update` moves it. All instances of a deployment that name the same
@@ -180,62 +111,37 @@ modules:
   a different URL with its own pin. Fetching a module never runs a build, and Reiny
   never falls back to a newer ref or an older executable when a fetch or build
   fails.
-- `in.<port>.from` names either a sibling's output (`relay.relayed`) or an
-  input of the enclosing module (`in.ping`). Wiring is always explicit. Reiny
-  doesn't guess a connection from matching types.
-- The `out` entries on a module's own top level may forward a child endpoint
-  with `from`. That's a reference to the existing endpoint, not a second
-  publisher.
-- A nested module's `in` and `out` are its public contract. The parent wires
-  those ports; it can't reach inside.
+- A checkout is a boundary: a local `source` in a fetched file, and the Cargo workspace of a
+  fetched module, stay inside it, and a fetched file may not name a local Git repository.
 
 ## Leaf modules
 
+A leaf says what one module is: its implementation and its ports.
+
 ```yaml
-version: 3
+version: 5
+impl:
+  bin: relay
+  # companions: [worker]   # further binaries of the same bundle, no .exe suffix
 in:
-  ping: { type: "ping.Ping" }
+  ping: ping.Ping
 out:
-  relayed: { type: "relay.Relayed" }
-run:
-  kind: "service"            # default; task for finite successful work
-  provider: "process"
-  bin: "relay"
-  # config: config.yaml   # optional app config, module-relative
-  # companions: [worker]  # explicit companion binary names, no .exe suffix
-  # config_assets: [assets/model.bin, ../shared/calibration.yaml]
-  # args: []
-  # restart: manual        # manual | on_failure | always
-  # on_failure: report     # report | suspend_deployment
-build:
-  type: "cargo"
-  manifest: "../Cargo.toml"  # default Cargo.toml, module-relative
-  package: "relay"
-  profile: "dev"             # default release
-  features: []
-  default_features: true
-  locked: true
-  cwd: ".."                  # module-relative; defaults to "."
-  target: "x86_64-pc-windows-msvc" # optional Cargo target triple
-  env: { RUSTFLAGS: "-C debuginfo=1" }
+  relayed: relay.Relayed
 ```
 
-Every runtime manifest must declare exactly one of `run`, `component` (version 4),
-or a nonempty `modules` mapping. `build` at the module top level is only
-allowed next to `run`. Without `build`, the executable must already exist in
-the provider's `bin_dir`.
+`impl` has exactly one of `bin` (a process) or `component` with `revision` (a component in a
+host). `companions` and `owned_children` go with `bin` only. `in` ports may say `response`,
+`replay` and `buffer`; `out` ports `response`, `qos` and `retention`. A key written without a
+value is an error. A leaf says nothing about how it runs: provider, restart, failure policy,
+configuration and arguments are written at the call in the root.
 
-### Hosted component plans (version 4)
+### Components in a host
 
 A component leaf names a factory registration and its application-defined revision:
 
 ```yaml
-version: 4
-component:
-  factory: sensor
-  factory_revision: "1"
-  config: sensor.yaml
-  config_assets: [calibration.bin]
+version: 5
+impl: {component: sensor, revision: "1"}
 out:
   state: {type: robot.State, retention: last}
 ```
@@ -243,50 +149,34 @@ out:
 `retention: last` is for state, not for commands: see
 [what `last` promises](#what-retention-last-and-replay-last-promise).
 
-The root supplies process hosts and assigns every full instance namespace:
+The root declares the hosts, and each call of a component names one:
 
 ```yaml
-version: 4
+version: 5
 deployment: robot
+engine: zenoh
 providers:
-  local:
-    type: process
-    bin_dir: target/debug
-    connect: ["tcp/127.0.0.1:7447"]
-component_hosts:
-  sensors: {provider: local, bin: robot-component-host, on_failure: report}
-placement:
-  robot/sensor: sensors
+  local: {bin_dir: target/debug}
+hosts:
+  sensors: {bin: robot-component-host, on_failure: report}
 modules:
-  sensor: {source: sensor}
+  sensor: {source: sensor, host: sensors, config: sensor.yaml, config_assets: [calibration.bin]}
 ```
 
-`component_hosts` and `placement` belong only to the deployment root. Each host
-uses a root `process` provider, a binary name, optional `build` (with the same
-builder schema, paths relative to the root), `restart: manual`, and
-`on_failure: report` or `suspend_deployment`. Planning neither runs a builder
-nor requires its executable outputs to exist.
+A host has a `bin`, a `provider` (required with two or more providers), and optionally
+`engine_config` and `on_failure: report` (default) or `suspend_deployment`. Planning neither runs
+a builder nor requires the executables to exist.
 
-Placement must contain exactly the instantiated component namespaces, not
-definition paths or composite namespaces. Missing, duplicate, unknown and empty
-assignments fail, as do unused hosts and unknown or non-process providers.
-Factory identifiers must be valid names and factory revisions must be nonempty.
-The staged owner checks registration availability and revision agreement against
-each host's authenticated compiled report before Run. Planning does not execute
-factories.
+A component call requires `host` and may not set `provider`, `restart`, `on_failure`, `kind`,
+`args` or `engine_config`: those are facts of the host. `config` and `config_assets` belong to the
+call. Every host must have a component. A component below a composite cannot be placed: call it
+from the root. Components and binaries cannot be mixed in one deployment, and a hosted component
+has no companions, owned children or arguments. The owner checks the factory and revision against
+each host's compiled report before Run. Planning does not execute factories.
 
-Components cannot declare `run`, a module-level `build`, `owned_children`,
-executable companions or argv. Calls may replace `config` and `config_assets`
-using the existing caller-relative and selected-config-origin rules, but may
-not supply `args`, even `[]`. Endpoint policies remain definition-owned.
-Resolved bindings retain their independent version and their original exact
-source namespace/port pairs; placement grants no executable or child authority.
-
-`reiny plan --json` exposes separate `components` and
-`component_hosts` collections. Legacy processes remain in `nodes`.
-The human-readable CLI renderer lists hosts, factory revisions and placements.
-Mixing hosted components with legacy `run` processes,
-automatic hosted restart, rolling replacement, and in-process hosts is unsupported.
+`reiny plan --json` exposes separate `components` and `component_hosts` collections. Binaries are
+in `nodes`. The human-readable plan lists hosts, factory revisions and placements. Automatic
+restart of a host, rolling replacement and in-process hosts are unsupported.
 
 #### Repeating `apply` on a component deployment
 
@@ -296,8 +186,7 @@ session and their reports.
 
 - A host is affected if its fingerprint or one of its components' differs, or if
   it is not running without error. Repeating the same plan therefore restarts only
-  failed hosts. A change to `resources` alone restarts nothing; the owner still
-  adopts the new plan.
+  failed hosts.
 - A namespace that is added or moves, and so an added host, restarts every host:
   a host is told the placement of all components only when it starts. `apply`
   says so before it stops anything.
@@ -325,7 +214,7 @@ session and their reports.
 - A changed plan for SSH hosts is still refused.
 
 Hosted preparation freezes host executables, component settings, declared config
-assets and exact placements in prepared-file version 2. Execution starts actual
+assets and exact placements in the prepared file. Execution starts actual
 SDK ProcessHosts through private inherited bootstrap channels. The owner validates
 every compiled report and completes the Prepare/Commit barrier before sending
 Run. Identical re-apply retains live host PIDs and generations; see below for changed
@@ -338,8 +227,8 @@ port in use or a panic, still show little more than their category.
 Cooperative stop waits for owned hosts to exit and be reaped; a dead owner's
 retained status is not a postmortem cleanup receipt.
 
-Legacy-only v3/v4 preparation and prepared-file version 1 remain supported.
-Hosted bundles are unsupported and fail explicitly. Hosted execution sends the
+The prepared file of a deployment has version 3. Hosted bundles are unsupported and fail
+explicitly. Hosted execution sends the
 protocol's `routed_zenoh` transport variant with the complete verified
 namespace-to-host placement map and explicit Zenoh settings. Each ProcessHost
 checks that the map assigns exactly its received instances to its authenticated
@@ -355,6 +244,13 @@ Routed network transport does **not** provide zero-serialization hosted publicat
 may already have reached one transport and must not be retried as a transaction.
 Control presence, retained queries and RPC responders remain visible on both
 transports; current liveliness is never used to infer absence of remote readers.
+
+An owner of your own may send `TransportSettings::Local` instead: one isolated Local data bus,
+so every input of such a host has its source on that host. The host then needs no engine
+(`ProcessHost::run(.., None)`) and never opens a network session, and its data, presence and RPC
+endpoints are not visible to bus tools or to other hosts. `send_shared` and `recv_shared` of the
+same native type pass the value on without encoding it. `reiny` itself does not send this
+variant, and a manifest cannot ask for it.
 
 Manual ProcessHost owners may still use the original `zenoh` variant. The
 control envelope remains version 1: this is not capability negotiation.
@@ -389,7 +285,7 @@ not add step execution to manifests or provide remote process supervision.
 - A suspension is not kept: the next `apply` starts everything, the driver
   included. Look at `reiny status` first.
 - Before it stops anything, the owner makes the directories and log files of the
-  new hosts, reads their `zenoh_config` and writes the new plan beside the
+  new hosts, reads their `engine_config` and writes the new plan beside the
   record, all away from its loop. If that fails or the disk does not answer
   within 10 s, `apply` is refused, every host goes on and `reiny stop` is
   answered. So it is for an `apply` that only removes hosts.
@@ -437,88 +333,31 @@ not add step execution to manifests or provide remote process supervision.
 - A host that hangs stays `ready`, and another `apply` keeps it. Recover with
   `reiny stop`, then `apply`.
 
-### Explicit Local-only hosts
-
-Set `component_hosts.<name>.transport: local` to opt into one isolated Local
-data bus. Omitting `transport` retains `routed_zenoh` and its mirrored network
-publication behavior. This is a host setting, not a new provider:
+A provider says where a binary comes from, with exactly one of two keys:
 
 ```yaml
 providers:
-  native: {type: process, bin_dir: target/debug}
-component_hosts:
-  control: {provider: native, bin: control-host, transport: local}
+  built: {cargo: {profile: dev}}   # `cargo: {}` means the release profile
+  vendor: {bin_dir: vendor/bin}    # prebuilt, relative to the root
 ```
 
-Every input edge touching a Local-only host must have its source and destination
-on that same host, including stream fan-in and RPC. Planning and prepared-file
-verification reject crossing edges before any host is spawned. Local hosts also
-reject provider `connect` endpoints or `zenoh_config`; network intent is never
-silently ignored. The host independently validates the bounded placement map,
-its exact assigned namespaces against its bootstrap identity, and that its own
-input sources are local before constructing components.
+With `cargo`, `prepare` and `apply` search upward from the leaf's directory for the first
+`Cargo.toml` (for a host binary, from the root's directory) and build the binary of that name in
+its workspace; no member or more than one with that name is an error. Companions come from the
+same workspace. Cargo builds with `--locked`, so `Cargo.lock` has to exist: `cargo fetch` writes
+it. Features are Cargo's defaults, and no manifest key sets a target or an environment; build such
+a program yourself and use `bin_dir`. The profile is `dev` for a debug build: Cargo reserves the
+name `debug`.
 
-Local-only data, presence and RPC endpoints are deliberately **not visible to
-network bus tools or other hosts**. Owner control uses its existing private
-channel. This explicit isolation is not automatic route thinning. Local-only
-ProcessHosts need no engine crate (`ProcessHost::run(.., None)`) and never open a
-network session. Older host binaries reject the protocol's `local` variant; no fallback
-or capability negotiation is attempted.
+With `bin_dir`, Cargo is never run. `--release` changes only the profile of `cargo` providers, and
+`--bin-dir` only the directory of `bin_dir` providers. Unless `--build-cache` is supplied, Cargo's
+target directory is `CARGO_TARGET_DIR` when set, otherwise `<deployment-root>/.reiny/build`.
+`--jobs` bounds independent builds; work that shares a target directory is serialized. `plan`
+builds nothing.
 
-Within such a host, matching native SDK `send_shared` / `recv_shared` types can
-retain the same immutable Arc without protobuf serialization. Owned sends,
-byte readers, or incompatible Rust representations still require encoding.
-The public process fixture proves the shared two-component path with both Arc
-identity and an instrumented zero encoding count; the identical default-routed
-fixture encodes its two publications as a positive control.
-
-Cargo builds accept `manifest`, `package`, `profile`, `features`,
-`default_features`, `locked`, `cwd`, `target`, and string-valued `env`.
-Relative `manifest` and `cwd` paths are resolved against the declaring
-`main.yaml`; Cargo runs in `cwd`, retaining applicable ancestor `.cargo`
-configuration. Unless `--build-cache` is supplied, Cargo's persistent target
-directory uses `CARGO_TARGET_DIR` when set, otherwise
-`<deployment-root>/.reiny/build`. Compatible requests share a target only when
-their resolved manifest, package, cwd, profile, normalized feature set,
-default-feature and lock settings, target, compiler environment, and cache
-root match. `--jobs` bounds independent groups; work sharing a Cargo target is
-serialized.
-
-An explicit command builder can produce executables and bundle files without
-an implicit shell:
-
-```yaml
-build:
-  type: command
-  argv: ["sh", "build.sh"]       # shell use is explicit
-  cwd: "."
-  env: { BUILD_MODE: release }
-  outputs:
-    app: "out/app"               # logical names have no platform suffix
-    helper: "out/helper"
-  files:
-    "data/table.bin": "out/table.bin" # bundle destination: source path
-```
-
-On Windows, a project can explicitly invoke its command interpreter, for
-example `argv: ["cmd.exe", "/d", "/c", "build.cmd"]`, with an output source
-such as `out/app.exe`. `outputs` must declare `run.bin` and every
-`run.companions` executable. Reiny stages each under its logical name with the
-platform executable suffix. `files` maps safe relative bundle destinations to
-source files relative to `cwd`; executable and file sources must exist as
-files. Only declared `outputs` and `files` are frozen; list every additional
-runtime file the prepared module needs rather than relying on other files in
-the builder's output directory. Reiny rejects missing, duplicate or
-case-conflicting outputs and unsafe destinations rather than guessing a
-binary path. Command builders run on each prepare; they are not treated as
-cached when their output bytes happen to match. Prebuilt modules omit `build`
-and use the installed provider binaries. `--release` affects Cargo profiles
-only, and `--bin-dir` affects only modules without a build declaration.
-
-`reiny bundle` preserves declared command `files` when the distribution is
-prepared again as prebuilt. Each bundled binary directory contains a private
-`.reiny-bundle.json` file list for its frozen executables, companions, runtime
-libraries and declared files. That name is reserved at the binary directory
+A binary directory of a bundle contains a private
+`.reiny-bundle.json` file list for its frozen executables, companions and runtime
+libraries. That name is reserved at the binary directory
 root. Preparation rejects invalid versions, unsafe paths, missing executables
 or files, and does not copy unrelated neighbors from the binary directory.
 
@@ -530,7 +369,7 @@ directory, not an inventory: unrelated compiler proc-macro DLLs are not bundled.
 Resolution uses these local files only, never the host's `PATH` or Windows system
 directories. Libraries supplied only by the target environment remain its
 responsibility. Dynamically loaded libraries kept only in `deps` must instead be
-placed beside the executable or declared through the bundle/command inventory.
+placed beside the executable.
 Malformed PE imports fail preparation. Non-PE inputs retain the existing sibling
 and `deps` runtime-library discovery.
 
@@ -539,7 +378,7 @@ source-independent verified snapshot:
 
 ```sh
 reiny capabilities --json
-reiny prepare main.yaml --out prepared.json --events jsonl \
+reiny prepare deployment.yaml --out prepared.json --events jsonl \
   --build-cache .reiny-build-cache --jobs 2
 reiny apply --prepared prepared.json
 ```
@@ -551,12 +390,12 @@ values instead of inferring support from the version string alone.
 For this CLI, `reiny capabilities --json` returns:
 
 ```json
-{"reiny_version":"0.12.5","prepare_protocol":1,"prepared_file":1,"apply_protocol":1,"build_kinds":["cargo","command"],"controlled_apply":true}
+{"reiny_version":"0.13.0","prepare_protocol":1,"prepared_file":3,"apply_protocol":1,"build_kinds":["cargo"],"controlled_apply":true}
 ```
 
 The prepared output must be new; Reiny does not replace an existing file.
 Apply verifies the versioned envelope, payload hash, bindings, frozen
-executables, companions, configuration/assets and resources before starting
+executables, companions and configuration/assets before starting
 the owner. It does not resolve sources or rebuild. This SHA-256 integrity
 check detects changed or missing bytes; it is not a signature. Frozen files
 are independent of later source or Cargo-output changes, while the declared
@@ -570,17 +409,17 @@ and reaps builder descendants before prepare exits. `prepare` without
 JSONL records are UTF-8 objects with `v: 1`, a strictly increasing `seq`, and
 an event payload. Preparation emits `started`, phase changes, `planned`, group
 state transitions, Cargo `compiled` records, diagnostics, and exactly one
-terminal `finished` record. Groups cover Cargo, command, prebuilt executable,
-configuration, and resource work; Cargo progress reports observed compiler
+terminal `finished` record. Groups cover Cargo, prebuilt executable and
+configuration work; Cargo progress reports observed compiler
 artifacts rather than an estimated total. A controlled apply stays attached to
 the owner for its lifetime and reports owner/readiness/status events through
 the same sequence envelope. Its cancel control is the same JSON line; EOF
 cancels only when `--control-stdin` is selected. `--control-stdin` and
 `--detach` cannot be combined.
 
-`run.kind: service` treats natural exit as failure; `task` treats successful
-exit as completed work. Readiness still requires the app to open its declared
-named endpoints and call `ready()`.
+A call with `kind: service` (the default) treats a natural exit as failure; `kind: task` treats a
+successful exit as completed work. Readiness still requires the app to open its declared named
+ports and call `ready()`.
 
 ## App-owned endpoint contracts
 
@@ -681,16 +520,22 @@ watchdog of its own. With the default, a put or a reply made after the release
 waits behind the stuck one, 7 to 10 s in measurements, so under the owner it may
 never finish.
 
-A module of a `process` provider can lower the 5 s. Its `zenoh_config` file is
-passed to Zenoh unchanged:
+A module can lower the 5 s. The `engine_config` file of its call, or of the root, is passed to
+the engine unchanged:
 
 ```yaml
+version: 5
+deployment: demo
+engine: zenoh
+engine_config: zenoh.json5
 providers:
-  local: {type: process, bin_dir: bin, zenoh_config: zenoh.json5}
+  local: {bin_dir: bin}
+modules:
+  driver: {source: driver}
 ```
 
 ```json5
-// zenoh.json5, next to main.yaml
+// zenoh.json5, next to deployment.yaml
 {
   transport: {
     link: {
@@ -712,7 +557,7 @@ queries and replies. The price is that a link which only stalls, as on Wi-Fi, is
 closed sooner, and what is sent meanwhile is lost although `put` returns `Ok`.
 With a 100 Hz `command` beside a 500 KB/s `sensor` stream and a 6 s stall,
 nothing was lost with the default, and about 200 to 350 of 600 samples with
-500 ms. A component host cannot set it: its `zenoh_config` accepts only connect
+500 ms. A component host cannot set it: its `engine_config` accepts only connect
 and listen endpoints and multicast scouting.
 
 In a routed component host one put serves both paths. Readers on other hosts get
@@ -720,7 +565,7 @@ the Zenoh policy, so a `command` put can block as described above. Readers on
 the same host are served by the Local queue, which `qos` does not affect: it is
 unbounded, and `sensor` does not drop there. One thread delivers it and does not
 wait for a reader: a slow one with `fifo` loses its oldest samples, as described
-above. The same holds in a `transport: local` host.
+above.
 
 ### What `retention: last` and `replay: last` promise
 
@@ -738,45 +583,43 @@ mode change) belongs in an RPC whose reply the caller checks. `Ok` from a send i
 never a delivery receipt.
 
 ```yaml
+version: 5
+impl:
+  bin: host
+  owned_children:
+    worker: {inputs: [readings], outputs: [status]}
 in:
-  readings: { type: sensor.Reading, replay: last, buffer: { latest: 4 } }
-  calculate: { kind: rpc, type: math.Request, response: math.Response }
+  readings: {type: sensor.Reading, replay: last, buffer: {latest: 4}}
+  calculate: {type: math.Request, response: math.Response}
 out:
-  status: { type: robot.Status, qos: default, retention: last }
-  calculate: { kind: rpc, type: math.Request, response: math.Response }
+  status: {type: robot.Status, retention: last}
+  answer: {type: math.Request, response: math.Response}
 ```
 
-RPC inputs call a server; RPC outputs serve requests. Request and response
-types must both agree. Stream `from` may be a single reference or an explicit
-list such as `[left.reading, right.reading]`; RPC has exactly one source.
-Duplicate sources are rejected. Composite output aliases may omit `type`:
-`status: { from: robot.status }` preserves the child's endpoint and policies.
+A port with a `response` is an RPC port: under `in` it calls a server, under `out` it serves
+requests. A port that says only its type is written `name: package.Type`; `{type: ...}` alone is
+an error. Request and response types must both agree. A stream input may be connected to one
+output or to a list such as `[left.reading, right.reading]`; an RPC input has exactly one source.
+Duplicate sources are rejected. The `out` of a composite names a child's output
+(`status: robot.status`) and keeps its type and policies.
 
-An executable host may delegate exclusive subsets of its declared endpoints:
-
-```yaml
-owned_children:
-  worker:
-    inputs: [readings]
-    outputs: [status]
-```
-
-Each endpoint has one owner: the host or one named owned child. A child gets
-a distinct runtime identity, but its publication/server endpoint source
-remains the host's source identity. Delegation does not create another public
-publisher or allow undeclared endpoints.
+An executable may delegate exclusive subsets of its ports to owned children
+(`impl.owned_children`). Each endpoint has one owner: the module or one named child. A child gets
+a distinct runtime identity, but its publication or server endpoint source remains the
+module's. Delegation does not create another public publisher or allow undeclared endpoints.
 
 ## Reusable apps and project instances
 
-Keep reusable definitions in `apps/<name>/main.yaml` and deployment values in
-`projects/<project>/main.yaml`:
+Keep reusable definitions in `apps/<name>/main.yaml` and deployment values in the root of each
+project, `projects/<project>/deployment.yaml`:
 
 ```yaml
-# projects/lab/main.yaml
-version: 3
+# projects/lab/deployment.yaml
+version: 5
 deployment: lab
+engine: zenoh
 providers:
-  process: { type: process }
+  process: {cargo: {}}
 modules:
   robot:
     source: ../../apps/robot
@@ -784,7 +627,7 @@ modules:
     args: ["--mode", "lab"]
 ```
 
-That project calls the app rather than copying its leaf definition.
+That project calls the app rather than copying its leaf.
 [`ping-pong-relay`](../examples/ping-pong-relay/README.md) demonstrates a reusable
 pipeline app with a project instance while retaining the Rust package catalogs
 beside their source files.
@@ -793,8 +636,7 @@ Cargo output defaults to the root's `.reiny/build/cargo`, keeping build outputs
 outside revision-addressed Git checkouts. An explicit `CARGO_TARGET_DIR` is
 honored. Prepared executables and runtime libraries are staged separately and
 never replaced while a module is running.
-
-`run.companions` explicitly names helper binaries to build and stage alongside
+`impl.companions` explicitly names helper binaries to build and stage alongside
 the host and runtime libraries in one prepared bundle directory. Both
 `companions` and `config_assets` default to `[]`. Configuration is frozen and
 fingerprinted during preparation. `config_assets` lists relative paths from
@@ -806,7 +648,7 @@ paths are rejected.
 
 `schema.yaml` is the build-time catalog that `reiny_build::compile()` discovers
 by searching upward from the Rust package. Runtime tooling reads only
-`main.yaml`, which rejects `schema`. A catalog directory need not be a runtime
+`deployment.yaml` and `main.yaml`, which reject `schema`. A catalog directory need not be a runtime
 module: shared schema libraries and the relay example's Rust packages have
 catalogs without executable definitions.
 
@@ -858,6 +700,25 @@ async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
 For a cycle whose first publication is volatile, register
 `cloudy.watch_input_ready("port")` before calling `ready()`. The watch replays
 readiness only for that input's exact configured source modules.
+
+### Typed ports from a leaf
+
+`reiny_build::compile()` in `build.rs` also reads the leaves of the package: its `main.yaml`
+if that has `impl`, or the files listed in `[package.metadata.reiny] leaves`. Each port of a
+leaf becomes a function that opens it, so a misspelt port name or another payload type does
+not compile. For the leaf of the binary `pong` with `in: {ping: ping.Ping}` and
+`out: {pong: pong.Pong}`:
+
+```rust,ignore
+let pongs = crate::ports::pong::output::pong(&cloudy)?;
+let mut pings = crate::ports::pong::input::ping(&cloudy)?;
+cloudy.ready()?;
+```
+
+The module is named after `impl.bin` or `impl.component`. An input with `response` gives an
+`RpcClient`, an output with `response` an `RpcServer`, and the response has to be the one
+of the schema's service. The functions take any `reiny::PortHost`, which `ModuleContext`
+and `ComponentContext` implement. The module of a component also has `REVISION`.
 
 Dynamic-language applications use `raw_input` / `raw_output` with the declared
 port name, actual protobuf type name and mandatory compiled fingerprint. Their
@@ -929,9 +790,13 @@ again after a short delay while it answers `NoReply`, and give up when shutdown 
 requested. `NoReply` also means that a server dropped the request without answering:
 repeat only a request that may run twice, or ask with a harmless one first.
 
-For an `owned_children` entry, resolve the helper with
+For an `impl.owned_children` entry, resolve the helper with
 `cloudy.artifact("worker")?`, build a `tokio::process::Command`, and pass it to
 `cloudy.spawn_owned_child("worker", &mut command, runtime_directory)?`.
+
+While a child of that name runs, a second start fails at once with `owned child 'worker' is
+already running`, also from a context made anew: await `wait()` of the old child first. A child
+that another program runs is noticed only as far as the engine knows of it at the call.
 The runtime directory must be absolute and writable. Keep the returned
 `OwnedChild` alive, await `child.wait_ready()`, initialize the host, then call
 `cloudy.ready()`. The SDK creates dedicated bindings and report files and
@@ -1063,11 +928,11 @@ arguments = dict(zip(sys.argv[1::2], sys.argv[2::2]))
 session = Session.open(
     arguments["--name"],
     arguments["--domain"],
-    arguments.get("--zenoh-config"),
+    arguments.get("--engine-config"),
     arguments["--module-bindings"],
 )
 # The input `command` of type `Command`, as main.yaml declares it. A driver wants
-# only the newest command: `buffer: { latest: 1 }` in that declaration.
+# only the newest command: `buffer: {latest: 1}` in that declaration.
 commands = session.subscriber("command", "Command", SCHEMA)
 motor = Motor()
 try:
@@ -1080,6 +945,9 @@ try:
 finally:
     motor.release()
 ```
+
+`latest: 1` does not keep old commands away after a freeze; check the age of each command before
+driving.
 
 - A stop from the deployment (`reiny stop`, Ctrl+C on `apply`, the loss of the
   owner) wakes a blocked `receive` at once, whatever its timeout, and it keeps
@@ -1190,11 +1058,11 @@ foreground `run` or `apply` for the reader of its events.
 | `reiny stop [path] [--json]` | Ask modules to stop cooperatively, then reap. Remaining owned process trees are killed. A `<file>` is compared with the record of its directory only while an owner runs there (holds `.reiny/owner.lock`): if it names another `deployment`, nothing is stopped and no `apply` is cancelled. Otherwise it stops as `reiny stop <directory>` does: when no owner runs, as after a crash or a reboot or while a first `apply` is still preparing; when the lock is missing or cannot be read; when the record says the deployment stopped or its tasks completed; and, with a warning, when the file names no deployment or the lock or the record cannot be read. |
 | `reiny update [path] [--json]` | Move Git refs and rewrite `lock.yaml`. |
 | `reiny bundle [path] [--out dist]` | Build and bundle a self-contained deployment. |
-| `reiny new` / `init` / `add` | Scaffold a leaf module, or add a local schema dependency. |
+| `reiny new` / `init` / `add` | Scaffold a module (`deployment.yaml` and `main.yaml`, version 5), or add a local schema dependency. |
 | `reiny check [path]` | Validate composition or describe the schema without compiling. |
 | `reiny build [--release]` | Prepare declared build artifacts without starting processes. |
 
-`reiny check main.yaml` checks only the runtime definition. Deployment roots
+`reiny check deployment.yaml` checks only the runtime definition. Deployment roots
 are fully resolved; reusable app definitions are checked without requiring
 their caller's providers, sources, or executable files. Instance-dependent
 checks still run when the deployment is resolved. `reiny check schema.yaml`
@@ -1471,7 +1339,7 @@ carry data:
 - With `on_failure: suspend_deployment` on any module, every module is stopped
   instead of one end, at the same moment as above.
 
-Component deployments (`component_hosts`) replace whole hosts; see
+Component deployments (`hosts`) replace whole hosts; see
 [Repeating `apply` on a component deployment](#repeating-apply-on-a-component-deployment).
 
 ### A recorder in a deployment
@@ -1726,14 +1594,14 @@ without `--init`. `docker stop` then stops the modules with their cleanup. Give 
 `-t 25`: its default of 10 s can end in SIGKILL.
 
 ```dockerfile
-CMD ["reiny", "run", "/app/main.yaml"]
+CMD ["reiny", "run", "/app/deployment.yaml"]
 ```
 
 Under systemd, give the service that runs `reiny run` or `reiny apply` in the
 foreground `KillMode=mixed`:
 
 ```ini
-ExecStart=/usr/bin/reiny run /app/main.yaml
+ExecStart=/usr/bin/reiny run /app/deployment.yaml
 KillMode=mixed
 ```
 
@@ -1753,8 +1621,8 @@ what is left:
 ```ini
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/reiny apply --detach /app/main.yaml
-ExecStop=/usr/bin/reiny stop /app/main.yaml
+ExecStart=/usr/bin/reiny apply --detach /app/deployment.yaml
+ExecStop=/usr/bin/reiny stop /app/deployment.yaml
 ```
 
 Such a unit stays `active` when the deployment stops later by itself.
@@ -1882,3 +1750,41 @@ answer `status`.
   update), hosts over SSH (an unresolved remote run refuses the start already), a
   container that shares neither directory, and Windows, where the job object ends the
   modules with their owner. On file systems without `flock` semantics this is untried.
+
+## The engine of a version 5 deployment
+
+A version 5 deployment names its engine (`engine`) and, per call or host, the settings file
+of it (`engine_config`). The launcher starts a module with `--engine <id>` and, where there is
+a file, `--engine-config <path>`, and an owned child is given the same. A host is given only
+`--engine <id>`: its settings reach it through the host protocol.
+
+- A program built on another engine ends before it opens it.
+- A readiness report that names another engine, or none, is an invalid report: the module
+  is stopped, not restarted, and `on_failure` decides what happens to the rest. An owned
+  child is checked by its parent in the same way.
+- The bindings of such a deployment have version 4. A program built with reiny 0.12 refuses
+  them before it opens its engine. Rebuild every program before you move to version 5.
+
+One case is not covered: a program that opens its engine itself, before it reads the
+bindings, is on the bus until it reads them. It ignores `--engine` and `--engine-config`, so
+it is there with the default settings of its engine.
+
+The `reiny` CLI watches `zenoh` deployments only, and refuses another `engine`.
+
+## The bundle of a version 5 deployment
+
+The root of the bundle is `deployment.yaml`, and each module has its `main.yaml` below
+`modules/`. A leaf is copied as it is; in a composite only the `source` of each call changes.
+The root says everything else: each call of the root that has binaries gets a `bin_dir`
+provider of its own at `bin/<call>`, and `config` and `engine_config` name the bundled copies
+under `configs/`.
+
+The modules below one composite call share that directory. A file they have alike is copied
+once. Two files of the same name that differ (a library of two workspaces, for example) make
+`bundle` fail, although `apply` runs the deployment: call those modules from the root.
+
+Besides the manifests, the bundle carries the directory of each module that has a binary, the
+configs with their assets, and the engine settings. Nothing else is carried: not the other
+files in the directory of a composite, not a directory outside of every module, and not the
+files in the directory of the root unless it is the directory of a module. A program that reads one of them by a relative path
+bundles well and fails when it runs.

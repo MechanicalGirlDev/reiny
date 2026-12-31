@@ -160,59 +160,66 @@ impl Deployment {
         })
     }
 
+    /// What the shell of a module of `describe` runs.
+    fn script(&self, module: &str, behaviour: Behaviour, report: &Value) -> String {
+        let deliver = format!(
+            "printf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
+             mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600"
+        );
+        let script = match behaviour {
+            Behaviour::Healthy | Behaviour::Producer | Behaviour::Consumer(_) => deliver,
+            Behaviour::GatedConsumer(_) => format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done; {deliver}",
+                self.report_gate().display()
+            ),
+            Behaviour::Broken | Behaviour::BrokenAndSuspending => "exit 7".into(),
+            Behaviour::Silent => "exec sleep 600".into(),
+            Behaviour::BrokenOnce => {
+                let tried = self.root.path().join(format!("{module}.tried"));
+                let tried = tried.display();
+                format!("if [ -e '{tried}' ]; then {deliver}; else : > '{tried}'; exit 7; fi")
+            }
+        };
+        // `exec` keeps the PID, so the file names the module process.
+        let pid_file = self.pid_file(module);
+        format!("echo $$ > '{}'; {script}", pid_file.display())
+    }
+
     /// Declare the deployment `name` to consist of `modules`.
     fn describe_as(&mut self, name: &str, modules: &[(&str, Behaviour)]) -> Result<()> {
         let mut calls = serde_json::Map::new();
         for (module, behaviour) in modules {
             let namespace = format!("{name}/{module}");
-            let (mut manifest, report) = ports(name, &namespace, *behaviour);
-            let mut call = manifest.clone();
-            call["source"] = (*module).into();
+            let (manifest, mut report) = ports(name, &namespace, *behaviour);
+            report["version"] = 4.into();
+            report["engine"] = "zenoh".into();
+            let script = self.script(module, *behaviour, &report);
+            let mut call = json!({
+                "source": *module, "args": ["-c", script], "restart": "manual",
+            });
+            if matches!(behaviour, Behaviour::BrokenOnce) {
+                call["restart"] = "on_failure".into();
+            }
+            if matches!(behaviour, Behaviour::BrokenAndSuspending) {
+                call["on_failure"] = "suspend_deployment".into();
+            }
             if matches!(
                 behaviour,
                 Behaviour::Consumer(_) | Behaviour::GatedConsumer(_)
             ) {
-                call["in"]["value"]["from"] = "producer.value".into();
+                call["in"]["value"] = "producer.value".into();
+            }
+            // The call says how it runs, the leaf what it is.
+            let mut leaf = json!({"version": 5, "impl": {"bin": "module"}});
+            for side in ["in", "out"] {
+                if manifest.get(side).is_some() {
+                    leaf[side]["value"] = manifest[side]["value"]["type"].clone();
+                }
             }
             calls.insert((*module).into(), call);
-            let deliver = format!(
-                "printf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
-                 mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600"
-            );
-            let script = match behaviour {
-                Behaviour::Healthy | Behaviour::Producer | Behaviour::Consumer(_) => deliver,
-                Behaviour::GatedConsumer(_) => format!(
-                    "while [ ! -e '{}' ]; do sleep 0.01; done; {deliver}",
-                    self.report_gate().display()
-                ),
-                Behaviour::Broken | Behaviour::BrokenAndSuspending => "exit 7".into(),
-                Behaviour::Silent => "exec sleep 600".into(),
-                Behaviour::BrokenOnce => {
-                    let tried = self.root.path().join(format!("{module}.tried"));
-                    let tried = tried.display();
-                    format!("if [ -e '{tried}' ]; then {deliver}; else : > '{tried}'; exit 7; fi")
-                }
-            };
-            // `exec` keeps the PID, so the file names the module process.
-            let pid_file = self.pid_file(module);
-            let script = format!("echo $$ > '{}'; {script}", pid_file.display());
-            let mut run = json!({
-                "provider": "local", "bin": "module", "args": ["-c", script], "restart": "manual",
-            });
-            if matches!(behaviour, Behaviour::BrokenOnce) {
-                run["restart"] = "on_failure".into();
-            }
-            if matches!(behaviour, Behaviour::BrokenAndSuspending) {
-                run["on_failure"] = "suspend_deployment".into();
-            }
             let directory = self.root.path().join(module);
             std::fs::create_dir_all(&directory)?;
-            manifest["version"] = 3.into();
-            manifest["run"] = run;
-            std::fs::write(
-                directory.join("main.yaml"),
-                serde_yaml::to_string(&manifest)?,
-            )?;
+            std::fs::write(directory.join("main.yaml"), serde_yaml::to_string(&leaf)?)?;
             let key = format!("reiny/v3/{}/{namespace}/@ready", self.name);
             self.ready.push(
                 self.session
@@ -222,17 +229,83 @@ impl Deployment {
                     .map_err(anyhow::Error::msg)?,
             );
         }
+        self.write_engine_settings()?;
+        let root = json!({
+            "version": 5, "deployment": name, "domain": self.name,
+            "engine": "zenoh", "engine_config": "engine.json",
+            "providers": {"local": {"bin_dir": "bin"}},
+            "modules": calls,
+        });
         std::fs::write(
             self.root.path().join("main.yaml"),
-            serde_yaml::to_string(&json!({
-                "version": 3, "deployment": name, "domain": self.name,
-                "providers": { "local": {
-                    "type": "process", "bin_dir": "bin",
-                    "zenoh_config": "zenoh.json", "connect": [self.endpoint],
-                }},
-                "modules": calls,
-            }))?,
+            serde_yaml::to_string(&root)?,
         )?;
+        Ok(())
+    }
+
+    /// Only `engine_config` says where the bus of a version 5 deployment is.
+    fn write_engine_settings(&self) -> Result<()> {
+        std::fs::write(
+            self.root.path().join("engine.json"),
+            json!({
+                "connect": {"endpoints": [self.endpoint]},
+                "scouting": {"multicast": {"enabled": false}}
+            })
+            .to_string(),
+        )?;
+        Ok(())
+    }
+
+    /// Change how the root calls `module`.
+    fn edit_call(&self, module: &str, edit: impl FnOnce(&mut Value)) -> Result<()> {
+        let path = self.root.path().join("main.yaml");
+        let mut root: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        edit(&mut root["modules"][module]);
+        std::fs::write(path, serde_yaml::to_string(&root)?)?;
+        Ok(())
+    }
+
+    /// Have `module` built by Cargo from a package whose build script runs `script`.
+    fn build_slowly(&self, module: &str, script: &str) -> Result<()> {
+        let path = self.root.path().join("main.yaml");
+        let mut root: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+        root["providers"]["built"] = json!({"cargo": {"profile": "dev"}});
+        for (name, call) in root["modules"].as_object_mut().context("modules")? {
+            call["provider"] = if name == module { "built" } else { "local" }.into();
+        }
+        std::fs::write(path, serde_yaml::to_string(&root)?)?;
+        let directory = self.root.path().join(module);
+        std::fs::create_dir_all(directory.join("src"))?;
+        for (file, text) in [
+            (
+                "Cargo.toml",
+                "[package]\nname = \"module\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+                 [workspace]\n"
+                    .to_owned(),
+            ),
+            // It stands for the shell, as `bin/module` does.
+            (
+                "src/main.rs",
+                "fn main() {\n    use std::os::unix::process::CommandExt;\n    \
+                 let arguments = std::env::args_os().skip(1);\n    \
+                 panic!(\"{}\", std::process::Command::new(\"/bin/sh\").args(arguments).exec());\n}\n"
+                    .to_owned(),
+            ),
+            (
+                "build.rs",
+                format!(
+                    "fn main() {{\n    std::process::Command::new(\"/bin/sh\")\n        \
+                     .args([\"-c\", {script:?}])\n        .status()\n        .unwrap();\n}}\n"
+                ),
+            ),
+        ] {
+            std::fs::write(directory.join(file), text)?;
+        }
+        let locked = Command::new(env!("CARGO"))
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(directory)
+            .output()?;
+        ensure!(locked.status.success(), "{}", stderr(&locked));
         Ok(())
     }
 
@@ -885,17 +958,7 @@ fn ctrl_c_while_building_leaves_the_new_plan_unapplied() -> Result<()> {
     let healthy = deployment.start_healthy()?;
     let building = deployment.root.path().join("building");
     let script = format!("touch '{}' && exec sleep 600", building.display());
-    std::fs::write(
-        deployment.root.path().join("healthy/main.yaml"),
-        serde_yaml::to_string(&json!({
-            "version": 3,
-            "run": { "provider": "local", "bin": "module" },
-            "build": {
-                "type": "command", "argv": ["/bin/sh", "-c", script],
-                "outputs": { "module": "module" },
-            },
-        }))?,
-    )?;
+    deployment.build_slowly("healthy", &script)?;
     let apply = spawn(
         &deployment,
         &["apply", "--detach", "--ready-timeout", READY],
@@ -1100,6 +1163,537 @@ fn a_stop_request_dated_later_than_now_refuses_a_prepared_apply_until_the_next_s
     let stopped = reiny_in(&deployment, &["stop"]).output()?;
     ensure!(stopped.status.success(), "{}", stderr(&stopped));
     wait_gone(again)
+}
+
+/// A clock that was set back leaves a stop request dated ahead of it, which reads as just
+/// asked for. The `apply` it refuses says so, and another `reiny stop` renews the request.
+#[test]
+fn a_stop_request_dated_later_than_now_says_how_to_renew_it() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.start_healthy()?;
+    let prepared = reiny_in(&deployment, &["prepare", ".", "--out", "plan.json"]).output()?;
+    ensure!(prepared.status.success(), "{}", stderr(&prepared));
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    let note = deployment.root.path().join(".reiny/stop-request");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&note)?
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))?;
+    let apply = [
+        "apply",
+        "--detach",
+        "--prepared",
+        "plan.json",
+        "--ready-timeout",
+        READY,
+    ];
+
+    let refused = reiny_in(&deployment, &apply).output()?;
+
+    let message = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(130), "{message}");
+    assert!(
+        message.contains("dated later than now") && message.contains("`reiny stop` once more"),
+        "{message}"
+    );
+    // Nothing runs, which `stop` reports as a failure; it renews the request all the same.
+    let again = deployment.command(&["stop"]).output()?;
+    assert!(
+        stderr(&again).contains("no live owner"),
+        "{}",
+        stderr(&again)
+    );
+    let applied = reiny_in(&deployment, &apply).output()?;
+    assert!(applied.status.success(), "{}", stderr(&applied));
+    Ok(())
+}
+
+/// What a version 5 module of these tests does once started.
+#[derive(Clone, Copy)]
+enum Five {
+    /// Reports the engine it is said to use, if any, and keeps running.
+    Reports(Option<&'static str>),
+    /// Keeps running without ever reporting.
+    Silent,
+    /// Ends as a program built with an older reiny does on bindings it does not know.
+    Old,
+}
+
+impl Deployment {
+    /// Declare a version 5 deployment of `modules` under the same name and directory, with
+    /// `on_failure` for each. Only `engine_config` says where the bus is.
+    fn describe_five(&mut self, modules: &[(&str, Five)], on_failure: &str) -> Result<()> {
+        self.write_engine_settings()?;
+        let root = self.root.path();
+        let mut calls = serde_json::Map::new();
+        for (module, behaviour) in modules {
+            let namespace = format!("{}/{module}", self.name);
+            let file = |extension: &str| root.join(format!("{module}.{extension}"));
+            let body = match behaviour {
+                Five::Reports(engine) => {
+                    let (_, mut report) = ports(&self.name, &namespace, Behaviour::Healthy);
+                    if let Some(engine) = engine {
+                        report["version"] = 4.into();
+                        report["engine"] = (*engine).into();
+                    }
+                    format!(
+                        "printf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
+                         mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600"
+                    )
+                }
+                Five::Silent => "exec sleep 600".into(),
+                Five::Old => "echo 'Error: unsupported module bindings version' >&2; exit 1".into(),
+            };
+            let script = format!(
+                "echo $$ > '{}'; echo \"$0 $*\" >> '{}'; {body}",
+                file("pid").display(),
+                file("argv").display()
+            );
+            calls.insert(
+                (*module).into(),
+                json!({
+                    "source": format!("{module}-five"), "args": ["-c", script],
+                    "restart": "on_failure", "on_failure": on_failure,
+                }),
+            );
+            let directory = root.join(format!("{module}-five"));
+            std::fs::create_dir_all(&directory)?;
+            std::fs::write(
+                directory.join("main.yaml"),
+                "version: 5\nimpl: {bin: module}\n",
+            )?;
+            let key = format!("reiny/v3/{}/{namespace}/@ready", self.name);
+            self.ready.push(
+                self.session
+                    .liveliness()
+                    .declare_token(key)
+                    .wait()
+                    .map_err(anyhow::Error::msg)?,
+            );
+        }
+        std::fs::write(
+            root.join("main.yaml"),
+            serde_yaml::to_string(&json!({
+                "version": 5, "deployment": self.name, "domain": self.name,
+                "engine": "zenoh", "engine_config": "engine.json",
+                "providers": {"local": {"bin_dir": "bin"}},
+                "modules": Value::Object(calls),
+            }))?,
+        )?;
+        Ok(())
+    }
+
+    fn starts(&self, module: &str) -> Result<usize> {
+        Ok(
+            std::fs::read_to_string(self.root.path().join(format!("{module}.argv")))?
+                .lines()
+                .count(),
+        )
+    }
+}
+
+#[test]
+fn a_module_is_given_the_engine_its_settings_and_bindings_of_version_4() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe_five(&[("healthy", Five::Reports(Some("zenoh")))], "report")?;
+    let applied = deployment.apply(READY)?;
+
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let status = deployment.status()?;
+    let pid = deployment.pid(&status, "healthy")?;
+    let root = deployment.root.path();
+    let arguments = std::fs::read_to_string(root.join("healthy.argv"))?;
+    assert!(
+        arguments.contains("--engine zenoh --engine-config "),
+        "{arguments}"
+    );
+    assert!(!arguments.contains("--zenoh-config"), "{arguments}");
+    let bindings = arguments
+        .split_whitespace()
+        .skip_while(|argument| *argument != "--module-bindings")
+        .nth(1)
+        .context("bindings")?;
+    let bindings: Value = serde_json::from_slice(&std::fs::read(bindings)?)?;
+    assert_eq!(bindings["version"], 4);
+    deployment.stop_leaves_nothing(pid)
+}
+
+/// Another engine or none named: the module is stopped at once and not restarted, and what
+/// ran beside it keeps running, as with any invalid report.
+#[test]
+fn a_module_that_reports_no_or_another_engine_never_becomes_ready() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = ("healthy", Five::Reports(Some("zenoh")));
+    deployment.describe_five(&[healthy], "report")?;
+    let applied = deployment.apply(READY)?;
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let kept = deployment.pid(&deployment.status()?, "healthy")?;
+
+    for (module, engine, told) in [
+        ("other", Some("link"), "module reported `link`"),
+        ("none", None, "module reported no engine id"),
+    ] {
+        deployment.describe_five(&[healthy, (module, Five::Reports(engine))], "report")?;
+
+        let applied = deployment.apply(NEVER_READY)?;
+
+        let message = stderr(&applied);
+        assert!(!applied.status.success(), "{module}: {message}");
+        assert!(
+            message.contains("configures engine `zenoh`") && message.contains(told),
+            "{module}: {message}"
+        );
+        wait_gone(deployment.written_pid(module)?)?;
+        assert_eq!(deployment.starts(module)?, 1, "{module}");
+        assert_eq!(deployment.pid(&deployment.status()?, "healthy")?, kept);
+        assert!(alive(kept)?);
+    }
+
+    // Without a report it is never ready; the owner gives it up as it does any module.
+    deployment.describe_five(&[healthy, ("silent", Five::Silent)], "report")?;
+    let applied = deployment.apply(NEVER_READY)?;
+    assert!(!applied.status.success(), "{}", stderr(&applied));
+    let silent = deployment.written_pid("silent")?;
+    let deadline = Instant::now() + PATIENCE * 3;
+    while alive(silent)? {
+        let phase = deployment.status()?.modules[&format!("{}/silent", deployment.name)].phase;
+        ensure!(
+            phase != DeploymentPhase::Ready,
+            "a silent module became ready"
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "the silent module is still running"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(alive(kept)?);
+    deployment.stop_leaves_nothing(kept)
+}
+
+#[test]
+fn a_wrong_engine_suspends_where_on_failure_says_so() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = ("healthy", Five::Reports(Some("zenoh")));
+    deployment.describe_five(&[healthy], "report")?;
+    let applied = deployment.apply(READY)?;
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let kept = deployment.pid(&deployment.status()?, "healthy")?;
+    deployment.describe_five(
+        &[healthy, ("other", Five::Reports(Some("link")))],
+        "suspend_deployment",
+    )?;
+
+    let applied = deployment.apply(NEVER_READY)?;
+
+    assert!(!applied.status.success(), "{}", stderr(&applied));
+    wait_gone(kept)?;
+    wait_gone(deployment.written_pid("other")?)
+}
+
+/// A program of an older reiny ends on the bindings, before it opens anything.
+#[test]
+fn a_program_that_refuses_the_bindings_is_told_to_be_rebuilt() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe_five(&[("old", Five::Old)], "report")?;
+
+    let applied = deployment.apply(READY)?;
+
+    let message = stderr(&applied);
+    assert!(!applied.status.success());
+    assert!(
+        message.contains("rebuild it with this release of reiny"),
+        "{message}"
+    );
+    Ok(())
+}
+
+/// The advice to rebuild is for what a program of an older reiny says about the bindings of
+/// a version 5 deployment, and for nothing else.
+#[test]
+fn only_a_refusal_of_version_5_bindings_is_told_to_be_rebuilt() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe_five(&[("broken", Five::Silent)], "report")?;
+    let path = deployment.root.path().join("main.yaml");
+    let mut manifest: Value = serde_yaml::from_slice(&std::fs::read(&path)?)?;
+    let script = "exit 7";
+    manifest["modules"]["broken"]["args"] = json!(["-c", script]);
+    std::fs::write(&path, serde_yaml::to_string(&manifest)?)?;
+
+    let applied = deployment.apply(READY)?;
+
+    let message = stderr(&applied);
+    assert!(!applied.status.success(), "{script}");
+    assert!(message.contains("exit status: 7"), "{script}: {message}");
+    assert!(!message.contains("rebuild"), "{script}: {message}");
+    Ok(())
+}
+
+/// A prepared file is held to what the CLI can watch, as a manifest is.
+#[test]
+fn a_prepared_file_of_an_engine_the_cli_cannot_watch_is_refused() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    deployment.describe_five(&[("healthy", Five::Reports(Some("link")))], "report")?;
+    let root = deployment.root.path().to_owned();
+    let path = root.join("main.yaml");
+    let text = std::fs::read_to_string(&path)?.replace("engine: zenoh", "engine: link");
+    std::fs::write(&path, text)?;
+    reiny_launch::DeploymentPlan::load(&root, false)?
+        .prepare()?
+        .write_file(&root.join("plan.json"))?;
+
+    let refused = reiny_in(
+        &deployment,
+        &["apply", "--detach", "--prepared", "plan.json"],
+    )
+    .args(["--ready-timeout", READY])
+    .output()?;
+
+    assert!(!refused.status.success());
+    let message = stderr(&refused);
+    assert!(message.contains("only watch `zenoh`"), "{message}");
+    assert!(alive(healthy)?, "{message}");
+    deployment.stop_leaves_nothing(healthy)
+}
+
+/// The owner watches the bus that the `engine_config` names now, not the one it named.
+#[test]
+fn a_changed_engine_config_is_what_the_owner_watches() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = [("healthy", Five::Reports(Some("zenoh")))];
+    deployment.describe_five(&healthy, "report")?;
+    let applied = deployment.apply(READY)?;
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let first = deployment.pid(&deployment.status()?, "healthy")?;
+
+    // Another bus, on which alone the module is seen from now on.
+    let mut other = Deployment::new()?;
+    std::mem::swap(&mut deployment.session, &mut other.session);
+    std::mem::swap(&mut deployment.endpoint, &mut other.endpoint);
+    deployment.ready.clear();
+    deployment.describe_five(&healthy, "report")?;
+    let applied = deployment.apply(READY)?;
+
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let again = deployment.pid(&deployment.status()?, "healthy")?;
+    assert!(again != first && !alive(first)? && alive(again)?);
+    deployment.stop_leaves_nothing(again)
+}
+
+/// A bundle that was moved is a deployment like any other: the engine of its modules is
+/// checked, and `stop` ends it.
+#[test]
+fn a_moved_bundle_of_version_5_is_held_to_its_engine() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe_five(&[("healthy", Five::Reports(Some("zenoh")))], "report")?;
+    let elsewhere = tempfile::tempdir()?;
+    let made = elsewhere.path().join("made");
+    let bundled = reiny_in(&deployment, &["bundle", ".", "--out"])
+        .arg(&made)
+        .output()?;
+    ensure!(bundled.status.success(), "{}", stderr(&bundled));
+    let moved = elsewhere.path().join("moved");
+    std::fs::rename(&made, &moved)?;
+    let launcher = |arguments: &[&str]| {
+        Command::new(moved.join("reiny"))
+            .args(arguments)
+            .arg(&moved)
+            .output()
+    };
+
+    let applied = launcher(&["apply", "--detach", "--ready-timeout", READY])?;
+
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let pid = deployment.written_pid("healthy")?;
+    let arguments = std::fs::read_to_string(deployment.root.path().join("healthy.argv"))?;
+    let frozen = moved.canonicalize()?.join(".reiny/config");
+    assert!(
+        arguments.contains(&format!(
+            "--engine zenoh --engine-config {}",
+            frozen.display()
+        )),
+        "{arguments}"
+    );
+    let stopped = launcher(&["stop"])?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    wait_gone(pid)?;
+
+    let root = moved.join("deployment.yaml");
+    let text = std::fs::read_to_string(&root)?.replace(r#""engine":"zenoh""#, r#""engine":"link""#);
+    std::fs::write(&root, text)?;
+    let refused = launcher(&["apply", "--detach", "--ready-timeout", NEVER_READY])?;
+    let message = stderr(&refused);
+    let _ = launcher(&["stop"])?;
+    assert!(!refused.status.success(), "{message}");
+    assert!(message.contains("module reported `link`"), "{message}");
+    Ok(())
+}
+
+/// The modules below a composite share a directory of binaries, each in its wrapper: bundling
+/// that bundle wraps each native file again, and the result starts.
+#[test]
+fn a_bundle_of_a_bundle_of_two_binaries_starts() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe_five(&[], "report")?;
+    let root = deployment.root.path().to_owned();
+    let name = deployment.name.clone();
+    std::fs::write(
+        root.join("main.yaml"),
+        format!(
+            "version: 5\ndeployment: {name}\ndomain: {name}\nengine: zenoh\n\
+             engine_config: engine.json\nproviders: {{local: {{bin_dir: two}}}}\n\
+             modules: {{pair: {{source: pair}}}}\n"
+        ),
+    )?;
+    for directory in ["pair", "ping", "pong", "two"] {
+        std::fs::create_dir(root.join(directory))?;
+    }
+    std::fs::write(
+        root.join("pair/main.yaml"),
+        "version: 5\nmodules: {ping: {source: ../ping}, pong: {source: ../pong}}\n",
+    )?;
+    for bin in ["ping", "pong"] {
+        std::fs::write(
+            root.join(bin).join("main.yaml"),
+            format!("version: 5\nimpl: {{bin: {bin}}}\n"),
+        )?;
+        let namespace = format!("{name}/pair/{bin}");
+        let (_, mut report) = ports(&name, &namespace, Behaviour::Healthy);
+        report["version"] = 4.into();
+        report["engine"] = "zenoh".into();
+        let script = root.join("two").join(bin);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf %s '{report}' > \"$REINY_MODULE_REPORT.tmp\" && \
+                 mv \"$REINY_MODULE_REPORT.tmp\" \"$REINY_MODULE_REPORT\" && exec sleep 600\n",
+                root.join(format!("{bin}.pid")).display()
+            ),
+        )?;
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        deployment.ready.push(
+            deployment
+                .session
+                .liveliness()
+                .declare_token(format!("reiny/v3/{name}/{namespace}/@ready"))
+                .wait()
+                .map_err(anyhow::Error::msg)?,
+        );
+    }
+    let elsewhere = tempfile::tempdir()?;
+    let (once, twice) = (
+        elsewhere.path().join("once"),
+        elsewhere.path().join("twice"),
+    );
+    for (from, to) in [(&root, &once), (&once, &twice)] {
+        let bundled = Command::new(BIN)
+            .arg("bundle")
+            .arg(from)
+            .arg("--out")
+            .arg(to)
+            .output()?;
+        ensure!(bundled.status.success(), "{}", stderr(&bundled));
+    }
+    // Each is wrapped again, once: nothing of the wrapper of the first bundle is left over.
+    for bin in ["ping", "pong"] {
+        let native = twice.join("bin/pair").join(format!("{bin}.runtime.so"));
+        assert_eq!(
+            std::fs::read(native)?,
+            std::fs::read(root.join("two").join(bin))?
+        );
+        assert!(
+            !twice
+                .join("bin/pair")
+                .join(format!("{bin}.runtime.so.runtime.so"))
+                .exists()
+        );
+    }
+    std::fs::remove_file(root.join("ping.pid")).ok();
+    let launcher = |arguments: &[&str]| {
+        Command::new(twice.join("reiny"))
+            .args(arguments)
+            .arg(&twice)
+            .output()
+    };
+
+    let applied = launcher(&["apply", "--detach", "--ready-timeout", READY])?;
+
+    ensure!(applied.status.success(), "{}", stderr(&applied));
+    let pids = [
+        deployment.written_pid("ping")?,
+        deployment.written_pid("pong")?,
+    ];
+    let stopped = launcher(&["stop"])?;
+    ensure!(stopped.status.success(), "{}", stderr(&stopped));
+    for pid in pids {
+        wait_gone(pid)?;
+    }
+    Ok(())
+}
+
+/// A host says why it ends in its own output only; `status` shows the last of it.
+#[test]
+fn a_host_that_ends_before_it_connects_shows_why() -> Result<()> {
+    let deployment = Deployment::new()?;
+    let root = deployment.root.path();
+    std::fs::create_dir(root.join("part"))?;
+    std::fs::write(
+        root.join("part/main.yaml"),
+        "version: 5\nimpl: {component: part, revision: \"1\"}\n",
+    )?;
+    let host = root.join("bin/host");
+    std::fs::write(
+        &host,
+        format!(
+            "#!/bin/sh\necho \"$*\" > '{}'\necho 'no such device here' >&2\nexit 3\n",
+            root.join("host.argv").display()
+        ),
+    )?;
+    std::fs::set_permissions(&host, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+    std::fs::write(
+        root.join("main.yaml"),
+        format!(
+            "version: 5\ndeployment: {}\nengine: zenoh\nproviders: {{p: {{bin_dir: bin}}}}\n\
+             hosts: {{h: {{bin: host}}}}\nmodules: {{part: {{source: part, host: h}}}}\n",
+            deployment.name
+        ),
+    )?;
+
+    let applied = deployment.apply(READY)?;
+
+    let message = stderr(&applied);
+    assert!(!applied.status.success());
+    assert!(message.contains("no such device here"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("host.argv"))?.trim(),
+        "--engine zenoh"
+    );
+    Ok(())
+}
+
+/// What the CLI cannot watch is refused before anything is built or started.
+#[test]
+fn an_engine_the_cli_cannot_watch_is_refused() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    let healthy = deployment.start_healthy()?;
+    deployment.describe_five(&[("healthy", Five::Reports(Some("link")))], "report")?;
+    let path = deployment.root.path().join("main.yaml");
+    let text = std::fs::read_to_string(&path)?.replace("engine: zenoh", "engine: link");
+    std::fs::write(&path, text)?;
+
+    for arguments in [&["plan"] as &[&str], &["apply", "--detach"]] {
+        let refused = deployment.command(arguments).output()?;
+        let message = stderr(&refused);
+        assert!(!refused.status.success(), "{arguments:?}");
+        assert!(
+            message.contains("`link`") && message.contains("only watch `zenoh`"),
+            "{arguments:?}: {message}"
+        );
+        assert!(alive(healthy)?, "{arguments:?}");
+    }
+    deployment.stop_leaves_nothing(healthy)
 }
 
 /// The message of an `apply` that a `reiny stop` overtook.
@@ -1595,7 +2189,7 @@ fn stop_reads_the_deployment_name_as_the_loader_does() -> Result<()> {
     let healthy = deployment.start_healthy()?;
     let other = deployment.root.path().join("other.yaml");
     for name in ["2", "true", "1.5"] {
-        std::fs::write(&other, format!("version: 3\ndeployment: {name}\n"))?;
+        std::fs::write(&other, format!("version: 5\ndeployment: {name}\n"))?;
         let refused = reiny_in(&deployment, &["stop", "other.yaml"]).output()?;
         let message = stderr(&refused);
         assert_eq!(refused.status.code(), Some(1), "{name}: {message}");
@@ -1632,13 +2226,7 @@ fn apply_held_in_its_build(deployment: &Deployment) -> Result<Running> {
         building.display(),
         root.join("go").display()
     );
-    let manifest = root.join("healthy/main.yaml");
-    let mut module: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
-    module["build"] = serde_yaml::to_value(json!({
-        "type": "command", "argv": ["/bin/sh", "-c", script],
-        "outputs": { "module": "module" },
-    }))?;
-    std::fs::write(&manifest, serde_yaml::to_string(&module)?)?;
+    deployment.build_slowly("healthy", &script)?;
     let apply = spawn(deployment, &["apply", "--detach", "--ready-timeout", READY])?;
     wait_until("the builder", || Ok(building.exists()))?;
     Ok(apply)
@@ -1713,11 +2301,10 @@ fn the_record_of_a_stopped_deployment_refuses_nothing() -> Result<()> {
 fn the_record_of_completed_tasks_refuses_nothing() -> Result<()> {
     let mut deployment = Deployment::new()?;
     deployment.describe(&[("healthy", Behaviour::Healthy)])?;
-    let manifest = deployment.root.path().join("healthy/main.yaml");
-    let mut module: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
-    module["run"]["kind"] = "task".into();
-    module["run"]["args"] = serde_yaml::to_value(["-c", "exit 0"])?;
-    std::fs::write(&manifest, serde_yaml::to_string(&module)?)?;
+    deployment.edit_call("healthy", |call| {
+        call["kind"] = "task".into();
+        call["args"] = json!(["-c", "exit 0"]);
+    })?;
     let applied = deployment.apply(READY)?;
     ensure!(applied.status.success(), "apply: {}", stderr(&applied));
     let root = deployment.root.path();
@@ -1744,11 +2331,9 @@ fn reach(deployment: &mut Deployment, phase: DeploymentPhase) -> Result<Option<u
         DeploymentPhase::Failed => {}
         DeploymentPhase::Suspended => {
             // Ready first: a failure during an `apply` would make that stop everything.
-            let manifest = deployment.root.path().join("healthy/main.yaml");
-            let mut module: serde_yaml::Value =
-                serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
-            module["run"]["on_failure"] = "suspend_deployment".into();
-            std::fs::write(&manifest, serde_yaml::to_string(&module)?)?;
+            deployment.edit_call("healthy", |call| {
+                call["on_failure"] = "suspend_deployment".into();
+            })?;
             let applied = deployment.apply(READY)?;
             ensure!(applied.status.success(), "apply: {}", stderr(&applied));
             healthy = deployment.pid(&deployment.status()?, "healthy")?;

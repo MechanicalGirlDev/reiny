@@ -134,6 +134,8 @@ impl Hosted {
             transport,
             remote,
             gate,
+            desired,
+            directory.join("stderr.log"),
         );
         self.register(deployment, name, session, pid, generation)?;
         if let Some((mut writer, bootstrap)) = local_bootstrap {
@@ -187,6 +189,8 @@ impl Hosted {
             transport,
             None,
             None,
+            desired,
+            launcher.directory(generation).join("stderr.log"),
         );
         self.register(deployment, &name, session, pid, generation)?;
         pipe.write_all(&bootstrap)?;
@@ -203,7 +207,10 @@ impl Hosted {
         transport: protocol::TransportSettings,
         remote: Option<super::super::remote::RemoteOwnership>,
         gate: Option<super::super::remote::Gate>,
+        desired: &PreparedDeployment,
+        log: std::path::PathBuf,
     ) -> Session {
+        let engine = desired.engine.clone();
         Session {
             door: Some(super::door::Door::new(listener)),
             channel: None,
@@ -211,6 +218,8 @@ impl Hosted {
             nonce: Some(nonce),
             assignments,
             transport,
+            engine,
+            log,
             phase: Phase::Authenticating,
             reports: BTreeSet::new(),
             startup_deadline: self.deadline,
@@ -296,7 +305,7 @@ pub(in crate::deployment) fn stage(
     let assignments = assignments(desired, &name)?;
     let transport = assignment::transport(host, desired)?;
     std::fs::create_dir_all(directory)?;
-    let mut command = local_command(host, directory)?;
+    let mut command = local_command(host, directory, desired.engine.as_deref())?;
     let (reader, pipe) = std::io::pipe()?;
     complete(&mut command, reader, directory)?;
     Ok(Staged {
@@ -331,8 +340,15 @@ fn endpoint() -> Result<(protocol::Nonce, Arc<TcpListener>)> {
     Ok((protocol::Nonce::new(secret), Arc::new(listener)))
 }
 
-fn local_command(host: &crate::PreparedComponentHost, directory: &Path) -> Result<Command> {
+fn local_command(
+    host: &crate::PreparedComponentHost,
+    directory: &Path,
+    engine: Option<&str>,
+) -> Result<Command> {
     let mut command = Command::new(&host.executable);
+    if let Some(engine) = engine {
+        command.arg("--engine").arg(engine);
+    }
     command
         .current_dir(&host.module_dir)
         .env("REINY_BUNDLE_DIR", &host.bundle_dir)
@@ -389,8 +405,14 @@ fn launch(
     let mut remote = None;
     let mut stdout_reader = None;
     let command = if let Some(target) = target {
-        let (mut command, target_digest) =
-            target.command(host, desired, assignments, directory, local_port)?;
+        let (mut command, target_digest) = target.command(
+            host,
+            desired,
+            assignments,
+            directory,
+            local_port,
+            desired.engine.as_deref(),
+        )?;
         let record = super::super::remote::RemoteOwnership {
             identity: identity.clone(),
             target_digest,
@@ -406,7 +428,7 @@ fn launch(
         command.stdout(write);
         command
     } else {
-        local_command(host, directory)?
+        local_command(host, directory, desired.engine.as_deref())?
     };
     Ok(Launch {
         command,
@@ -425,6 +447,7 @@ mod tests {
     fn a_host_is_not_given_when_it_was_started() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let host = crate::prepared::PreparedComponentHost {
+            engine_config: None,
             module_dir: directory.path().to_owned(),
             executable: "true".into(),
             bundle_dir: directory.path().to_owned(),
@@ -433,7 +456,7 @@ mod tests {
             instances: Vec::new(),
             fingerprint: String::new(),
         };
-        let command = local_command(&host, directory.path())?;
+        let command = local_command(&host, directory.path(), None)?;
         let removed = command
             .get_envs()
             .any(|(name, value)| name == "REINY_SPAWNED" && value.is_none());

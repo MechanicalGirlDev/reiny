@@ -21,10 +21,29 @@ pub(crate) fn init(path: Option<&Path>, publish: Option<&str>, name: Option<&str
         Some(path) => path.to_path_buf(),
         None => std::env::current_dir().context("resolving current directory")?,
     };
+    refuse_earlier_version(&dir.join("main.yaml"))?;
     check_names(&dir, publish, name)?;
     std::fs::create_dir_all(&dir)?;
     scaffold(&dir, publish, name)?;
     out!("initialized module in {}", dir.display());
+    Ok(())
+}
+
+/// `init` keeps the files it finds, and a version 5 root beside an earlier `main.yaml` would
+/// describe no deployment.
+fn refuse_earlier_version(main: &Path) -> Result<()> {
+    let version = std::fs::read_to_string(main)
+        .ok()
+        .and_then(|text| serde_yaml::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("version").and_then(Value::as_u64));
+    if let Some(version @ (3 | 4)) = version {
+        bail!(
+            "{} is a version {version} manifest and `init` writes version 5, so nothing was \
+             written: see {}",
+            main.display(),
+            reiny_launch::MIGRATION
+        );
+    }
     Ok(())
 }
 
@@ -39,11 +58,31 @@ fn check_names(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<
             );
         }
     }
+    let [deployment, main] = reiny_launch::ROOT_MANIFESTS.map(|file| dir.join(file));
+    // `main.yaml` is the module of the directory, and cannot be the root as well.
+    let is_root = std::fs::read_to_string(&main).is_ok_and(|text| {
+        serde_yaml::from_str::<Value>(&text).is_ok_and(|value| value.get("deployment").is_some())
+    });
+    if is_root {
+        bail!(
+            "{} declares a deployment, and from version 5 main.yaml is the module of its \
+             directory: move the deployment to deployment.yaml, or run `init` in another \
+             directory",
+            main.display()
+        );
+    }
+    if deployment.is_file() && !main.is_file() {
+        bail!(
+            "{} is the root of this directory already, and `init` would write a main.yaml \
+             beside it; run it in another directory",
+            deployment.display()
+        );
+    }
     // Existing files are kept, so the name matters only where one is still to be written.
     let packaged = std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|text| {
         toml::from_str::<toml::Table>(&text).is_ok_and(|cargo| cargo.contains_key("package"))
     });
-    if packaged && dir.join("main.yaml").is_file() {
+    if packaged && main.is_file() && deployment.is_file() {
         return Ok(());
     }
     let proj = match name {
@@ -73,7 +112,7 @@ fn check_names(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<
 
 fn scaffold(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<()> {
     let proj = project_name(dir, name)?;
-    let locked = !write_cargo_toml(dir, &proj)? && dir.join("Cargo.lock").is_file();
+    write_cargo_toml(dir, &proj)?;
     // An existing package's binary defaults to its package name, not the directory name.
     let cargo: toml::Table = toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml"))?)?;
     let bin = cargo
@@ -81,10 +120,8 @@ fn scaffold(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<()>
         .and_then(|package| package.get("name"))
         .and_then(toml::Value::as_str)
         .context("Cargo.toml requires package.name")?;
-    write_if_absent(
-        &dir.join("main.yaml"),
-        &main_yaml(&proj, bin, publish, locked)?,
-    )?;
+    write_if_absent(&dir.join("deployment.yaml"), &root_yaml(&proj)?)?;
+    write_if_absent(&dir.join("main.yaml"), &leaf_yaml(bin, publish)?)?;
     write_if_absent(&dir.join("schema.yaml"), &schema_yaml(&proj, publish)?)?;
     write_if_absent(&dir.join("build.rs"), BUILD_RS)?;
     if let Some(ty) = publish {
@@ -97,6 +134,24 @@ fn scaffold(dir: &Path, publish: Option<&str>, name: Option<&str>) -> Result<()>
     }
     std::fs::create_dir_all(dir.join("src"))?;
     write_if_absent(&dir.join("src/main.rs"), &main_rs(publish))?;
+    // Last: Cargo needs a package with a target to resolve.
+    fetch(dir)
+}
+
+/// Make or complete `Cargo.lock`, which `apply` builds as it is.
+fn fetch(dir: &Path) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = std::process::Command::new(cargo)
+        .arg("fetch")
+        .current_dir(dir)
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        bail!(
+            "the files are written, but `cargo fetch` failed in {}: run it there before \
+             `reiny apply`, which needs the Cargo.lock it makes",
+            dir.display()
+        );
+    }
     Ok(())
 }
 
@@ -192,8 +247,7 @@ fn insert_dependency(doc: &mut Value, name: &str, version: &str, path: &str) -> 
     Ok(true)
 }
 
-/// Returns whether dependencies were added.
-fn write_cargo_toml(dir: &Path, proj: &str) -> Result<bool> {
+fn write_cargo_toml(dir: &Path, proj: &str) -> Result<()> {
     let path = dir.join("Cargo.toml");
     let existing = path.is_file();
     let mut doc: toml::Table = if existing {
@@ -202,7 +256,6 @@ fn write_cargo_toml(dir: &Path, proj: &str) -> Result<bool> {
     } else {
         toml::Table::new()
     };
-    let dependencies = dependency_tables(&doc);
     let package = doc
         .entry("package")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -248,11 +301,7 @@ fn write_cargo_toml(dir: &Path, proj: &str) -> Result<bool> {
         out!("merging missing Cargo.toml entries; existing values retained, formatting normalized");
     }
     std::fs::write(&path, rendered).with_context(|| format!("writing {}", path.display()))?;
-    Ok(dependencies != dependency_tables(&doc))
-}
-
-fn dependency_tables(doc: &toml::Table) -> [Option<toml::Value>; 2] {
-    ["dependencies", "build-dependencies"].map(|section| doc.get(section).cloned())
+    Ok(())
 }
 
 fn insert_dep(doc: &mut toml::Table, section: &str, name: &str, value: toml::Value) -> Result<()> {
@@ -267,46 +316,39 @@ fn insert_dep(doc: &mut toml::Table, section: &str, name: &str, value: toml::Val
 
 const BUILD_RS: &str = "//! schema.yaml code generation.\nfn main() {\n    reiny_build::compile().expect(\"reiny schema code generation\");\n}\n";
 
-fn main_yaml(proj: &str, bin: &str, publish: Option<&str>, locked: bool) -> Result<String> {
+/// The root: the one module of the directory, built by Cargo and run on zenoh.
+fn root_yaml(proj: &str) -> Result<String> {
+    let mapping = |entries: Vec<(&str, Value)>| {
+        Value::Mapping(Mapping::from_iter(
+            entries.into_iter().map(|(key, value)| (key.into(), value)),
+        ))
+    };
+    let provider = mapping(vec![("cargo", mapping(Vec::new()))]);
+    let call = mapping(vec![("source", ".".into())]);
+    Ok(serde_yaml::to_string(&mapping(vec![
+        ("version", 5.into()),
+        ("deployment", proj.into()),
+        ("engine", "zenoh".into()),
+        ("providers", mapping(vec![("process", provider)])),
+        ("modules", mapping(vec![(proj, call)])),
+    ]))?)
+}
+
+/// The leaf: what the binary is and which ports it has.
+fn leaf_yaml(bin: &str, publish: Option<&str>) -> Result<String> {
     let mut doc = Mapping::from_iter([
+        (Value::from("version"), Value::from(5)),
         (
-            Value::from("version"),
-            Value::from(reiny::bindings::MODULE_MANIFEST_VERSION),
+            Value::from("impl"),
+            Value::Mapping(Mapping::from_iter([("bin".into(), bin.into())])),
         ),
-        (Value::from("deployment"), Value::from(proj)),
-        (
-            Value::from("providers"),
-            serde_yaml::from_str("{process: {type: process}}")?,
-        ),
-        (Value::from("build"), serde_yaml::from_str("{type: cargo}")?),
-        (
-            Value::from("run"),
-            Value::Mapping(Mapping::from_iter([
-                (Value::from("provider"), Value::from("process")),
-                (Value::from("bin"), Value::from(bin)),
-            ])),
-        ),
-        (Value::from("in"), Value::Mapping(Mapping::new())),
-        (Value::from("out"), Value::Mapping(Mapping::new())),
     ]);
-    if let Some(build) = doc
-        .get_mut(Value::from("build"))
-        .and_then(Value::as_mapping_mut)
-    {
-        build.insert(Value::from("locked"), Value::from(locked));
-    }
     if let Some(ty) = publish {
         let lower = ty.to_lowercase();
         let message = format!("{lower}.{ty}");
         doc.insert(
-            Value::from("out"),
-            Value::Mapping(Mapping::from_iter([(
-                Value::from(lower),
-                Value::Mapping(Mapping::from_iter([(
-                    Value::from("type"),
-                    Value::from(message),
-                )])),
-            )])),
+            "out".into(),
+            Value::Mapping(Mapping::from_iter([(lower.into(), message.into())])),
         );
     }
     Ok(serde_yaml::to_string(&doc)?)
@@ -496,44 +538,14 @@ mod tests {
         assert_eq!(doc["deployment"], "demo");
     }
 
+    /// A name that YAML would read as something else is written as a string.
     #[test]
-    fn executable_manifest_declares_named_output_when_publishing() {
-        // Given / When
-        let text = main_yaml("demo", "demo", Some("Ping"), false).unwrap();
-        // Then
-        let module: reiny_launch::ModuleManifest = serde_yaml::from_str(&text).unwrap();
-        assert_eq!(module.version, 3);
-        assert_eq!(module.outputs["ping"].type_name, "ping.Ping");
-        assert!(matches!(
-            module.build,
-            Some(reiny_launch::BuildSpec::Cargo(reiny_launch::CargoBuild {
-                locked: false,
-                ..
-            }))
-        ));
-        assert_eq!(module.run.unwrap().bin, "demo");
-        let catalog: Value =
-            serde_yaml::from_str(&schema_yaml("demo", Some("Ping")).unwrap()).unwrap();
-        let schema = &catalog["schema"];
-        assert_eq!(schema["exported_types"]["Ping"]["message"], "ping.Ping");
-    }
-
-    #[test]
-    fn executable_manifest_has_no_ports_when_empty() {
-        // Given / When
-        let text = main_yaml("demo", "demo", None, true).unwrap();
-        // Then
-        let module: reiny_launch::ModuleManifest = serde_yaml::from_str(&text).unwrap();
-        assert_eq!(module.version, 3);
-        assert!(module.inputs.is_empty());
-        assert!(module.outputs.is_empty());
-        assert!(matches!(
-            module.build,
-            Some(reiny_launch::BuildSpec::Cargo(reiny_launch::CargoBuild {
-                locked: true,
-                ..
-            }))
-        ));
+    fn a_name_that_looks_like_a_value_stays_a_name() {
+        let root: Value = serde_yaml::from_str(&root_yaml("null").unwrap()).unwrap();
+        assert_eq!(root["deployment"].as_str(), Some("null"));
+        assert_eq!(root["modules"]["null"]["source"].as_str(), Some("."));
+        let leaf: Value = serde_yaml::from_str(&leaf_yaml("true", None).unwrap()).unwrap();
+        assert_eq!(leaf["impl"]["bin"].as_str(), Some("true"));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::control::Control;
 use crate::preparecmd::{self, BuildOptions, Events, Protocol};
 use anyhow::{Context, Result, bail};
 
-/// Build cwd's `main.yaml`; `--release` overrides declared Cargo profiles.
+/// Build cwd's deployment root (`deployment.yaml`, else `main.yaml`); `--release` overrides declared Cargo profiles.
 /// Raw Cargo arguments are rejected: features and build settings belong in `build`.
 pub(crate) fn build(release: bool, events: Option<Events>, extra: &[String]) -> Result<()> {
     if !extra.is_empty() {
@@ -16,7 +16,7 @@ pub(crate) fn build(release: bool, events: Option<Events>, extra: &[String]) -> 
     let control = Control::install(false)?;
     let protocol = Protocol::new(events);
     let prepared = preparecmd::prepare(
-        &root.join("main.yaml"),
+        &root,
         None,
         &BuildOptions {
             release,
@@ -27,12 +27,11 @@ pub(crate) fn build(release: bool, events: Option<Events>, extra: &[String]) -> 
     )?;
     if !protocol.enabled() {
         out!(
-            "prepared deployment '{}' ({} executable modules, {} component hosts, {} components, {} resources)",
+            "prepared deployment '{}' ({} executable modules, {} component hosts, {} components)",
             prepared.deployment,
             prepared.nodes.len(),
             prepared.component_hosts.len(),
             prepared.components.len(),
-            prepared.resources.len(),
         );
     }
     Ok(())

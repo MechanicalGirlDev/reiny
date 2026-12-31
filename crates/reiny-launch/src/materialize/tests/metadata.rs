@@ -25,7 +25,7 @@ fn hosted_owner_rejects_unrepresentable_transport_before_listening() -> Result<(
     .err()
     .context("owner must reject transport settings it cannot preserve")?;
 
-    assert!(error.to_string().contains("hosted zenoh_config"));
+    assert!(error.to_string().contains("hosted engine_config requires"));
     assert!(!listened.load(Ordering::Acquire));
     assert!(!root.path().join(".reiny/control.json").exists());
     Ok(())
@@ -80,8 +80,9 @@ fn prepared_envelope_rejects_forged_revision_and_hosted_version_downgrade() -> R
     let path = root.path().join("prepared.json");
     prepared.write_file(&path)?;
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-    assert_eq!(envelope["version"], 2);
-    for version in [0, 1, 3] {
+    // Components of a version 5 deployment; 1 and 2 were those of versions 3 and 4.
+    assert_eq!(envelope["version"], 3);
+    for version in [0, 1, 2, 4] {
         let mut changed = envelope.clone();
         changed["version"] = serde_json::json!(version);
         fs::write(&path, serde_json::to_vec(&changed)?)?;
@@ -125,12 +126,13 @@ fn duplicate_or_mixed_plan_is_rejected_before_staging() -> Result<()> {
     super::write(
         root.path(),
         "legacy/main.yaml",
-        "version: 3\nrun: {provider: local, bin: host}\n",
+        "version: 5\nimpl: {bin: host}\n",
     )?;
     super::write(
         root.path(),
         "legacy-root/main.yaml",
-        "version: 3\ndeployment: legacy\nproviders:\n  local: {type: process, bin_dir: ../bin}\nmodules:\n  app: {source: ../legacy}\n",
+        "version: 5\ndeployment: legacy\nengine: zenoh\nproviders: {local: {bin_dir: ../bin}}\n\
+         modules: {app: {source: ../legacy}}\n",
     )?;
     plan.nodes = crate::DeploymentPlan::load(&root.path().join("legacy-root"), false)?.nodes;
 

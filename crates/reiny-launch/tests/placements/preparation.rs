@@ -35,7 +35,7 @@ fn hosted_public_preparation_freezes_exact_host_assignments() -> anyhow::Result<
     assert!(prepared.nodes.is_empty());
     assert_eq!(
         prepared.component_hosts["sensors"].instances,
-        ["robot/branch/left", "robot/branch/right"]
+        ["robot/left", "robot/right"]
     );
     assert_eq!(
         prepared.component_hosts["control"].instances,
@@ -66,25 +66,24 @@ fn hosted_public_preparation_freezes_exact_host_assignments() -> anyhow::Result<
 }
 
 #[test]
-fn version_four_root_keeps_legacy_only_preparation_and_frozen_integrity() -> anyhow::Result<()> {
+fn a_root_of_processes_keeps_its_preparation_and_frozen_integrity() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     write(
         root.path(),
         "main.yaml",
-        r"version: 4
+        r"version: 5
 deployment: legacy
+engine: zenoh
 providers:
-  local: {type: process, bin_dir: bin}
+  local: {bin_dir: bin}
 modules:
-  app: {source: app}
+  app: {source: app, config: app/config.yaml, config_assets: [asset.bin]}
 ",
     )?;
     write(
         root.path(),
         "app/main.yaml",
-        r"version: 3
-run: {provider: local, bin: app, config: config.yaml, config_assets: [asset.bin]}
-",
+        "version: 5\nimpl: {bin: app}\n",
     )?;
     write(root.path(), "app/config.yaml", "original config")?;
     write(root.path(), "app/asset.bin", "original asset")?;

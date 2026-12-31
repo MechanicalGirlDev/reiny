@@ -8,16 +8,20 @@ fn publisher_declares_matching_schema_and_port_when_created() {
     sandbox.success(&["new", "demo", "--publish", "Ping"]);
     // Then
     let dir = sandbox.0.join("demo");
-    let manifest = yaml(&dir.join("main.yaml"));
-    assert_eq!(manifest["version"], 3);
-    assert_eq!(manifest["deployment"], "demo");
-    assert_eq!(manifest["out"]["ping"]["type"], "ping.Ping");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("deployment.yaml")).unwrap(),
+        "version: 5\ndeployment: demo\nengine: zenoh\nproviders:\n  process:\n    cargo: {}\n\
+         modules:\n  demo:\n    source: .\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("main.yaml")).unwrap(),
+        "version: 5\nimpl:\n  bin: demo\nout:\n  ping: ping.Ping\n"
+    );
     assert_eq!(
         yaml(&dir.join("schema.yaml"))["schema"]["exported_types"]["Ping"]["message"],
         "ping.Ping"
     );
-    assert_eq!(manifest["build"]["locked"], false);
-    assert!(manifest["in"].as_mapping().unwrap().is_empty());
+    assert!(dir.join("Cargo.lock").is_file());
     assert!(!dir.join("Reiny.toml").exists());
     let cargo: toml::Table =
         toml::from_str(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap()).unwrap();
@@ -34,7 +38,7 @@ fn user_values_and_sources_survive_when_initialized() {
     std::fs::create_dir(sandbox.0.join("src")).unwrap();
     let source = "fn main() { println!(\"existing\"); }\n";
     let build = "fn main() {}\n";
-    let manifest = "version: 3\n";
+    let manifest = "version: 5\nimpl: {bin: custom}\n";
     std::fs::write(sandbox.0.join("src/main.rs"), source).unwrap();
     std::fs::write(sandbox.0.join("build.rs"), build).unwrap();
     std::fs::write(sandbox.0.join("main.yaml"), manifest).unwrap();
@@ -42,9 +46,22 @@ fn user_values_and_sources_survive_when_initialized() {
         sandbox.0.join("Cargo.toml"),
         "[package]\nname = \"custom\"\nversion = \"2.0.0\"\nedition = \"2024\"\n[dependencies]\nreiny = \"=0.6.0\"\nprost = \"=0.14.1\"\n",
     ).unwrap();
-    // When
-    sandbox.success(&["init", ".", "--name", "demo"]);
+    // When: the pinned old releases cannot be fetched here, and the files are what counts.
+    let output = sandbox
+        .command(&["init", ".", "--name", "demo"])
+        .env("CARGO", "true")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     // Then
+    assert_eq!(
+        yaml(&sandbox.0.join("deployment.yaml"))["modules"]["demo"]["source"],
+        "."
+    );
     assert_eq!(
         std::fs::read_to_string(sandbox.0.join("src/main.rs")).unwrap(),
         source
@@ -78,7 +95,7 @@ fn runtime_is_preserved_when_local_schema_dependency_is_added() {
     let manifest = sandbox.0.join("main.yaml");
     std::fs::write(
         &manifest,
-        "version: 3\ndeployment: demo\nproviders: {process: {type: process}}\nrun: {provider: process, bin: demo}\nbuild: {type: cargo, features: [fast], locked: false}\n",
+        "version: 5\ndeployment: demo\nengine: zenoh\nproviders: {process: {cargo: {features: [fast], locked: false}}}\nmodules: {demo: {source: demo}}\n",
     ).unwrap();
     let before = yaml(&manifest);
     let catalog = sandbox.0.join("schema.yaml");
@@ -92,7 +109,7 @@ fn runtime_is_preserved_when_local_schema_dependency_is_added() {
     sandbox.success(&["add", "dep"]);
     // Then
     let after = yaml(&manifest);
-    for field in ["version", "deployment", "providers", "run", "build"] {
+    for field in ["version", "deployment", "engine", "providers", "modules"] {
         assert_eq!(after[field], before[field]);
     }
     let after_catalog = yaml(&catalog);
@@ -136,12 +153,14 @@ fn empty_scaffold_declares_no_ports_when_created() {
     // When
     sandbox.success(&["new", "demo"]);
     // Then
-    let manifest = yaml(&sandbox.0.join("demo/main.yaml"));
-    assert_eq!(manifest["version"], 3);
-    assert!(manifest["in"].as_mapping().unwrap().is_empty());
-    assert!(manifest["out"].as_mapping().unwrap().is_empty());
-    assert_eq!(manifest["build"]["locked"], false);
-    assert_eq!(manifest["run"]["provider"], "process");
+    assert_eq!(
+        std::fs::read_to_string(sandbox.0.join("demo/main.yaml")).unwrap(),
+        "version: 5\nimpl:\n  bin: demo\n"
+    );
+    assert_eq!(
+        yaml(&sandbox.0.join("demo/deployment.yaml"))["deployment"],
+        "demo"
+    );
     sandbox.success(&["check", "demo"]);
 }
 
@@ -149,15 +168,37 @@ fn empty_scaffold_declares_no_ports_when_created() {
 fn raw_cargo_arguments_are_rejected_when_deployment_needs_no_build() {
     // Given: this deployment prepares successfully if arguments are ignored.
     let sandbox = Sandbox::new();
+    std::fs::create_dir(sandbox.0.join("demo")).unwrap();
     std::fs::write(
-        sandbox.0.join("main.yaml"),
-        "version: 3\ndeployment: demo\n",
+        sandbox.0.join("demo/main.yaml"),
+        "version: 5\nimpl: {bin: demo}\n",
     )
     .unwrap();
+    std::fs::create_dir(sandbox.0.join("bin")).unwrap();
+    std::fs::write(
+        sandbox
+            .0
+            .join(format!("bin/demo{}", std::env::consts::EXE_SUFFIX)),
+        "not run",
+    )
+    .unwrap();
+    std::fs::write(
+        sandbox.0.join("main.yaml"),
+        "version: 5\ndeployment: demo\nengine: zenoh\nproviders: {p: {bin_dir: bin}}\n\
+         modules: {demo: {source: demo}}\n",
+    )
+    .unwrap();
+    sandbox.success(&["build"]);
+    std::fs::remove_dir_all(sandbox.0.join(".reiny")).unwrap();
     // When
     let output = sandbox.run(&["build", "--", "--features", "other"]);
     // Then
+    let said = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
+    assert!(
+        said.contains("raw Cargo arguments are unsupported"),
+        "{said}"
+    );
     assert!(!sandbox.0.join(".reiny/build").exists());
 }
 
@@ -186,5 +227,98 @@ fn a_module_without_publications_builds_when_created() {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A root in `main.yaml` is where the leaf of the directory would have to be.
+#[test]
+fn init_writes_nothing_where_main_yaml_is_a_deployment() {
+    for (version, why) in [
+        (3, "main.yaml is a version 3 manifest"),
+        (5, "main.yaml declares a deployment"),
+    ] {
+        let sandbox = Sandbox::new();
+        let root = format!("version: {version}\ndeployment: old\n");
+        std::fs::write(sandbox.0.join("main.yaml"), &root).unwrap();
+
+        let output = sandbox.run(&["init", ".", "--name", "demo"]);
+
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{version}");
+        assert!(said.contains(why), "{said}");
+        assert_eq!(std::fs::read_dir(&sandbox.0).unwrap().count(), 1, "{said}");
+        assert_eq!(
+            std::fs::read_to_string(sandbox.0.join("main.yaml")).unwrap(),
+            root
+        );
+    }
+}
+
+/// Without a lock file `apply` cannot build, so a failed fetch is not a success.
+#[test]
+fn a_failed_cargo_fetch_keeps_the_files_and_says_what_to_run() {
+    let sandbox = Sandbox::new();
+
+    let output = sandbox
+        .command(&["new", "demo"])
+        .env("CARGO", "false")
+        .output()
+        .unwrap();
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        said.contains("`cargo fetch`") && said.contains("demo"),
+        "{said}"
+    );
+    for file in ["deployment.yaml", "main.yaml", "Cargo.toml", "src/main.rs"] {
+        assert!(sandbox.0.join("demo").join(file).is_file(), "{file}");
+    }
+}
+
+/// A package whose `main.yaml` is a module, not a root, gets the root it lacks.
+#[test]
+fn init_adds_the_root_beside_a_module() {
+    let sandbox = Sandbox::new();
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("main.yaml", "version: 5\nimpl: {bin: demo}\n"),
+        ("src/main.rs", "fn main() {}\n"),
+    ];
+    std::fs::create_dir(sandbox.0.join("src")).unwrap();
+    for (file, text) in files {
+        std::fs::write(sandbox.0.join(file), text).unwrap();
+    }
+
+    let init = |name: &str| {
+        sandbox
+            .command(&["init", ".", "--name", name])
+            .env("CARGO", "true")
+            .output()
+            .unwrap()
+    };
+
+    // The name goes into the root, so it is checked while there is none.
+    let refused = init("deps");
+    assert!(!refused.status.success());
+    assert!(!sandbox.0.join("deployment.yaml").exists());
+
+    let output = init("demo");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        yaml(&sandbox.0.join("deployment.yaml"))["modules"]["demo"]["source"],
+        "."
+    );
+    assert_eq!(
+        std::fs::read_to_string(sandbox.0.join("main.yaml")).unwrap(),
+        files[1].1
     );
 }

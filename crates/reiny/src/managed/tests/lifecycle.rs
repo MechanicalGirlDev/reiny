@@ -127,6 +127,7 @@ async fn ready_publishes_report_and_stop_only_acknowledges_request() {
         serde_json::from_slice(&std::fs::read(&report_path).expect("atomic report"))
             .expect("report JSON");
     assert_eq!(report.version, MODULE_REPORT_VERSION);
+    assert_eq!(report.engine.as_deref(), Some("local"));
     assert_eq!(report.namespace, RECEIVER);
     assert_eq!(report.endpoint_namespace, RECEIVER);
     assert_eq!(

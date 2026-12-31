@@ -101,6 +101,7 @@ impl Deployment {
         for node in &self.owner.desired.nodes {
             let report = ModuleReport {
                 version: MODULE_REPORT_VERSION,
+                engine: Some("zenoh".into()),
                 fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
                 namespace: node.bindings.namespace.clone(),
                 endpoint_namespace: node.bindings.endpoint_namespace.clone(),
@@ -176,6 +177,7 @@ impl Deployment {
         let bindings = &self.owner.desired.nodes[0].bindings;
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
             namespace: bindings.namespace.clone(),
             endpoint_namespace: bindings.endpoint_namespace.clone(),
@@ -233,6 +235,7 @@ pub(in crate::deployment::owner) fn one_module(
     };
     configure(&mut run);
     let node = PreparedModule {
+        engine_config: None,
         namespace: namespace.clone(),
         module_dir: root.clone(),
         bundle_dir: shell.parent().context("shell directory")?.to_owned(),
@@ -243,8 +246,6 @@ pub(in crate::deployment::owner) fn one_module(
         provider: ProviderSpec {
             kind: ProviderKind::Process,
             bin_dir: root.clone(),
-            zenoh_config: None,
-            connect: Vec::new(),
         },
         bindings: ModuleBindings {
             version: MODULE_BINDINGS_VERSION,
@@ -258,13 +259,13 @@ pub(in crate::deployment::owner) fn one_module(
         fingerprint: "unchanged".into(),
     };
     Ok(PreparedDeployment {
+        engine: None,
         root,
         deployment,
         domain: "failed-start-tests".into(),
         nodes: vec![node],
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources: BTreeMap::new(),
     })
 }
 

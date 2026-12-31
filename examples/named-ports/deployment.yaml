@@ -1,0 +1,14 @@
+version: 5
+deployment: named-ports
+engine: zenoh
+providers:
+  process:
+    cargo: {profile: dev}
+modules:
+  proof:
+    source: apps/proof
+    in:
+      left: proof.first
+      right: proof.second
+      call_first: proof.rpc_first
+      call_second: proof.rpc_second

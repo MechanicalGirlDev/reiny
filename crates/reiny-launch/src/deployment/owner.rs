@@ -13,12 +13,12 @@ use super::lifelines::Lifelines;
 use super::state_writer::StateWriter;
 use super::{
     Action, BTreeMap, BTreeSet, Connection, Context, Control, DeploymentPhase, DeploymentStatus,
-    Duration, ErrorKind, FailurePolicy, FileLock, IO_TIMEOUT, Instant, MAX_CONNECTIONS,
-    ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf, PreparedDeployment,
-    PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind, START_GRACE, STATUS_VERSION,
-    STOP_GRACE, SshTarget, StopNotice, TICK, UNSAVED, Waiter, atomic_json, authenticated, digest,
-    disconnected, ensure, hosted, lock_file, nonce, private_directory, receive, remote, reply,
-    validate_prepared,
+    Duration, ErrorKind, FailurePolicy, FileLock, HOSTED_STATUS_VERSION, IO_TIMEOUT, Instant,
+    MAX_CONNECTIONS, ModuleObserver, ModuleReport, ModuleStatus, OwnedProcess, Path, PathBuf,
+    PreparedDeployment, PreparedModule, ProcessLauncher, RestartPolicy, Result, RunKind,
+    START_GRACE, STATUS_VERSION, STOP_GRACE, SshTarget, StopNotice, TICK, UNSAVED, Waiter,
+    atomic_json, authenticated, digest, disconnected, ensure, hosted, lock_file, nonce,
+    private_directory, receive, remote, reply, validate_prepared,
 };
 use crate::CancelToken;
 
@@ -169,7 +169,6 @@ impl<'a> Owner<'a> {
             modules: BTreeMap::new(),
             component_hosts: BTreeMap::new(),
             components: BTreeMap::new(),
-            resources: desired.resources.clone(),
             error: None,
         };
         let launcher =
@@ -219,9 +218,8 @@ impl<'a> Owner<'a> {
     }
 
     fn install_desired_status(&mut self) {
-        self.status.resources.clone_from(&self.desired.resources);
         if !self.desired.components.is_empty() {
-            self.status.version = 3;
+            self.status.version = HOSTED_STATUS_VERSION;
             self.status.modules.clear();
             hosted::install(&self.desired, &mut self.status);
             return;
@@ -1203,7 +1201,7 @@ impl Owner<'_> {
             if node.run.kind == RunKind::Task && success && !closed {
                 // The task may have written its report after the last poll, and
                 // whatever consumes it is checked against that report.
-                let report = match read_report(&report_path, node) {
+                let report = match read_report(&report_path, node, self.desired.engine.as_deref()) {
                     Ok(Some(Ok(report))) => Some(report),
                     Ok(Some(Err(error))) => {
                         return self.failed(name, &format!("{error:#}"), false);
@@ -1264,7 +1262,7 @@ impl Owner<'_> {
         });
         // A process that has been ready is never `Starting` again.
         let overdue = started.elapsed() >= START_GRACE;
-        match read_report(path, node)? {
+        match read_report(path, node, self.desired.engine.as_deref())? {
             Some(Ok(report)) => {
                 self.status
                     .modules
@@ -1299,6 +1297,21 @@ impl Owner<'_> {
             .get_mut(name)
             .context("missing failed module status")?;
         let report_accepted = status.report.is_some();
+        let mut error = error.to_owned();
+        // What reiny 0.12 says to the bindings of a version 5 deployment.
+        if !report_accepted && self.desired.engine.is_some() {
+            let log = self
+                .launcher
+                .directory(status.generation)
+                .join("stderr.log");
+            if super::process::last_words(&log).contains("unsupported module bindings version") {
+                error.push_str(
+                    "; the program refused the bindings: it was built with an older reiny, \
+                     so rebuild it with this release of reiny",
+                );
+            }
+        }
+        let error = error.as_str();
         status.phase = DeploymentPhase::Failed;
         status.pid = None;
         status.actual_fingerprint = None;
@@ -1362,7 +1375,11 @@ impl Owner<'_> {
 
 /// The report at `path`, checked against what `node` is bound to; `None` while the
 /// process has not written one.
-fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<ModuleReport>>> {
+fn read_report(
+    path: &Path,
+    node: &PreparedModule,
+    engine: Option<&str>,
+) -> Result<Option<Result<ModuleReport>>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -1371,6 +1388,7 @@ fn read_report(path: &Path, node: &PreparedModule) -> Result<Option<Result<Modul
     let report = serde_json::from_slice::<ModuleReport>(&bytes)
         .context("invalid module readiness report")
         .and_then(|report| {
+            super::contracts::check_engine(&node.namespace, engine, &report)?;
             validate_report(node, &report)?;
             Ok(report)
         });

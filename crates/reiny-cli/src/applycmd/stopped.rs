@@ -124,23 +124,29 @@ impl StopWatch {
         if !self.stopped() {
             return error;
         }
+        let dated_ahead = self
+            .note
+            .notice
+            .as_ref()
+            .is_some_and(StopNotice::dated_ahead);
+        let error = match self.root.as_deref().filter(|_| dated_ahead) {
+            Some(root) => error.context(format!(
+                "the stop request {} is dated later than now (was the clock set back?), so it \
+                 counts as a stop asked for just now: running `reiny stop` once more renews it \
+                 (also if it then finds nothing to stop)",
+                root.join(".reiny/stop-request").display()
+            )),
+            None => error,
+        };
         // Kept as context so that the error still reads as a cancellation.
-        let mut message = match self.root.as_deref().filter(|root| may_run(root)) {
-            Some(root) => format!(
+        match self.root.as_deref().filter(|root| may_run(root)) {
+            Some(root) => error.context(format!(
                 "the deployment may still be running, see `reiny status {}`: a stop was asked \
                  for while this apply was preparing it",
                 root.display()
-            ),
-            None => "the deployment was stopped while this apply was preparing it".to_owned(),
-        };
-        if let Some(path) = self.note.notice.as_ref().and_then(StopNotice::dated_ahead) {
-            message = format!(
-                "{message}; the stop request {} is dated later than now (was the clock set \
-                 back?): running `reiny stop` once more renews it",
-                path.display()
-            );
+            )),
+            None => error.context("the deployment was stopped while this apply was preparing it"),
         }
-        error.context(message)
     }
 }
 
@@ -180,7 +186,12 @@ pub(super) fn root(path: Option<&Path>, plan: Option<&[u8]>) -> Option<PathBuf> 
     } else {
         let path = path.unwrap_or_else(|| Path::new("."));
         let root = crate::modulecmd::root_dir(path).ok()?;
-        if !path.is_file() && !root.join("main.yaml").is_file() {
+        let has_root = || {
+            reiny_launch::ROOT_MANIFESTS
+                .iter()
+                .any(|name| root.join(name).is_file())
+        };
+        if !path.is_file() && !has_root() {
             return None;
         }
         root
@@ -224,6 +235,17 @@ mod tests {
         watch.settle();
 
         assert!(watch.stopped());
+        Ok(())
+    }
+
+    #[test]
+    fn either_root_manifest_makes_a_root_to_stop_in() -> Result<()> {
+        for name in ["main.yaml", "deployment.yaml"] {
+            let directory = tempfile::tempdir()?;
+            std::fs::write(directory.path().join(name), "[")?;
+
+            assert!(root(Some(directory.path()), None).is_some(), "{name}");
+        }
         Ok(())
     }
 

@@ -1,11 +1,12 @@
 use super::{
-    BTreeMap, BuildSpec, DeploymentPlan, EndpointContract, Loader, ModuleBindings, ModuleError,
-    ModuleManifest, Path, PathBuf, PortAddress, ProviderSpec, ResolvedConnection, SourceResolver,
-    absolute, invalid, manifest_path, read_manifest, validate_definition, validate_name,
+    BTreeMap, BuildSpec, ComponentHostSpec, DeploymentPlan, EndpointContract, Loader,
+    ModuleBindings, ModuleError, Path, PathBuf, PortAddress, ProviderSpec, ResolvedConnection,
+    manifest_path, v5,
 };
 
 impl DeploymentPlan {
-    /// Load an explicit runtime manifest or a directory's `main.yaml`.
+    /// Load an explicit runtime manifest, or a directory's root: its `deployment.yaml`,
+    /// else its `main.yaml`.
     ///
     /// No build or executable module is run. `update` explicitly refreshes Git refs.
     pub fn load(path: &Path, update: bool) -> Result<Self, ModuleError> {
@@ -25,113 +26,55 @@ impl DeploymentPlan {
         cancel: &crate::CancelToken,
     ) -> Result<Self, crate::PrepareError> {
         cancel.check()?;
-        let result = (|| {
-            let path = manifest_path(path)?;
-            let manifest = read_manifest(&path)?;
-            Self::resolve(path, manifest, update, Some(cancel))
-        })();
+        let result = v5::read_deployment(path, update, Some(cancel)).map(v5::Loaded::into_plan);
         if cancel.is_cancelled() {
             Err(crate::PrepareError::Cancelled)
         } else {
             result.map_err(|error| crate::PrepareError::Failed(error.into()))
         }
     }
+}
 
-    fn resolve(
+impl Loader {
+    /// Place, connect and check the instances of a deployment that have been read.
+    pub(super) fn assemble(
+        mut self,
+        root: PathBuf,
         root_manifest: PathBuf,
-        manifest: ModuleManifest,
-        update: bool,
-        cancel: Option<&crate::CancelToken>,
-    ) -> Result<Self, ModuleError> {
-        let root = root_manifest
-            .parent()
-            .ok_or_else(|| {
-                invalid(
-                    root_manifest.display().to_string(),
-                    "manifest has no directory",
-                )
-            })?
-            .to_path_buf();
-        let deployment = manifest.deployment.clone().ok_or_else(|| {
-            invalid(
-                root.display().to_string(),
-                "root runtime manifest requires deployment",
-            )
-        })?;
-        validate_name(&deployment, "deployment")?;
-        let domain = manifest
-            .domain
-            .clone()
-            .unwrap_or_else(|| deployment.clone());
-        validate_name(&domain, "domain")?;
-        if !manifest.inputs.is_empty() {
-            return Err(invalid(&deployment, "root inputs have no supplying parent"));
-        }
-        let mut providers = manifest.providers.clone();
-        for (name, provider) in &mut providers {
-            validate_name(name, "provider")?;
-            provider.bin_dir = absolute(&root, &provider.bin_dir);
-            if let Some(config) = &mut provider.zenoh_config {
-                *config = absolute(&root, config);
-            }
-        }
-        let mut resolver = match cancel {
-            Some(cancel) => SourceResolver::open_with(&root, update, cancel)?,
-            None => SourceResolver::open(&root, update)?,
-        };
-        resolver.manifest = Some(root_manifest.clone());
-        let mut loader = Loader {
-            resolver,
-            instances: BTreeMap::new(),
-            source_stack: Vec::new(),
-        };
-        loader.visit(&deployment, &root, manifest, providers, true)?;
-        let component_hosts = loader.component_hosts(&deployment)?;
-        let placement = loader.components(&deployment, &component_hosts)?;
+        deployment: String,
+        domain: String,
+        component_hosts: &BTreeMap<String, ComponentHostSpec>,
+        placement: BTreeMap<String, String>,
+    ) -> Result<DeploymentPlan, ModuleError> {
+        let loader = &mut self;
+        let component_hosts = loader.component_hosts(&deployment, component_hosts)?;
+        let placement = loader.components(&deployment, &component_hosts, placement)?;
         let mut connections = Vec::new();
         let connected = loader.connect(&placement, &mut connections)?;
-        for component in &connected.components {
-            for source in component
-                .bindings
-                .inputs
-                .values()
-                .flat_map(|input| &input.sources)
-            {
-                let source_host = placement.get(&source.namespace).ok_or_else(|| {
-                    invalid(&component.namespace, "hosted source outside placement")
-                })?;
-                if source_host != &component.host
-                    && [source_host, &component.host].iter().any(|host| {
-                        component_hosts[*host].spec.transport == super::ComponentTransport::Local
-                    })
-                {
-                    return Err(invalid(
-                        &component.namespace,
-                        "edge crosses a local-only host boundary",
-                    ));
-                }
-            }
-        }
         let module_sources = loader
             .instances
             .iter()
             .map(|(name, instance)| (name.clone(), instance.dir.clone()))
             .collect();
         loader.resolver.finish()?;
-        Ok(Self {
+        Ok(DeploymentPlan {
             root,
             root_manifest,
             deployment,
             domain,
+            engine: None,
+            cargo_profiles: BTreeMap::new(),
+            checkouts: BTreeMap::new(),
             module_sources,
             nodes: connected.nodes,
             components: connected.components,
             component_hosts,
             connections,
-            resources: connected.resources,
         })
     }
+}
 
+impl DeploymentPlan {
     /// Return the authored manifest for a resolved instance.
     ///
     /// Root selection is explicit; child sources retain the `main.yaml` convention.
@@ -192,15 +135,20 @@ impl DeploymentPlan {
         for node in &mut self.nodes {
             configure(&mut node.provider, &mut node.build, bin_dir, release);
         }
+        if release {
+            for profile in self.cargo_profiles.values_mut() {
+                "release".clone_into(profile);
+            }
+        }
         for host in self.component_hosts.values_mut() {
             configure(&mut host.provider, &mut host.spec.build, bin_dir, release);
         }
     }
 
-    /// The deployment name and its counts of native executables and resolved resources.
+    /// The deployment name and its count of native executables.
     #[must_use]
-    pub fn summary(&self) -> (&str, usize, usize) {
-        (&self.deployment, self.nodes.len(), self.resources.len())
+    pub fn summary(&self) -> (&str, usize) {
+        (&self.deployment, self.nodes.len())
     }
 
     /// Whether this plan declares component instances or process hosts.
@@ -240,7 +188,8 @@ impl DeploymentPlan {
             (
                 node.namespace.as_str(),
                 node.run.bin.as_str(),
-                node.build.is_some(),
+                // A version 5 `cargo` provider has no directory to find the binary in.
+                node.build.is_some() || node.provider.bin_dir.as_os_str().is_empty(),
                 &node.bindings,
             )
         })
@@ -263,13 +212,6 @@ impl DeploymentPlan {
                 component.host.as_str(),
             )
         })
-    }
-
-    /// Describe the file to materialize at each resource address.
-    pub fn resource_origins(&self) -> impl Iterator<Item = (&str, &Path)> {
-        self.resources
-            .iter()
-            .map(|resource| (resource.address.as_str(), resource.source.as_path()))
     }
 
     /// The concrete sources and alias hops for an input, in declared fan-in order.
@@ -303,20 +245,5 @@ impl DeploymentPlan {
 /// sources. Deployment roots use the same resolver as [`DeploymentPlan::load`],
 /// without building artifacts or starting processes. Schema catalogs are not read.
 pub fn check_manifest(path: &Path) -> Result<Option<DeploymentPlan>, ModuleError> {
-    let path = manifest_path(path)?;
-    let manifest = read_manifest(&path)?;
-    if manifest.deployment.is_some() {
-        DeploymentPlan::resolve(path, manifest, false, None).map(Some)
-    } else {
-        let name = path.display().to_string();
-        if manifest.domain.is_some()
-            || !manifest.providers.is_empty()
-            || manifest.component_hosts.is_some()
-            || manifest.placement.is_some()
-        {
-            return Err(invalid(&name, "root settings require deployment"));
-        }
-        validate_definition(&name, &manifest)?;
-        Ok(None)
-    }
+    v5::check(&manifest_path(path)?)
 }

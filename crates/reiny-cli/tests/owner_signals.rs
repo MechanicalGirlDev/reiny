@@ -63,13 +63,15 @@ impl Run {
             .unwrap()
             .as_nanos();
         std::fs::write(
-            path.join("main.yaml"),
+            path.join("deployment.yaml"),
             format!(
-                "version: 3\ndeployment: owner-signals-{}-{nanos}\nproviders:\n  process: {{type: process, bin_dir: bin, zenoh_config: zenoh.json5}}\nrun: {{provider: process, bin: module}}\n",
+                "version: 5\ndeployment: owner-signals-{}-{nanos}\nengine: zenoh\nengine_config: zenoh.json5\n\
+                 providers:\n  process: {{bin_dir: bin}}\nmodules:\n  module: {{source: .}}\n",
                 std::process::id()
             ),
         )
         .unwrap();
+        std::fs::write(path.join("main.yaml"), "version: 5\nimpl: {bin: module}\n").unwrap();
         // Keep the test off the network.
         std::fs::write(
             path.join("zenoh.json5"),

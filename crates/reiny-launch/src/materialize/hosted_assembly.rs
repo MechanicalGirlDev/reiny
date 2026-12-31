@@ -4,6 +4,7 @@ use super::{
     BTreeMap, Completed, Context, Inputs, Member, Output, PathBuf, PreparedDeployment, Result,
     prepared,
 };
+use std::path::Path;
 
 pub(super) fn assemble(
     inputs: &Inputs<'_>,
@@ -31,6 +32,7 @@ pub(super) fn assemble(
                     provider: host.provider.clone(),
                     instances,
                     fingerprint: String::new(),
+                    engine_config: None,
                 },
             )
         })
@@ -49,7 +51,6 @@ pub(super) fn assemble(
             fingerprint: String::new(),
         })
         .collect();
-    let mut resources = BTreeMap::new();
     for Completed { members, output } in outputs {
         match output {
             Output::Build(built) => {
@@ -68,30 +69,12 @@ pub(super) fn assemble(
                 }
             }
             Output::Config { path, bundle, .. } => {
-                for member in members {
-                    match member {
-                        Member::Host(name) => {
-                            let host = hosts.get_mut(name).context("unknown config host")?;
-                            host.provider.zenoh_config = Some(path.clone());
-                        }
-                        Member::Component(index) => {
-                            let component = &mut components[*index];
-                            component.component.config = Some(path.clone());
-                            component.config_dir =
-                                Some(path.parent().context("config origin")?.to_owned());
-                            component.config_bundle_dir = Some(bundle.clone());
-                        }
-                        Member::Module(_) => anyhow::bail!("legacy config in hosted assembly"),
-                    }
-                }
-            }
-            Output::Resource { address, path } => {
-                resources.insert(address, path);
+                assign_config(&mut hosts, &mut components, members, &path, &bundle)?;
             }
         }
     }
     for (name, host) in &mut hosts {
-        host.fingerprint = prepared::host_fingerprint(name, host, inputs.domain)?;
+        host.fingerprint = prepared::host_fingerprint(name, host, inputs.domain, inputs.engine)?;
     }
     for component in &mut components {
         let host = hosts.get(&component.host).context("unassigned component")?;
@@ -105,6 +88,32 @@ pub(super) fn assemble(
         nodes: Vec::new(),
         components,
         component_hosts: hosts,
-        resources,
+        engine: inputs.engine.map(str::to_owned),
     })
+}
+
+/// Give a frozen config to the hosts or components that share it.
+fn assign_config(
+    hosts: &mut BTreeMap<String, PreparedComponentHost>,
+    components: &mut [PreparedComponent],
+    members: &[Member],
+    path: &Path,
+    bundle: &Path,
+) -> Result<()> {
+    for member in members {
+        match member {
+            Member::Host(name) => {
+                let host = hosts.get_mut(name).context("unknown config host")?;
+                host.engine_config = Some(path.to_owned());
+            }
+            Member::Component(index) => {
+                let component = &mut components[*index];
+                component.component.config = Some(path.to_owned());
+                component.config_dir = Some(path.parent().context("config origin")?.to_owned());
+                component.config_bundle_dir = Some(bundle.to_owned());
+            }
+            Member::Module(_) => anyhow::bail!("legacy config in hosted assembly"),
+        }
+    }
+    Ok(())
 }

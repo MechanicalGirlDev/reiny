@@ -21,6 +21,9 @@ pub struct PreparedComponentHost {
     pub instances: Vec<String>,
     /// Content, transport, build and assignment fingerprint.
     pub fingerprint: String,
+    /// The frozen settings file of the engine, from version 5 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_config: Option<PathBuf>,
 }
 
 /// One frozen registered component with its own configuration origin.
@@ -49,8 +52,9 @@ pub(crate) fn host_fingerprint(
     name: &str,
     host: &PreparedComponentHost,
     domain: &str,
+    engine: Option<&str>,
 ) -> Result<String> {
-    Ok(digest(&serde_json::to_vec(&(
+    let mut bytes = serde_json::to_vec(&(
         name,
         &host.module_dir,
         &host.executable,
@@ -59,7 +63,14 @@ pub(crate) fn host_fingerprint(
         &host.provider,
         &host.instances,
         domain,
-    ))?))
+    ))?;
+    if let Some(engine) = engine {
+        bytes.extend(engine.as_bytes());
+    }
+    if let Some(config) = &host.engine_config {
+        bytes.extend(serde_json::to_vec(config)?);
+    }
+    Ok(digest(&bytes))
 }
 
 pub(crate) fn component_fingerprint(

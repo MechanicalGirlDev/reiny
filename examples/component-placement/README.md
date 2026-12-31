@@ -18,7 +18,7 @@ reiny stop examples/component-placement
 
 The commands assume the repository root is the working directory. The sender
 listens at `tcp/127.0.0.1:37458` and the receiver explicitly connects to it.
-Change both provider JSON files to select another loopback port. Each JSON file must
+Change both engine settings files to select another loopback port. Each JSON file must
 contain `connect.endpoints`, `listen.endpoints`, and
 `scouting.multicast.enabled`, with no other settings in host protocol v1.
 

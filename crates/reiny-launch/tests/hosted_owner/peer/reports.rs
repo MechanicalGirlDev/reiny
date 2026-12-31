@@ -12,6 +12,7 @@ pub(super) fn send(
     for assignment in assignments {
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some(engine(fault).into()),
             fingerprint_version: reiny_core::SCHEMA_FINGERPRINT_VERSION,
             namespace: match fault {
                 Fault::ReportIdentity => "foreign/instance".to_owned(),
@@ -34,6 +35,9 @@ pub(super) fn send(
                 | Fault::BinaryStranger
                 | Fault::SilentStranger
                 | Fault::Strangers
+                | Fault::OtherEngine
+                | Fault::FiveHealthy
+                | Fault::Refuses
                 | Fault::Healthy => assignment.bindings.namespace,
             },
             endpoint_namespace: assignment.bindings.endpoint_namespace.clone(),
@@ -105,4 +109,12 @@ pub(super) fn send(
         }
     }
     Ok(())
+}
+
+fn engine(fault: Fault) -> &'static str {
+    if matches!(fault, Fault::OtherEngine) {
+        "link"
+    } else {
+        "zenoh"
+    }
 }

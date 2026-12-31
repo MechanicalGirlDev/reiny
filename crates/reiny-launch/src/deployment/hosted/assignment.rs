@@ -45,17 +45,11 @@ pub(super) fn transport(
         .iter()
         .map(|component| (component.namespace.clone(), component.host.clone()))
         .collect();
-    if host.spec.transport == crate::ComponentTransport::Local {
-        return Ok(TransportSettings::Local {
-            domain: prepared.domain.clone(),
-            placement,
-        });
-    }
-    let (mut connect, listen, multicast_scouting) = match &host.provider.zenoh_config {
+    let (connect, listen, multicast_scouting) = match &host.engine_config {
         Some(path) => {
             let bytes = std::fs::read(path)?;
             let config: TransportConfig = codec::decode(&bytes).context(
-                "hosted zenoh_config requires explicit connect/endpoints, listen/endpoints and scouting/multicast/enabled only; other settings cannot be preserved by host protocol v1",
+                "hosted engine_config requires explicit connect/endpoints, listen/endpoints and scouting/multicast/enabled only; other settings cannot be preserved by host protocol v1",
             )?;
             (
                 config.connect.endpoints,
@@ -65,9 +59,6 @@ pub(super) fn transport(
         }
         None => (Vec::new(), Vec::new(), false),
     };
-    if !host.provider.connect.is_empty() {
-        connect.clone_from(&host.provider.connect);
-    }
     ensure!(
         connect.len() <= 1024 && listen.len() <= 1024,
         "too many hosted transport endpoints"

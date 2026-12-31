@@ -58,6 +58,10 @@ struct Session {
     transport: TransportSettings,
     phase: Phase,
     reports: BTreeSet<String>,
+    /// The engine its components have to report, in a version 5 deployment.
+    engine: Option<String>,
+    /// Where the host writes why it ends.
+    log: std::path::PathBuf,
     startup_deadline: Instant,
     stop_deadline: Option<Instant>,
     stop_reason: Option<StopReason>,

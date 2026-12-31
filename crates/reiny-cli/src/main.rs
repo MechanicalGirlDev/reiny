@@ -37,7 +37,7 @@ struct Cli {
 
 #[derive(Args)]
 struct StartArgs {
-    /// Root module directory or its main.yaml.
+    /// Root module directory or its root manifest.
     #[arg(conflicts_with = "prepared")]
     path: Option<PathBuf>,
     /// Apply verified frozen artifacts without resolving or rebuilding sources.
@@ -81,7 +81,7 @@ enum Command {
         #[command(flatten)]
         build: preparecmd::BuildOptions,
     },
-    /// Create a standalone module with main.yaml and a Cargo build declaration.
+    /// Create a standalone module: deployment.yaml (the root) and main.yaml (the module).
     New {
         path: PathBuf,
         #[arg(long)]
@@ -217,7 +217,9 @@ fn run() -> Result<()> {
         let exe = std::env::current_exe().context("resolving executable")?;
         if exe.file_stem().is_some_and(|name| name != "reiny")
             && let Some(dir) = exe.parent()
-            && dir.join("main.yaml").is_file()
+            && reiny_launch::ROOT_MANIFESTS
+                .iter()
+                .any(|name| dir.join(name).is_file())
         {
             init_tracing("info");
             return applycmd::apply_path(dir, false, None, 30.0);
@@ -325,7 +327,7 @@ fn capabilities(json: bool) -> Result<()> {
         prepare_protocol: u32,
         prepared_file: u32,
         apply_protocol: u32,
-        build_kinds: [&'static str; 2],
+        build_kinds: [&'static str; 1],
         controlled_apply: bool,
     }
     let capabilities = Capabilities {
@@ -333,7 +335,7 @@ fn capabilities(json: bool) -> Result<()> {
         prepare_protocol: reiny_launch::PREPARE_PROTOCOL_VERSION,
         prepared_file: reiny_launch::PREPARED_FILE_VERSION,
         apply_protocol: reiny_launch::APPLY_PROTOCOL_VERSION,
-        build_kinds: ["cargo", "command"],
+        build_kinds: ["cargo"],
         controlled_apply: true,
     };
     if json {

@@ -1,4 +1,4 @@
-# Split schema Cargo workspace; run with reiny run main.yaml.
+# Split schema Cargo workspace; run with reiny run deployment.yaml.
 [workspace]
 resolver = "2"
 members = ["geometry", "msg", "ping", "pong"]

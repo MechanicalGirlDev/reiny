@@ -36,6 +36,7 @@ pub(super) fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
 pub(super) struct Hosts {
     _private: tempfile::TempDir,
     pub(super) example: PathBuf,
+    /// The manifests of the example before version 5, for what version 5 cannot express.
     pub(super) binaries: PathBuf,
 }
 
@@ -113,10 +114,11 @@ impl Fixture {
         wrong_type: bool,
         revision: &str,
     ) -> Result<Self> {
+        let template = &hosts.example;
         let root = tempfile::tempdir()?;
-        copy_tree(&hosts.example, root.path())?;
-        let mut manifest: Value =
-            serde_yaml::from_str(&std::fs::read_to_string(root.path().join("main.yaml"))?)?;
+        copy_tree(template, root.path())?;
+        let file = root.path().join("deployment.yaml");
+        let mut manifest: Value = serde_yaml::from_str(&std::fs::read_to_string(&file)?)?;
         manifest["domain"] = format!(
             "placement-{}",
             root.path()
@@ -135,36 +137,35 @@ impl Fixture {
         let consumer_listener = std::net::TcpListener::bind((address, 0))?;
         let producer_endpoint = format!("tcp/{}", producer_listener.local_addr()?);
         let consumer_endpoint = format!("tcp/{}", consumer_listener.local_addr()?);
+        let binaries = hosts.binaries.display().to_string();
+        manifest["providers"]["process"]["bin_dir"] = binaries.into();
         // Zenoh's peer region requires a clique, not a router-mediated star.
-        for (provider, listen, peer) in [
+        for (name, listen, peer) in [
             ("producer", &producer_endpoint, &consumer_endpoint),
             ("consumer", &consumer_endpoint, &producer_endpoint),
         ] {
-            let config = format!("{provider}-zenoh.json");
-            manifest["providers"][provider]["bin_dir"] =
-                hosts.binaries.display().to_string().into();
-            manifest["providers"][provider]["connect"] = json!([endpoint, peer]);
-            manifest["providers"][provider]["zenoh_config"] = config.clone().into();
+            let config = format!("{name}-zenoh.json");
+            manifest["hosts"][name]["engine_config"] = config.clone().into();
+            let peers = json!([endpoint, peer]);
             std::fs::write(
                 root.path().join(config),
                 json!({
-                    "connect": {"endpoints": []},
+                    "connect": {"endpoints": peers},
                     "listen": {"endpoints": [listen]},
                     "scouting": {"multicast": {"enabled": false}}
                 })
                 .to_string(),
             )?;
         }
-        std::fs::write(
-            root.path().join("main.yaml"),
-            serde_yaml::to_string(&manifest)?,
-        )?;
+        for role in ["sender", "receiver"] {
+            manifest["modules"][role]["config"] = format!("{role}/settings.toml").into();
+        }
+        std::fs::write(&file, serde_yaml::to_string(&manifest)?)?;
         for role in ["sender", "receiver"] {
             let path = root.path().join(role).join("main.yaml");
             let mut leaf: Value = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
-            leaf["component"]["config"] = "settings.toml".into();
             if role == "sender" {
-                leaf["component"]["factory_revision"] = revision.into();
+                leaf["impl"]["revision"] = revision.into();
             }
             std::fs::write(path, serde_yaml::to_string(&leaf)?)?;
             std::fs::write(

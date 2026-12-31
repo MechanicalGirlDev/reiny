@@ -6,12 +6,33 @@ use std::process::Command;
 use anyhow::{Context, Result, ensure};
 use reiny_launch::DeploymentPlan;
 
+/// The directory has two roots, so it stands for neither.
+fn assert_refused_as_two_roots(root: &std::path::Path) -> Result<()> {
+    let refused = Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .current_dir(root)
+        .args(["plan", "."])
+        .output()?;
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
+    assert!(
+        said.contains("deployment.yaml") && said.contains("main.yaml"),
+        "{said}"
+    );
+    Ok(())
+}
+
 #[test]
+#[allow(clippy::too_many_lines)] // one deployment, from plan to bundle
 fn selected_root_controls_plan_check_and_bundle() -> Result<()> {
     let workspace = tempfile::tempdir()?;
     let root = workspace.path().join("source");
     fs::create_dir_all(root.join("installed"))?;
     fs::create_dir(root.join("settings"))?;
+    fs::create_dir(root.join("worker"))?;
+    fs::write(
+        root.join("worker/main.yaml"),
+        "version: 5\nimpl: {bin: worker}\n",
+    )?;
     let root = root.canonicalize()?;
     fs::copy(
         std::env::current_exe()?,
@@ -27,17 +48,20 @@ fn selected_root_controls_plan_check_and_bundle() -> Result<()> {
         fs::write(
             root.join(format!("{name}.yaml")),
             format!(
-                "version: 3\ndeployment: {name}\nproviders:\n  {name}: {{type: process, bin_dir: installed}}\nrun:\n  provider: {name}\n  bin: worker\n  config: settings/{name}.yaml\n  config_assets: [{name}.bin]\n"
+                "version: 5\ndeployment: {name}\nengine: zenoh\nproviders:\n  {name}: {{bin_dir: installed}}\nmodules:\n  {name}: {{source: worker, config: settings/{name}.yaml, config_assets: [{name}.bin]}}\n"
             ),
         )?;
     }
+    // Of a provider that builds, with nothing to build: `plan` and `check` do not ask Cargo.
     let alternative = root.join("alternative.yaml");
-    let mut declaration = fs::read_to_string(&alternative)?;
-    declaration.push_str("build: {type: cargo, manifest: never-build.toml}\n");
-    fs::write(alternative, declaration)?;
-    // Distinct documents in one directory cannot fall back to main.yaml.
+    let declaration = fs::read_to_string(&alternative)?;
+    fs::write(
+        alternative,
+        declaration.replace("{bin_dir: installed}", "{cargo: {}}"),
+    )?;
+    assert_refused_as_two_roots(&root)?;
+    // Distinct documents in one directory cannot fall back to one another.
     for (input, selected) in [
-        (".", "main"),
         ("main.yaml", "main"),
         ("deployment.yaml", "deployment"),
         ("alternative.yaml", "alternative"),
@@ -113,19 +137,30 @@ fn explicit_runtime_check_never_substitutes_a_sibling_manifest_or_catalog() -> R
     let root = tempfile::tempdir()?;
     fs::write(
         root.path().join("main.yaml"),
-        "version: 3\nrun: {provider: process, bin: absent}\n",
+        "version: 5\nimpl: {bin: absent}\n",
     )?;
-    for text in [
-        "version: 3\n",
-        "version: 3\nschema: {project: {name: catalog}}\n",
+    // `plan` takes the file for a root, `check` for a module.
+    for (text, planned, checked) in [
+        (
+            "version: 5\n",
+            "a root needs `deployment:`",
+            "missing field `impl`",
+        ),
+        (
+            "version: 5\nschema: {project: {name: catalog}}\n",
+            "a root needs `deployment:`",
+            "unknown field `schema`",
+        ),
     ] {
         fs::write(root.path().join("deployment.yaml"), text)?;
-        for command in ["plan", "check"] {
+        for (command, why) in [("plan", planned), ("check", checked)] {
             let output = Command::new(env!("CARGO_BIN_EXE_reiny"))
                 .current_dir(root.path())
                 .args([command, "deployment.yaml"])
                 .output()?;
+            let said = String::from_utf8_lossy(&output.stderr);
             assert!(!output.status.success());
+            assert!(said.contains(why), "{command}: {said}");
         }
     }
     Ok(())

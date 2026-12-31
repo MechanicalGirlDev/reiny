@@ -74,4 +74,4 @@ jobs:
 
       - name: Validate unified deployment contracts
         run: |
-          cargo run --locked --manifest-path ../../Cargo.toml -p reiny-cli -- check main.yaml
+          cargo run --locked --manifest-path ../../Cargo.toml -p reiny-cli -- check deployment.yaml

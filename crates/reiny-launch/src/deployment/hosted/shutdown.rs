@@ -89,6 +89,17 @@ impl Hosted {
         name: &str,
         error: &str,
     ) -> Result<()> {
+        // One that never connected has no other way to say why.
+        let said = self
+            .sessions
+            .get(name)
+            .filter(|session| session.phase == Phase::Authenticating)
+            .map(|session| super::super::process::last_words(&session.log))
+            .filter(|said| !said.is_empty());
+        let error = &said.map_or_else(
+            || error.to_owned(),
+            |said| format!("{error}; it said: {said}"),
+        );
         let turned_away = self
             .sessions
             .get(name)
@@ -397,6 +408,8 @@ mod tests {
             },
             phase: Phase::Stopping,
             reports: BTreeSet::new(),
+            engine: None,
+            log: std::path::PathBuf::new(),
             startup_deadline: Instant::now(),
             stop_deadline: Some(Instant::now()),
             stop_reason: Some(StopReason::Requested),
@@ -433,7 +446,6 @@ mod tests {
             modules: std::collections::BTreeMap::new(),
             component_hosts: [(HOST.to_owned(), host)].into(),
             components: std::collections::BTreeMap::new(),
-            resources: std::collections::BTreeMap::new(),
             error: None,
         }
     }
@@ -448,13 +460,13 @@ mod tests {
         remote::persist(&path, &record(), true)?;
         let writer = Arc::new(StateWriter::new()?);
         let prepared = PreparedDeployment {
+            engine: None,
             root: path.clone(),
             deployment: "deployment".to_owned(),
             domain: "domain".to_owned(),
             nodes: Vec::new(),
             components: Vec::new(),
             component_hosts: std::collections::BTreeMap::new(),
-            resources: std::collections::BTreeMap::new(),
         };
         let mut hosted = Hosted::new(&prepared, 1, Arc::clone(&writer))?;
         let launcher = ProcessLauncher::new(path.join(".reiny/generations"))?;

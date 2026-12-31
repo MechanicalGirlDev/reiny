@@ -1,9 +1,12 @@
 use super::{
-    ArtifactResource, BTreeMap, EndpointAddress, ExecutableModule, InputBinding, Instance,
-    MODULE_BINDINGS_VERSION, ModuleBindings, ModuleError, OutputBinding, PathBuf, PortAddress,
-    PortKind, ProviderKind, Replay, ResolvedConnection, ResolvedRoute, Retention, absolute,
-    invalid, validate_name,
+    BTreeMap, EndpointAddress, ExecutableModule, InputBinding, Instance, MODULE_BINDINGS_VERSION,
+    ModuleBindings, ModuleError, OutputBinding, PathBuf, PortAddress, PortKind, Replay,
+    ResolvedConnection, ResolvedRoute, Retention, absolute, invalid,
 };
+
+pub(super) const ONE_ENDPOINT: &str = "RPC inputs require exactly one endpoint";
+pub(super) const REPLAY_LAST: &str = "replay last requires retained output";
+pub(super) const ALIASED: &str = "multiple aliases resolve to the same publisher";
 
 impl Instance {
     pub(super) fn bindings(
@@ -13,37 +16,28 @@ impl Instance {
         connections: &mut Vec<ResolvedConnection>,
     ) -> Result<ModuleBindings, ModuleError> {
         let mut inputs = BTreeMap::new();
-        for (name, port) in &self.manifest.inputs {
+        for (name, port) in &self.declaration.inputs {
             let address = PortAddress {
                 namespace: namespace.to_string(),
                 input: true,
                 name: name.clone(),
             };
             let endpoints = &resolved[&address];
-            let contract = port.contract();
+            let contract = port.contract.clone();
             if contract.kind == PortKind::Rpc && endpoints.len() != 1 {
-                return Err(invalid(
-                    namespace,
-                    "RPC inputs require exactly one endpoint",
-                ));
+                return Err(invalid(address.to_string(), ONE_ENDPOINT));
             }
             let mut sources = Vec::new();
             for route in endpoints {
                 if contract.replay == Replay::Last && route.contract.retention != Retention::Last {
-                    return Err(invalid(
-                        address.to_string(),
-                        "replay last requires retained output",
-                    ));
+                    return Err(invalid(address.to_string(), REPLAY_LAST));
                 }
                 let source = EndpointAddress {
                     namespace: route.source.namespace.clone(),
                     port: route.source.name.clone(),
                 };
                 if sources.contains(&source) {
-                    return Err(invalid(
-                        address.to_string(),
-                        "multiple aliases resolve to the same publisher",
-                    ));
+                    return Err(invalid(address.to_string(), ALIASED));
                 }
                 sources.push(source);
                 connections.push(ResolvedConnection {
@@ -56,14 +50,14 @@ impl Instance {
             inputs.insert(name.clone(), InputBinding { sources, contract });
         }
         let outputs = self
-            .manifest
+            .declaration
             .outputs
             .iter()
             .map(|(name, port)| {
                 (
                     name.clone(),
                     OutputBinding {
-                        contract: port.contract(),
+                        contract: port.contract.clone(),
                     },
                 )
             })
@@ -74,9 +68,9 @@ impl Instance {
             endpoint_namespace: namespace.to_string(),
             inputs,
             outputs,
-            children: self.manifest.owned_children.clone(),
+            children: self.declaration.owned_children.clone(),
             executables: self
-                .manifest
+                .declaration
                 .run
                 .iter()
                 .flat_map(|run| {
@@ -92,7 +86,7 @@ impl Instance {
         resolved: &BTreeMap<PortAddress, Vec<ResolvedRoute>>,
         connections: &mut Vec<ResolvedConnection>,
     ) -> Result<Option<ExecutableModule>, ModuleError> {
-        let Some(run) = &self.manifest.run else {
+        let Some(run) = &self.declaration.run else {
             return Ok(None);
         };
         let mut run = run.clone();
@@ -103,10 +97,11 @@ impl Instance {
             .ok_or_else(|| invalid(namespace, "unknown executable provider"))?
             .clone();
         Ok(Some(ExecutableModule {
+            engine_config: None,
             namespace: namespace.to_string(),
             module_dir: self.dir.clone(),
             run,
-            build: self.manifest.build.clone(),
+            build: None,
             provider,
             bindings: self.bindings(namespace, resolved, connections)?,
         }))
@@ -127,30 +122,5 @@ impl Instance {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn resources(&self, namespace: &str) -> Result<Vec<ArtifactResource>, ModuleError> {
-        let mut resources = Vec::new();
-        for (name, resource) in &self.manifest.resources {
-            validate_name(name, "resource")?;
-            let provider = self.providers.get(&resource.provider).ok_or_else(|| {
-                invalid(
-                    namespace,
-                    format!("unknown artifact provider '{}'", resource.provider),
-                )
-            })?;
-            if resource.kind != "artifact.file" || provider.kind != ProviderKind::Artifact {
-                return Err(invalid(
-                    namespace,
-                    "file resources require type artifact.file and an artifact provider",
-                ));
-            }
-            resources.push(ArtifactResource {
-                address: format!("{namespace}/{name}"),
-                source: absolute(&self.dir, &resource.source),
-                sha256: resource.sha256.clone(),
-            });
-        }
-        Ok(resources)
     }
 }

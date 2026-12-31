@@ -157,6 +157,7 @@ impl Owner<'_> {
         let (generation, process) = self.launcher.launch_module(
             node,
             &self.desired.domain,
+            self.desired.engine.as_deref(),
             &self.status.owner_generation,
             locks,
         )?;

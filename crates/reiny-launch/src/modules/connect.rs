@@ -1,15 +1,57 @@
 use super::{
-    ArtifactResource, BTreeMap, BTreeSet, ComponentModule, ExecutableModule, Loader, ModuleError,
-    PortAddress, PortSources, ResolvedConnection, check_contract, invalid, resolve_endpoint,
+    BTreeMap, BTreeSet, ComponentModule, ExecutableModule, Loader, ModuleError, PortAddress,
+    PortSources, ResolvedConnection, check_contract, invalid, resolve_endpoint,
 };
+
+pub(super) const FAN_IN_TWICE: &str = "duplicate endpoint in fan-in";
 
 pub(super) struct ConnectedModules {
     pub(super) nodes: Vec<ExecutableModule>,
     pub(super) components: Vec<ComponentModule>,
-    pub(super) resources: Vec<ArtifactResource>,
 }
 
 impl Loader {
+    pub(super) fn reference(
+        &self,
+        namespace: &str,
+        text: &str,
+    ) -> Result<PortAddress, ModuleError> {
+        let error = |message: &str| ModuleError::Reference {
+            module: namespace.to_string(),
+            reference: text.to_string(),
+            message: message.to_string(),
+        };
+        let (owner, name) = text
+            .split_once('.')
+            .ok_or_else(|| error("use sibling.port"))?;
+        if name.contains('.') {
+            return Err(error(
+                "module shared_types and absolute paths are not public references",
+            ));
+        }
+        let instance = self
+            .instances
+            .get(namespace)
+            .ok_or_else(|| error("unknown module"))?;
+        instance
+            .declaration
+            .modules
+            .get(owner)
+            .ok_or_else(|| error("sibling module is not declared"))?;
+        let child = self
+            .instances
+            .get(&format!("{namespace}/{owner}"))
+            .ok_or_else(|| error("sibling module is not resolved"))?;
+        if !child.declaration.outputs.contains_key(name) {
+            return Err(error("sibling output is not declared by its app"));
+        }
+        Ok(PortAddress {
+            namespace: format!("{namespace}/{owner}"),
+            input: false,
+            name: name.to_string(),
+        })
+    }
+
     pub(super) fn connect(
         &self,
         placement: &BTreeMap<String, String>,
@@ -19,43 +61,39 @@ impl Loader {
         let mut port_types = BTreeMap::new();
         let mut terminals = BTreeMap::new();
         for (namespace, instance) in &self.instances {
-            for (name, port) in &instance.manifest.inputs {
+            for (name, port) in &instance.declaration.inputs {
                 port_types.insert(
                     PortAddress {
                         namespace: namespace.clone(),
                         input: true,
                         name: name.clone(),
                     },
-                    port.contract(),
+                    port.contract.clone(),
                 );
             }
-            for (name, port) in &instance.manifest.outputs {
+            for (name, port) in &instance.declaration.outputs {
                 let address = PortAddress {
                     namespace: namespace.clone(),
                     input: false,
                     name: name.clone(),
                 };
-                port_types.insert(address.clone(), port.contract());
-                if instance.manifest.run.is_some() || instance.manifest.component.is_some() {
-                    terminals.insert(address, port.contract());
+                port_types.insert(address.clone(), port.contract.clone());
+                if instance.declaration.run.is_some() || instance.declaration.component.is_some() {
+                    terminals.insert(address, port.contract.clone());
                 } else if let Some(from) = &port.from {
-                    edges.insert(address, self.references(namespace, from)?);
+                    let sources = self.references(namespace, &address, from)?;
+                    edges.insert(address, sources);
                 }
             }
-            for (child, call) in &instance.manifest.modules {
-                for (name, port) in &call.inputs {
-                    let from = port
-                        .from
-                        .as_ref()
-                        .ok_or_else(|| invalid(namespace, "missing input reference"))?;
-                    edges.insert(
-                        PortAddress {
-                            namespace: format!("{namespace}/{child}"),
-                            input: true,
-                            name: name.clone(),
-                        },
-                        self.references(namespace, from)?,
-                    );
+            for (child, inputs) in &instance.declaration.modules {
+                for (name, from) in inputs {
+                    let address = PortAddress {
+                        namespace: format!("{namespace}/{child}"),
+                        input: true,
+                        name: name.clone(),
+                    };
+                    let sources = self.references(namespace, &address, from)?;
+                    edges.insert(address, sources);
                 }
             }
         }
@@ -85,13 +123,11 @@ impl Loader {
         }
         let mut nodes = Vec::new();
         let mut components = Vec::new();
-        let mut resources = Vec::new();
         for (namespace, instance) in &self.instances {
-            resources.extend(instance.resources(namespace)?);
             if let Some(node) = instance.executable(namespace, &resolved, connections)? {
                 nodes.push(node);
             }
-            if let Some(spec) = &instance.manifest.component {
+            if let Some(spec) = &instance.declaration.component {
                 let mut component = spec.clone();
                 instance.resolve_config(&mut component.config, namespace)?;
                 components.push(ComponentModule {
@@ -106,20 +142,20 @@ impl Loader {
         if nodes.is_empty() && components.is_empty() {
             return Err(invalid("deployment", "no executable modules are declared"));
         }
-        Ok(ConnectedModules {
-            nodes,
-            components,
-            resources,
-        })
+        Ok(ConnectedModules { nodes, components })
     }
 
     fn references(
         &self,
         namespace: &str,
+        at: &PortAddress,
         sources: &PortSources,
     ) -> Result<Vec<PortAddress>, ModuleError> {
         if sources.references().is_empty() {
-            return Err(invalid(namespace, "fan-in requires at least one source"));
+            return Err(invalid(
+                at.to_string(),
+                "fan-in requires at least one source",
+            ));
         }
         let mut unique = BTreeSet::new();
         sources
@@ -128,7 +164,7 @@ impl Loader {
             .map(|text| {
                 let address = self.reference(namespace, text)?;
                 if !unique.insert(address.clone()) {
-                    return Err(invalid(namespace, "duplicate endpoint in fan-in"));
+                    return Err(invalid(at.to_string(), FAN_IN_TWICE));
                 }
                 Ok(address)
             })

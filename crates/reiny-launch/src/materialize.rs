@@ -11,14 +11,19 @@ use anyhow::{Context, Result, ensure};
 
 use crate::artifacts::{self, BuildRequest, Built, Environment};
 use crate::file_lock::FileLock;
-use crate::modules::{
-    ArtifactResource, ComponentHost, ComponentModule, DeploymentPlan, ExecutableModule,
-};
+use crate::modules::{ComponentHost, ComponentModule, DeploymentPlan, ExecutableModule};
 use crate::prepared::{self, PreparedDeployment, PreparedModule};
 use crate::progress::{
     Events, GroupKind, GroupState, PrepareError, PrepareEvent, PrepareOptions, PreparePhase,
     PrepareStatus,
 };
+
+/// Which setting of a member a frozen config is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    App,
+    Engine,
+}
 
 struct Group {
     id: String,
@@ -42,9 +47,8 @@ enum Work {
     Config {
         files: BTreeMap<PathBuf, PathBuf>,
         entry: PathBuf,
-        zenoh: bool,
+        slot: Slot,
     },
-    Resource(ArtifactResource),
 }
 
 enum Output {
@@ -52,11 +56,7 @@ enum Output {
     Config {
         path: PathBuf,
         bundle: PathBuf,
-        zenoh: bool,
-    },
-    Resource {
-        address: String,
-        path: PathBuf,
+        slot: Slot,
     },
 }
 
@@ -72,10 +72,14 @@ struct Inputs<'a> {
     nodes: &'a [ExecutableModule],
     components: &'a [ComponentModule],
     component_hosts: &'a BTreeMap<String, ComponentHost>,
-    resources: &'a [ArtifactResource],
+    /// Set for version 5, whose binaries without a `bin_dir` Cargo is asked about.
+    engine: Option<&'a str>,
+    cargo_profiles: &'a BTreeMap<String, String>,
+    checkouts: &'a BTreeMap<String, PathBuf>,
 }
 
 mod assembly;
+mod cargo;
 mod config;
 mod execution;
 mod group;
@@ -110,7 +114,9 @@ impl DeploymentPlan {
                 nodes: &self.nodes,
                 components: &self.components,
                 component_hosts: &self.component_hosts,
-                resources: &self.resources,
+                engine: self.engine.as_deref(),
+                cargo_profiles: &self.cargo_profiles,
+                checkouts: &self.checkouts,
             },
             options,
         )
@@ -183,7 +189,7 @@ fn transaction(
             .unwrap_or_else(|| cache.join("build"));
         std::fs::create_dir_all(&build_base)?;
         let build_base = build_base.canonicalize()?;
-        let groups = plan_groups(inputs, &build_base, &environment)?;
+        let groups = plan_groups(inputs, &build_base, &environment, &options.cancel)?;
         // Failure stops sibling builders without turning a build failure into
         // caller cancellation. Parent cancellation still propagates immediately.
         let work_cancel = options.cancel.child();

@@ -186,6 +186,7 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
     let namespace = format!("{deployment}/node");
     let report = ModuleReport {
         version: MODULE_REPORT_VERSION,
+        engine: Some("zenoh".into()),
         fingerprint_version: reiny::SCHEMA_FINGERPRINT_VERSION,
         namespace: namespace.clone(),
         endpoint_namespace: namespace.clone(),
@@ -193,6 +194,7 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         outputs: BTreeMap::new(),
     };
     let node = PreparedModule {
+        engine_config: None,
         namespace: namespace.clone(),
         module_dir: root.clone(),
         executable,
@@ -216,8 +218,6 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         provider: ProviderSpec {
             kind: ProviderKind::Process,
             bin_dir: root.clone(),
-            zenoh_config: None,
-            connect: Vec::new(),
         },
         bindings: ModuleBindings {
             version: MODULE_BINDINGS_VERSION,
@@ -231,13 +231,13 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         fingerprint: "initial".into(),
     };
     Ok(PreparedDeployment {
+        engine: None,
         root,
         deployment,
         domain: "deployment-tests".into(),
         nodes: vec![node],
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources: BTreeMap::new(),
     })
 }
 
@@ -911,6 +911,7 @@ fn cleaning(directory: &Path, names: &[&str], failing: bool) -> Result<PreparedD
         node.bindings.endpoint_namespace.clone_from(&node.namespace);
         let report = ModuleReport {
             version: MODULE_REPORT_VERSION,
+            engine: Some("zenoh".into()),
             fingerprint_version: reiny::SCHEMA_FINGERPRINT_VERSION,
             namespace: node.namespace.clone(),
             endpoint_namespace: node.namespace.clone(),

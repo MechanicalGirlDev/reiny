@@ -75,6 +75,7 @@ impl ProcessLauncher {
         &mut self,
         node: &PreparedModule,
         domain: &str,
+        engine: Option<&str>,
         owner: &str,
         locks: &Locks,
     ) -> Result<(u64, OwnedProcess)> {
@@ -110,11 +111,11 @@ impl ProcessLauncher {
         if let Some(config) = &node.run.config {
             command.arg("--config").arg(config);
         }
-        if let Some(config) = &node.provider.zenoh_config {
-            command.arg("--zenoh-config").arg(config);
+        if let Some(engine) = engine {
+            command.arg("--engine").arg(engine);
         }
-        for endpoint in &node.provider.connect {
-            command.arg("--connect").arg(endpoint);
+        if let Some(config) = &node.engine_config {
+            command.arg("--engine-config").arg(config);
         }
         // The owner may itself have been started by a process that has one.
         match spawned(owner) {
@@ -303,4 +304,28 @@ impl Drop for OwnedProcess {
             tracing::error!(%error, "could not reap owned process tree");
         }
     }
+}
+
+/// The last lines that a process wrote to the log at `path`, to say why it ended. Empty
+/// when there is nothing to read.
+pub(super) fn last_words(path: &std::path::Path) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(2048)))?;
+        let mut bytes = Vec::new();
+        file.take(2048).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    };
+    let bytes = read().unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<_> = text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(5)
+        .collect();
+    lines.reverse();
+    lines.join(" | ")
 }

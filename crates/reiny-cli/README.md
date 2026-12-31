@@ -25,7 +25,8 @@ Modules and schema:
 
 Bus tools: `bag`, `topic`, `node`, `service`, `bridge`.
 
-Data commands require prepared version-3 `--module-bindings`. Input sources
+Data commands require `--module-bindings`: prepared module bindings of version 3 or 4 (a
+version 5 deployment writes 4). Input sources
 are exact `{namespace, port}` addresses. Discovery displays named endpoint
 ports separately from complete protobuf type names.
 

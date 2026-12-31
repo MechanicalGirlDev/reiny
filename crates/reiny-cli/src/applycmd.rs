@@ -20,7 +20,7 @@ mod notice;
 mod running;
 mod spare;
 mod stopped;
-use running::{Running, find_owner};
+use running::{Running, find_owner, old_root, says_version};
 use spare::Plan;
 use stopped::StopWatch;
 
@@ -83,6 +83,16 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
         .is_none()
         .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
     // Read once: a pipe gives its bytes only once.
+    let loading = args
+        .prepared
+        .as_ref()
+        .map(|path| format!("loading the prepared file {}", path.display()))
+        .unwrap_or_default();
+    let load = |bytes: Result<Vec<u8>>| {
+        bytes
+            .and_then(|bytes| PreparedDeployment::from_slice(&bytes))
+            .context(loading.clone())
+    };
     let file = args.prepared.map(|path| {
         control
             .unless_cancelled(move || {
@@ -96,13 +106,39 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
         Some(Err(_)) => None,
         None => stopped::root(args.path.as_deref(), None),
     };
-    // A plan file may have taken long to name the deployment, so a stop since this command
-    // began counts.
+    // Before any owner is asked anything, so that no `stop` goes unnoticed. A plan file may
+    // have taken long to name the deployment, so a stop since this command began counts.
     let watch = StopWatch::start(root.as_deref(), control, file.is_some().then_some(began))?;
-    let running = Running::at(root.as_deref(), control);
+    let running = match Running::at(root.as_deref(), control) {
+        Ok(running) => running,
+        // The owner is of an older reiny. Whoever is told only to stop it finds out
+        // afterwards that the files are refused: say that first where the root alone shows
+        // it. Nothing is resolved, built, sent or written for that.
+        Err(older) => {
+            let refused = if let Some(bytes) = file {
+                bytes
+                    .ok()
+                    .filter(|bytes| says_version(bytes, [1, 2]))
+                    .and_then(|bytes| load(Ok(bytes)).err())
+            } else {
+                let path = args.path.as_deref().unwrap_or(Path::new("."));
+                // Such a root is refused at its first read.
+                old_root(path)
+                    .then(|| preparecmd::load(path, &args.build, control).err())
+                    .flatten()
+            };
+            let error = refused.unwrap_or_else(|| {
+                anyhow::anyhow!(
+                    "{older:#}. Before you stop it, `reiny check` tells whether the files are \
+                     ready for this release"
+                )
+            });
+            return failed(&protocol, error);
+        }
+    };
     let prepared = (|| {
         if let Some(bytes) = file {
-            PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
+            load(bytes)
         } else {
             let path = args.path.as_deref().unwrap_or(Path::new("."));
             let plan = preparecmd::load(path, &args.build, control)?;
@@ -169,6 +205,7 @@ fn apply(
     let result = (|| {
         control.check()?;
         prepared.verify()?;
+        crate::control::ensure_watchable(prepared.engine.as_deref())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -180,6 +217,10 @@ fn apply(
             );
         }
         watch.check()?;
+        // Before it is held as `client`, so that nothing of this failure stops it.
+        if let Some(existing) = &existing {
+            existing.require_current()?;
+        }
         running.check(&prepared.root, existing.as_ref())?;
         client = existing;
         if let Some(existing) = &client {
@@ -946,7 +987,7 @@ mod tests {
                 "version": 3, "root": root.path(), "deployment": "d", "domain": "d",
                 "owner_generation": "g", "owner_pid": 1, "owner_alive": true, "revision": 1,
                 "phase": "stopping", "modules": { "d/a": module, "d/b": module },
-                "resources": {}, "error": null,
+                "error": null,
             }))?,
         )?;
         let mut owner = owner(root.path(), 0)?;
@@ -1046,12 +1087,12 @@ mod tests {
         std::fs::write(root.join("bin/idle"), "#!/bin/sh\n")?;
         std::fs::write(
             root.join("node/main.yaml"),
-            "version: 3\nin: {}\nout: {}\nrun:\n  provider: process\n  bin: idle\n",
+            "version: 5\nimpl: {bin: idle}\n",
         )?;
         std::fs::write(
             root.join("main.yaml"),
-            "version: 3\ndeployment: test-accepted\nproviders:\n  process:\n    type: process\n    \
-             bin_dir: bin\nin: {}\nout: {}\nmodules:\n  node:\n    source: node\n    in: {}\n    out: {}\n",
+            "version: 5\ndeployment: test-accepted\nengine: zenoh\n\
+             providers: {process: {bin_dir: bin}}\nmodules: {node: {source: node}}\n",
         )?;
         let prepared = reiny_launch::DeploymentPlan::load(&root, false)?.prepare()?;
         let owner = Owner::start(

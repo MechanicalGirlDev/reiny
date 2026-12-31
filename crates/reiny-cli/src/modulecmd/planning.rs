@@ -5,6 +5,7 @@ use anyhow::Context as _;
 
 pub(crate) fn plan(path: &Path, update: bool, json: bool) -> Result<()> {
     let plan = DeploymentPlan::load(path, update)?;
+    crate::control::ensure_watchable(plan.engine.as_deref())?;
     let reported = report(&plan, json);
     if update {
         // Whatever fails now, the revisions have been taken.
@@ -68,9 +69,6 @@ fn report(plan: &DeploymentPlan, json: bool) -> Result<()> {
                     output.contract.kind
                 );
             }
-        }
-        for (address, source) in plan.resource_origins() {
-            result!("  artifact {address} ← {}", source.display());
         }
         for (name, binary) in plan.host_executables() {
             result!("  host {name}: {binary}");

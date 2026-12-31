@@ -1,18 +1,47 @@
 use super::{Context, PrepareOptions, Result, fixture, fs, stage};
-use crate::{BuildSpec, CommandBuild, GroupState, PrepareEvent, PrepareObserver, PreparePhase};
-use std::collections::BTreeMap;
+use crate::{BuildSpec, CargoBuild, GroupState, PrepareEvent, PrepareObserver, PreparePhase};
 use std::sync::Mutex;
 
 #[test]
 fn host_builds_freeze_exact_outputs_without_starting_them_or_using_stale_results() -> Result<()> {
     let (root, mut plan) = fixture()?;
+    for (name, contents) in [
+        (
+            "Cargo.toml",
+            "[workspace]\n[package]\nname = \"host-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             [[bin]]\nname = \"host\"\npath = \"host.rs\"\n",
+        ),
+        (
+            "Cargo.lock",
+            "version = 4\n[[package]]\nname = \"host-fixture\"\nversion = \"0.0.0\"\n",
+        ),
+        (
+            "host.rs",
+            "fn main() { std::fs::write(\"host-started\", \"\").unwrap(); }\n",
+        ),
+        (
+            "build.rs",
+            r#"use std::io::Write;
+fn main() {
+    println!("cargo:rerun-if-changed=never");
+    if std::env::var_os("FAIL").is_some() {
+        std::process::exit(23);
+    }
+    let builds = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("builds");
+    builds.unwrap().write_all(b"build\n").unwrap();
+}
+"#,
+        ),
+    ] {
+        fs::write(root.path().join(name), contents)?;
+    }
     for host in plan.component_hosts.values_mut() {
-        host.spec.build = Some(BuildSpec::Command(CommandBuild {
-            argv: vec!["sh".into(), "-c".into(), "printf 'build\\n' >> builds; mkdir -p out; printf '#!/bin/sh\\ntouch host-started\\n' > out/host; chmod +x out/host".into()],
-            cwd: root.path().to_owned(),
-            env: BTreeMap::new(),
-            outputs: BTreeMap::from([("host".into(), "out/host".into())]),
-            files: BTreeMap::new(),
+        host.spec.build = Some(BuildSpec::Cargo(CargoBuild {
+            profile: "dev".into(),
+            ..CargoBuild::default()
         }));
     }
 
@@ -20,21 +49,29 @@ fn host_builds_freeze_exact_outputs_without_starting_them_or_using_stale_results
 
     assert_eq!(fs::read_to_string(root.path().join("builds"))?, "build\n");
     assert!(!root.path().join("host-started").exists());
-    assert_eq!(
-        fs::read_to_string(&prepared.component_hosts["control"].executable)?,
-        "#!/bin/sh\ntouch host-started\n"
+    // The frozen executable is the program that was just built: run elsewhere, it says so.
+    let elsewhere = tempfile::tempdir()?;
+    assert!(
+        std::process::Command::new(&prepared.component_hosts["control"].executable)
+            .current_dir(elsewhere.path())
+            .status()?
+            .success()
     );
+    assert!(elsewhere.path().join("host-started").is_file());
     assert!(prepared.component_hosts["control"].spec.build.is_some());
     for host in plan.component_hosts.values_mut() {
-        let Some(BuildSpec::Command(build)) = &mut host.spec.build else {
-            anyhow::bail!("command fixture");
+        let Some(BuildSpec::Cargo(build)) = &mut host.spec.build else {
+            anyhow::bail!("Cargo fixture");
         };
-        build.argv = vec!["sh".into(), "-c".into(), "exit 23".into()];
+        build.env.insert("FAIL".into(), "1".into());
     }
     let error = stage(&plan)
         .err()
         .context("failed current builder must not use old output")?;
-    assert!(format!("{error:#}").contains("23"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("Cargo build failed"),
+        "{error:#}"
+    );
     prepared.verify()?;
     assert!(!root.path().join("host-started").exists());
     Ok(())

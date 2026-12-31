@@ -16,7 +16,7 @@ categories = ["network-programming", "asynchronous"]
 conformance = []
 
 [dependencies]
-reiny-core = { path = "../reiny-core", version = "0.12.5", features = ["bindings"] }
+reiny-core = { path = "../reiny-core", version = "0.13.0", features = ["bindings"] }
 prost = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }

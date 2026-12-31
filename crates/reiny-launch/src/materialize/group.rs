@@ -2,7 +2,7 @@ use crate::CancelToken;
 
 use super::{
     BTreeMap, BTreeSet, Built, Completed, Context, Events, Group, GroupKind, GroupState, Member,
-    Output, Path, PathBuf, PrepareEvent, Result, Work, artifacts, ensure,
+    Output, Path, PrepareEvent, Result, Work, artifacts,
 };
 
 impl Group {
@@ -28,6 +28,13 @@ impl Group {
 
     pub(super) fn add_bins(&mut self, bins: impl IntoIterator<Item = String>) {
         self.bins.extend(bins);
+    }
+
+    /// The packages that hold further binaries of the same Cargo build.
+    pub(super) fn add_packages(&mut self, packages: BTreeMap<String, String>) {
+        if let Work::Build(build) = &mut self.work {
+            build.packages.extend(packages);
+        }
     }
 
     pub(super) fn event(&self, events: &Events<'_>, state: GroupState) {
@@ -100,35 +107,13 @@ impl Group {
                     fresh: true,
                 }))
             }
-            Work::Config {
-                files,
-                entry,
-                zenoh,
-            } => {
+            Work::Config { files, entry, slot } => {
                 let (path, bundle) =
                     super::config::freeze_config(files, entry, &cache.join("config"), cancel)?;
                 Ok(Output::Config {
                     path,
                     bundle,
-                    zenoh: *zenoh,
-                })
-            }
-            Work::Resource(resource) => {
-                let name = PathBuf::from(resource.source.file_name().context("resource filename")?);
-                let files = BTreeMap::from([(name.clone(), resource.source.clone())]);
-                let path =
-                    artifacts::stage_files_with(&files, &cache.join("artifacts"), &name, cancel)?;
-                if let Some(expected) = &resource.sha256 {
-                    let found = artifacts::integrity::digest_file(&path)?;
-                    ensure!(
-                        &found == expected,
-                        "artifact {} SHA-256 mismatch: expected {expected}, found {found}",
-                        resource.address,
-                    );
-                }
-                Ok(Output::Resource {
-                    address: resource.address.clone(),
-                    path,
+                    slot: *slot,
                 })
             }
         }

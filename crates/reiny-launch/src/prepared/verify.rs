@@ -14,7 +14,12 @@ impl PreparedDeployment {
     pub(crate) fn verify_with(&self, cancel: &crate::CancelToken) -> Result<()> {
         cancel.check()?;
         if self.components.is_empty() && self.component_hosts.is_empty() {
-            super::validate_legacy(&self.deployment, &self.domain, &self.nodes)?;
+            super::validate_legacy(
+                &self.deployment,
+                &self.domain,
+                &self.nodes,
+                self.engine.as_deref(),
+            )?;
         } else {
             self.verify_hosted(cancel)?;
         }
@@ -49,7 +54,7 @@ impl PreparedDeployment {
                 "prepared executable declarations do not match bindings"
             );
             for bin in requested {
-                artifacts::validate_executable_name(bin)?;
+                crate::bins::validate_executable_name(bin)?;
                 contained_file(
                     &node.bundle_dir,
                     &node.bundle_dir.join(artifacts::executable_name(bin)),
@@ -81,35 +86,31 @@ impl PreparedDeployment {
                 ),
                 _ => anyhow::bail!("prepared config bundle metadata is inconsistent"),
             }
-            if let Some(config) = &node.provider.zenoh_config {
-                let bundle = config
-                    .parent()
-                    .context("Zenoh config has no bundle directory")?;
-                contained_file(bundle, config)?;
-                directories.insert(bundle.to_owned());
-            }
+            engine_files(node, &mut directories)?;
             ensure!(
-                fingerprint(node, &self.domain)? == node.fingerprint,
+                fingerprint(node, &self.domain, self.engine.as_deref())? == node.fingerprint,
                 "prepared module {} fingerprint mismatch",
                 node.namespace
             );
-        }
-        for (address, resource) in &self.resources {
-            reiny_core::bindings::validate_namespace(address)
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-            ensure!(
-                address.starts_with(&format!("{}/", self.deployment)),
-                "resource outside deployment"
-            );
-            let bundle = resource
-                .parent()
-                .context("resource has no bundle directory")?;
-            contained_file(bundle, resource)?;
-            directories.insert(bundle.to_owned());
         }
         for directory in directories {
             artifacts::verify_directory(&directory, cancel)?;
         }
         Ok(())
     }
+}
+
+/// The frozen settings files of the engine of `node`, and their bundles.
+fn engine_files(
+    node: &super::PreparedModule,
+    directories: &mut std::collections::BTreeSet<std::path::PathBuf>,
+) -> Result<()> {
+    if let Some(config) = &node.engine_config {
+        let bundle = config
+            .parent()
+            .context("engine config has no bundle directory")?;
+        contained_file(bundle, config)?;
+        directories.insert(bundle.to_owned());
+    }
+    Ok(())
 }

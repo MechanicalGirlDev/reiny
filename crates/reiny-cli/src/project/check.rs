@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-/// Check an explicit manifest, or discover `main.yaml` / `schema.yaml` upward.
+/// Check an explicit manifest, or discover `deployment.yaml` / `main.yaml` / `schema.yaml`
+/// upward.
 pub(crate) fn check(path: Option<&Path>) -> Result<()> {
     let dir = match path {
         Some(p) => p.to_path_buf(),
@@ -23,10 +24,9 @@ pub(crate) fn check(path: Option<&Path>) -> Result<()> {
         .is_some_and(|name| name != "schema.yaml")
     {
         if let Some(plan) = reiny_launch::check_manifest(&manifest)? {
-            let (deployment, executables, resources) = plan.summary();
-            result!(
-                "deployment: {deployment} ({executables} executable modules, {resources} resources)"
-            );
+            crate::control::ensure_watchable(plan.engine.as_deref())?;
+            let (deployment, executables) = plan.summary();
+            result!("deployment: {deployment} ({executables} executable modules)");
         }
         if explicit_manifest
             || !schema_dir
@@ -117,8 +117,7 @@ fn nearest_manifest(path: &Path) -> Result<PathBuf> {
         path.as_path()
     };
     for dir in start.ancestors() {
-        let manifest = dir.join("main.yaml");
-        if manifest.is_file() {
+        if let Some(manifest) = reiny_launch::root_manifest(dir)? {
             return Ok(manifest);
         }
         let catalog = dir.join("schema.yaml");
@@ -126,7 +125,10 @@ fn nearest_manifest(path: &Path) -> Result<PathBuf> {
             return Ok(catalog);
         }
     }
-    bail!("no main.yaml or schema.yaml found above {}", path.display())
+    bail!(
+        "no deployment.yaml, main.yaml or schema.yaml found above {}",
+        path.display()
+    )
 }
 
 /// Make a proto path relative to the module directory, for readability.

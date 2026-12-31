@@ -6,7 +6,28 @@ use crate::managed::owned::delegated_bindings;
 use crate::runtime::tests::{CHILD_CONFIG, FakeSource};
 use std::process::Stdio;
 
+mod names;
 mod report;
+
+/// The name of an owned child is one per domain and process, and these tests run side by side.
+fn domain(directory: &Directory) -> String {
+    directory
+        .0
+        .file_name()
+        .expect("name")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn options_in(
+    directory: &Directory,
+    bus: Arc<dyn Engine>,
+    binding: ModuleBindings,
+) -> RuntimeOptions {
+    let mut options = options(bus, binding);
+    options.domain = domain(directory);
+    options
+}
 
 fn host_bindings() -> ModuleBindings {
     let mut binding = bindings(SENDER);
@@ -38,7 +59,7 @@ async fn spawn_fixture(
     directory: &Directory,
     binding: ModuleBindings,
 ) -> (ModuleContext, OwnedChild, std::io::PipeWriter) {
-    let mut host = ModuleContext::open(options(bus, binding))
+    let mut host = ModuleContext::open(options_in(directory, bus, binding))
         .await
         .expect("host");
     let (child, hold_stdin, _) = spawn_helper(&mut host, directory);
@@ -49,6 +70,18 @@ fn spawn_helper(
     host: &mut ModuleContext,
     directory: &Directory,
 ) -> (OwnedChild, std::io::PipeWriter, tokio::process::Command) {
+    let (mut command, hold_stdin) = helper_command(host, directory);
+    let child = host
+        .spawn_owned_child("driver", &mut command, &directory.0)
+        .expect("spawn owned");
+    (child, hold_stdin, command)
+}
+
+/// The command of the helper, which blocks until the pipe returned beside it is dropped.
+fn helper_command(
+    host: &mut ModuleContext,
+    directory: &Directory,
+) -> (tokio::process::Command, std::io::PipeWriter) {
     host.module.bundle_dir = Some(directory.0.clone());
     #[cfg(windows)]
     let source = PathBuf::from(std::env::var_os("SystemRoot").expect("Windows directory"))
@@ -60,7 +93,9 @@ fn spawn_helper(
     } else {
         "helper"
     });
-    stage(&source, &destination);
+    if !destination.exists() {
+        stage(&source, &destination);
+    }
     let executable = host.artifact("helper").expect("declared artifact");
     let mut command = tokio::process::Command::new(executable);
     #[cfg(windows)]
@@ -72,10 +107,7 @@ fn spawn_helper(
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = host
-        .spawn_owned_child("driver", &mut command, &directory.0)
-        .expect("spawn owned");
-    (child, hold_stdin, command)
+    (command, hold_stdin)
 }
 
 /// Copy an executable without this process ever holding a write descriptor for it. A test
@@ -101,21 +133,22 @@ async fn open_child(bus: Arc<Local>, directory: &Directory) -> ModuleContext {
         &std::fs::read(directory.0.join("driver/bindings.json")).expect("child bindings"),
     )
     .expect("parse child bindings");
-    let mut opts = options(bus, child_bindings);
+    let mut opts = options_in(directory, bus, child_bindings);
     opts.module_report_path = Some(directory.0.join("driver/report.json"));
     ModuleContext::open(opts).await.expect("child context")
 }
 
 async fn announce_child_ready(bus: &Local, child: &ModuleContext) {
+    let domain = child.domain.clone();
     let namespace = &child
         .module
         .bindings
         .as_ref()
         .expect("child bindings")
         .namespace;
-    let (_watch, mut events) = watch_ready(bus, namespace);
+    let (_watch, mut events) = watch_ready(bus, &domain, namespace);
     child.ready().expect("child initialization complete");
-    let key = Key::module(DOMAIN, Some(namespace), READY_CHUNK);
+    let key = Key::module(&domain, Some(namespace), READY_CHUNK);
     assert_eq!(
         timeout(PATIENCE, events.recv())
             .await
@@ -126,13 +159,14 @@ async fn announce_child_ready(bus: &Local, child: &ModuleContext) {
 
 fn watch_ready(
     bus: &Local,
+    domain: &str,
     namespace: &str,
 ) -> (
     crate::engine::Guard,
     tokio::sync::mpsc::UnboundedReceiver<Presence>,
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let key = Key::module(DOMAIN, Some(namespace), READY_CHUNK);
+    let key = Key::module(domain, Some(namespace), READY_CHUNK);
     let guard = bus
         .watch_alive(
             &key,
@@ -150,7 +184,7 @@ async fn owned_child_receives_the_engine_source_configuration() {
     let directory = Directory::new();
     let binding = host_bindings();
     let mut options = RuntimeOptions::new(&binding.namespace, FakeSource);
-    options.domain = DOMAIN.to_string();
+    options.domain = domain(&directory);
     options.module_bindings = Some(binding);
     options.module_report_path = None;
     let mut host = ModuleContext::open(options).await.expect("host");
@@ -163,13 +197,43 @@ async fn owned_child_receives_the_engine_source_configuration() {
     let args: Vec<_> = command.as_std().get_args().collect();
     let flag = args
         .iter()
-        .position(|arg| *arg == "--fake-config")
+        .position(|arg| *arg == "--engine-config")
         .expect("engine configuration flag");
     assert_eq!(args.get(flag + 1), Some(&path.as_os_str()));
+    assert!(!args.iter().any(|arg| *arg == "--engine"));
     assert_eq!(
         std::fs::read_to_string(&path).expect("child configuration"),
         CHILD_CONFIG
     );
+    timeout(PATIENCE, child.kill())
+        .await
+        .expect("reap")
+        .expect("status");
+}
+
+#[tokio::test]
+async fn a_host_given_engine_passes_both_engine_arguments_to_owned_children() {
+    // Given a host that its launcher started with --engine.
+    let directory = Directory::new();
+    let binding = host_bindings();
+    let mut options = RuntimeOptions::new(&binding.namespace, FakeSource);
+    options.domain = domain(&directory);
+    options.module_bindings = Some(binding);
+    options.module_report_path = None;
+    options.configured_engine = Some("local".into());
+    let mut host = ModuleContext::open(options).await.expect("host");
+
+    let (mut child, _stdin, command) = spawn_helper(&mut host, &directory);
+
+    // Then the child is given the id and the configuration.
+    let path = directory.0.join("driver/fake.conf");
+    let args: Vec<_> = command.as_std().get_args().collect();
+    let value = |flag: &str| {
+        let at = args.iter().position(|arg| *arg == flag);
+        at.and_then(|at| args.get(at + 1).copied())
+    };
+    assert_eq!(value("--engine"), Some("local".as_ref()));
+    assert_eq!(value("--engine-config"), Some(path.as_os_str()));
     timeout(PATIENCE, child.kill())
         .await
         .expect("reap")
@@ -229,9 +293,9 @@ async fn host_requires_child_report_and_live_readiness_then_withdraws_on_port_lo
         .await
         .expect("bounded child readiness")
         .expect("validated report");
-    let (_watch, mut events) = watch_ready(&bus, SENDER);
+    let (_watch, mut events) = watch_ready(&bus, &domain(&directory), SENDER);
     host.ready().expect("host initialization complete");
-    let key = Key::module(DOMAIN, Some(SENDER), READY_CHUNK);
+    let key = Key::module(&domain(&directory), Some(SENDER), READY_CHUNK);
     assert_eq!(
         timeout(PATIENCE, events.recv()).await.expect("joined"),
         Some(Presence::Joined(key.clone()))
@@ -282,9 +346,9 @@ async fn process_exit_with_a_stale_child_token_withdraws_host_readiness() {
         .await
         .expect("bounded readiness")
         .expect("report");
-    let (_watch, mut events) = watch_ready(&bus, SENDER);
+    let (_watch, mut events) = watch_ready(&bus, &domain(&directory), SENDER);
     host.ready().expect("host ready");
-    let key = Key::module(DOMAIN, Some(SENDER), READY_CHUNK);
+    let key = Key::module(&domain(&directory), Some(SENDER), READY_CHUNK);
     assert_eq!(
         timeout(PATIENCE, events.recv()).await.expect("joined"),
         Some(Presence::Joined(key.clone()))
@@ -300,7 +364,7 @@ async fn process_exit_with_a_stale_child_token_withdraws_host_readiness() {
     assert!(host.ready().is_err());
     assert_ne!(
         bus.alive(
-            &Key::module(DOMAIN, Some(process.namespace()), READY_CHUNK),
+            &Key::module(&domain(&directory), Some(process.namespace()), READY_CHUNK),
             PATIENCE
         )
         .await

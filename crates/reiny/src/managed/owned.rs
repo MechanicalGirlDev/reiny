@@ -1,6 +1,6 @@
 //! Exclusive endpoint delegation, compiled child reports, and owned process reaping.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,10 +11,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
 use super::{BUNDLE_DIR_ENV, CONFIG_DIR_ENV, MODULE_REPORT_ENV, Ports};
-use crate::bindings::{MODULE_BINDINGS_VERSION, ModuleBindings, ModuleReport};
+use crate::bindings::{ModuleBindings, ModuleReport};
 use crate::contract_io as config;
 use crate::engine::{Engine, Guard, Key, Presence, QueryParams, READY_CHUNK, STOP_CHUNK};
 use crate::{ModuleContext, Result};
+use reiny_core::bindings::ENGINE_BINDINGS_VERSION;
 
 /// Every owned child of this process that has not been reaped, for [`exit_now`].
 static RUNNING: Mutex<BTreeMap<u32, mpsc::UnboundedSender<Termination>>> =
@@ -22,6 +23,30 @@ static RUNNING: Mutex<BTreeMap<u32, mpsc::UnboundedSender<Termination>>> =
 
 fn running() -> std::sync::MutexGuard<'static, BTreeMap<u32, mpsc::UnboundedSender<Termination>>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The domain and namespace of every owned child of this process, from before its spawn until it
+/// is reaped. One name is one delegation of endpoints, so a second child of it is not started.
+static NAMED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+fn named() -> std::sync::MutexGuard<'static, BTreeSet<(String, String)>> {
+    NAMED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A child's name, given back when dropped.
+struct Name((String, String));
+
+impl Name {
+    fn take(domain: &str, namespace: &str) -> Option<Self> {
+        let name = (domain.to_owned(), namespace.to_owned());
+        named().insert(name.clone()).then(|| Self(name))
+    }
+}
+
+impl Drop for Name {
+    fn drop(&mut self) {
+        named().remove(&self.0);
+    }
 }
 
 /// Takes a child off [`RUNNING`] when its supervisor lets go of it: once reaped, or when the
@@ -164,6 +189,8 @@ pub struct OwnedChild {
     name: String,
     pid: u32,
     bindings: ModuleBindings,
+    /// The engine of the parent.
+    engine: String,
     report_path: PathBuf,
     ports: Arc<Mutex<Ports>>,
     ready: watch::Receiver<bool>,
@@ -225,6 +252,17 @@ impl OwnedChild {
                 &std::fs::read(&self.report_path).context("reading owned child report")?,
             )
             .context("parsing owned child report")?;
+            // First, so that a report without an engine id is told by that.
+            let reported = report.engine.as_deref();
+            if self.bindings.version == ENGINE_BINDINGS_VERSION && reported != Some(&self.engine) {
+                self.request_kill(Termination::Forced);
+                anyhow::bail!(
+                    "owned child '{}' reported the engine `{}`, its parent runs on `{}`",
+                    self.name,
+                    reported.unwrap_or("none"),
+                    self.engine
+                );
+            }
             reiny_core::bindings::validate_report(&self.bindings, &report)
                 .context("invalid owned child report")?;
             let mut ports = self.ports.lock().unwrap_or_else(PoisonError::into_inner);
@@ -329,10 +367,13 @@ impl ModuleContext {
     /// here, and the child's endpoint address remains the host's public namespace.
     ///
     /// Dropping the handle or this context only starts the child's cooperative stop. With a
-    /// runtime of your own, await [`OwnedChild::wait`] before returning from it. Before starting
-    /// the same child again (from a new context), await `wait()` of the old one, or two drivers
-    /// can run at once for up to one second. A `process::exit` or a crash of the host within that
-    /// grace period leaves the child running.
+    /// runtime of your own, await [`OwnedChild::wait`] before returning from it. A
+    /// `process::exit` or a crash of the host within that grace period leaves the child running.
+    ///
+    /// A child is not started while one of its name runs, in this context or another: the call
+    /// fails at once. Before starting it again from a new context, await `wait()` of the old one.
+    /// A child that another program runs is noticed only as far as the engine knows of it when
+    /// this is called; nothing is waited for.
     pub fn spawn_owned_child(
         &self,
         name: &str,
@@ -349,25 +390,14 @@ impl ModuleContext {
             directory.is_absolute(),
             "owned child runtime directory must be absolute"
         );
-        let program = Path::new(command.as_std().get_program());
-        anyhow::ensure!(
-            program.is_absolute(),
-            "owned child executable must come from artifact()"
-        );
-        let program = program.canonicalize().context("resolving child program")?;
-        let mut declared = false;
-        for executable in &bindings.executables {
-            if self.artifact(executable)? == program {
-                declared = true;
-                break;
-            }
-        }
-        anyhow::ensure!(
-            declared,
-            "owned child executable is not a declared staged artifact"
-        );
+        self.staged_program(command, &bindings.executables)?;
         let handle = tokio::runtime::Handle::try_current()
             .context("owned child requires a Tokio runtime")?;
+        let running = || anyhow::anyhow!("owned child '{name}' is already running");
+        let reserved = Name::take(&self.domain, &child_bindings.namespace).ok_or_else(running)?;
+        // Before the lock below: an engine may call a new watch on this thread, and the callback
+        // takes that lock.
+        let (guard, ready) = self.watch_owned_child(name, &child_bindings.namespace)?;
         let mut ports = self
             .module
             .ports
@@ -383,6 +413,10 @@ impl ModuleContext {
             !ports.children.contains_key(name),
             "owned child '{name}' already spawned"
         );
+        // Another program's child, as far as the engine has said so by now.
+        if *ready.borrow() {
+            return Err(running());
+        }
         // Said here: the spawn would only answer `Bad file descriptor`.
         #[cfg(unix)]
         anyhow::ensure!(
@@ -395,11 +429,7 @@ impl ModuleContext {
         let bindings_path = child_dir.join("bindings.json");
         let report_path = child_dir.join("report.json");
         std::fs::write(&bindings_path, serde_json::to_vec(&child_bindings)?)?;
-        if let Some(config) = &self.module.child_engine_config {
-            let config_path = child_dir.join(config.file_name);
-            std::fs::write(&config_path, &config.contents)?;
-            command.arg(config.flag).arg(config_path);
-        }
+        self.hand_down_engine(command, &child_dir)?;
         command
             .arg("--name")
             .arg(&child_bindings.namespace)
@@ -410,7 +440,6 @@ impl ModuleContext {
             .env(MODULE_REPORT_ENV, &report_path)
             .kill_on_drop(true);
         self.hand_down(command);
-        let (guard, ready) = self.watch_owned_child(name, &child_bindings.namespace)?;
         let (kill, kills) = mpsc::unbounded_channel();
         let (process, listed) = spawn_registered(command, &kill)?;
         let pid = listed.0;
@@ -426,18 +455,54 @@ impl ModuleContext {
             },
         );
         drop(ports);
-        self.child_monitor(name)
-            .start(&handle, (process, listed), kills, process_tx, supervised);
+        self.child_monitor(name).start(
+            &handle,
+            (process, listed, reserved),
+            kills,
+            process_tx,
+            supervised,
+        );
         Ok(OwnedChild {
             name: name.to_string(),
             pid,
             bindings: child_bindings,
+            engine: self.engine.id().to_owned(),
             report_path,
             ports: Arc::clone(&self.module.ports),
             ready,
             process: process_rx,
             kill,
         })
+    }
+
+    /// A child runs only what the bundle declares and has staged.
+    fn staged_program(&self, command: &Command, executables: &[String]) -> Result<()> {
+        let program = Path::new(command.as_std().get_program());
+        anyhow::ensure!(
+            program.is_absolute(),
+            "owned child executable must come from artifact()"
+        );
+        let program = program.canonicalize().context("resolving child program")?;
+        for executable in executables {
+            if self.artifact(executable)? == program {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("owned child executable is not a declared staged artifact")
+    }
+
+    /// Name the engine, if the module was given `--engine`, and write its settings for a child.
+    fn hand_down_engine(&self, command: &mut Command, child_dir: &Path) -> Result<()> {
+        let engine = self.module.configured_engine.as_deref();
+        if let Some(engine) = engine {
+            command.arg("--engine").arg(engine);
+        }
+        if let Some(config) = &self.module.child_engine_config {
+            let path = child_dir.join(config.file_name);
+            std::fs::write(&path, &config.contents)?;
+            command.arg("--engine-config").arg(path);
+        }
+        Ok(())
     }
 
     /// Give a child what it takes over from this module: the prepared directories and the
@@ -519,7 +584,7 @@ impl ChildMonitor {
     fn start(
         self,
         handle: &tokio::runtime::Handle,
-        (mut process, listed): (Child, Listed),
+        (mut process, listed, reserved): (Child, Listed, Name),
         mut kills: mpsc::UnboundedReceiver<Termination>,
         process_tx: watch::Sender<ProcessState>,
         supervised: watch::Receiver<()>,
@@ -544,6 +609,7 @@ impl ChildMonitor {
             };
             // Reaped: its pid may be reused and must not be signalled any more.
             drop(listed);
+            drop(reserved);
             if let Some(ports) = process_ports.upgrade() {
                 let mut ports = ports.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(child) = ports.children.get_mut(&name) {
@@ -620,7 +686,7 @@ pub(super) fn delegated_bindings(bindings: &ModuleBindings, name: &str) -> Resul
         .get(name)
         .ok_or_else(|| anyhow::anyhow!("undeclared owned child '{name}'"))?;
     let child = ModuleBindings {
-        version: MODULE_BINDINGS_VERSION,
+        version: bindings.version,
         namespace: format!("{}/owned/{name}", bindings.namespace),
         endpoint_namespace: bindings.endpoint_namespace.clone(),
         inputs: delegation

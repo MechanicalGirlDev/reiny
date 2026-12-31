@@ -80,7 +80,12 @@ impl PreparedDeployment {
                 assigned == declared,
                 "host instance set does not match exact placement"
             );
-            directories.extend(verify_host(name, host, &self.domain)?);
+            directories.extend(verify_host(
+                name,
+                host,
+                &self.domain,
+                self.engine.as_deref(),
+            )?);
         }
         self.verify_hosted_edges(&instances)?;
         for directory in directories {
@@ -96,16 +101,6 @@ impl PreparedDeployment {
                     let source_component = instances
                         .get(source.namespace.as_str())
                         .context("hosted input source outside deployment")?;
-                    ensure!(
-                        source_component.host == component.host
-                            || [&source_component.host, &component.host]
-                                .iter()
-                                .all(|host| {
-                                    self.component_hosts[*host].spec.transport
-                                        != crate::ComponentTransport::Local
-                                }),
-                        "edge crosses a local-only host boundary"
-                    );
                     let output = source_component
                         .bindings
                         .outputs
@@ -131,12 +126,8 @@ fn verify_host(
     name: &str,
     host: &PreparedComponentHost,
     domain: &str,
+    engine: Option<&str>,
 ) -> Result<BTreeSet<PathBuf>> {
-    ensure!(
-        host.spec.transport != crate::ComponentTransport::Local
-            || (host.provider.connect.is_empty() && host.provider.zenoh_config.is_none()),
-        "local host forbids Zenoh provider settings"
-    );
     for name in [name, &host.spec.bin, &host.spec.provider] {
         declaration_name(name)?;
     }
@@ -162,13 +153,13 @@ fn verify_host(
     );
     contained_file(&host.bundle_dir, &host.executable)?;
     let mut directories = BTreeSet::from([host.bundle_dir.clone()]);
-    if let Some(config) = &host.provider.zenoh_config {
+    if let Some(config) = &host.engine_config {
         let directory = config.parent().context("host transport config parent")?;
         contained_file(directory, config)?;
         directories.insert(directory.to_owned());
     }
     ensure!(
-        host_fingerprint(name, host, domain)? == host.fingerprint,
+        host_fingerprint(name, host, domain, engine)? == host.fingerprint,
         "prepared host {name} fingerprint mismatch"
     );
     Ok(directories)

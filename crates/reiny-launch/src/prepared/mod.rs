@@ -36,6 +36,9 @@ pub struct PreparedModule {
     pub bindings: ModuleBindings,
     /// Content and startup fingerprint used for delta application.
     pub fingerprint: String,
+    /// The frozen settings file of the engine, from version 5 on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_config: Option<PathBuf>,
 }
 
 /// A deployment whose artifacts and configurations have been checked.
@@ -60,8 +63,9 @@ pub struct PreparedDeployment {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub component_hosts: BTreeMap<String, PreparedComponentHost>,
-    /// Managed file artifacts keyed by stable address.
-    pub resources: std::collections::BTreeMap<String, PathBuf>,
+    /// The engine id of a version 5 deployment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -84,13 +88,10 @@ impl PreparedDeployment {
             "prepared output already exists: {}",
             path.display()
         );
+        ensure!(self.engine.is_some(), "a prepared file names its engine");
         self.verify()?;
         let envelope = Envelope {
-            version: if self.components.is_empty() {
-                1
-            } else {
-                crate::PREPARED_FILE_VERSION
-            },
+            version: crate::PREPARED_FILE_VERSION,
             reiny_version: crate::VERSION.to_owned(),
             prepare_protocol: crate::PREPARE_PROTOCOL_VERSION,
             payload_sha256: digest(&serde_json::to_vec(self)?),
@@ -132,32 +133,28 @@ impl PreparedDeployment {
     }
 
     fn load(bytes: &[u8], source: &str) -> Result<Self> {
-        let envelope: Envelope =
-            serde_json::from_slice(bytes).with_context(|| format!("parse {source}"))?;
-        ensure!(
-            matches!(envelope.version, 1 | crate::PREPARED_FILE_VERSION),
-            "unsupported prepared file version {}",
-            envelope.version
-        );
-        ensure!(
-            envelope.version != 1
-                || (envelope.deployment.components.is_empty()
-                    && envelope.deployment.component_hosts.is_empty()),
-            "version 1 prepared files cannot contain hosted components"
-        );
-        ensure!(
-            envelope.version != 2 || !envelope.deployment.components.is_empty(),
-            "version 2 prepared files require hosted components"
-        );
-        if envelope.version == 1 {
-            // New optional fields must not widen the original strict v1 shape.
-            let raw: serde_json::Value = serde_json::from_slice(bytes)?;
-            ensure!(
-                raw["deployment"].get("components").is_none()
-                    && raw["deployment"].get("component_hosts").is_none(),
-                "version 1 prepared files cannot declare hosted fields"
-            );
+        // The version alone first: a file of another one need not read as one of this.
+        #[derive(Deserialize)]
+        struct Head {
+            version: u32,
         }
+        let parse = || format!("parse {source}");
+        let Head { version } = serde_json::from_slice(bytes).with_context(parse)?;
+        ensure!(
+            !matches!(version, 1 | 2),
+            "{source} is version {version}, prepared from a version 3 or 4 deployment, which \
+             this release does not read; see {}",
+            crate::MIGRATION
+        );
+        ensure!(
+            version == crate::PREPARED_FILE_VERSION,
+            "unsupported prepared file version {version}"
+        );
+        let envelope: Envelope = serde_json::from_slice(bytes).with_context(parse)?;
+        ensure!(
+            envelope.deployment.engine.is_some(),
+            "a prepared file names its engine"
+        );
         ensure!(
             envelope.prepare_protocol == crate::PREPARE_PROTOCOL_VERSION,
             "unsupported prepare protocol {}",
@@ -188,8 +185,15 @@ pub use hosted::{PreparedComponent, PreparedComponentHost};
 pub(crate) use hosted::{component_fingerprint, host_fingerprint};
 pub(crate) use legacy_verify::validate_legacy;
 
-pub(crate) fn fingerprint(node: &PreparedModule, domain: &str) -> Result<String> {
+pub(crate) fn fingerprint(
+    node: &PreparedModule,
+    domain: &str,
+    engine: Option<&str>,
+) -> Result<String> {
     let mut hash = Sha256::new();
+    if let Some(engine) = engine {
+        hash.update(engine);
+    }
     hash.update(std::fs::read(&node.executable)?);
     hash.update(node.executable.to_string_lossy().as_bytes());
     hash.update(serde_json::to_vec(&(
@@ -202,7 +206,8 @@ pub(crate) fn fingerprint(node: &PreparedModule, domain: &str) -> Result<String>
     if let Some(config) = &node.run.config {
         hash.update(std::fs::read(config)?);
     }
-    if let Some(config) = &node.provider.zenoh_config {
+    if let Some(config) = &node.engine_config {
+        hash.update(serde_json::to_vec(config)?);
         hash.update(std::fs::read(config)?);
     }
     Ok(format!("{:x}", hash.finalize()))

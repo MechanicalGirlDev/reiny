@@ -1,0 +1,15 @@
+version: 5
+deployment: ping-pong-cli
+engine: zenoh
+providers:
+  process:
+    cargo: {profile: dev}
+modules:
+  ping:
+    source: ping
+    in:
+      pong: pong.pong
+  pong:
+    source: pong
+    in:
+      ping: ping.ping

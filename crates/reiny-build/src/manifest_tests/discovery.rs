@@ -97,3 +97,53 @@ fn dependencies_require_their_own_schema_yaml() {
     let err = describe_err(f.root());
     assert!(err.contains("dependency 'old' schema.yaml"), "{err}");
 }
+
+/// Inside a fetched checkout the search ends at its root; packages elsewhere, such as
+/// registry dependencies, search as before.
+#[test]
+fn the_search_of_a_package_in_a_checkout_stops_at_its_root() {
+    let f = Fixture::new("checkout");
+    f.write("schema.yaml", CATALOG);
+    f.write("checkout/pkg/src/lib.rs", "");
+    f.write("registry/dep/src/lib.rs", "");
+    let checkout = f.path("checkout");
+    let within = |start: &str| {
+        crate::discovery::find_manifest_within(&f.path(start), Some(&checkout))
+            .map(|(path, _)| path)
+    };
+    let error = format!("{:#}", within("checkout/pkg").map(drop).unwrap_err());
+    assert!(error.contains("inside the Git checkout"), "{error}");
+    // Outside the checkout nothing changes, here upward past the sibling of the checkout.
+    assert_eq!(within("registry/dep").unwrap(), f.path("schema.yaml"));
+    // The root of the checkout is still searched.
+    f.write("checkout/schema.yaml", CATALOG);
+    assert_eq!(
+        within("checkout/pkg").unwrap(),
+        f.path("checkout/schema.yaml")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_catalog_that_links_out_of_the_checkout_is_refused() {
+    let f = Fixture::new("checkout-link");
+    f.write("other/schema.yaml", CATALOG);
+    f.write("checkout/pkg/src/lib.rs", "");
+    std::os::unix::fs::symlink(f.path("other/schema.yaml"), f.path("checkout/schema.yaml"))
+        .unwrap();
+    let found =
+        crate::discovery::find_manifest_within(&f.path("checkout/pkg"), Some(&f.path("checkout")));
+    let error = format!("{:#}", found.map(drop).unwrap_err());
+    assert!(error.contains("leaves the Git checkout"), "{error}");
+}
+
+const CATALOG: &str = "version: 3\nschema: {shared_types: {}, projects: {}}\n";
+
+#[cfg(feature = "descriptors")]
+#[test]
+fn the_source_root_name_is_the_shared_one() {
+    assert_eq!(
+        crate::discovery::SOURCE_ROOT_ENV,
+        reiny_core::SOURCE_ROOT_ENV
+    );
+}

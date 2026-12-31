@@ -1,0 +1,14 @@
+version: 5
+deployment: ping-pong-service
+engine: zenoh
+providers:
+  process:
+    cargo: {profile: dev}
+modules:
+  calc:
+    source: calc
+    restart: always
+  asker:
+    source: asker
+    in:
+      adder: calc.adder

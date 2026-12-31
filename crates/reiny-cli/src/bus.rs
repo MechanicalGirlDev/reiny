@@ -18,6 +18,7 @@ use reiny::bindings::{
     EndpointAddress, EndpointContract, MODULE_REPORT_VERSION, ModuleBindings, ModuleReport,
     PortEndpoint, PortKind, PortReport, ReceiveBuffer, Replay,
 };
+use reiny::engine::EngineSource as _;
 use reiny_engine_zenoh::ZenohOptions;
 use reiny_engine_zenoh::zenoh::{self, Wait};
 
@@ -52,6 +53,41 @@ pub(crate) struct BusArgs {
     /// zenoh's mode (`peer` / `client` / `router`).
     #[arg(long, global = true)]
     pub(crate) zenoh_mode: Option<String>,
+    /// The engine a deployment configures: these commands run on zenoh and refuse any other.
+    #[arg(long, global = true, value_parser = own_engine)]
+    #[expect(dead_code, reason = "its parser is the check")]
+    engine: Option<String>,
+    /// A deployment's settings of its engine: a zenoh configuration file, as `--zenoh-config`.
+    #[arg(long, global = true, conflicts_with = "zenoh_config")]
+    pub(crate) engine_config: Option<PathBuf>,
+}
+
+impl BusArgs {
+    /// `conflicts_with` sees one command at a time: of a command with a subcommand, one flag
+    /// before it and the other behind it both arrive.
+    pub(crate) fn refuse_two_engine_files(&self) {
+        if self.zenoh_config.is_some() && self.engine_config.is_some() {
+            clap::Error::raw(
+                clap::error::ErrorKind::ArgumentConflict,
+                "the argument '--engine-config <ENGINE_CONFIG>' cannot be used with \
+                 '--zenoh-config <ZENOH_CONFIG>'\n",
+            )
+            .exit();
+        }
+    }
+}
+
+/// Parsed with the arguments, so that another engine is refused before anything is opened.
+fn own_engine(configured: &str) -> Result<String, String> {
+    let options = ZenohOptions::default();
+    let own = options.engine_id();
+    if configured == own {
+        Ok(configured.to_owned())
+    } else {
+        Err(format!(
+            "this command runs on the engine `{own}`, the deployment configures `{configured}`"
+        ))
+    }
 }
 
 impl BusArgs {
@@ -112,7 +148,11 @@ impl BusArgs {
     /// The fabric arguments as zenoh options.
     pub(crate) fn zenoh_options(&self) -> ZenohOptions {
         let mut options = ZenohOptions::default();
-        options.use_zenoh_file(self.zenoh_config.clone());
+        options.use_zenoh_file(
+            self.zenoh_config
+                .clone()
+                .or_else(|| self.engine_config.clone()),
+        );
         if !self.connect.is_empty() {
             let list = self
                 .connect
@@ -165,6 +205,7 @@ pub(crate) fn ready_inputs(
     }
     let report = ModuleReport {
         version: MODULE_REPORT_VERSION,
+        engine: Some(ZenohOptions::default().engine_id().to_owned()),
         fingerprint_version: reiny::SCHEMA_FINGERPRINT_VERSION,
         namespace: bindings.namespace.clone(),
         endpoint_namespace: bindings.endpoint_namespace.clone(),

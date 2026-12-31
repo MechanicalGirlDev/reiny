@@ -155,6 +155,7 @@ impl Graph {
         }
         let report: ModuleReport = serde_json::from_value(json!({
             "version": reiny_core::bindings::MODULE_REPORT_VERSION,
+            "engine": "zenoh",
             "fingerprint_version": reiny_core::SCHEMA_FINGERPRINT_VERSION,
             "namespace": namespace, "endpoint_namespace": namespace,
             "inputs": inputs, "outputs": outputs,

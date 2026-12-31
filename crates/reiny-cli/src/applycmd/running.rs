@@ -53,10 +53,16 @@ struct Began {
 
 impl Running {
     /// What this `apply` finds at `root` as it begins.
-    pub(super) fn at(root: Option<&Path>, control: &Control) -> Self {
+    ///
+    /// Fails if the owner is of an older reiny, which may not be given a plan.
+    pub(super) fn at(root: Option<&Path>, control: &Control) -> Result<Self> {
         let cancelled = || control.check().is_err();
-        let seen = root.and_then(|root| {
-            let owner = find_owner(root, cancelled).ok().flatten()?;
+        let owner = root.and_then(|root| find_owner(root, cancelled).ok().flatten());
+        // Told by the answer it has been found with, so this asks nothing.
+        if let Some(owner) = &owner {
+            owner.require_current()?;
+        }
+        let seen = owner.and_then(|owner| {
             match owner.begin_apply() {
                 Ok(status) => Some((Some(status.revision), status)),
                 // No answer to the question: an older owner closes the connection, but a
@@ -73,11 +79,9 @@ impl Running {
                 }
             }
         });
-        Self(
-            seen.and_then(|(revision, status)| {
-                began(status).map(|owner| Began { owner, revision })
-            }),
-        )
+        Ok(Self(seen.and_then(|(revision, status)| {
+            began(status).map(|owner| Began { owner, revision })
+        })))
     }
 
     /// The revision to tell `owner` with the plan, so that it starts nothing if the
@@ -169,6 +173,31 @@ fn causes(status: &DeploymentStatus) -> String {
     causes
 }
 
+/// Whether `bytes`, a root manifest or a prepared file, say one of the versions `old`.
+///
+/// With an older owner running, the files are looked at only to choose what is said: nothing
+/// but this number is read unless it is one that is refused.
+pub(super) fn says_version(bytes: &[u8], old: [u64; 2]) -> bool {
+    serde_yaml::from_slice::<serde_yaml::Value>(bytes).is_ok_and(|value| {
+        value
+            .get("version")
+            .and_then(serde_yaml::Value::as_u64)
+            .is_some_and(|version| old.contains(&version))
+    })
+}
+
+/// Whether the root that `path` stands for is of version 3 or 4.
+pub(super) fn old_root(path: &Path) -> bool {
+    let file = if path.is_dir() {
+        reiny_launch::root_manifest(path).ok().flatten()
+    } else {
+        Some(path.to_path_buf())
+    };
+    file.filter(|file| file.is_file())
+        .and_then(|file| std::fs::read(file).ok())
+        .is_some_and(|bytes| says_version(&bytes, [3, 4]))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -180,7 +209,7 @@ mod tests {
         Ok(serde_json::from_value(json!({
             "version": 2, "root": "/d", "deployment": "d", "domain": "d",
             "owner_generation": "g", "owner_pid": 1, "owner_alive": true, "revision": 1,
-            "phase": phase, "resources": {}, "error": null,
+            "phase": phase, "error": null,
             "modules": { "d/m": {
                 "namespace": "d/m", "desired_fingerprint": "f", "actual_fingerprint": null,
                 "pid": null, "generation": 1, "phase": module, "error": null, "report": null,

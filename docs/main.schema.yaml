@@ -1,259 +1,178 @@
-# JSON Schema (draft 2020-12) for reiny `main.yaml`, written as YAML.
-# Mirrors ModuleManifest in crates/reiny-launch/src/modules.rs; the Rust
-# structs win on any disagreement. Cross-field rules (leaf kind, build
-# only with run, root-only keys, port wiring) are checked by reiny, not here.
+# JSON Schema (draft 2020-12) for the files of a version 5 deployment, written as YAML: a root
+# (deployment.yaml), a composite or a leaf (main.yaml). It mirrors
+# crates/reiny-launch/src/modules/v5/grammar.rs and crates/reiny-core/src/bindings/leaf.rs; the
+# Rust code wins on any disagreement. Rules that span files or keys (port wiring, which call may
+# say what, which provider a call needs) are checked by reiny, not here.
 $schema: "https://json-schema.org/draft/2020-12/schema"
-title: reiny main.yaml
-type: object
-additionalProperties: false
-required: [version]
+title: reiny deployment.yaml and main.yaml
 oneOf:
-  - required: [run]
-    properties:
-      modules: { maxProperties: 0 }
-    not: { required: [component] }
-  - required: [component]
-    properties:
-      modules: { maxProperties: 0 }
-      owned_children: { maxProperties: 0 }
-    not: { anyOf: [{required: [run]}, {required: [build]}] }
-  - required: [modules]
-    properties:
-      modules: { minProperties: 1 }
-    not: { anyOf: [{required: [run]}, {required: [component]}] }
-allOf:
-  - if:
-      properties:
-        version: {const: 3}
-    then:
-      not:
-        anyOf:
-          - required: [component]
-          - required: [component_hosts]
-          - required: [placement]
-  - if:
-      anyOf:
-        - required: [component_hosts]
-        - required: [placement]
-    then:
-      required: [deployment]
-properties:
-  version: { enum: [3, 4] }
-  deployment: { type: string, description: "Root only. Deployment identity." }
-  domain: { type: string, description: "Root only. Defaults to the deployment name." }
-  providers:
-    type: object
-    additionalProperties: { $ref: "#/$defs/provider" }
-  modules:
-    type: object
-    additionalProperties: { $ref: "#/$defs/moduleCall" }
-  run: { $ref: "#/$defs/run" }
-  component: { $ref: "#/$defs/component" }
-  component_hosts:
-    type: object
-    additionalProperties: { $ref: "#/$defs/componentHost" }
-  placement:
-    type: object
-    description: "Root only. Exact full component instance namespaces to named process hosts."
-    additionalProperties: {type: string, minLength: 1}
-  build: { $ref: "#/$defs/build" }
-  in: { $ref: "#/$defs/ports" }
-  out: { $ref: "#/$defs/ports" }
-  owned_children:
-    type: object
-    additionalProperties:
-      type: object
-      additionalProperties: false
-      properties:
-        inputs: { type: array, uniqueItems: true, items: { type: string } }
-        outputs: { type: array, uniqueItems: true, items: { type: string } }
-  resources:
-    type: object
-    additionalProperties: { $ref: "#/$defs/resource" }
+  - $ref: "#/$defs/root"
+  - $ref: "#/$defs/composite"
+  - $ref: "#/$defs/leaf"
 $defs:
-  component:
+  root:
     type: object
     additionalProperties: false
-    required: [factory, factory_revision]
+    required: [version, deployment, engine, modules]
     properties:
-      factory: {type: string, minLength: 1, pattern: "^(?!in$)[A-Za-z0-9_-]+$"}
-      factory_revision: {type: string, minLength: 1, pattern: "\\S"}
-      config: {type: string}
-      config_assets: {type: array, items: {type: string}, default: []}
-  componentHost:
-    type: object
-    additionalProperties: false
-    required: [provider, bin]
-    properties:
-      provider: {type: string, minLength: 1}
-      bin: {type: string, minLength: 1, pattern: "^(?!in$)[A-Za-z0-9_-]+$"}
-      transport:
-        enum: [routed_zenoh, local]
-        default: routed_zenoh
-        description: "Local explicitly disables network data visibility and forbids all edges crossing this host boundary."
-      build: {$ref: "#/$defs/build"}
-      restart: {const: manual, default: manual}
-      on_failure: {enum: [report, suspend_deployment], default: report}
-  port:
-    type: object
-    additionalProperties: false
-    properties:
-      semantics:
+      version: {const: 5}
+      deployment: {$ref: "#/$defs/name"}
+      domain: {$ref: "#/$defs/name"}
+      engine: {type: string, minLength: 1}
+      engine_config: {type: string, description: "Relative to the root."}
+      providers:
         type: object
-        description: "Application-owned immutable assertions; exact map equality is required on connected endpoints."
-        propertyNames: { type: string, pattern: '\S' }
-        additionalProperties: { type: string, pattern: '\S' }
-      type: { type: string }
-      kind: { enum: [stream, rpc], default: stream }
-      response: { type: string, description: "Required response type for RPC definitions." }
-      qos: { enum: [default, command, sensor], default: default }
-      retention: { enum: [volatile, last], default: volatile }
-      replay: { enum: [live, last], default: live }
-      buffer:
+        additionalProperties: {$ref: "#/$defs/provider"}
+      hosts:
+        type: object
+        additionalProperties: {$ref: "#/$defs/host"}
+      modules:
+        type: object
+        minProperties: 1
+        propertyNames: {$ref: "#/$defs/name"}
+        additionalProperties: {$ref: "#/$defs/call"}
+  composite:
+    type: object
+    additionalProperties: false
+    required: [version, modules]
+    properties:
+      version: {const: 5}
+      modules:
+        type: object
+        minProperties: 1
+        propertyNames: {$ref: "#/$defs/name"}
+        additionalProperties:
+          type: object
+          additionalProperties: false
+          required: [source]
+          properties:
+            source: {$ref: "#/$defs/source"}
+            in: {$ref: "#/$defs/connections"}
+      out: {$ref: "#/$defs/connections"}
+  leaf:
+    type: object
+    additionalProperties: false
+    required: [version, impl]
+    properties:
+      version: {const: 5}
+      impl:
         oneOf:
-          - { const: fifo }
           - type: object
             additionalProperties: false
-            required: [latest]
+            required: [bin]
             properties:
-              latest: { type: integer, minimum: 1 }
-      from:
-        $ref: "#/$defs/sources"
-  sources:
-    description: "<sibling>.<port> or in.<port>; lists are explicit stream fan-in."
+              bin: {$ref: "#/$defs/name"}
+              companions:
+                type: array
+                items: {$ref: "#/$defs/name"}
+              owned_children:
+                type: object
+                additionalProperties:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    inputs: {type: array, uniqueItems: true, items: {type: string}}
+                    outputs: {type: array, uniqueItems: true, items: {type: string}}
+          - type: object
+            additionalProperties: false
+            required: [component, revision]
+            properties:
+              component: {$ref: "#/$defs/name"}
+              revision: {type: string, pattern: "\\S"}
+      in:
+        type: object
+        propertyNames: {$ref: "#/$defs/name"}
+        additionalProperties:
+          oneOf:
+            - {type: string, minLength: 1}
+            - type: object
+              additionalProperties: false
+              required: [type]
+              minProperties: 2
+              properties:
+                type: {type: string, minLength: 1}
+                response: {type: string, minLength: 1}
+                qos: {const: default}
+                retention: {const: volatile}
+                replay: {enum: [live, last]}
+                buffer:
+                  oneOf:
+                    - {const: fifo}
+                    - type: object
+                      additionalProperties: false
+                      required: [latest]
+                      properties:
+                        latest: {type: integer, minimum: 1}
+      out:
+        type: object
+        propertyNames: {$ref: "#/$defs/name"}
+        additionalProperties:
+          oneOf:
+            - {type: string, minLength: 1}
+            - type: object
+              additionalProperties: false
+              required: [type]
+              minProperties: 2
+              properties:
+                type: {type: string, minLength: 1}
+                response: {type: string, minLength: 1}
+                qos: {enum: [default, command, sensor]}
+                retention: {enum: [volatile, last]}
+                replay: {const: live}
+                buffer: {const: fifo}
+  name: {type: string, pattern: "^(?!in$)[A-Za-z0-9_-]+$"}
+  source:
     oneOf:
-      - { type: string }
-      - { type: array, minItems: 1, uniqueItems: true, items: { type: string } }
-  ports:
-    type: object
-    additionalProperties: { $ref: "#/$defs/port" }
-  connection:
-    type: object
-    additionalProperties: false
-    description: "Invocation wiring and optional type assertions; policies stay app-owned."
-    properties:
-      semantics: { type: object, maxProperties: 0 }
-      type: { type: string }
-      from: { $ref: "#/$defs/sources" }
-      kind: { const: stream }
-      response: { type: "null" }
-      qos: { const: default }
-      retention: { const: volatile }
-      replay: { const: live }
-      buffer: { const: fifo }
+      - {type: string, minLength: 1}
+      - type: object
+        additionalProperties: false
+        required: [git, ref]
+        properties:
+          git: {type: string, minLength: 1}
+          ref: {type: string, minLength: 1}
+          path: {type: string}
   connections:
     type: object
     additionalProperties:
-      allOf:
-        - { $ref: "#/$defs/connection" }
-        - { required: [from] }
-  assertions:
-    type: object
-    additionalProperties:
-      allOf:
-        - { $ref: "#/$defs/connection" }
-        - { not: { required: [from] } }
-  gitSource:
+      oneOf:
+        - {type: string, minLength: 1}
+        - {type: array, minItems: 2, items: {type: string, minLength: 1}}
+  provider:
     type: object
     additionalProperties: false
-    required: [git, ref]
+    oneOf:
+      - required: [bin_dir]
+      - required: [cargo]
     properties:
-      git: { type: string }
-      ref: { type: string }
-      path: { type: string, default: "." }
-  moduleCall:
+      bin_dir: {type: string}
+      cargo:
+        type: object
+        additionalProperties: false
+        properties:
+          profile: {type: string, minLength: 1}
+  host:
+    type: object
+    additionalProperties: false
+    required: [bin]
+    properties:
+      bin: {$ref: "#/$defs/name"}
+      provider: {type: string}
+      engine_config: {type: string}
+      on_failure: {$ref: "#/$defs/onFailure"}
+  call:
     type: object
     additionalProperties: false
     required: [source]
     properties:
-      source:
-        oneOf:
-          - { type: string, description: "Directory relative to the calling main.yaml" }
-          - { $ref: "#/$defs/gitSource" }
-      providers:
-        type: object
-        additionalProperties: { type: string }
-      in: { $ref: "#/$defs/connections" }
-      out: { $ref: "#/$defs/assertions" }
-      config: { type: string, description: "Caller-relative replacement for an executable or component leaf's config." }
-      config_assets: { type: array, items: { type: string }, description: "Replace a leaf's assets, including with an empty list. Relative to the selected config's parent, not the caller. Omission retains app assets; nonempty assets require a selected config. Absolute paths are rejected." }
-      args: { type: array, items: { type: string }, description: "Replace a leaf's args, including with an empty list." }
-  provider:
-    type: object
-    additionalProperties: false
-    required: [type]
-    properties:
-      type: { enum: [process, artifact] }
-      bin_dir: { type: string, default: "." }
-      zenoh_config: { type: string }
-      connect: { type: array, items: { type: string } }
-  run:
-    type: object
-    additionalProperties: false
-    required: [provider, bin]
-    properties:
-      kind: { enum: [service, task], default: service }
-      provider: { type: string }
-      bin: { type: string }
-      config: { type: string }
-      companions: { type: array, items: { type: string }, default: [], description: "Companion binary names without an executable suffix." }
-      config_assets: { type: array, items: { type: string }, default: [], description: "Relative to the selected config origin, including caller overrides. Absolute paths are rejected." }
-      args: { type: array, items: { type: string } }
-      restart: { enum: [manual, on_failure, always], default: manual }
-      on_failure: { enum: [report, suspend_deployment], default: report }
-  build:
-    oneOf:
-      - $ref: "#/$defs/cargoBuild"
-      - $ref: "#/$defs/commandBuild"
-  cargoBuild:
-    type: object
-    additionalProperties: false
-    required: [type]
-    properties:
-      type: { const: cargo }
-      manifest: { type: string, default: Cargo.toml, description: "Relative to the declaring main.yaml." }
-      package: { type: string }
-      profile: { type: string, default: release }
-      features: { type: array, items: { type: string } }
-      default_features: { type: boolean, default: true }
-      locked: { type: boolean, default: true }
-      cwd: { type: string, default: ".", description: "Relative to the declaring main.yaml; Cargo runs here so ancestor .cargo settings apply." }
-      target: { type: string, description: "Optional Cargo target triple." }
-      env:
-        type: object
-        additionalProperties: { type: string }
-  commandBuild:
-    type: object
-    additionalProperties: false
-    required: [type, argv, outputs]
-    properties:
-      type: { const: command }
-      argv:
-        type: array
-        minItems: 1
-        items: { type: string }
-        description: "Passed directly to the process without an implicit shell; name a shell explicitly in argv when needed."
-      cwd: { type: string, default: ".", description: "Relative to the declaring main.yaml." }
-      env:
-        type: object
-        additionalProperties: { type: string }
-      outputs:
-        type: object
-        minProperties: 1
-        propertyNames: { pattern: "^(?!\\.{1,2}$)[A-Za-z0-9_.-]+$" }
-        additionalProperties: { type: string, description: "Executable source path relative to cwd." }
-        description: "Logical executable names without platform suffix. Must include run.bin and every run.companions entry; staged with the platform executable suffix."
-      files:
-        type: object
-        propertyNames: { pattern: "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\)(?![A-Za-z]:).+$" }
-        additionalProperties: { type: string, description: "Source file path relative to cwd." }
-        description: "Safe relative destination to source-file mapping. Only declared files are frozen with command outputs; list every additional runtime file required by the module. Bundles retain these files through prebuilt restaging using a private .reiny-bundle.json inventory; that name is reserved at the binary directory root."
-  resource:
-    type: object
-    additionalProperties: false
-    required: [type, provider, source]
-    properties:
-      type: { const: artifact.file }
-      provider: { type: string }
-      source: { type: string }
-      sha256: { type: string }
+      source: {$ref: "#/$defs/source"}
+      in: {$ref: "#/$defs/connections"}
+      provider: {type: string}
+      host: {type: string}
+      restart: {enum: [manual, on_failure, always]}
+      on_failure: {$ref: "#/$defs/onFailure"}
+      kind: {enum: [service, task]}
+      config: {type: string}
+      config_assets: {type: array, items: {type: string}}
+      args: {type: array, items: {type: string}}
+      engine_config: {type: string}
+  onFailure: {enum: [report, suspend_deployment]}

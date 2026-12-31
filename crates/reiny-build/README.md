@@ -12,9 +12,11 @@ fn main() {
 ```
 
 `compile()` searches upward for the nearest `schema.yaml` and reads its required
-`schema` block. It never reads `main.yaml` or falls back past an invalid catalog.
-Runtime providers and module wiring are never evaluated by codegen.
-Catalogs and runtime manifests require `version: 3`; version 1 is rejected.
+`schema` block. It never falls back past an invalid catalog.
+Of the manifests it uses only version 5 leaves (below). It looks into the package's
+`main.yaml` to see whether it is one; runtime providers and module wiring are never
+evaluated by codegen.
+Catalogs require `version: 3`; version 1 is rejected.
 It compiles the declared
 protos with prost, and writes `$OUT_DIR/reiny_generated.rs`. The output contains
 re-exports of the exported/shared/dependency types, a `reiny::MessageType` impl for each
@@ -61,6 +63,32 @@ schema:
 
 `protoc` is vendored via `protoc-bin-vendored`, so no system protoc install is
 required.
+
+## Typed ports from a version 5 leaf
+
+A leaf names the ports of one binary or component. `compile()` reads the files listed in
+`[package.metadata.reiny] leaves`, or without that the package's `main.yaml` if it has an
+`impl` key. The launcher does not read version 5 yet, so this is of use only together
+with bindings from another source.
+
+```yaml
+# main.yaml
+version: 5
+impl: {bin: pong}
+in:
+  ping: ping.Ping
+out:
+  pong: {type: pong.Pong, retention: last}
+```
+
+```rust,ignore
+let mut ping = crate::ports::pong::input::ping(&cloudy)?;
+let pong = crate::ports::pong::output::pong(&cloudy)?;
+```
+
+A port with a `response` is an RPC, and its type needs the matching `[services]` entry.
+A function is the port name in snake case. A `main.yaml` added to a package that had
+none is seen only when its build script runs again (`cargo clean -p <package>`).
 
 ## Explicit static port contracts
 

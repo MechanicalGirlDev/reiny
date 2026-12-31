@@ -1,18 +1,7 @@
-version: 3
+version: 5
+impl:
+  bin: ping
 in:
-  pong:
-    type: "pong.Pong"
+  pong: pong.Pong
 out:
-  ping:
-    type: "ping.Ping"
-run:
-  provider: "process"
-  bin: "ping"
-build:
-  type: "cargo"
-  manifest: "../Cargo.toml"
-  package: "ping"
-  profile: "debug"
-  features: []
-  default_features: true
-  locked: true
+  ping: ping.Ping

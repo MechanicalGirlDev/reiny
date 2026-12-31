@@ -196,7 +196,9 @@ impl Control {
 
     pub(crate) fn resolve_deployment(&self, path: &Path) -> Result<DeploymentPlan> {
         self.check()?;
-        Ok(DeploymentPlan::load_with(path, false, &self.cancel)?)
+        let plan = DeploymentPlan::load_with(path, false, &self.cancel)?;
+        ensure_watchable(plan.engine.as_deref())?;
+        Ok(plan)
     }
 
     pub(crate) fn prepare_deployment(
@@ -257,6 +259,20 @@ impl Control {
             Err(cancelled) => cancelled,
         }
     }
+}
+
+/// Fail for a deployment on an engine whose bus this CLI cannot watch for readiness.
+pub(crate) fn ensure_watchable(engine: Option<&str>) -> anyhow::Result<()> {
+    let options = reiny_engine_zenoh::ZenohOptions::default();
+    let watched = reiny::engine::EngineSource::engine_id(&options);
+    if let Some(engine) = engine {
+        anyhow::ensure!(
+            engine == watched,
+            "the deployment configures the engine `{engine}`, and this `reiny` can only watch \
+             `{watched}` deployments"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -5,6 +5,29 @@ use super::{
     Replay, Result, Retention, ensure,
 };
 
+/// Fail unless the process uses the engine `expected`, which a version 5 deployment names.
+pub(super) fn check_engine(
+    namespace: &str,
+    expected: Option<&str>,
+    report: &ModuleReport,
+) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    match report.engine.as_deref() {
+        Some(reported) if reported == expected => Ok(()),
+        Some(reported) => anyhow::bail!(
+            "{namespace}: deployment configures engine `{expected}`, module reported \
+             `{reported}`; build its program with the `{expected}` engine, or change `engine` \
+             in the root manifest"
+        ),
+        None => anyhow::bail!(
+            "{namespace}: deployment configures engine `{expected}`, module reported no engine \
+             id (built before v5); rebuild it with this release of reiny"
+        ),
+    }
+}
+
 pub(super) fn validate_report(node: &PreparedModule, report: &ModuleReport) -> Result<()> {
     for binding in node.bindings.inputs.values() {
         crate::modules::validate_contract(&node.namespace, &binding.contract, true)?;

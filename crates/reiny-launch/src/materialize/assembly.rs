@@ -1,6 +1,6 @@
 use super::{
     BTreeMap, Completed, Context, Inputs, Member, Output, PathBuf, PreparedDeployment,
-    PreparedModule, Result, prepared,
+    PreparedModule, Result, Slot, prepared,
 };
 
 pub(super) fn assemble(
@@ -24,9 +24,9 @@ pub(super) fn assemble(
             provider: node.provider.clone(),
             bindings: node.bindings.clone(),
             fingerprint: String::new(),
+            engine_config: None,
         });
     }
-    let mut resources = BTreeMap::new();
     for Completed { members, output } in outputs {
         match output {
             Output::Build(built) => {
@@ -45,34 +45,33 @@ pub(super) fn assemble(
                         .parent()
                         .context("bundle directory")?
                         .to_owned();
+                    // A version 5 `cargo` provider has no directory of its own.
+                    if node.provider.bin_dir.as_os_str().is_empty() {
+                        node.provider.bin_dir = node.bundle_dir.clone();
+                    }
                 }
             }
-            Output::Config {
-                path,
-                bundle,
-                zenoh,
-            } => {
+            Output::Config { path, bundle, slot } => {
                 for member in members {
                     let Member::Module(index) = member else {
                         anyhow::bail!("hosted config in legacy assembly");
                     };
                     let node = &mut nodes[*index];
-                    if zenoh {
-                        node.provider.zenoh_config = Some(path.clone());
-                    } else {
-                        node.run.config = Some(path.clone());
-                        node.config_dir = Some(path.parent().context("config parent")?.to_owned());
-                        node.config_bundle_dir = Some(bundle.clone());
+                    match slot {
+                        Slot::Engine => node.engine_config = Some(path.clone()),
+                        Slot::App => {
+                            node.run.config = Some(path.clone());
+                            node.config_dir =
+                                Some(path.parent().context("config parent")?.to_owned());
+                            node.config_bundle_dir = Some(bundle.clone());
+                        }
                     }
                 }
-            }
-            Output::Resource { address, path } => {
-                resources.insert(address, path);
             }
         }
     }
     for node in &mut nodes {
-        node.fingerprint = prepared::fingerprint(node, inputs.domain)?;
+        node.fingerprint = prepared::fingerprint(node, inputs.domain, inputs.engine)?;
     }
     let prepared = PreparedDeployment {
         root,
@@ -81,7 +80,7 @@ pub(super) fn assemble(
         nodes,
         components: Vec::new(),
         component_hosts: BTreeMap::new(),
-        resources,
+        engine: inputs.engine.map(str::to_owned),
     };
     Ok(prepared)
 }

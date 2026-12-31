@@ -161,7 +161,7 @@ fn reiny_run(
     let bindings =
         std::env::temp_dir().join(format!("reiny-topic-bindings-{}.json", std::process::id()));
     let mut contract: reiny::bindings::ModuleBindings = serde_yaml::from_str(
-        "version: 3\nnamespace: sim\nendpoint_namespace: sim\ninputs:\n  Probe:\n    contract: {type: e2e.Probe}\n    sources: [{namespace: ctrl, port: probe}]\n  Add:\n    contract: {type: e2e.Add, kind: rpc, response: e2e.Sum}\n    sources: [{namespace: ctrl, port: add}]\noutputs:\n  Cmd:\n    contract: {type: e2e.Sum, qos: sensor, retention: last}\n",
+        "version: 4\nnamespace: sim\nendpoint_namespace: sim\ninputs:\n  Probe:\n    contract: {type: e2e.Probe}\n    sources: [{namespace: ctrl, port: probe}]\n  Add:\n    contract: {type: e2e.Add, kind: rpc, response: e2e.Sum}\n    sources: [{namespace: ctrl, port: add}]\noutputs:\n  Cmd:\n    contract: {type: e2e.Sum, qos: sensor, retention: last}\n",
     ).unwrap();
     let probe = &mut contract.inputs.get_mut("Probe").unwrap().contract;
     probe.buffer = buffer;
@@ -197,7 +197,17 @@ fn reiny_run(
             "--zenoh-mode",
             "client",
         ]);
+    // `service call` writes its report itself and not through the SDK.
+    let called = data && args[1] == "call";
+    if called {
+        drop(std::fs::remove_file(&report));
+    }
     let output = run(command);
+    if called && output.status.success() {
+        let written = std::fs::read(&report).expect("report of the call");
+        let written: serde_json::Value = serde_json::from_slice(&written).expect("report");
+        assert_eq!(written["engine"], "zenoh", "{written}");
+    }
     std::fs::remove_file(bindings).unwrap();
     if data && output.status.success() {
         let actual: reiny::bindings::ModuleReport =

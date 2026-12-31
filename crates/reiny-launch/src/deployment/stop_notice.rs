@@ -48,13 +48,13 @@ impl StopNotice {
         notice
     }
 
-    /// Where the note is dated later than now, if [`Self::watch_since`] counted it so: it
-    /// then counts for every later `apply` too, until a stop writes it anew.
+    /// Whether the note that [`Self::watch_since`] counts is dated later than now was, as
+    /// after a clock was set back: every watch counts it until it is written again.
     /// Shared with `reiny-cli`, not part of the API.
     #[doc(hidden)]
     #[must_use]
-    pub fn dated_ahead(&self) -> Option<&Path> {
-        self.ahead.then_some(self.path.as_path())
+    pub fn dated_ahead(&self) -> bool {
+        self.ahead
     }
 
     /// Whether a stop has been asked for since [`Self::watch`].
@@ -146,7 +146,7 @@ mod tests {
             let root = noted(written)?;
             let notice = StopNotice::watch_since(root.path(), since);
             assert_eq!(notice.arrived(), arrived, "{written:?} since {since:?}");
-            assert_eq!(notice.dated_ahead().is_some(), ahead, "{written:?}");
+            assert_eq!(notice.dated_ahead(), ahead, "{written:?}");
             assert!(!StopNotice::watch(root.path()).arrived());
         }
         let root = tempfile::tempdir()?;

@@ -14,6 +14,10 @@ pub(crate) const CHILD_CONFIG: &str = "fake fabric";
 pub(crate) struct FakeSource;
 
 impl EngineSource for FakeSource {
+    fn engine_id(&self) -> &'static str {
+        "local"
+    }
+
     fn take_arguments(&mut self, args: &mut Vec<String>) -> crate::Result<()> {
         while let Some(at) = args.iter().position(|arg| arg == "--connect") {
             anyhow::ensure!(
@@ -39,7 +43,6 @@ impl EngineSource for FakeSource {
 
     fn child_config(&self) -> Result<Option<ChildEngineConfig>> {
         Ok(Some(ChildEngineConfig {
-            flag: "--fake-config",
             file_name: "fake.conf",
             contents: CHILD_CONFIG.into(),
         }))
@@ -293,4 +296,79 @@ fn flags_behind_a_double_dash_are_read() {
         argument_error(&["--", "--log-level", "x"]),
         "invalid --log-level value 'x'"
     );
+}
+
+/// A source of another engine that must never be opened.
+struct Unopened;
+
+#[allow(clippy::panic)] // tests may fail by panicking
+impl EngineSource for Unopened {
+    fn engine_id(&self) -> &'static str {
+        "fake"
+    }
+
+    fn take_arguments(&mut self, _: &mut Vec<String>) -> crate::Result<()> {
+        Ok(())
+    }
+
+    fn open(&self) -> BoxFuture<'_, Result<Arc<dyn Engine>>> {
+        panic!("a mismatching launch opened its engine")
+    }
+
+    fn child_config(&self) -> Result<Option<ChildEngineConfig>> {
+        panic!("a mismatching launch asked its engine for a child configuration")
+    }
+
+    fn open_hosted<'a>(
+        &'a self,
+        _: &'a TransportSettings,
+        _: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Arc<dyn Engine>, FailureCode>> {
+        Box::pin(async { Err(FailureCode::ContextOpen) })
+    }
+}
+
+async fn open_error(options: RuntimeOptions) -> String {
+    match ModuleContext::open(options).await {
+        Ok(_) => String::new(),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn an_engine_mismatch_is_refused_before_the_engine_opens() {
+    // No bindings either: the engine is compared before anything else is read.
+    assert_eq!(
+        open_error(parse_with(Unopened, &["--engine", "other"])).await,
+        "engine mismatch: this binary was built with `fake`, the deployment configures `other`"
+    );
+    // A built engine is open already, but no port of it is.
+    let built = open_error(parse(&["--engine", "other"])).await;
+    assert!(
+        built.contains("`local`") && built.contains("`other`"),
+        "{built}"
+    );
+    // The launcher appends its flag behind a module's arguments, so the last one counts.
+    let same = parse_with(FakeSource, &["--engine", "other", "--engine", "local"]);
+    assert_eq!(same.extra_args, Vec::<String>::new());
+    let error = open_error(same).await;
+    assert!(error.contains("module bindings are required"), "{error}");
+}
+
+#[test]
+fn engine_flags_without_a_taker_are_errors_only_under_engine() {
+    assert_eq!(argument_error(&["--engine"]), "--engine requires a value");
+    let flags = ["--engine", "local", "--engine-config", "/e"];
+    let error = parse_with(FakeSource, &flags)
+        .validate_arguments()
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(
+        error.as_deref(),
+        Some("the engine `local` takes no --engine-config")
+    );
+    // Without --engine a launch behaves as before: the flag is the program's.
+    let alone = parse_with(FakeSource, &flags[2..]);
+    assert!(alone.validate_arguments().is_ok());
+    assert_eq!(alone.extra_args, ["--engine-config", "/e"]);
 }
