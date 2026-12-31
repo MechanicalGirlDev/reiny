@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Behavior change:** `reiny stop` now ends verified Linux leftovers of a dead owner and exits 0 if they all end. It still exits 1 if there was no live owner and nothing to stop, or if anything remains or cannot be verified.
+- **Behavior change:** `reiny stop` now ends verified Linux leftovers of a dead owner and exits 0 if they all end. Without a live owner it exits 1 if there is nothing to stop, or something remains or cannot be verified. A confirmed stop still prints the owner status and succeeds unless a verified leftover remains running.
 
 - `reiny` now requires `tracing-subscriber` 0.3.16 or newer for `log_internal_errors`.
 - `reiny-build` builds without default features, with or without `descriptors`.

@@ -186,12 +186,17 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         }
     }
     let state = reiny_launch::stop(&root);
-    let ended = reiny_launch::stop_leftovers(&root, &state).map_err(|lines| {
-        let before = state
-            .as_ref()
-            .err()
-            .map_or_else(String::new, |error| format!("{error:#}\n"));
-        anyhow::anyhow!("{before}{}", lines.join("\n"))
+    let cleanup = reiny_launch::stop_leftovers(&root, &state);
+    if let Ok(status) = &state {
+        if json {
+            print_json(status)?;
+        } else {
+            out!("{}", serde_json::to_string_pretty(status)?);
+        }
+    }
+    let ended = cleanup.map_err(|lines| match &state {
+        Ok(_) => anyhow::anyhow!("{}", lines.join("\n")),
+        Err(error) => anyhow::anyhow!("{error:#}\n{}", lines.join("\n")),
     })?;
     for line in &ended {
         err!("{line}");
@@ -205,15 +210,7 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let state = state?;
-    // It is JSON with `--json` or without. Asked for with `--json` it is the result, which a
-    // script reads whole or is told; without, the stop is what was asked for, and it is done.
-    if json {
-        print_json(&state)?;
-    } else {
-        out!("{}", serde_json::to_string_pretty(&state)?);
-    }
-    Ok(())
+    state.map(|_| ())
 }
 
 /// Refuse, or warn, as the record of the running owner says. A deployment that ended is

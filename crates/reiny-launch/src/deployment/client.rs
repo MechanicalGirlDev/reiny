@@ -372,7 +372,13 @@ pub fn stop_leftovers(
     {
         return Ok(Vec::new());
     }
-    super::gate::stop_leftovers(root)
+    super::gate::stop_leftovers(
+        root,
+        result
+            .as_ref()
+            .ok()
+            .map(|status| status.owner_generation.as_str()),
+    )
 }
 
 /// Why nothing could be asked to stop.

@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Cleanup, CleanupReport, Command, Locks, Refusal, cannot_tell};
+use super::{Cleanup, CleanupReport, Command, Locks, Refusal, cannot_tell, finished};
 
 /// The first line of a lock file, before the boot, the pid namespace and the `stat` of the
 /// process that was started.
@@ -459,26 +459,44 @@ fn leftovers(scan: &mut Scan, path: PathBuf) -> std::io::Result<Option<Leftovers
     }))
 }
 
-fn look_leftovers(root: &Path) -> std::io::Result<Vec<Leftovers>> {
+fn look_leftovers(root: &Path, pending: &mut Vec<String>) -> Vec<Leftovers> {
     let entries = match std::fs::read_dir(root.join(".reiny/alive")) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                pending.push(format!(
+                    "cannot check processes of the previous run: {error}"
+                ));
+            }
+            return Vec::new();
+        }
     };
     let mut scan = Scan::default();
     let mut found = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_some_and(|end| end == "lock")
-            && let Some(left) = leftovers(&mut scan, path)?
-        {
-            found.push(left);
+        match entry {
+            Ok(entry) if entry.path().extension().is_some_and(|end| end == "lock") => {
+                match leftovers(&mut scan, entry.path()) {
+                    Ok(Some(left)) => found.push(left),
+                    Ok(None) => {}
+                    Err(error) => pending.push(format!(
+                        "cannot check {}: {error}",
+                        entry.path().display().to_string().escape_debug()
+                    )),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => pending.push(format!("cannot read a previous process record: {error}")),
         }
     }
-    Ok(found)
+    found
 }
 
-fn cleanup_lock(root: &Path, first: Instant) -> Result<Option<File>, Vec<String>> {
+fn cleanup_lock(
+    root: &Path,
+    confirmed: Option<&str>,
+    first: Instant,
+) -> Result<Option<File>, Vec<String>> {
     let owner_path = root.join(".reiny/owner.lock");
     let open = |write| {
         OpenOptions::new()
@@ -498,6 +516,9 @@ fn cleanup_lock(root: &Path, first: Instant) -> Result<Option<File>, Vec<String>
     while let Some(lock) = &lock {
         match lock.try_lock() {
             Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if confirmed.is_some_and(|old| {
+                super::super::DeploymentClient::endpoint(root).ok().flatten().is_some_and(|owner| owner.owner_generation() != old)
+            }) => return Err(Vec::new()),
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() < first => std::thread::sleep(Duration::from_millis(5)),
             Err(_) => return Err(vec!["an owner or another `reiny stop` holds the deployment lock; could not check previous processes".into()]),
         }
@@ -507,33 +528,44 @@ fn cleanup_lock(root: &Path, first: Instant) -> Result<Option<File>, Vec<String>
 
 pub(super) fn stop_leftovers(
     root: &Path,
+    confirmed: Option<&str>,
     first: Instant,
     end: Instant,
     send: &std::sync::mpsc::Sender<CleanupReport>,
 ) -> Cleanup {
-    let lock = cleanup_lock(root, first)?;
-    let began = Instant::now();
-    let mut seen = BTreeMap::<_, (Process, String, usize, bool)>::new();
+    let answered = confirmed.is_some();
+    let lock = match cleanup_lock(root, confirmed, first) {
+        Ok(lock) => lock,
+        Err(lines) => return finished(!answered, lines),
+    };
+    let mut began = None;
+    let mut seen = BTreeMap::<_, (Process, String, usize, bool, bool)>::new();
     let mut clear = false;
-    let mut started = false;
     loop {
-        let left = look_leftovers(root)
-            .map_err(|e| vec![format!("cannot check processes of the previous run: {e}")])?;
-        if !started && Instant::now() >= first {
-            return Err(vec![
-                "could not check previous processes within 250 ms".into(),
-            ]);
-        }
-        let no_records = left.is_empty();
         let mut pending = Vec::new();
-        let mut ended = Vec::new();
-        let elapsed = began.elapsed().as_secs();
-        let stage = usize::from(elapsed >= 2) + usize::from(elapsed >= 4);
+        let left = look_leftovers(root, &mut pending);
+        let now = Instant::now();
+        let start = *began.get_or_insert(now);
+        if start >= first {
+            return finished(
+                !answered,
+                vec!["could not finish looking for previous processes".into()],
+            );
+        }
+
+        let no_records = left.is_empty();
+        // KILL late forks immediately: fresh grace periods would overrun the stop deadline.
+        let kill =
+            (start + Duration::from_secs(4)).min(end.checked_sub(super::FIRST).unwrap_or(end));
+        let term = (start + Duration::from_secs(2)).min(kill);
+        let stage = usize::from(now >= term) + usize::from(now >= kill);
+        let mut candidate = false;
         for module in left {
             if module.held && module.processes.is_empty() {
                 pending.push(held_lock(&module.name, &module.path));
             }
             for process in module.processes {
+                let leader = module.leader.filter(|leader| leader.group == process.group);
                 let entry = seen
                     .entry((process.pid, process.started))
                     .or_insert_with(|| {
@@ -542,56 +574,70 @@ pub(super) fn stop_leftovers(
                             process,
                             format!("{name}: pid {pid} ({})", command_line(pid)),
                             0,
-                            module
-                                .leader
-                                .is_some_and(|leader| leader.group != process.group),
+                            module.leader.is_some() && leader.is_none(),
+                            false,
                         )
                     });
-                if started
-                    && Instant::now() < end
-                    && lock.is_some()
-                    && stage > entry.2
-                    && let Some(leader) =
-                        module.leader.filter(|leader| leader.group == process.group)
-                    && signal_leftover(root, &module.path, leader, process, stage, end)
+                if lock.is_some()
+                    && cfg!(target_os = "linux")
+                    && let Some(leader) = leader
                 {
-                    entry.2 = stage;
+                    candidate = true;
+                    if (stage > entry.2 || !entry.4)
+                        && let Some(sent) =
+                            signal_leftover(root, &module.path, leader, process, stage, end)
+                    {
+                        entry.4 = true;
+                        if sent {
+                            entry.2 = stage;
+                        }
+                    }
                 }
             }
         }
-        for &(process, ref name, stage, outside) in seen.values() {
-            if still_running(process) {
-                let advice = if outside {
-                    "left the group; may be a guard that releases the hardware; check before you end it"
-                } else {
-                    "could not be confirmed stopped"
-                };
-                pending.push(format!(
-                    "{name} may still drive hardware; {advice}; put the robot in a safe pose first"
-                ));
-            } else {
-                let how = ["by itself", "after SIGTERM", "after SIGKILL"][stage];
-                ended.push(format!("{name} ended {how}"));
-            }
-        }
-        if no_records && pending.is_empty() && (clear || seen.is_empty()) {
-            return Ok(ended);
-        }
-        clear = no_records && pending.is_empty();
-        if stage > 0 && !pending.is_empty() && seen.values().all(|(_, _, step, _)| *step == 0) {
+        let (mut ended, live, stuck) = describe_seen(seen.values(), &mut pending);
+        let drained = no_records && !live;
+        if drained && (clear || seen.is_empty())
+            || !candidate && !stuck && (answered || stage > 0)
+            || Instant::now() >= end
+        {
+            let failed = !pending.is_empty() && (!answered || stuck);
             ended.extend(pending);
-            return Err(ended);
+            return finished(failed, ended);
         }
+        clear = drained;
         ended.extend(pending);
-        if Instant::now() >= end {
-            return Err(ended);
-        }
-        if send.send(CleanupReport::Seen(ended)).is_err() {
+        if send.send(CleanupReport::Seen(ended, stuck)).is_err() {
             return Err(Vec::new());
         }
-        started = true;
         std::thread::sleep(Duration::from_millis(75));
     }
+}
+
+fn describe_seen<'a>(
+    seen: impl Iterator<Item = &'a (Process, String, usize, bool, bool)>,
+    pending: &mut Vec<String>,
+) -> (Vec<String>, bool, bool) {
+    let mut ended = Vec::new();
+    let (mut live, mut stuck) = (false, false);
+    for &(process, ref name, stage, outside, verified) in seen {
+        if still_running(process) {
+            live = true;
+            stuck |= verified;
+            let advice = if outside {
+                "left the group; may be a guard that releases the hardware; check before you end it"
+            } else {
+                "could not be confirmed stopped"
+            };
+            pending.push(format!(
+                "{name} may still drive hardware; {advice}; put the robot in a safe pose first"
+            ));
+        } else {
+            let how = ["by itself", "after SIGTERM", "after SIGKILL"][stage];
+            ended.push(format!("{name} ended {how}"));
+        }
+    }
+    (ended, live, stuck)
 }
 
 fn still_running(process: Process) -> bool {
@@ -603,8 +649,15 @@ fn still_running(process: Process) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn signal_leftover(_: &Path, _: &Path, _: Process, _: Process, _: usize, _: Instant) -> bool {
-    false
+fn signal_leftover(
+    _: &Path,
+    _: &Path,
+    _: Process,
+    _: Process,
+    _: usize,
+    _: Instant,
+) -> Option<bool> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -615,25 +668,25 @@ fn signal_leftover(
     process: Process,
     stage: usize,
     end: Instant,
-) -> bool {
+) -> Option<bool> {
     let Ok(pid) = libc::pid_t::try_from(process.pid) else {
-        return false;
+        return None;
     };
     if !verified(root, path, leader, process) {
-        return false;
+        return None;
     }
     // SAFETY: pidfd_open takes only a PID and flags; success transfers a new descriptor.
     let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
     let Ok(raw) = RawFd::try_from(raw) else {
-        return false;
+        return None;
     };
     if raw < 0 {
-        return false;
+        return None;
     }
     // SAFETY: this descriptor was opened above and has not been handed to anybody else.
     let pidfd = unsafe { OwnedFd::from_raw_fd(raw) };
     if !verified(root, path, leader, process) || Instant::now() >= end {
-        return false;
+        return None;
     }
     let deliver = |signal: libc::c_int| {
         // SAFETY: the descriptor pins the checked process; no siginfo is supplied.
@@ -647,7 +700,9 @@ fn signal_leftover(
             ) == 0
         }
     };
-    if stage == 2 {
+    Some(if stage == 0 {
+        false
+    } else if stage == 2 {
         deliver(libc::SIGKILL)
     } else {
         let sent = deliver(libc::SIGTERM);
@@ -655,7 +710,7 @@ fn signal_leftover(
             deliver(libc::SIGCONT);
         }
         sent
-    }
+    })
 }
 
 #[cfg(target_os = "linux")]

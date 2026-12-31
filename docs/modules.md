@@ -1726,16 +1726,24 @@ answer `status`.
 `reiny stop` also checks for previous processes when there is no live owner or after an
 owner confirms a stop. Put the robot in a safe pose first. On Linux, only processes
 verified to belong to this deployment and to the earlier group can be signalled, through
-individual pidfds. `stop` allows two seconds for them to exit by themselves, requests
-termination (`SIGTERM` and `SIGCONT`), and uses `SIGKILL` after another two seconds if
-needed. After about six seconds it reports what is left and exits 1. An unreadable or
-timed-out check cannot confirm cleanup.
+individual pidfds. Without a live owner, the first scan and cleanup share a deadline of
+about 6.25 seconds. After the first scan, `stop` allows up to two seconds for a natural
+exit, then requests termination (`SIGTERM` and `SIGCONT`) and allows up to two more
+seconds before `SIGKILL`. A slow scan can shorten those grace periods. A record that
+cannot be checked is reported without keeping independently verified processes running.
+
+After an owner confirms the stop, the first scan is limited to 250 ms. The owner's
+status is always returned on stdout. An unfinished scan, a lock that cannot be acquired,
+or a process that is only named produces a warning but does not change the successful
+exit code. No warning is printed if a new owner is found holding the lock. `stop` exits
+1 only if a verified process remains running.
 
 Processes outside the recorded group may be guards that release hardware. `stop` does not
 signal them. Where pidfds are unavailable it only reports what it can identify; use the
-`lsof` hint if it can only see a held lock. If no owner answered but verified leftovers
-all ended, `stop` exits 0 and prints `{ "phase": "stopped", "owner_alive": false }`.
-With no owner and no leftovers to stop, it still exits 1.
+`lsof` hint if it can only see a held lock. With no live owner, remaining or unverified
+processes mean exit 1. If no owner answered but the leftovers all ended, `stop` exits 0
+and prints `{ "phase": "stopped", "owner_alive": false }`. With no owner and no
+leftovers to stop, it still exits 1.
 
 - **What counts as left:** a process that still has the descriptor open, and on Linux
   one that is still in the process group of the earlier process. A program that was

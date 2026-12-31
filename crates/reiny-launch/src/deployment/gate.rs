@@ -244,28 +244,37 @@ type Cleanup = Result<Vec<String>, Vec<String>>;
 
 #[cfg(unix)]
 enum CleanupReport {
-    Seen(Vec<String>),
+    Seen(Vec<String>, bool),
     Done(Cleanup),
 }
 
 #[cfg(unix)]
-pub(super) fn stop_leftovers(root: &std::path::Path) -> Cleanup {
+fn finished(failed: bool, lines: Vec<String>) -> Cleanup {
+    if failed { Err(lines) } else { Ok(lines) }
+}
+
+#[cfg(unix)]
+pub(super) fn stop_leftovers(root: &std::path::Path, confirmed: Option<&str>) -> Cleanup {
     let root = root.to_owned();
+    let confirmed = confirmed.map(str::to_owned);
+    let answered = confirmed.is_some();
     let (send, answer) = std::sync::mpsc::channel();
-    let first = Instant::now() + FIRST;
-    let end = first + Duration::from_secs(6);
+    let short = Instant::now() + FIRST;
+    let end = short + Duration::from_secs(6);
+    let first = if answered { short } else { end };
     let _ = std::thread::Builder::new()
         .name("reiny-stop-look".into())
         .spawn(move || {
-            let result = platform::stop_leftovers(&root, first, end, &send);
+            let result = platform::stop_leftovers(&root, confirmed.as_deref(), first, end, &send);
             let _ = send.send(CleanupReport::Done(result));
         });
     let mut deadline = first;
-    let mut lines = Vec::new();
+    let (mut lines, mut stuck) = (Vec::new(), false);
     loop {
         match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(CleanupReport::Seen(seen)) => {
+            Ok(CleanupReport::Seen(seen, verified)) => {
                 lines = seen;
+                stuck = verified;
                 deadline = end;
             }
             Ok(CleanupReport::Done(Err(mut errors))) => {
@@ -276,14 +285,14 @@ pub(super) fn stop_leftovers(root: &std::path::Path) -> Cleanup {
             Ok(CleanupReport::Done(result)) => return result,
             Err(_) => {
                 lines.push("reiny could not finish checking or ending processes of the previous run; some may still drive hardware".into());
-                return Err(lines);
+                return finished(!answered || stuck, lines);
             }
         }
     }
 }
 
 #[cfg(not(unix))]
-pub(super) fn stop_leftovers(_: &std::path::Path) -> Cleanup {
+pub(super) fn stop_leftovers(_: &std::path::Path, _: Option<&str>) -> Cleanup {
     Ok(Vec::new())
 }
 
