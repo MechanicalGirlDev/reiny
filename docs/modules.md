@@ -1725,11 +1725,13 @@ answer `status`.
 
 If there is no live owner, or if `stop` cancels an initial `apply` waiting at the gate,
 `stop` checks the local deployment records for up to 250 ms after the stop request.
-On stderr it names the processes it finds and suggests `kill <pid>` for those still in
-the recorded group, after putting the robot in a safe pose. A process outside the group
-may be a guard that releases the hardware; check what it does before ending it. If only
-a held lock can be seen, use `lsof` as directed. No warning is not proof that nothing is
-left. This check does not send signals or change stdout (including `--json`) or the exit code.
+On stderr it names the processes it finds. Put the robot in a safe pose first. For a
+process in the recorded group, `stop` suggests `kill <pid>` only if it is still running
+several seconds later. A process outside the group may be a guard that releases the hardware;
+check what it does before ending it. If only a held lock can be seen, use `lsof` as directed.
+If the check runs out of time, `stop` warns that processes may still be running and driving
+hardware. No warning is not proof that nothing is left. This check does not send signals
+or change stdout (including `--json`) or the exit code.
 
 - **What counts as left:** a process that still has the descriptor open, and on Linux
   one that is still in the process group of the earlier process. A program that was

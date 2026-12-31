@@ -169,7 +169,7 @@ impl Deployment {
         if mode == "closes" {
             std::fs::write(
                 root.path().join("leave.py"),
-                "import subprocess\nd = subprocess.DEVNULL\np = subprocess.Popen(['sleep', '90'], stdin=d, stdout=d, stderr=d)\nprint(p.pid)\n",
+                "import subprocess\nd = subprocess.DEVNULL\np = subprocess.Popen([\"sleep 90 'wrapper'\", '90'], executable='/bin/sleep', stdin=d, stdout=d, stderr=d)\nprint(p.pid)\n",
             )?;
         }
         let name = format!(
@@ -459,6 +459,7 @@ fn assert_stop_names_left(deployment: &Deployment, output: &Output, left: u32) -
         assert!(!line.contains(&advice), "{line}");
     } else {
         assert!(line.contains(&advice), "{line}");
+        assert!(line.contains("sleep 90 'wrapper'"), "{line}");
     }
     assert!(runs(left), "the leftover was stopped");
     Ok(())

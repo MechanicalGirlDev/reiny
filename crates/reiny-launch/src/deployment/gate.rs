@@ -243,23 +243,41 @@ impl Gate {
 #[cfg(unix)]
 pub(super) fn stop_lines(root: &std::path::Path) -> Vec<String> {
     let root = root.to_owned();
+    let scan_root = root.clone();
     let (sender, answer) = std::sync::mpsc::channel();
     let end = Instant::now() + FIRST;
     let _ = std::thread::Builder::new()
         .name("reiny-stop-look".into())
         .spawn(move || {
             // The stopped owner may still be unwinding; do not scan a new deployment.
-            while matches!(super::root_is_owned(&root), Ok(true)) && Instant::now() < end {
+            while matches!(super::root_is_owned(&scan_root), Ok(true)) && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let lines = platform::stop_lines(&root.join(".reiny/alive"));
-            if Instant::now() < end && matches!(super::root_is_owned(&root), Ok(false)) {
-                let _ = sender.send(lines);
+            if Instant::now() < end {
+                let lines = platform::stop_lines(&scan_root.join(".reiny/alive"));
+                if matches!(super::root_is_owned(&scan_root), Ok(false)) {
+                    let _ = sender.send(lines);
+                }
             }
         });
-    answer
-        .recv_timeout(end.saturating_duration_since(Instant::now()))
-        .unwrap_or_default()
+    let remaining = || end.saturating_duration_since(Instant::now());
+    match answer.recv_timeout(remaining().saturating_sub(Duration::from_millis(15))) {
+        Ok(lines) => return lines,
+        Err(RecvTimeoutError::Disconnected) => return Vec::new(),
+        Err(RecvTimeoutError::Timeout) => {}
+    }
+    // The scan might be stuck on disk. Check for a new owner independently within the deadline.
+    let (sender, owner) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = sender.send(matches!(super::root_is_owned(&root), Ok(false)));
+    });
+    match answer.recv_timeout(remaining()) {
+        Ok(lines) => lines,
+        Err(RecvTimeoutError::Timeout) if owner.try_recv() == Ok(true) => vec![
+            "reiny could not finish looking for processes of the previous run within 250 ms; some may still be running and driving hardware".into(),
+        ],
+        Err(_) => Vec::new(),
+    }
 }
 
 #[cfg(not(unix))]
