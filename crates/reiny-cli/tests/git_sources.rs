@@ -883,3 +883,67 @@ fn preparing_version_5_needs_the_lock_file() {
     assert!(said.contains(&ours), "{said}");
     assert!(!dir.path().join("Cargo.lock").exists());
 }
+
+#[test]
+fn an_abbreviated_commit_is_refused_with_the_reason() {
+    let fixture = Fixture::new();
+    let commit = git(&fixture.remote(), &["rev-parse", "HEAD"]);
+    let source = |reference: &str| {
+        write(
+            &fixture.app(),
+            "deployment.yaml",
+            &format!(
+                "{ROOT}modules:\n  cam: {{source: {{git: \"../remote\", ref: \"{reference}\"}}}}\n"
+            ),
+        );
+    };
+    source(&commit[..12]);
+    let output = fixture
+        .reiny(&["plan", "deployment.yaml"])
+        .output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(!fixture.app().join("lock.yaml").exists(), "{text}");
+    source(&commit);
+    let full = fixture
+        .reiny(&["plan", "deployment.yaml"])
+        .output()
+        .unwrap();
+    assert!(full.status.success(), "{}", output_text(&full));
+    assert!(
+        text.contains("abbreviated commit") && text.contains("40"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_branch_named_like_a_commit_still_resolves() {
+    let fixture = Fixture::new();
+    git(&fixture.remote(), &["branch", "cafe"]);
+    let source = |reference: &str| {
+        write(
+            &fixture.app(),
+            "deployment.yaml",
+            &format!(
+                "{ROOT}modules:\n  cam: {{source: {{git: \"../remote\", ref: {reference}}}}}\n"
+            ),
+        );
+    };
+    source("cafe");
+    let found = fixture
+        .reiny(&["plan", "deployment.yaml"])
+        .output()
+        .unwrap();
+    assert!(found.status.success(), "{}", output_text(&found));
+    source("nosuch");
+    let missing = fixture
+        .reiny(&["plan", "deployment.yaml"])
+        .output()
+        .unwrap();
+    let text = output_text(&missing);
+    assert!(
+        !missing.status.success() && !text.contains("abbreviated"),
+        "{text}"
+    );
+}

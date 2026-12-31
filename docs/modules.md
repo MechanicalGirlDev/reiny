@@ -98,6 +98,7 @@ own: it connects its modules to each other and forwards their outputs with `out`
   with `restart: manual`, `on_failure: report`, `kind: service`, no arguments or config and the
   root's `engine_config`.
 - A Git source is `{git: <url>, ref: <branch|tag|commit>, path: <subdir>}`.
+  Use the full commit ID; Git cannot fetch an abbreviated one.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
   `reiny update` moves it. All instances of a deployment that name the same

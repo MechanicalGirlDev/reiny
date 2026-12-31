@@ -3,6 +3,7 @@
 ## Unreleased
 
 - `reiny-build` builds without default features, with or without `descriptors`.
+- A failed fetch of an abbreviated Git commit ID now suggests using the full ID.
 
 ## 0.13.1 - 2026-12-31
 
