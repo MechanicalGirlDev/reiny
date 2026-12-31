@@ -947,3 +947,44 @@ fn a_branch_named_like_a_commit_still_resolves() {
         "{text}"
     );
 }
+
+#[test]
+fn git_preserves_the_users_ssh_command_and_appends_batch_mode() {
+    let fixture = Fixture::new();
+    write(
+        &fixture.app(),
+        "deployment.yaml",
+        &format!(
+            "{ROOT}modules:\n  cam: {{source: {{git: \"ssh://127.0.0.1/repo\", ref: main}}}}\n"
+        ),
+    );
+    let shim = fixture.dir.path().join("ssh-bin");
+    write(
+        &shim,
+        "ssh",
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SSH_ARGS\"\nexec git-upload-pack \"$LOCAL_REPO\"\n",
+    );
+    std::fs::set_permissions(shim.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let args_file = fixture.dir.path().join("ssh-args");
+    let mut command = fixture.reiny(&["plan", "deployment.yaml"]);
+    command
+        .env(
+            "PATH",
+            format!("{}:{}", shim.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("GIT_SSH_COMMAND", "ssh -F 'user configuration'")
+        .env("GIT_SSH_VARIANT", "ssh")
+        .env("GIT_SSH", "unused-git-ssh")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.sshCommand")
+        .env("GIT_CONFIG_VALUE_0", "unused-core-ssh-command")
+        .env("SSH_ARGS", &args_file)
+        .env("LOCAL_REPO", fixture.remote());
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+    let args = std::fs::read_to_string(args_file).unwrap();
+    assert!(
+        args.starts_with("-F\nuser configuration\n-oBatchMode=yes\n"),
+        "{args}"
+    );
+}

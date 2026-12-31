@@ -674,6 +674,15 @@ fn explain_ref(reference: &str, error: anyhow::Error) -> anyhow::Error {
 }
 
 fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
+    let ssh = std::env::var_os("GIT_SSH_COMMAND")
+        .filter(|command| !command.is_empty())
+        .map_or_else(
+            || "ssh -oBatchMode=yes".into(),
+            |mut command| {
+                command.push(" -oBatchMode=yes");
+                command
+            },
+        );
     let mut command = Command::new("git");
     command
         .args([
@@ -686,7 +695,7 @@ fn git(cwd: &Path, args: &[&str], cancel: &CancelToken) -> Result<String> {
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes");
+        .env("GIT_SSH_COMMAND", ssh);
     for name in REPOSITORY_VARIABLES {
         command.env_remove(name);
     }
