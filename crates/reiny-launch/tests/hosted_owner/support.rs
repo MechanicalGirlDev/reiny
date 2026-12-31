@@ -147,6 +147,14 @@ impl Harness {
         Ok(apply)
     }
 
+    pub(super) fn host_directories(&self) -> Vec<std::path::PathBuf> {
+        self.prepared
+            .component_hosts
+            .values()
+            .map(|host| host.module_dir.clone())
+            .collect()
+    }
+
     /// `apply` the deployment with other settings of its engine, which replaces the hosts.
     pub(super) fn apply_other_engine_config(&mut self) -> Result<()> {
         let root = &self.prepared.root.clone();

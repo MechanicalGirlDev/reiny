@@ -191,6 +191,13 @@ impl OwnedProcess {
         observation: ProcessObservation,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Result<Self> {
+        // Every process that the owner starts is started here.
+        #[cfg(unix)]
+        let command = {
+            let mut command = command;
+            super::file_limit::keep_for(&mut command);
+            command
+        };
         let mut command = CommandWrap::from(tokio::process::Command::from(command));
         command.wrap(process_wrap::tokio::KillOnDrop);
         #[cfg(unix)]

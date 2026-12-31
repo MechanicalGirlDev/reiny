@@ -36,6 +36,13 @@ fn write(output: &mut impl Write, message: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Leave the soft limit of open files that this host was started with, for the test.
+#[cfg(unix)]
+pub(super) fn record_file_limit() -> Result<()> {
+    std::fs::write("open-files", super::soft_file_limit()?.to_string())?;
+    Ok(())
+}
+
 struct Peer {
     socket: TcpStream,
     events: TcpStream,
@@ -148,6 +155,8 @@ pub(super) fn run() -> Result<()> {
         Fault::Healthy
     };
     check_version_5(fault)?;
+    #[cfg(unix)]
+    record_file_limit()?;
     // Held open until the host ends.
     let _strangers = stranger::connect(fault, bootstrap.address, &bootstrap.identity)?;
     let mut peer = Peer {

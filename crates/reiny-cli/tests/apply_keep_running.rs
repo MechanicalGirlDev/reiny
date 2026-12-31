@@ -3,6 +3,9 @@
 
 #[path = "apply_keep_running/closed_output.rs"]
 mod closed_output;
+#[cfg(target_os = "linux")]
+#[path = "apply_keep_running/file_limit.rs"]
+mod file_limit;
 mod full_pipe;
 #[path = "apply_keep_running/stuck_output.rs"]
 mod stuck_output;
@@ -557,6 +560,50 @@ fn a_plan_the_owner_rejects_leaves_the_running_modules() -> Result<()> {
     );
     assert_left_running(&deployment, &failed, healthy)?;
     deployment.stop_leaves_nothing(healthy)
+}
+
+/// An owner that cannot open its sessions ends before it takes the deployment.
+#[test]
+fn a_bus_that_cannot_be_opened_leaves_the_lock_and_the_records() -> Result<()> {
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("healthy", Behaviour::Healthy)])?;
+    let records = ["owner.lock", "state.json", "prepared.json"]
+        .map(|file| deployment.root.path().join(".reiny").join(file));
+    let found = || {
+        records.each_ref().map(|record| {
+            let inode = std::fs::metadata(record).ok()?.ino();
+            Some((inode, std::fs::read(record).ok()?))
+        })
+    };
+    // Nobody can listen on an address that is not this computer's.
+    let refused = |deployment: &Deployment| -> Result<()> {
+        std::fs::write(
+            deployment.root.path().join("engine.json"),
+            r#"{"listen":{"endpoints":["tcp/192.0.2.1:7"]},"scouting":{"multicast":{"enabled":false}}}"#,
+        )?;
+        let failed = deployment.apply(READY)?;
+        ensure!(
+            !failed.status.success() && stderr(&failed).contains("192.0.2.1"),
+            "apply: {}",
+            stderr(&failed)
+        );
+        Ok(())
+    };
+
+    refused(&deployment)?;
+    assert_eq!(found(), [None, None, None]);
+
+    deployment.write_engine_settings()?;
+    let applied = deployment.apply(READY)?;
+    ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+    deployment.wait_recorded()?;
+    let healthy = deployment.pid(&deployment.status()?, "healthy")?;
+    deployment.stop_leaves_nothing(healthy)?;
+    let before = found();
+    assert!(before.iter().all(Option::is_some), "{records:?}");
+    refused(&deployment)?;
+    assert_eq!(found(), before);
+    Ok(())
 }
 
 #[test]

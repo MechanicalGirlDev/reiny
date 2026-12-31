@@ -70,6 +70,40 @@ struct Event {
     kind: EventKind,
 }
 
+/// What the soft limit of open files is lowered to before the first owner, for the test of
+/// what a host is started with: low enough to be raised, and enough for these tests.
+#[cfg(unix)]
+const HOST_FILE_LIMIT: libc::rlim_t = 512;
+
+#[cfg(unix)]
+fn file_limit() -> Result<libc::rlimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the kernel writes one `rlimit` where it is told to.
+    let found = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    anyhow::ensure!(found == 0, std::io::Error::last_os_error());
+    Ok(limit)
+}
+
+#[cfg(unix)]
+fn soft_file_limit() -> Result<libc::rlim_t> {
+    Ok(file_limit()?.rlim_cur)
+}
+
+#[cfg(unix)]
+fn lower_file_limit() -> Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: HOST_FILE_LIMIT,
+        ..file_limit()?
+    };
+    // SAFETY: the kernel reads one `rlimit` from where it is told to.
+    let lowered = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+    anyhow::ensure!(lowered == 0, std::io::Error::last_os_error());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     if std::env::current_exe()?
         .file_stem()
@@ -77,7 +111,13 @@ fn main() -> Result<()> {
     {
         return peer::run();
     }
+    #[cfg(unix)]
+    lower_file_limit()?;
     rejected_before_run()?;
+    // `serve`, which ran in this process, leaves the limit of its caller alone.
+    #[cfg(unix)]
+    assert_eq!(soft_file_limit()?, HOST_FILE_LIMIT);
+    reiny_launch::raise_file_limit();
     {
         let mut harness = support::Harness::start(Fault::BlockPrepare, false)?;
         harness.event("failing", EventKind::Prepared)?;
@@ -193,6 +233,18 @@ fn version_5_hosts() -> Result<()> {
     // checks what it was given.
     harness.apply_other_engine_config()?;
     harness.client.wait_ready(support::DEADLINE)?;
+    // This process, in which the owner runs, has raised its limit; its hosts have the one
+    // of before, those that took the place of others too.
+    #[cfg(unix)]
+    {
+        assert!(soft_file_limit()? > HOST_FILE_LIMIT);
+        let directories = harness.host_directories();
+        assert_ne!(directories, [] as [std::path::PathBuf; 0]);
+        for directory in directories {
+            let seen = std::fs::read_to_string(directory.join("open-files"))?;
+            assert_eq!(seen, HOST_FILE_LIMIT.to_string(), "{}", directory.display());
+        }
+    }
     harness.stop()?;
     println!("version 5 hosts get the engine and their engine_config: passed");
     Ok(())

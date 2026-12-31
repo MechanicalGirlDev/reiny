@@ -273,6 +273,8 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let observer = BusObserver::new(prepared.domain.clone());
     let observer = Bounded::new(observer, LIMITS, Arc::clone(&stop));
+    // Before the sessions are opened, which take descriptors.
+    reiny_launch::raise_file_limit();
     observer.configure(&prepared)?;
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
