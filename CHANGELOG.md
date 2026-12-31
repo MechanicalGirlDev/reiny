@@ -6,6 +6,7 @@
 - A failed fetch of an abbreviated Git commit ID now suggests using the full ID.
 - `reiny status <file>` warns on stderr if the file declares a different deployment from the state shown.
 - Git fetches keep a nonempty `GIT_SSH_COMMAND` and append `-oBatchMode=yes`.
+- `reiny bundle` warns when it copies an earlier bundle from a module source tree.
 
 ## 0.13.1 - 2026-12-31
 

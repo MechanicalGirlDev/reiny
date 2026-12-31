@@ -384,3 +384,35 @@ fn a_module_in_the_cache_is_carried_without_repository_and_build_state() -> Resu
     DeploymentPlan::load(&output, false)?.prepare()?;
     Ok(())
 }
+
+#[test]
+fn bundling_warns_if_an_earlier_bundle_is_copied_with_a_leaf() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    fixture(&root)?;
+    std::fs::rename(root.join("main.yaml"), root.join("deployment.yaml"))?;
+    let old = root.join("apps/solo/dist");
+    bundle::bundle(&root, &old, None, false)?;
+    let new = workspace.path().join("new");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_reiny"))
+        .arg("bundle")
+        .arg(&root)
+        .arg("--out")
+        .arg(&new)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let nested = new.join("modules/solo/dist");
+    assert_eq!(
+        std::fs::read(nested.join("deployment.yaml"))?,
+        std::fs::read(old.join("deployment.yaml"))?
+    );
+    assert!(nested.join("reiny").is_file());
+    assert!(
+        stderr
+            .lines()
+            .any(|line| { line.contains("warning:") && line.contains(&*old.to_string_lossy()) }),
+        "{stderr}"
+    );
+    Ok(())
+}
