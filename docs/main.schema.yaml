@@ -103,6 +103,14 @@ $defs:
                       required: [latest]
                       properties:
                         latest: {type: integer, minimum: 1}
+              # A port with a response is an RPC, which has no stream policy.
+              dependentSchemas:
+                response:
+                  properties:
+                    qos: {const: default}
+                    retention: {const: volatile}
+                    replay: {const: live}
+                    buffer: {const: fifo}
       out:
         type: object
         propertyNames: {$ref: "#/$defs/name"}
@@ -120,6 +128,14 @@ $defs:
                 retention: {enum: [volatile, last]}
                 replay: {const: live}
                 buffer: {const: fifo}
+              # A port with a response is an RPC, which has no stream policy.
+              dependentSchemas:
+                response:
+                  properties:
+                    qos: {const: default}
+                    retention: {const: volatile}
+                    replay: {const: live}
+                    buffer: {const: fifo}
   name: {type: string, pattern: "^(?!in$)[A-Za-z0-9_-]+$"}
   source:
     oneOf:

@@ -20,7 +20,7 @@ mod notice;
 mod running;
 mod spare;
 mod stopped;
-use running::{Running, find_owner, old_root, says_version};
+use running::{Running, find_owner, name_check, old_root, says_version};
 use spare::Plan;
 use stopped::StopWatch;
 
@@ -89,9 +89,8 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
         .map(|path| format!("loading the prepared file {}", path.display()))
         .unwrap_or_default();
     let load = |bytes: Result<Vec<u8>>| {
-        bytes
-            .and_then(|bytes| PreparedDeployment::from_slice(&bytes))
-            .context(loading.clone())
+        // Named in front of what its content is refused for; a failed read names it itself.
+        bytes.and_then(|bytes| PreparedDeployment::from_slice(&bytes).context(loading.clone()))
     };
     let file = args.prepared.map(|path| {
         control
@@ -115,24 +114,21 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
         // afterwards that the files are refused: say that first where the root alone shows
         // it. Nothing is resolved, built, sent or written for that.
         Err(older) => {
-            let refused = if let Some(bytes) = file {
+            let error = if let Some(bytes) = file {
+                // `reiny check` looks at the source files, so it is not named here.
                 bytes
                     .ok()
                     .filter(|bytes| says_version(bytes, [1, 2]))
                     .and_then(|bytes| load(Ok(bytes)).err())
+                    .unwrap_or(older)
             } else {
                 let path = args.path.as_deref().unwrap_or(Path::new("."));
                 // Such a root is refused at its first read.
                 old_root(path)
                     .then(|| preparecmd::load(path, &args.build, control).err())
                     .flatten()
+                    .unwrap_or_else(|| name_check(&older, path))
             };
-            let error = refused.unwrap_or_else(|| {
-                anyhow::anyhow!(
-                    "{older:#}. Before you stop it, `reiny check` tells whether the files are \
-                     ready for this release"
-                )
-            });
             return failed(&protocol, error);
         }
     };
