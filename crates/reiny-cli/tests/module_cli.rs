@@ -435,7 +435,19 @@ fn every_bus_command_runs_as_a_module_of_version_5() -> Result<()> {
     deployment.describe(&calls)?;
     deployment.apply()?;
 
-    calls.push(task("play", &["bag", "play", out, "--force", "--map", &map]).gives("replayed"));
+    // Only the start of the recording: a replay takes as long as what it replays, and that is
+    // as long as the `apply` that removed the recorder took.
+    let play = [
+        "bag",
+        "play",
+        out,
+        "--force",
+        "--duration",
+        "1",
+        "--map",
+        &map,
+    ];
+    calls.push(task("play", &play).gives("replayed"));
     calls.push(Call::peer("listener", &["listen"]).takes("back", "publish.value"));
     // It asks the bus for the schema of its listener once, and they start together.
     let mut publish = Call::cli("publish", &["topic", "pub", "value", "{}", "--rate", "10"]);
