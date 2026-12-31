@@ -9,8 +9,12 @@ the command line of your programs and parts of the Rust API, and every program h
 
 ### Before you update
 
-Coming from 0.12.3 or before, read the steps of 0.12.4 below first, and from 0.12.1 or
-before those of 0.12.2 too: what an earlier release left running is dealt with first.
+Coming from 0.12.3 or before, first read the steps of 0.12.4 below (and, from 0.12.1 or
+before, those of 0.12.2); do what they ask, but leave their update and `apply` to the steps
+here.
+
+With about 16 modules or more, raise `ulimit -n` for the new owner: see the first of the
+[Known limits](#known-limits).
 
 Then do the steps in this order:
 
@@ -28,9 +32,9 @@ Then do the steps in this order:
 6. **Run `reiny check` in the directory of the deployment.**
 7. **`reiny apply`**.
 
-Prepared files and bundles made with 0.12 cannot be used: make prepared files again with
-`reiny prepare`, and bundles with `reiny bundle`. An owned child of this release does not start under a parent built with 0.12; build them
-together.
+Prepared files made with 0.12 are refused: make them again with `reiny prepare`. A bundle made
+with 0.12 still starts 0.12 with its own launcher: make it again with `reiny bundle`. An owned
+child of this release does not start under a parent built with 0.12; build them together.
 
 #### A shorter standstill, for compiled programs only
 
@@ -169,13 +173,17 @@ What to watch for:
 | Versions 3 and 4 | Version 5 |
 | --- | --- |
 | `run` | `impl` in the leaf (`bin`, `companions`); how it runs at the call in the root |
+| `owned_children` at the top of a module | `impl.owned_children` in the leaf, beside `bin` |
 | `component: {factory, factory_revision}` | `impl: {component, revision}` |
 | `run.provider`, `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args` | the same keys at the call of the root |
+| `component.config`, `component.config_assets` | `config`, `config_assets` at the call of the root |
 | `providers` on a call (slot remapping) | `provider:` on a call of the root |
 | `providers.*.type` | nothing: a provider is `bin_dir` or `cargo` |
 | `providers.*.zenoh_config` | `engine_config` on the root, a call or a host |
 | `providers.*.connect` | `connect.endpoints` in that file |
 | `build: {type: cargo, ...}` | `providers.*.cargo.profile`; the package follows from the binary name. No features, target, `cwd` or `env`: build yourself and use `bin_dir` |
+| `build.manifest` | no key: it is found by itself |
+| `build.default_features`, `build.locked` | no key: always the default features and `--locked` |
 | `build: {type: command}` | build yourself and use `bin_dir` |
 | `resources`, `type: artifact` providers | `config_assets`, or `companions` for executables |
 | `component_hosts`, `placement` | `hosts`, and `host:` on each component's call |
@@ -184,9 +192,15 @@ What to watch for:
 | port `kind: rpc` | a port with `response` |
 | port `semantics` | no manifest key |
 | `in.<port>: {from: child.port}` | `<port>: child.port` |
+| `out: {p: {from: c.p}}` of a composite | `out: {p: c.p}` |
 | `type` in a call, `out` of a call, `out` of a root | nothing: the leaf says the types |
 | `in` of a composite | nothing: call the module that needs an outside input from the root |
 | a component below a composite | call it from the root |
+
+**If you built with `default_features: false`, removing the key changes what is built:** the
+default features are then on. Either change `default` under `[features]` in that package's
+`Cargo.toml`, or build it yourself with `cargo build --no-default-features` and use a `bin_dir`
+provider.
 
 ### Breaking: the command line
 
@@ -231,6 +245,8 @@ What to watch for:
 - `DeploymentPlan` and `PreparedDeployment` have a new field `engine`, their modules and
   component hosts a new field `engine_config`, and `reiny_launch::PREPARED_FILE_VERSION`
   is 3.
+- `DeploymentPlan` now has private fields: code outside `reiny-launch` can no longer build it
+  with a struct literal or match it without `..`.
 - The readiness report is version 4 and names the engine in its new field `engine`. Code that
   builds a `ModuleReport` has to set `engine`.
 
@@ -305,20 +321,22 @@ same functions. What changes is what reiny gives a program:
 
 ### Known limits
 
-Those of 0.12.5 stay. In particular, **`latest: 1` does not keep old commands away** after a
-process or its host has stood still: a driver checks the age of each command itself before it
-acts, see `docs/modules.md`. In addition:
-
+- **The owner can run out of file descriptors and end, also after `apply` has succeeded, and then
+  ALL modules stop at once.** In the tests every module finished its cleanup. This takes about 16
+  modules or more with the usual limit of 1024; other zenoh peers on the network raise the number
+  of descriptors, and 0.12.5 behaves the same. It showed in some of the runs: `apply` or `stop`
+  exits 1 and `.reiny/owner.log` has `Too many open files`; a `stop` that fails so says
+  `deployment has no live owner`. Run `reiny stop`, then `ulimit -n 65536` in the shell that
+  starts `apply`; under systemd set `LimitNOFILE=65536` in the unit. A running owner keeps its
+  old limit.
+- Those of 0.12.5 stay. In particular, **`latest: 1` does not keep old commands away** after a
+  process or its host has stood still: a driver checks the age of each command itself before it
+  acts, see `docs/modules.md`.
 - Beside an owner of 0.12, `apply` and `run` see that the root is of version 3 or 4, but not
   that a module below a version 5 root is: `reiny check`, run in the directory of the
   deployment, does.
 - Typed ports are Rust only, and there is no manifest key for a component host's transport or
   for port `semantics`.
-- With many modules the owner can run out of file descriptors, as in 0.12.5: it opens one zenoh
-  session for each module. With 16 modules on one computer, default zenoh settings and the usual
-  limit of 1024, `apply` or `stop` failed with `Too many open files` in `.reiny/owner.log` (12
-  of 40 starts and stops); no process was left running. Raise `ulimit -n` in the shell that
-  runs `apply` (seen to work with 65536).
 
 ## 0.12.5 - 2026-12-31
 
