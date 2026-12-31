@@ -1,6 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 - 2026-12-31
+
+The deployment owner no longer runs out of file descriptors with the usual limit of 1024 when a
+deployment has about 16 modules or more. Code changes are in `reiny-cli` and `reiny-launch`
+only.
+
+### Before you update
+
+Coming from 0.12.5 or before, follow the steps of 0.13.0 below instead, with this release in
+place of 0.13.0. Coming from 0.13.0:
+
+1. Bring the robot to a safe posture, then stop every deployment with `reiny stop`. A
+   deployment that goes on running keeps its old owner and its low limit.
+2. Update the CLI.
+3. Build every component host again, those in Python with the `component_process_protocol.py`
+   of this release: an owner accepts only hosts of exactly its own release. Modules built with
+   0.13.0 can stay, nothing that they link has changed.
+4. `reiny apply`. Make bundles again with `reiny bundle`: a bundle carries its own launcher.
+
+### Fixed
 
 - On Unix the deployment owner raises its own soft limit of open files when it starts, to 65536
   at most (10240 on macOS, where this is not tried) and not beyond the hard limit. With the
@@ -9,6 +28,17 @@
   the limit they had, and `ulimit -n` no longer has to be raised for the owner unless the hard
   limit itself is low. A running owner keeps its limit: stop the deployment with `reiny stop`
   and start it again.
+- `apply --prepared` names a file that cannot be read once.
+- Beside an owner of 0.12, `apply <path>` and `run <path>` name `reiny check <path>`, and
+  `--prepared` no longer points to `reiny check`, which does not look at the prepared file.
+- `docs/main.schema.yaml` refuses, beside `response`, the policies that the parser refuses.
+
+### Known limits
+
+Those of 0.13.0 stay, except the first one. The owner can still run out of descriptors, with the
+effect described there, where the hard limit itself is low (`ulimit -Hn`): in one test 24 modules
+needed up to 2174, and the number grows about with the square of the number of modules. Raise the
+hard limit then; under systemd that is `LimitNOFILE=65536` in the unit.
 
 ## 0.13.0 - 2026-12-31
 
