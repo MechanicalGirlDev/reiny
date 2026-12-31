@@ -101,7 +101,8 @@ own: it connects its modules to each other and forwards their outputs with `out`
   Use the full commit ID; Git cannot fetch an abbreviated one.
   `path` defaults to the repository root. The first resolution pins the commit
   in the root's `lock.yaml`, and later runs reuse that pin. Only
-  `reiny update` moves it. All instances of a deployment that name the same
+  `reiny update` moves it. Manifests in the same directory with the same
+  `deployment:` name share these pins. All instances of a deployment that name the same
   `git` URL and `ref` use one commit: a new or renamed instance, and one whose
   `path` alone changed, takes the pin the lock already has (so a `path` newer
   than that commit needs `reiny update`). `reiny update` moves every one of
@@ -1069,7 +1070,9 @@ their caller's providers, sources, or executable files. Instance-dependent
 checks still run when the deployment is resolved. `reiny check schema.yaml`
 checks only the type catalog. Directory checks retain nearest-manifest
 discovery and describe an available ancestor catalog after checking runtime
-definitions.
+definitions. `reiny check` does not read the contents of `.proto` files.
+A catalog message name that is spelled correctly but does not exist in the
+proto is detected at build time.
 
 `reiny plan --json` includes resolved `connections`, with named executable
 `source` and `destination` addresses, intermediate alias addresses in `via`,
