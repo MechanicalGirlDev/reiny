@@ -5,8 +5,9 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use super::{Command, Locks, Refusal, cannot_tell};
+use super::{Cleanup, CleanupReport, Command, Locks, Refusal, cannot_tell};
 
 /// The first line of a lock file, before the boot, the pid namespace and the `stat` of the
 /// process that was started.
@@ -46,7 +47,7 @@ impl Blocker {
                 path,
                 processes,
             } if processes.is_empty() => format!(
-                "{}; end it, then run `reiny apply` again",
+                "{}; run `reiny stop` first, then `reiny apply` again",
                 held_lock(name, path)
             ),
             Self::Held {
@@ -58,7 +59,7 @@ impl Blocker {
                     .map(|pid| format!("pid {pid} ({})", command_line(*pid)))
                     .collect();
                 format!(
-                    "a process of the previous run of {name} is still there: {}; end it, then run \
+                    "a process of the previous run of {name} is still there: {}; run `reiny stop` first, then \
                      `reiny apply` again",
                     named.join(", ")
                 )
@@ -353,19 +354,27 @@ impl Scan {
     }
 
     fn members(&mut self, leader: Process) -> std::io::Result<Vec<Process>> {
-        if is_gone(leader.pid) {
+        if is_gone(leader.pid)
+            && !stat_of(leader.pid).is_some_and(|s| s.live && s.process.started == leader.started)
+        {
             return Ok(Vec::new());
         }
         let stats = self.stats()?;
-        if stats
-            .get(&leader.pid)
-            .is_some_and(|now| now.process.started != leader.started)
-        {
+        let live_leader = stats.get(&leader.pid).filter(|s| s.live);
+        if live_leader.is_some_and(|s| s.process.started != leader.started) {
             return Ok(Vec::new());
         }
         Ok(stats
             .values()
-            .filter(|s| s.live && s.process.group == leader.group)
+            .filter(|s| {
+                s.live
+                    && (s.process.group == leader.group
+                        || live_leader.is_some_and(|owner| {
+                            s.process.pid == leader.pid
+                                || owner.process.group.0 == leader.pid
+                                    && s.process.group.0 == leader.pid
+                        }))
+            })
             .map(|s| s.process)
             .collect())
     }
@@ -407,73 +416,317 @@ fn is_gone(group: u32) -> bool {
 struct Leftovers {
     name: String,
     path: PathBuf,
-    group: Option<Group>,
+    leader: Option<Process>,
+    held: bool,
     processes: Vec<Process>,
 }
 
-fn leftovers(scan: &mut Scan, path: PathBuf) -> Option<Leftovers> {
-    let mut file = OpenOptions::new()
+fn open_record(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .ok()?;
-    file.metadata().ok()?.is_file().then_some(())?;
-    let mut record = String::new();
-    file.read_to_string(&mut record).ok()?;
-    let leader = scan.group_of(&record).ok()?;
-    let held = super::super::client::has_exclusive_holder(&file).ok()?;
-    let mut processes = leader
-        .map(|p| scan.members(p))
-        .transpose()
-        .ok()?
-        .unwrap_or_default();
-    let group = processes.first().map(|p| p.group);
-    if held && leader.is_some() {
-        processes.extend_from_slice(scan.holders(&path));
-        processes.sort_unstable_by_key(|process| process.pid);
-        processes.dedup_by_key(|process| process.pid);
-    }
-    (held || !processes.is_empty()).then(|| Leftovers {
-        name: label(&path),
-        path,
-        group,
-        processes,
-    })
+        .open(path)
 }
 
-pub(super) fn stop_lines(directory: &Path) -> Vec<String> {
-    let mut lines = Vec::new();
+fn recorded(scan: &mut Scan, file: &mut File) -> std::io::Result<Option<Process>> {
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular lock file"));
+    }
+    let mut record = String::new();
+    file.read_to_string(&mut record)?;
+    scan.group_of(&record)
+}
+
+fn leftovers(scan: &mut Scan, path: PathBuf) -> std::io::Result<Option<Leftovers>> {
+    let mut file = open_record(&path)?;
+    let leader = recorded(scan, &mut file)?;
+    let held = super::super::client::has_exclusive_holder(&file)?;
+    let mut processes = leader
+        .map(|p| scan.members(p))
+        .transpose()?
+        .unwrap_or_default();
+    if held && leader.is_some() {
+        processes.extend_from_slice(scan.holders(&path));
+        processes.sort_unstable_by_key(|p| p.pid);
+        processes.dedup_by_key(|p| p.pid);
+    }
+    Ok((held || !processes.is_empty()).then(|| Leftovers {
+        name: label(&path),
+        path,
+        leader,
+        held,
+        processes,
+    }))
+}
+
+fn look_leftovers(root: &Path) -> std::io::Result<Vec<Leftovers>> {
+    let entries = match std::fs::read_dir(root.join(".reiny/alive")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
     let mut scan = Scan::default();
-    for left in std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|end| end == "lock"))
-        .filter_map(|path| leftovers(&mut scan, path))
-    {
-        if left.processes.is_empty() {
-            lines.push(held_lock(&left.name, &left.path));
-        }
-        for process in left.processes {
-            let pid = process.pid;
-            let command = command_line(pid);
-            let advice = if left.group == Some(process.group) {
-                format!(
-                    "put the robot in a safe pose first; if it is still running after a few seconds, run `kill {pid}`"
-                )
-            } else {
-                "left the group; may be a guard that releases the hardware, check before you end it; put the robot in a safe pose first".to_owned()
-            };
-            if stat_of(pid).is_some_and(|s| s.live && s.process == process) {
-                let name = &left.name;
-                lines.push(format!(
-                    "{name}: pid {pid} ({command}) may still drive hardware; {advice}"
-                ));
-            }
+    let mut found = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().is_some_and(|end| end == "lock")
+            && let Some(left) = leftovers(&mut scan, path)?
+        {
+            found.push(left);
         }
     }
-    lines
+    Ok(found)
+}
+
+fn cleanup_lock(root: &Path, first: Instant) -> Result<Option<File>, Vec<String>> {
+    let owner_path = root.join(".reiny/owner.lock");
+    let open = |write| {
+        OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&owner_path)
+    };
+    // Even without a usable owner lock we may report observations, but never signal.
+    let lock = open(true).or_else(|_| open(false)).ok();
+    if lock
+        .as_ref()
+        .is_some_and(|f| !f.metadata().is_ok_and(|m| m.is_file()))
+    {
+        return Err(vec!["cannot verify the deployment owner lock".into()]);
+    }
+    while let Some(lock) = &lock {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < first => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return Err(vec!["an owner or another `reiny stop` holds the deployment lock; could not check previous processes".into()]),
+        }
+    }
+    Ok(lock)
+}
+
+pub(super) fn stop_leftovers(
+    root: &Path,
+    first: Instant,
+    end: Instant,
+    send: &std::sync::mpsc::Sender<CleanupReport>,
+) -> Cleanup {
+    let lock = cleanup_lock(root, first)?;
+    let began = Instant::now();
+    let mut seen = BTreeMap::<_, (Process, String, usize, bool)>::new();
+    let mut clear = false;
+    let mut started = false;
+    loop {
+        let left = look_leftovers(root)
+            .map_err(|e| vec![format!("cannot check processes of the previous run: {e}")])?;
+        if !started && Instant::now() >= first {
+            return Err(vec![
+                "could not check previous processes within 250 ms".into(),
+            ]);
+        }
+        let no_records = left.is_empty();
+        let mut pending = Vec::new();
+        let mut ended = Vec::new();
+        let elapsed = began.elapsed().as_secs();
+        let stage = usize::from(elapsed >= 2) + usize::from(elapsed >= 4);
+        for module in left {
+            if module.held && module.processes.is_empty() {
+                pending.push(held_lock(&module.name, &module.path));
+            }
+            for process in module.processes {
+                let entry = seen
+                    .entry((process.pid, process.started))
+                    .or_insert_with(|| {
+                        let (pid, name) = (process.pid, &module.name);
+                        (
+                            process,
+                            format!("{name}: pid {pid} ({})", command_line(pid)),
+                            0,
+                            module
+                                .leader
+                                .is_some_and(|leader| leader.group != process.group),
+                        )
+                    });
+                if started
+                    && Instant::now() < end
+                    && lock.is_some()
+                    && stage > entry.2
+                    && let Some(leader) =
+                        module.leader.filter(|leader| leader.group == process.group)
+                    && signal_leftover(root, &module.path, leader, process, stage, end)
+                {
+                    entry.2 = stage;
+                }
+            }
+        }
+        for &(process, ref name, stage, outside) in seen.values() {
+            if still_running(process) {
+                let advice = if outside {
+                    "left the group; may be a guard that releases the hardware; check before you end it"
+                } else {
+                    "could not be confirmed stopped"
+                };
+                pending.push(format!(
+                    "{name} may still drive hardware; {advice}; put the robot in a safe pose first"
+                ));
+            } else {
+                let how = ["by itself", "after SIGTERM", "after SIGKILL"][stage];
+                ended.push(format!("{name} ended {how}"));
+            }
+        }
+        if no_records && pending.is_empty() && (clear || seen.is_empty()) {
+            return Ok(ended);
+        }
+        clear = no_records && pending.is_empty();
+        if stage > 0 && !pending.is_empty() && seen.values().all(|(_, _, step, _)| *step == 0) {
+            ended.extend(pending);
+            return Err(ended);
+        }
+        ended.extend(pending);
+        if Instant::now() >= end {
+            return Err(ended);
+        }
+        if send.send(CleanupReport::Seen(ended)).is_err() {
+            return Err(Vec::new());
+        }
+        started = true;
+        std::thread::sleep(Duration::from_millis(75));
+    }
+}
+
+fn still_running(process: Process) -> bool {
+    match std::fs::read(format!("/proc/{}/stat", process.pid)) {
+        Ok(bytes) => parse(&String::from_utf8_lossy(&bytes))
+            .is_none_or(|s| s.live && s.process.started == process.started),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_leftover(_: &Path, _: &Path, _: Process, _: Process, _: usize, _: Instant) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn signal_leftover(
+    root: &Path,
+    path: &Path,
+    leader: Process,
+    process: Process,
+    stage: usize,
+    end: Instant,
+) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(process.pid) else {
+        return false;
+    };
+    if !verified(root, path, leader, process) {
+        return false;
+    }
+    // SAFETY: pidfd_open takes only a PID and flags; success transfers a new descriptor.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    let Ok(raw) = RawFd::try_from(raw) else {
+        return false;
+    };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: this descriptor was opened above and has not been handed to anybody else.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw) };
+    if !verified(root, path, leader, process) || Instant::now() >= end {
+        return false;
+    }
+    let deliver = |signal: libc::c_int| {
+        // SAFETY: the descriptor pins the checked process; no siginfo is supplied.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            ) == 0
+        }
+    };
+    if stage == 2 {
+        deliver(libc::SIGKILL)
+    } else {
+        let sent = deliver(libc::SIGTERM);
+        if sent {
+            deliver(libc::SIGCONT);
+        }
+        sent
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verified(root: &Path, path: &Path, leader: Process, process: Process) -> bool {
+    let mut ancestor = std::process::id();
+    while ancestor != 0 {
+        if process.pid == ancestor {
+            return false;
+        }
+        let Some(stat) = stat_of(ancestor) else {
+            return false;
+        };
+        ancestor = stat.parent;
+    }
+    let valid_leader = match std::fs::read(format!("/proc/{}/stat", leader.pid)) {
+        Ok(stat) => parse(&String::from_utf8_lossy(&stat))
+            .is_some_and(|s| s.process.started == leader.started),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    valid_leader
+        && stat_of(process.pid).is_some_and(|s| s.live && s.process == process)
+        && open_record(path)
+            .and_then(|mut f| recorded(&mut Scan::default(), &mut f))
+            .ok()
+            == Some(Some(leader))
+        && belongs_to(root, path, process.pid)
+}
+
+#[cfg(target_os = "linux")]
+fn belongs_to(root: &Path, path: &Path, pid: u32) -> bool {
+    use std::os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _};
+    let generations = root.join(".reiny/generations");
+    if ["cmdline", "environ"].iter().any(|part| {
+        std::fs::read(format!("/proc/{pid}/{part}")).is_ok_and(|bytes| {
+            bytes.split(|b| *b == 0).any(|item| {
+                item.splitn(2, |b| *b == b'=').any(|value| {
+                    let value = Path::new(std::ffi::OsStr::from_bytes(value));
+                    value.strip_prefix(&generations).is_ok_and(|tail| {
+                        !tail.as_os_str().is_empty()
+                            && tail
+                                .components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    })
+                })
+            })
+        })
+    }) {
+        return true;
+    }
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    let key = format!(
+        "{:02x}:{:02x}:{}",
+        libc::major(metadata.dev()),
+        libc::minor(metadata.dev()),
+        metadata.ino()
+    );
+    std::fs::read_dir(format!("/proc/{pid}/fdinfo")).is_ok_and(|entries| {
+        entries.flatten().any(|fd| {
+            std::fs::read_to_string(fd.path()).is_ok_and(|info| {
+                info.lines().any(|line| {
+                    let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                    fields.first() == Some(&"lock:")
+                        && fields.get(2) == Some(&"FLOCK")
+                        && fields.get(4) == Some(&"WRITE")
+                        && fields.get(6) == Some(&key.as_str())
+                })
+            })
+        })
+    })
 }
 
 fn locked_fds(stats: &BTreeMap<u32, Stat>, directory: &Path) -> BTreeMap<PathBuf, Vec<Process>> {

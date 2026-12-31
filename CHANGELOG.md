@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- `reiny stop` reports detectable leftover processes when there is no live owner or it cancels an initial apply at the start gate. It does not end them and warns if the check times out.
+- **Behavior change:** `reiny stop` now ends verified Linux leftovers of a dead owner and exits 0 if they all end. It still exits 1 if there was no live owner and nothing to stop, or if anything remains or cannot be verified.
 
 - `reiny` now requires `tracing-subscriber` 0.3.16 or newer for `log_internal_errors`.
 - `reiny-build` builds without default features, with or without `descriptors`.

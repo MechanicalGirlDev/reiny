@@ -1723,15 +1723,19 @@ answer `status`.
         yes ─▶ start            no ─▶ wait ≤ 8 s ─▶ refused: nothing is started
 ```
 
-If there is no live owner, or if `stop` cancels an initial `apply` waiting at the gate,
-`stop` checks the local deployment records for up to 250 ms after the stop request.
-On stderr it names the processes it finds. Put the robot in a safe pose first. For a
-process in the recorded group, `stop` suggests `kill <pid>` only if it is still running
-several seconds later. A process outside the group may be a guard that releases the hardware;
-check what it does before ending it. If only a held lock can be seen, use `lsof` as directed.
-If the check runs out of time, `stop` warns that processes may still be running and driving
-hardware. No warning is not proof that nothing is left. This check does not send signals
-or change stdout (including `--json`) or the exit code.
+`reiny stop` also checks for previous processes when there is no live owner or after an
+owner confirms a stop. Put the robot in a safe pose first. On Linux, only processes
+verified to belong to this deployment and to the earlier group can be signalled, through
+individual pidfds. `stop` allows two seconds for them to exit by themselves, requests
+termination (`SIGTERM` and `SIGCONT`), and uses `SIGKILL` after another two seconds if
+needed. After about six seconds it reports what is left and exits 1. An unreadable or
+timed-out check cannot confirm cleanup.
+
+Processes outside the recorded group may be guards that release hardware. `stop` does not
+signal them. Where pidfds are unavailable it only reports what it can identify; use the
+`lsof` hint if it can only see a held lock. If no owner answered but verified leftovers
+all ended, `stop` exits 0 and prints `{ "phase": "stopped", "owner_alive": false }`.
+With no owner and no leftovers to stop, it still exits 1.
 
 - **What counts as left:** a process that still has the descriptor open, and on Linux
   one that is still in the process group of the earlier process. A program that was

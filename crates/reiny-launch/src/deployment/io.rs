@@ -37,7 +37,7 @@ pub(super) fn lock_file(path: &Path) -> Result<FileLock> {
             }
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("deployment already has an owner ({})", path.display())
+                    format!("deployment already has an owner or `reiny stop` is checking for previous processes ({})", path.display())
                 });
             }
         }

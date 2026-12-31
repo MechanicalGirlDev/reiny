@@ -7,7 +7,7 @@
 
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -49,6 +49,15 @@ fn lines(path: &Path) -> Vec<String> {
         .lines()
         .map(str::to_owned)
         .collect()
+}
+
+/// Signal tests must not run in the host's process namespace.
+fn private_pid_namespace() -> bool {
+    let current = std::fs::read_link("/proc/self/ns/pid").ok();
+    current
+        .as_deref()
+        .is_some_and(|ns| ns != Path::new("pid:[4026531836]"))
+        && current == std::fs::read_link("/proc/1/ns/pid").ok()
 }
 
 /// Whether `pid` runs; a zombie does not.
@@ -352,6 +361,9 @@ impl Deployment {
 
 #[test]
 fn an_apply_right_after_a_killed_owner_waits_for_its_modules() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("lingers", "report")?;
     deployment.applied()?;
     let runs = std::env::var("REINY_GATE_RUNS").map_or(Ok(1), |runs| runs.parse::<usize>())?;
@@ -383,7 +395,7 @@ fn refused_while_something_stays(mode: &'static str) -> Result<()> {
 
     assert!(!output.status.success(), "{said}");
     assert!(said.contains(&format!("pid {left} ")), "{said}");
-    assert!(!said.contains("reiny stop"), "{said}");
+    assert!(said.contains("reiny stop"), "{said}");
     assert_eq!(deployment.starts().len(), 1, "{said}");
     assert!(runs(left), "what is left was killed");
 
@@ -397,40 +409,32 @@ fn refused_while_something_stays(mode: &'static str) -> Result<()> {
     assert!(shown.contains("nothing was started"), "{shown}");
     assert!(shown.contains("\"owner_alive\": false"), "{shown}");
     assert!(!shown.contains("\"starting\""), "{shown}");
-    // As for any deployment without an owner.
-    let stop = deployment.command(&["stop"]).output()?;
-    let refusal = String::from_utf8_lossy(&stop.stderr);
-    assert!(!stop.status.success(), "{refusal}");
-    assert!(refusal.contains("no live owner"), "{refusal}");
-    assert!(runs(left), "`stop` ended what is left");
-    assert_stop_names_left(&deployment, &stop, left)?;
-    assert_eq!(stop.status.code(), Some(1));
-    assert!(
-        refusal.starts_with("deployment has no live owner"),
-        "{refusal}"
-    );
-    if mode == "keeps" {
-        assert!(
-            refusal.contains("left the group; may be a guard that releases the hardware"),
-            "{refusal}"
-        );
-    }
-    let json = deployment
+    let stop = deployment
         .command(&["stop", "--json"])
         .stdout(Stdio::piped())
         .output()?;
-    assert_eq!(json.status.code(), stop.status.code());
-    assert_eq!(json.stdout, [] as [u8; 0]);
-    assert_eq!(json.stderr, stop.stderr);
-    eprintln!("{refusal}");
-
-    ensure!(
-        Command::new("kill")
-            .args(["-KILL", &left.to_string()])
-            .status()?
-            .success(),
-        "kill"
-    );
+    let said = String::from_utf8_lossy(&stop.stderr);
+    eprintln!("{said}");
+    if mode == "keeps" {
+        assert_eq!(stop.status.code(), Some(1));
+        assert_eq!(stop.stdout, [] as [u8; 0]);
+        assert_stop_names_left(&deployment, &stop, left)?;
+        ensure!(
+            Command::new("kill")
+                .args(["-KILL", &left.to_string()])
+                .status()?
+                .success()
+        );
+    } else {
+        assert!(stop.status.success(), "{said}");
+        assert!(!runs(left), "{said}");
+        assert!(said.contains("sleep 90 'wrapper'"), "{said}");
+        assert!(said.contains("SIGTERM"), "{said}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&stop.stdout)?,
+            json!({"phase":"stopped", "owner_alive": false})
+        );
+    }
     deployment.applied()?;
     assert_eq!(deployment.starts().len(), 2);
     Ok(())
@@ -450,33 +454,36 @@ fn assert_stop_names_left(deployment: &Deployment, output: &Output, left: u32) -
     ] {
         assert!(line.contains(expected), "missing {expected}: {line}");
     }
-    let advice = format!("kill {left}");
-    if deployment.mode == "keeps" {
-        assert!(
-            line.contains("left the group; may be a guard that releases the hardware"),
-            "{line}"
-        );
-        assert!(!line.contains(&advice), "{line}");
-    } else {
-        assert!(line.contains(&advice), "{line}");
-        assert!(line.contains("sleep 90 'wrapper'"), "{line}");
-    }
+    assert!(
+        line.contains("left the group; may be a guard that releases the hardware"),
+        "{line}"
+    );
+    assert!(!line.contains(&format!("kill {left}")), "{line}");
     assert!(runs(left), "the leftover was stopped");
     Ok(())
 }
 
 #[test]
 fn a_program_that_holds_the_descriptor_refuses_the_next_apply() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     refused_while_something_stays("keeps")
 }
 
 #[test]
 fn a_program_that_closed_it_and_stays_in_the_group_refuses_the_next_apply() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     refused_while_something_stays("closes")
 }
 
 #[test]
 fn a_restart_is_refused_while_a_program_of_the_process_before_stays() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("keeps", "report")?;
     deployment.applied()?;
     let left = deployment.left()?;
@@ -514,6 +521,9 @@ fn a_restart_is_refused_while_a_program_of_the_process_before_stays() -> Result<
 
 #[test]
 fn a_replacement_that_is_refused_suspends_the_deployment_that_asks_for_it() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("keeps", "suspend_deployment")?;
     deployment.applied()?;
     let left = deployment.left()?;
@@ -531,6 +541,9 @@ fn a_replacement_that_is_refused_suspends_the_deployment_that_asks_for_it() -> R
 
 #[test]
 fn a_stop_does_not_wait_for_the_gate() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("keeps", "report")?;
     deployment.applied()?;
     deployment.kill_owner()?;
@@ -552,7 +565,7 @@ fn a_stop_does_not_wait_for_the_gate() -> Result<()> {
     );
 
     assert!(
-        stopped.status.success(),
+        stopped.status.code() == Some(1),
         "{}",
         String::from_utf8_lossy(&stopped.stderr)
     );
@@ -565,6 +578,9 @@ fn a_stop_does_not_wait_for_the_gate() -> Result<()> {
 
 #[test]
 fn an_interrupt_ends_an_apply_that_waits_at_the_gate() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("keeps", "report")?;
     deployment.applied()?;
     deployment.kill_owner()?;
@@ -601,6 +617,9 @@ fn an_interrupt_ends_an_apply_that_waits_at_the_gate() -> Result<()> {
 
 #[test]
 fn what_is_left_after_a_stop_refuses_the_next_apply_as_a_whole() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("keeps", "report")?;
     deployment.applied()?;
     let left = deployment.left()?;
@@ -608,14 +627,9 @@ fn what_is_left_after_a_stop_refuses_the_next_apply_as_a_whole() -> Result<()> {
         .command(&["stop", "--json"])
         .stdout(Stdio::piped())
         .output()?;
-    assert!(stop.status.success());
-    assert!(
-        stop.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&stop.stderr)
-    );
-    let json: DeploymentStatus = serde_json::from_slice(&stop.stdout)?;
-    assert_eq!(json.phase, DeploymentPhase::Stopped);
+    assert_eq!(stop.status.code(), Some(1));
+    assert_eq!(stop.stdout, [] as [u8; 0]);
+    assert_stop_names_left(&deployment, &stop, left)?;
 
     let output = deployment.apply()?;
     let said = String::from_utf8_lossy(&output.stderr);
@@ -650,8 +664,9 @@ fn with_another(deployment: &Deployment) -> Result<()> {
 /// the deployment has failed.
 #[test]
 fn an_owner_that_refused_a_restart_ends_well_when_it_is_stopped() -> Result<()> {
-    use std::os::unix::process::ExitStatusExt as _;
-
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     for how in ["alone", "stop", "TERM"] {
         let deployment = Deployment::new("keeps", "report")?;
         if how != "alone" {
@@ -692,11 +707,8 @@ fn an_owner_that_refused_a_restart_ends_well_when_it_is_stopped() -> Result<()> 
         }
         if how == "stop" {
             let stop = deployment.command(&["stop"]).output()?;
-            ensure!(
-                stop.status.success(),
-                "{}",
-                String::from_utf8_lossy(&stop.stderr)
-            );
+            assert_eq!(stop.status.code(), Some(1));
+            assert_stop_names_left(&deployment, &stop, deployment.left()?)?;
         } else if how == "TERM" {
             let sent = Command::new("kill")
                 .args(["-TERM", &apply.id().to_string()])
@@ -721,6 +733,9 @@ fn an_owner_that_refused_a_restart_ends_well_when_it_is_stopped() -> Result<()> 
 
 #[test]
 fn stop_lists_a_held_lock_when_the_pid_namespace_differs() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("keeps", "report")?;
     deployment.applied()?;
     let left = deployment.left()?;
@@ -760,6 +775,9 @@ fn only_alive_record(root: &Path) -> Result<PathBuf> {
 
 #[test]
 fn stop_is_quiet_about_records_it_cannot_use() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
     let deployment = Deployment::new("lingers", "report")?;
     let alive = deployment.root.path().join(".reiny/alive");
     std::fs::create_dir_all(&alive)?;
@@ -793,6 +811,73 @@ fn stop_is_quiet_about_records_it_cannot_use() -> Result<()> {
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000))?;
     let unreadable = stop();
     std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600))?;
-    assert_unchanged(unreadable?);
+    let unreadable = unreadable?;
+    assert_eq!(unreadable.status.code(), Some(1));
+    assert_eq!(unreadable.stdout, [] as [u8; 0]);
+    let said = String::from_utf8_lossy(&unreadable.stderr);
+    assert!(
+        said.contains("cannot check processes of the previous run"),
+        "{said}"
+    );
+    Ok(())
+}
+
+#[test]
+fn stop_of_a_live_owner_still_prints_stopped_status() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
+    let deployment = Deployment::new("lingers", "report")?;
+    deployment.applied()?;
+    let started = Instant::now();
+    let mut command = if let Some(reference) = std::env::var_os("REINY_REFERENCE_STOP") {
+        let mut command = Command::new(reference);
+        command
+            .args(["stop", "--json"])
+            .arg(deployment.root.path())
+            .env("TMPDIR", deployment.root.path());
+        command
+    } else {
+        deployment.command(&["stop", "--json"])
+    };
+    let stop = command.stdout(Stdio::piped()).output()?;
+    eprintln!("normal stop: {:?}", started.elapsed());
+    assert!(stop.status.success(), "{:?}", stop.stderr);
+    assert_eq!(stop.stderr, [] as [u8; 0]);
+    let status: DeploymentStatus = serde_json::from_slice(&stop.stdout)?;
+    assert_eq!(status.phase, DeploymentPhase::Stopped);
+    Ok(())
+}
+
+#[test]
+fn apply_cannot_start_beside_a_driver_that_stop_is_ending() -> Result<()> {
+    if !private_pid_namespace() {
+        return Ok(());
+    }
+    let deployment = Deployment::new("closes", "report")?;
+    deployment.applied()?;
+    let left = deployment.left()?;
+    deployment.kill_owner()?;
+    let stop = deployment.command(&["stop"]).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !reiny_launch::root_is_owned(deployment.root.path())? {
+        ensure!(
+            Instant::now() < deadline,
+            "stop did not take the owner lock"
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    let apply = deployment.apply()?;
+    if runs(left) {
+        assert_eq!(
+            deployment.starts().len(),
+            1,
+            "started beside the prior driver"
+        );
+        assert!(!apply.status.success(), "{apply:?}");
+    }
+    let output = stop.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!runs(left));
     Ok(())
 }

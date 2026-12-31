@@ -27,7 +27,7 @@ pub use acquire::{GitSource, shell_word};
 pub use apply_progress::{ApplyEvent, ApplyStatus};
 pub use artifacts::{BuildKind, BuildSpec, CargoBuild};
 #[doc(hidden)]
-pub use deployment::stop_leftover_lines;
+pub use deployment::stop_leftovers;
 pub use deployment::{
     ComponentHostStatus, ComponentStatus, DeploymentClient, DeploymentPhase, DeploymentStatus,
     ModuleObserver, ModuleStatus, RemoteOwnership, RemoteTreeCleanup, SshTarget, StopNotice,
