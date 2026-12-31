@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Behavior change:** On Linux a new deployment owner can end verified leftovers at the start gate. Put the robot in a safe pose before running `reiny apply` after an owner has died; ending a driver can make the robot fall. Restarts and replacements by a live owner still only wait and refuse.
+
 - **Behavior change:** `reiny stop` now ends verified Linux leftovers of a dead owner and exits 0 if they all end. Without a live owner it exits 1 if there is nothing to stop, or something remains or cannot be verified. A confirmed stop still prints the owner status and succeeds unless a verified leftover remains running.
 
 - `reiny` now requires `tracing-subscriber` 0.3.16 or newer for `log_internal_errors`.

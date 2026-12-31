@@ -64,6 +64,13 @@ if mode == 'fork':
 print('ready', flush=True)
 if mode == 'thread-z':
     ctypes.CDLL(None).pthread_exit(None)
+if mode == 'race':
+    while not pathlib.Path('park').exists():
+        time.sleep(.002)
+    forked = os.fork()
+    if forked:
+        pathlib.Path('forked').write_text(str(forked))
+        sys.exit(0)
 if mode == 'natural':
     while not pathlib.Path('park').exists():
         time.sleep(.02)
@@ -352,4 +359,140 @@ fn a_guard_can_finish_after_the_driver_ends() -> Result<()> {
         "guard did not finish: {stop:?}"
     );
     driver.ended(&stop, "by itself")
+}
+
+#[test]
+fn answered_stop_does_not_warn_about_a_child_already_ending() -> Result<()> {
+    if !isolated("cleanup::answered_stop_does_not_warn_about_a_child_already_ending")? {
+        return Ok(());
+    }
+    let real = Deployment::new("lingers", "report")?;
+    real.applied()?;
+    let driver = Driver::new("natural")?;
+    let root = real.root.path();
+    std::fs::copy(
+        driver.record(),
+        root.join(".reiny/alive/transient-test.lock"),
+    )?;
+    let control = root.join(".reiny/control.json");
+    let park = driver.root.path().join("park");
+    let stop = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let end = Instant::now() + Duration::from_secs(5);
+            while control.exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = std::fs::write(park, "");
+        });
+        let mut command = Driver::stop(root);
+        if let Some(reference) = std::env::var_os("REINY_REFERENCE_STOP") {
+            command = Command::new(reference);
+            command
+                .args(["stop", "--json"])
+                .arg(root)
+                .env("TMPDIR", root);
+        }
+        command.output()
+    })?;
+    assert_answered_stop(&stop)?;
+    let said = String::from_utf8_lossy(&stop.stderr);
+    assert!(!said.contains("may still drive hardware"), "{said}");
+    Ok(())
+}
+
+#[test]
+fn stop_rechecks_after_an_unverified_driver_forks_and_exits() -> Result<()> {
+    if !isolated("cleanup::stop_rechecks_after_an_unverified_driver_forks_and_exits")? {
+        return Ok(());
+    }
+    let driver = Driver::new("race")?;
+    let root = tempfile::tempdir()?;
+    let alive = root.path().join(".reiny/alive");
+    std::fs::create_dir_all(&alive)?;
+    std::fs::File::create(root.path().join(".reiny/owner.lock"))?;
+    std::fs::copy(driver.record(), alive.join("race-test.lock"))?;
+    let c = root.path().join("race.c");
+    let so = root.path().join("race.so");
+    // At the first per-process verification after TERM time, the group was just seen.
+    // Make its unverified leader fork and exit before the completion check reads it.
+    std::fs::write(
+        &c,
+        r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+ssize_t read(int fd, void *buf, size_t size) {
+    ssize_t (*real)(int, void *, size_t) = dlsym(RTLD_NEXT, "read");
+    static _Thread_local struct timespec start;
+    static _Thread_local int reads, fired;
+    char name[16], link[64], path[2048];
+    pthread_getname_np(pthread_self(), name, sizeof(name));
+    if (strcmp(name, "reiny-stop-look") || fired) return real(fd, buf, size);
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, path, sizeof(path)-1);
+    if (n < 0) return real(fd, buf, size);
+    path[n] = 0;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (strstr(path, "/.reiny/alive/")) {
+        if (!start.tv_sec) start = now;
+        reads = 0;
+    }
+    double ms = (now.tv_sec - start.tv_sec) * 1000. + (now.tv_nsec - start.tv_nsec) / 1e6;
+    ssize_t result = real(fd, buf, size);
+    if (result > 0 && !strcmp(path, getenv("RACE_STAT")) && ++reads == 2 && ms >= 2000.) {
+        fired = 1;
+        int mark = open(getenv("RACE_PARK"), O_CREAT | O_WRONLY, 0600);
+        if (mark >= 0) close(mark);
+        for (int i = 0; i < 100; ++i) {
+            char stat[4096];
+            int own = open(path, O_RDONLY);
+            ssize_t count = real(own, stat, sizeof(stat)-1);
+            close(own);
+            if (count > 0) {
+                stat[count] = 0;
+                char *end = strrchr(stat, ')');
+                if (end && end[2] == 'Z') break;
+            }
+            usleep(2000);
+        }
+    }
+    return result;
+}
+"#,
+    )?;
+    let compile = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&so)
+        .arg(c)
+        .output()?;
+    ensure!(
+        compile.status.success(),
+        "compile the race fixture: {compile:?}"
+    );
+    let mut cmd = Driver::stop(root.path());
+    if let Some(reference) = std::env::var_os("REINY_REFERENCE_STOP") {
+        cmd = Command::new(reference);
+        cmd.args(["stop", "--json"])
+            .arg(root.path())
+            .env("TMPDIR", root.path());
+    }
+    let stop = cmd
+        .env("LD_PRELOAD", so)
+        .env("RACE_STAT", format!("/proc/{}/stat", driver.child.id()))
+        .env("RACE_PARK", driver.root.path().join("park"))
+        .output()?;
+    let child: u32 = std::fs::read_to_string(driver.root.path().join("forked"))?.parse()?;
+    assert!(runs(child));
+    assert_eq!(stop.status.code(), Some(1), "{stop:?}");
+    let said = String::from_utf8_lossy(&stop.stderr);
+    assert!(said.contains(&format!("pid {child} ")), "{said}");
+    Ok(())
 }

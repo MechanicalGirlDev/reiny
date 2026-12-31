@@ -5,7 +5,8 @@
 //!                          │
 //!  before a start:  lock free, and no process left in the group recorded in the file?
 //!                          ├─ yes ─▶ spawn
-//!                          └─ no  ─▶ wait, then refuse; nothing is signalled
+//!                          └─ no  ─▶ wait ─▶ refuse at 8 s if still held
+//!                                      └─ first start only: after 4 s, end verified leftovers
 //! ```
 //!
 //! Each process has two such files, one below the root and one beside the deployment's
@@ -19,9 +20,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::Command;
@@ -90,12 +90,15 @@ enum Report {
 struct Asked {
     answer: Receiver<Report>,
     until: Instant,
-    cancel: Arc<AtomicBool>,
+    cancel: Arc<Mutex<bool>>,
 }
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        *self
+            .cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
     }
 }
 
@@ -107,6 +110,7 @@ pub(super) struct Gate {
     /// A new check was not answered in time, and none has been since: the loop does not
     /// wait for another, or a disk that hangs would hold it once for each module.
     silent: bool,
+    pub(super) initial_cleanup: bool,
     /// The checks started from now on never answer.
     #[cfg(test)]
     hang: bool,
@@ -119,6 +123,7 @@ impl Gate {
             limit: LIMIT,
             asked: BTreeMap::new(),
             silent: false,
+            initial_cleanup: false,
             #[cfg(test)]
             hang: false,
         }
@@ -193,27 +198,35 @@ impl Gate {
     /// Give up the checks under way.
     pub(super) fn clear(&mut self) {
         self.asked.clear();
+        self.initial_cleanup = false;
     }
 
     fn check(&self, names: Vec<String>, everything: bool) -> Result<Asked, String> {
         let (sender, answer) = std::sync::mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(Mutex::new(false));
         let cancelled = Arc::clone(&cancel);
         let directories = self.directories.clone();
         let limit = self.limit;
+        #[cfg(target_os = "linux")]
+        let mut sweep = (everything && self.initial_cleanup).then(platform::StartCleanup::default);
         #[cfg(test)]
         let hang = self.hang;
         std::thread::Builder::new()
             .name("reiny-gate".into())
             .spawn(move || {
                 let end = Instant::now() + limit;
+                let active = || cancelled.lock().is_ok_and(|flag| !*flag);
                 let mut told = false;
                 #[cfg(test)]
-                while hang && !cancelled.load(Ordering::Acquire) {
+                while hang && active() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                while !cancelled.load(Ordering::Acquire) {
+                while active() {
+                    #[cfg(target_os = "linux")]
+                    let remaining = sweep.as_mut().and_then(platform::StartCleanup::reap);
                     let looked = platform::look(&directories, &names, everything);
+                    #[cfg(target_os = "linux")]
+                    let looked = looked.and_then(|locks| remaining.map_or(Ok(locks), Err));
                     let done = match looked {
                         Ok(locks) => Ok(locks),
                         Err(blocker) if Instant::now() >= end => Err(blocker.refusal()),
@@ -222,6 +235,12 @@ impl Gate {
                                 told = true;
                                 // Nobody listens once the check is given up.
                                 let _ = sender.send(Report::Held);
+                            }
+                            #[cfg(target_os = "linux")]
+                            if let Some(sweep) =
+                                sweep.as_mut().filter(|_| Instant::now() + LIMIT / 2 >= end)
+                            {
+                                sweep.signal(&directories, end, &cancelled);
                             }
                             std::thread::sleep(Duration::from_millis(50));
                             continue;

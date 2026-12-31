@@ -423,12 +423,17 @@ fn observe_ready(
     };
     // Stop requests run beside blocking control requests, never behind readiness.
     let waited = client.clone();
+    let notices = owner.and_then(|owner| notice::leftovers(&owner.root, owner.log_start));
     let ready = interruptible(
         runtime,
         control,
         move || waited.wait_ready(timeout),
         stop_started,
-    )?;
+    );
+    if let Some(finish) = notices {
+        finish();
+    }
+    let ready = ready?;
     watch.hand_over();
     control.active(|| {
         protocol.emit(&ApplyEvent::Ready {
@@ -569,6 +574,7 @@ struct Owner {
     prepared_path: PathBuf,
     reaped: bool,
     root: PathBuf,
+    log_start: u64,
     /// Modules of the plan the owner was started with.
     modules: usize,
     /// `STOP_DEADLINE`, shorter in tests.
@@ -580,6 +586,7 @@ struct Owner {
 }
 
 impl Owner {
+    #[expect(clippy::too_many_lines, reason = "one owner bootstrap and rendezvous")]
     fn start(
         prepared: &PreparedDeployment,
         retain_lease: bool,
@@ -646,6 +653,7 @@ impl Owner {
             prepared_path: file.path().to_owned(),
             reaped: false,
             root: prepared.root.clone(),
+            log_start: written,
             modules: prepared.nodes.len(),
             stop_base: STOP_DEADLINE,
             accepted: false,
@@ -911,6 +919,7 @@ mod tests {
             prepared_path: PathBuf::new(),
             reaped: false,
             root: root.to_owned(),
+            log_start: 0,
             modules: 0,
             stop_base: Duration::from_millis(100),
             accepted: true,

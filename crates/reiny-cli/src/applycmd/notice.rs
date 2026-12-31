@@ -18,3 +18,36 @@ pub(super) fn full_restart(prepared: &PreparedDeployment, control: &Control) {
         err!("apply restarts every component host: {reason}");
     }
 }
+
+/// Forward only this owner's gate notices; a hung log read must not hold up `apply`.
+pub(super) fn leftovers(root: &std::path::Path, offset: u64) -> Option<impl FnOnce()> {
+    use std::io::{BufRead as _, Seek as _};
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+    let path = root.join(".reiny/owner.log");
+    let (finish, wait) = channel::<()>();
+    let (sent, done) = channel();
+    std::thread::Builder::new()
+        .spawn(move || -> std::io::Result<()> {
+            let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+            file.seek(std::io::SeekFrom::Start(offset))?;
+            let mut line = String::new();
+            while file.read_line(&mut line)? > 0
+                || wait.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout)
+            {
+                if line.ends_with('\n') {
+                    if let Some((_, text)) = line.split_once("leftover cleanup: ") {
+                        err!("{}", text.trim_end());
+                    }
+                    line.clear();
+                }
+            }
+            let _ = sent.send(());
+            Ok(())
+        })
+        .ok()?;
+    Some(move || {
+        drop(finish);
+        let _ = done.recv_timeout(Duration::from_millis(100));
+    })
+}
