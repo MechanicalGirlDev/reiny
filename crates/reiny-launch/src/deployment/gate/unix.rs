@@ -47,9 +47,8 @@ impl Blocker {
                 path,
                 processes,
             } if processes.is_empty() => format!(
-                "something of the previous run of {name} still holds {path} (`lsof {path}` shows \
-                 it); end it, then run `reiny apply` again",
-                path = path.display()
+                "{}; end it, then run `reiny apply` again",
+                held_lock(name, path)
             ),
             Self::Held {
                 name, processes, ..
@@ -67,6 +66,21 @@ impl Blocker {
             }
         }
     }
+}
+
+fn held_lock(name: &str, path: &Path) -> String {
+    format!(
+        "something of the previous run of {name} still holds {path} (`lsof {path}` shows it)",
+        path = path.display().to_string().escape_debug()
+    )
+}
+
+fn label(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    stem.rsplit_once('-')
+        .map_or(&*stem, |(name, _)| name)
+        .escape_debug()
+        .to_string()
 }
 
 /// The file of the process `name`: readable, and different for every name.
@@ -130,13 +144,7 @@ pub(super) fn look(
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|error| unknown(&path, error))?;
-        let label = || {
-            name.cloned().unwrap_or_else(|| {
-                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                stem.rsplit_once('-')
-                    .map_or_else(|| stem.to_string(), |(name, _)| name.to_owned())
-            })
-        };
+        let label = || name.cloned().unwrap_or_else(|| label(&path));
         // SAFETY: `flock` on a descriptor that is open.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
@@ -152,7 +160,12 @@ pub(super) fn look(
         let mut record = String::new();
         file.read_to_string(&mut record)
             .map_err(|error| unknown(&path, error))?;
-        let processes = left_of_the_group(&record).map_err(|error| unknown(&path, error))?;
+        let processes =
+            left_of_the_group(group_of(&record).map_err(|error| unknown(&path, error))?)
+                .map_err(|error| unknown(&path, error))?
+                .into_iter()
+                .map(|process| process.pid)
+                .collect::<Vec<_>>();
         if !processes.is_empty() {
             return Err(Blocker::Held {
                 name: label(),
@@ -287,18 +300,18 @@ fn processes() -> std::io::Result<Vec<u32>> {
         .collect())
 }
 
-/// Who still runs in the process group of the process that `record` names.
+/// The process group of this record, if its numbers still mean something here.
 #[cfg(target_os = "linux")]
-fn left_of_the_group(record: &str) -> std::io::Result<Vec<u32>> {
+fn group_of(record: &str) -> std::io::Result<Option<u32>> {
     let mut lines = record.splitn(4, '\n');
     let (Some(FORM), Some(boot), Some(namespace), Some(stat)) =
         (lines.next(), lines.next(), lines.next(), lines.next())
     else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     // Another boot, or a container whose numbers mean nothing here.
     if here()? != format!("{boot}\n{namespace}\n") {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let (Some(leader), Some(then)) = (
         stat.split_whitespace()
@@ -306,38 +319,123 @@ fn left_of_the_group(record: &str) -> std::io::Result<Vec<u32>> {
             .and_then(|pid| pid.parse::<u32>().ok()),
         parse(stat),
     ) else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let Ok(group) = libc::pid_t::try_from(leader) else {
-        return Ok(Vec::new());
-    };
-    if group <= 1 || is_gone(group) {
-        return Ok(Vec::new());
+    if leader <= 1 || then.group != leader {
+        return Ok(None);
     }
     // The number is not given out again while the group has a member, so a leader that
     // started at another time means that the group recorded here has ended.
     if stat_of(leader).is_some_and(|now| now.started != then.started) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    Ok(processes()?
-        .into_iter()
-        .filter(|pid| {
-            stat_of(*pid).is_some_and(|now| now.group == leader && !matches!(now.state, 'Z' | 'X'))
-        })
-        .collect())
-}
-
-/// Whether the process group `group` has no member at all.
-#[cfg(target_os = "linux")]
-fn is_gone(group: libc::pid_t) -> bool {
-    // SAFETY: signal 0 only asks.
-    (unsafe { libc::kill(-group, 0) }) == -1
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    Ok(Some(leader))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn left_of_the_group(_record: &str) -> std::io::Result<Vec<u32>> {
+fn group_of(_record: &str) -> std::io::Result<Option<u32>> {
+    Ok(None)
+}
+
+#[derive(PartialEq, Eq)]
+struct Process {
+    pid: u32,
+    started: u64,
+    group: u32,
+}
+
+impl Process {
+    #[cfg(target_os = "linux")]
+    fn live(pid: u32) -> Option<Self> {
+        let now = stat_of(pid)?;
+        (!matches!(now.state, 'Z' | 'X')).then_some(Self {
+            pid,
+            started: now.started,
+            group: now.group,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn live(_: u32) -> Option<Self> {
+        None
+    }
+}
+
+fn left_of_the_group(group: Option<u32>) -> std::io::Result<Vec<Process>> {
+    #[cfg(target_os = "linux")]
+    if let Some(group) = group {
+        return Ok(processes()?
+            .into_iter()
+            .filter_map(Process::live)
+            .filter(|p| p.group == group)
+            .collect());
+    }
+    let _ = group;
     Ok(Vec::new())
+}
+
+struct Leftovers {
+    name: String,
+    path: PathBuf,
+    group: Option<u32>,
+    processes: Vec<Process>,
+}
+
+fn leftovers(path: PathBuf) -> Option<Leftovers> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    file.metadata().ok()?.is_file().then_some(())?;
+    let mut record = String::new();
+    file.read_to_string(&mut record).ok()?;
+    let group = group_of(&record).ok()?;
+    let held = super::super::client::has_exclusive_holder(&file).ok()?;
+    let mut processes = left_of_the_group(group).ok()?;
+    if held && group.is_some() {
+        processes.extend(holders(&path).into_iter().filter_map(Process::live));
+        processes.sort_unstable_by_key(|process| process.pid);
+        processes.dedup_by_key(|process| process.pid);
+    }
+    (held || !processes.is_empty()).then(|| Leftovers {
+        name: label(&path),
+        path,
+        group,
+        processes,
+    })
+}
+
+pub(super) fn stop_lines(directory: &Path) -> Vec<String> {
+    let mut lines = Vec::new();
+    for left in std::fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|end| end == "lock"))
+        .filter_map(leftovers)
+    {
+        if left.processes.is_empty() {
+            lines.push(held_lock(&left.name, &left.path));
+        }
+        for process in left.processes {
+            let pid = process.pid;
+            let command = command_line(pid);
+            let advice = if left.group == Some(process.group) {
+                format!("put the robot in a safe pose first, then run `kill {pid}`")
+            } else {
+                "left the group; may be a guard that releases the hardware, check before you end it; put the robot in a safe pose first".to_owned()
+            };
+            if Process::live(pid).as_ref() == Some(&process) {
+                let name = &left.name;
+                lines.push(format!(
+                    "{name}: pid {pid} ({command}) may still drive hardware; {advice}"
+                ));
+            }
+        }
+    }
+    lines
 }
 
 /// The processes of this user that have `path` open, to name them.
@@ -349,8 +447,20 @@ fn holders(path: &Path) -> Vec<u32> {
             .filter(|pid| *pid != std::process::id() && !is_starting(*pid))
             .filter(|pid| {
                 std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|open| {
-                    open.flatten()
-                        .any(|file| std::fs::read_link(file.path()).is_ok_and(|to| to == path))
+                    open.flatten().any(|file| {
+                        std::fs::read_link(file.path()).is_ok_and(|to| to == path)
+                            && std::fs::read_to_string(format!(
+                                "/proc/{pid}/fdinfo/{}",
+                                file.file_name().to_string_lossy()
+                            ))
+                            .is_ok_and(|info| {
+                                info.lines().any(|line| {
+                                    line.starts_with("lock:")
+                                        && line.contains("FLOCK")
+                                        && line.contains("WRITE")
+                                })
+                            })
+                    })
                 })
             })
             .collect();
@@ -371,11 +481,10 @@ fn is_starting(pid: u32) -> bool {
 fn command_line(pid: u32) -> String {
     let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     let line: String = String::from_utf8_lossy(&line)
-        .split_terminator('\0')
-        .collect::<Vec<_>>()
-        .join(" ")
+        .trim_end_matches('\0')
         .chars()
-        .filter(|c| !c.is_control())
+        .map(|c| if c == '\0' { ' ' } else { c })
+        .flat_map(char::escape_debug)
         .take(80)
         .collect();
     if line.is_empty() {

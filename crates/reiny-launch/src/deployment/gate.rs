@@ -240,6 +240,33 @@ impl Gate {
     }
 }
 
+#[cfg(unix)]
+pub(super) fn stop_lines(root: &std::path::Path) -> Vec<String> {
+    let root = root.to_owned();
+    let (sender, answer) = std::sync::mpsc::channel();
+    let end = Instant::now() + FIRST;
+    let _ = std::thread::Builder::new()
+        .name("reiny-stop-look".into())
+        .spawn(move || {
+            // The stopped owner may still be unwinding; do not scan a new deployment.
+            while matches!(super::root_is_owned(&root), Ok(true)) && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let lines = platform::stop_lines(&root.join(".reiny/alive"));
+            if Instant::now() < end && matches!(super::root_is_owned(&root), Ok(false)) {
+                let _ = sender.send(lines);
+            }
+        });
+    answer
+        .recv_timeout(end.saturating_duration_since(Instant::now()))
+        .unwrap_or_default()
+}
+
+#[cfg(not(unix))]
+pub(super) fn stop_lines(_: &std::path::Path) -> Vec<String> {
+    Vec::new()
+}
+
 fn cannot_tell(why: &str) -> String {
     format!(
         "reiny cannot tell whether a process of the previous run is still there ({why}); once \

@@ -185,7 +185,15 @@ pub(crate) fn stop(path: &Path, json: bool) -> Result<()> {
             ),
         }
     }
-    let state = reiny_launch::stop(&root)?;
+    let state = reiny_launch::stop(&root);
+    let leftovers = reiny_launch::stop_leftover_lines(&root, &state);
+    let state = match state {
+        Err(error) if !leftovers.is_empty() => anyhow::bail!("{error:#}\n{}", leftovers.join("\n")),
+        state => state?,
+    };
+    for line in leftovers {
+        err!("{line}");
+    }
     // It is JSON with `--json` or without. Asked for with `--json` it is the result, which a
     // script reads whole or is told; without, the stop is what was asked for, and it is done.
     if json {

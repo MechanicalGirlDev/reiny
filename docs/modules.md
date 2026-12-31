@@ -1653,10 +1653,11 @@ whose only write end the owner holds. Its end of file means that the owner proce
 has ended, or that the owner is stopping this module and its request over the bus
 got no answer. A stopped or slow owner and a network fault alone end nothing.
 
-**Do not `apply` at once after an owner has died.** For about 2 to 3 s the old modules still
-run, so there are two drivers (0.12.0 as well); with component hosts on a fixed port the early
-`apply` fails with `ContextOpen` and everything stays stopped. Wait until the old processes are
-gone, at least 4 s.
+Old modules can still run while they park. Since 0.12.2, `apply` on Unix waits at the
+[start gate](#nothing-is-started-beside-what-is-left) instead of starting another driver
+beside a process it can detect. Check for detached processes that escaped both the lock
+and the process group before applying again. An undetected component host (or another
+program) that still owns a fixed port can still cause `ContextOpen`.
 
 - A module built on the SDK, in any language, requests shutdown, and its process
   exits two seconds later if it is still there, without running destructors or
@@ -1721,6 +1722,14 @@ answer `status`.
  before the next start of <name>:  lock free?  and, on Linux, is the process group empty?
         yes ─▶ start            no ─▶ wait ≤ 8 s ─▶ refused: nothing is started
 ```
+
+If there is no live owner, or if `stop` cancels an initial `apply` waiting at the gate,
+`stop` checks the local deployment records for up to 250 ms after the stop request.
+On stderr it names the processes it finds and suggests `kill <pid>` for those still in
+the recorded group, after putting the robot in a safe pose. A process outside the group
+may be a guard that releases the hardware; check what it does before ending it. If only
+a held lock can be seen, use `lsof` as directed. No warning is not proof that nothing is
+left. This check does not send signals or change stdout (including `--json`) or the exit code.
 
 - **What counts as left:** a process that still has the descriptor open, and on Linux
   one that is still in the process group of the earlier process. A program that was

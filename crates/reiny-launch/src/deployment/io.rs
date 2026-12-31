@@ -46,14 +46,7 @@ pub(super) fn lock_file(path: &Path) -> Result<FileLock> {
 
 /// Whether nobody holds `file` exclusively.
 fn no_owner(file: &std::fs::File) -> Result<bool> {
-    match file.try_lock_shared() {
-        Ok(()) => {
-            file.unlock()?;
-            Ok(true)
-        }
-        Err(TryLockError::WouldBlock) => Ok(false),
-        Err(TryLockError::Error(error)) => Err(error.into()),
-    }
+    Ok(!super::client::has_exclusive_holder(file)?)
 }
 
 pub(super) fn nonce() -> Result<String> {

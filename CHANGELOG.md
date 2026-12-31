@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `reiny stop` reports detectable leftover processes when there is no live owner or it cancels an initial apply at the start gate. It does not end them.
+
 - `reiny` now requires `tracing-subscriber` 0.3.16 or newer for `log_internal_errors`.
 - `reiny-build` builds without default features, with or without `descriptors`.
 - A failed fetch of an abbreviated Git commit ID now suggests using the full ID.
