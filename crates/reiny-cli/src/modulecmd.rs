@@ -273,7 +273,6 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
     let stop = Arc::new(AtomicBool::new(false));
     let observer = BusObserver::new(prepared.domain.clone());
     let observer = Bounded::new(observer, LIMITS, Arc::clone(&stop));
-    observer.configure(&prepared)?;
     let signal = Arc::clone(&stop);
     ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))
         .context("installing owner stop handler")?;
@@ -288,7 +287,11 @@ pub(crate) fn supervise(path: &Path) -> Result<()> {
     };
     let lease = std::sync::Mutex::new(None::<std::net::TcpStream>);
     let lease_reader = std::sync::Mutex::new(None::<std::thread::JoinHandle<()>>);
+    let configured = prepared.clone();
     let result = reiny_launch::serve(prepared, &observer, &stop, &|| {
+        // Here and not before `serve`, which raises the limit of open files that the
+        // sessions need.
+        observer.configure(&configured)?;
         if let Some(rendezvous) = &rendezvous {
             let mut stream =
                 std::net::TcpStream::connect_timeout(&rendezvous.address, Duration::from_secs(5))?;

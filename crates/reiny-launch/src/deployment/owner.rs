@@ -27,6 +27,9 @@ use crate::CancelToken;
 /// `on_listening` runs after the lock and authenticated endpoint are published,
 /// before process startup. It may notify a parent rendezvous but must not make
 /// a synchronous request back to this event loop.
+///
+/// On Unix the calling process raises its soft limit of open files, to 65536 at most and
+/// not beyond the hard limit, and keeps it. What the owner starts has the limit of before.
 pub fn serve(
     prepared: PreparedDeployment,
     observer: &dyn ModuleObserver,
@@ -54,6 +57,8 @@ pub fn serve_remote(
             .all(|name| prepared.component_hosts.contains_key(name)),
         "SSH targets must name prepared component hosts"
     );
+    #[cfg(unix)]
+    super::file_limit::raise();
     Owner::new(prepared, observer, targets)?.serve(stop, on_listening)
 }
 

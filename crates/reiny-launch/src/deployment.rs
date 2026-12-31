@@ -145,6 +145,8 @@ struct Waiter {
 
 mod client;
 mod contracts;
+#[cfg(unix)]
+mod file_limit;
 mod gate;
 mod hosted;
 mod io;

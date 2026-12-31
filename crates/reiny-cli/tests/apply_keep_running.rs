@@ -3,6 +3,9 @@
 
 #[path = "apply_keep_running/closed_output.rs"]
 mod closed_output;
+#[cfg(target_os = "linux")]
+#[path = "apply_keep_running/file_limit.rs"]
+mod file_limit;
 mod full_pipe;
 #[path = "apply_keep_running/stuck_output.rs"]
 mod stuck_output;
