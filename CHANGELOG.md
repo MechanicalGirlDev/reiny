@@ -14,10 +14,14 @@ place of 0.13.0. Coming from 0.13.0:
 1. Bring the robot to a safe posture, then stop every deployment with `reiny stop`. A
    deployment that goes on running keeps its old owner and its low limit.
 2. Update the CLI.
-3. Build every component host again, those in Python with the `component_process_protocol.py`
-   of this release: an owner accepts only hosts of exactly its own release. Modules built with
-   0.13.0 can stay, nothing that they link has changed.
-4. `reiny apply`. Make bundles again with `reiny bundle`: a bundle carries its own launcher.
+3. Build every component host of the deployment again with reiny 0.13.1 (`cargo update` where a
+   `Cargo.lock` pins 0.13.0), those in Python with the `component_process_protocol.py` of this
+   release: an owner accepts only hosts of exactly its own release. Modules built with 0.13.0
+   can stay, nothing that they link has changed. A program that owns component hosts itself
+   (`ProcessStepOwner`) and those hosts stay on one release: leave both, or build both again.
+4. Make prepared files again with `reiny prepare`: one from 0.13.0 is refused. Make bundles
+   again with `reiny bundle`: a bundle carries its own launcher.
+5. `reiny apply`.
 
 ### Fixed
 
