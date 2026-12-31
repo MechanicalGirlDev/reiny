@@ -20,6 +20,38 @@ impl Driver {
             &script,
             r"import os, pathlib, signal, sys, time
 mode = sys.argv[1]
+if mode in ('mark', 'guard'):
+    def parked(*_):
+        pathlib.Path('term-mark').touch()
+        if mode == 'mark':
+            time.sleep(.5)
+            pathlib.Path('cleanup-mark').touch()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, parked)
+if mode == 'guard':
+    pid = os.fork()
+    if not pid:
+        import fcntl
+        os.setsid()
+        lock = open('.reiny/alive/drive-test.lock', 'a')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pathlib.Path('guard-ready').touch()
+        deadline = time.monotonic() + 7
+        while not pathlib.Path('term-mark').exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        time.sleep(1)
+        pathlib.Path('guard-finished').touch()
+        sys.exit(0)
+    pathlib.Path('forked').write_text(str(pid))
+    while not pathlib.Path('guard-ready').exists():
+        time.sleep(.01)
+if mode == 'thread-z':
+    import ctypes, threading
+    def drive():
+        while True:
+            pathlib.Path('tick').touch()
+            time.sleep(.025)
+    threading.Thread(target=drive, daemon=True).start()
 if mode == 'kill':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if mode == 'fork':
@@ -30,6 +62,8 @@ if mode == 'fork':
             pathlib.Path('forked').write_text(str(pid))
     signal.signal(signal.SIGTERM, fork)
 print('ready', flush=True)
+if mode == 'thread-z':
+    ctypes.CDLL(None).pthread_exit(None)
 if mode == 'natural':
     while not pathlib.Path('park').exists():
         time.sleep(.02)
@@ -206,4 +240,116 @@ fn answered_stop_with_contended_lock_preserves_status() -> Result<()> {
         "{stop:?}"
     );
     Ok(())
+}
+
+#[test]
+fn a_zombie_leader_with_working_threads_is_named() -> Result<()> {
+    if !isolated("cleanup::a_zombie_leader_with_working_threads_is_named")? {
+        return Ok(());
+    }
+    let driver = Driver::new("thread-z")?;
+    let pid = driver.child.id();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let (_, fields) = stat.rsplit_once(')').context("stat")?;
+        let mut fields = fields.split_whitespace();
+        if fields.next() == Some("Z")
+            && fields.nth(16).context("thread count")?.parse::<u32>()? >= 2
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "leader did not become a zombie while its driver ran"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stop = Driver::stop(driver.root.path()).output()?;
+    assert_eq!(stop.status.code(), Some(1), "{stop:?}");
+    assert!(
+        String::from_utf8_lossy(&stop.stderr).contains(&format!("pid {pid} ")),
+        "{stop:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn slow_first_look_still_gives_the_driver_term() -> Result<()> {
+    if !isolated("cleanup::slow_first_look_still_gives_the_driver_term")? {
+        return Ok(());
+    }
+    let driver = Driver::new("mark")?;
+    let path = driver.root.path();
+    let source = path.join("slow.c");
+    let shim = path.join("slow.so");
+    std::fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+ssize_t read(int fd, void *buf, size_t len) {
+    static _Thread_local int delayed;
+    if (!delayed) {
+        char name[16], ref[48], path[4096];
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        if (!strcmp(name, "reiny-stop-look")) {
+            snprintf(ref, sizeof(ref), "/proc/self/fd/%d", fd);
+            ssize_t n = readlink(ref, path, sizeof(path)-1);
+            if (n > 0) {
+                path[n] = 0;
+                if (strstr(path, "/.reiny/alive/")) { delayed = 1; usleep(4150000); }
+            }
+        }
+    }
+    ssize_t (*next)(int, void *, size_t) = dlsym(RTLD_NEXT, "read");
+    return next(fd, buf, len);
+}
+"#,
+    )?;
+    let compile = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&shim)
+        .arg(source)
+        .output()?;
+    ensure!(
+        compile.status.success(),
+        "compile the slow read fixture: {compile:?}"
+    );
+    let stop = Driver::stop(path).env("LD_PRELOAD", shim).output()?;
+    assert!(
+        path.join("term-mark").exists(),
+        "driver never received TERM: {stop:?}"
+    );
+    // The remaining budget is shorter than this driver's cleanup, so stop must not
+    // skip the TERM grace or extend its own deadline to send a KILL.
+    assert_eq!(stop.status.code(), Some(1), "{stop:?}");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !path.join("cleanup-mark").exists() {
+        ensure!(
+            Instant::now() < deadline && runs(driver.child.id()),
+            "driver could not finish cleanup: {stop:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_guard_can_finish_after_the_driver_ends() -> Result<()> {
+    if !isolated("cleanup::a_guard_can_finish_after_the_driver_ends")? {
+        return Ok(());
+    }
+    let driver = Driver::new("guard")?;
+    let stop = Driver::stop(driver.root.path()).output()?;
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(
+        driver.root.path().join("guard-finished").exists(),
+        "guard did not finish: {stop:?}"
+    );
+    driver.ended(&stop, "by itself")
 }

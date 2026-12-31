@@ -47,7 +47,7 @@ impl Blocker {
                 path,
                 processes,
             } if processes.is_empty() => format!(
-                "{}; run `reiny stop` first, then `reiny apply` again",
+                "{}; run `reiny stop`, end anything it still names by hand, then run `reiny apply` again",
                 held_lock(name, path)
             ),
             Self::Held {
@@ -59,8 +59,8 @@ impl Blocker {
                     .map(|pid| format!("pid {pid} ({})", command_line(*pid)))
                     .collect();
                 format!(
-                    "a process of the previous run of {name} is still there: {}; run `reiny stop` first, then \
-                     `reiny apply` again",
+                    "a process of the previous run of {name} is still there: {}; run `reiny stop`, end anything it still names by hand, \
+                     then run `reiny apply` again",
                     named.join(", ")
                 )
             }
@@ -295,13 +295,18 @@ struct Stat {
 fn parse(stat: &str) -> Option<Stat> {
     let (before, after) = stat.rsplit_once(')')?;
     let mut fields = after.split_whitespace();
+    let state = fields.next()?;
+    let parent = fields.next()?.parse().ok()?;
+    let group = Group(fields.next()?.parse().ok()?, fields.next()?.parse().ok()?);
+    let threads: u32 = fields.nth(13)?.parse().ok()?;
     Some(Stat {
-        live: !matches!(fields.next()?, "Z" | "X"),
-        parent: fields.next()?.parse().ok()?,
+        // The leader can be a zombie while its other threads are still driving hardware.
+        live: state != "X" && (state != "Z" || threads >= 2),
+        parent,
         process: Process {
             pid: before.split_whitespace().next()?.parse().ok()?,
-            group: Group(fields.next()?.parse().ok()?, fields.next()?.parse().ok()?),
-            started: fields.nth(15)?.parse().ok()?,
+            group,
+            started: fields.nth(1)?.parse().ok()?,
         },
     })
 }
@@ -526,6 +531,9 @@ fn cleanup_lock(
     Ok(lock)
 }
 
+// Signal history holds the time of a successful TERM and whether KILL was sent.
+type Sighting = (Process, String, Option<(Instant, bool)>, bool, bool);
+
 pub(super) fn stop_leftovers(
     root: &Path,
     confirmed: Option<&str>,
@@ -539,7 +547,8 @@ pub(super) fn stop_leftovers(
         Err(lines) => return finished(!answered, lines),
     };
     let mut began = None;
-    let mut seen = BTreeMap::<_, (Process, String, usize, bool, bool)>::new();
+    let mut seen = BTreeMap::<_, Sighting>::new();
+    let mut guard_until = None;
     let mut clear = false;
     loop {
         let mut pending = Vec::new();
@@ -554,12 +563,11 @@ pub(super) fn stop_leftovers(
         }
 
         let no_records = left.is_empty();
-        // KILL late forks immediately: fresh grace periods would overrun the stop deadline.
         let kill =
             (start + Duration::from_secs(4)).min(end.checked_sub(super::FIRST).unwrap_or(end));
         let term = (start + Duration::from_secs(2)).min(kill);
-        let stage = usize::from(now >= term) + usize::from(now >= kill);
-        let mut candidate = false;
+        let retry_forks = !answered || seen.values().any(|entry| entry.4);
+        let (mut candidate, mut fresh) = (false, false);
         for module in left {
             if module.held && module.processes.is_empty() {
                 pending.push(held_lock(&module.name, &module.path));
@@ -569,11 +577,12 @@ pub(super) fn stop_leftovers(
                 let entry = seen
                     .entry((process.pid, process.started))
                     .or_insert_with(|| {
+                        fresh |= retry_forks && leader.is_some();
                         let (pid, name) = (process.pid, &module.name);
                         (
                             process,
                             format!("{name}: pid {pid} ({})", command_line(pid)),
-                            0,
+                            None,
                             module.leader.is_some() && leader.is_none(),
                             false,
                         )
@@ -582,23 +591,42 @@ pub(super) fn stop_leftovers(
                     && cfg!(target_os = "linux")
                     && let Some(leader) = leader
                 {
-                    candidate = true;
-                    if (stage > entry.2 || !entry.4)
+                    // Even a late arrival must get its own grace period after TERM.
+                    let stage = match entry.2 {
+                        None => usize::from(now >= term),
+                        Some((terminated_at, false))
+                            if now >= kill && now >= terminated_at + Duration::from_secs(1) =>
+                        {
+                            2
+                        }
+                        _ => 0,
+                    };
+                    if (stage != 0 || !entry.4)
                         && let Some(sent) =
                             signal_leftover(root, &module.path, leader, process, stage, end)
                     {
                         entry.4 = true;
                         if sent {
-                            entry.2 = stage;
+                            entry.2 = Some((
+                                entry.2.map_or_else(Instant::now, |(term, _)| term),
+                                stage == 2,
+                            ));
                         }
                     }
+                    candidate |= entry.4;
                 }
             }
         }
-        let (mut ended, live, stuck) = describe_seen(seen.values(), &mut pending);
+        let (mut ended, live, stuck, guard) = describe_seen(seen.values(), &mut pending);
+        if stuck {
+            guard_until = None;
+        } else if !answered && seen.values().any(|entry| entry.4) {
+            guard_until.get_or_insert(now + Duration::from_secs(2));
+        }
+        let guarding = guard && guard_until.is_some_and(|until| now < until);
         let drained = no_records && !live;
         if drained && (clear || seen.is_empty())
-            || !candidate && !stuck && (answered || stage > 0)
+            || !drained && !candidate && !stuck && !fresh && !guarding && (answered || now >= term)
             || Instant::now() >= end
         {
             let failed = !pending.is_empty() && (!answered || stuck);
@@ -615,15 +643,16 @@ pub(super) fn stop_leftovers(
 }
 
 fn describe_seen<'a>(
-    seen: impl Iterator<Item = &'a (Process, String, usize, bool, bool)>,
+    seen: impl Iterator<Item = &'a Sighting>,
     pending: &mut Vec<String>,
-) -> (Vec<String>, bool, bool) {
+) -> (Vec<String>, bool, bool, bool) {
     let mut ended = Vec::new();
-    let (mut live, mut stuck) = (false, false);
+    let (mut live, mut stuck, mut guard) = (false, false, false);
     for &(process, ref name, stage, outside, verified) in seen {
         if still_running(process) {
             live = true;
             stuck |= verified;
+            guard |= outside;
             let advice = if outside {
                 "left the group; may be a guard that releases the hardware; check before you end it"
             } else {
@@ -633,11 +662,15 @@ fn describe_seen<'a>(
                 "{name} may still drive hardware; {advice}; put the robot in a safe pose first"
             ));
         } else {
-            let how = ["by itself", "after SIGTERM", "after SIGKILL"][stage];
+            let how = match stage {
+                None => "by itself",
+                Some((_, false)) => "after SIGTERM",
+                Some((_, true)) => "after SIGKILL",
+            };
             ended.push(format!("{name} ended {how}"));
         }
     }
-    (ended, live, stuck)
+    (ended, live, stuck, guard)
 }
 
 fn still_running(process: Process) -> bool {
@@ -700,6 +733,9 @@ fn signal_leftover(
             ) == 0
         }
     };
+    if !deliver(0) {
+        return None;
+    }
     Some(if stage == 0 {
         false
     } else if stage == 2 {

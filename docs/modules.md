@@ -1729,7 +1729,10 @@ verified to belong to this deployment and to the earlier group can be signalled,
 individual pidfds. Without a live owner, the first scan and cleanup share a deadline of
 about 6.25 seconds. After the first scan, `stop` allows up to two seconds for a natural
 exit, then requests termination (`SIGTERM` and `SIGCONT`) and allows up to two more
-seconds before `SIGKILL`. A slow scan can shorten those grace periods. A record that
+seconds before `SIGKILL`. Each process gets at least one second after its own `SIGTERM`
+before it can receive `SIGKILL`. A slow scan can shorten the available time; if the
+deadline arrives first, `stop` reports the process instead. Run `stop` again if needed.
+A record that
 cannot be checked is reported without keeping independently verified processes running.
 
 After an owner confirms the stop, the first scan is limited to 250 ms. The owner's
@@ -1739,7 +1742,8 @@ exit code. No warning is printed if a new owner is found holding the lock. `stop
 1 only if a verified process remains running.
 
 Processes outside the recorded group may be guards that release hardware. `stop` does not
-signal them. Where pidfds are unavailable it only reports what it can identify; use the
+signal them. Without a live owner, a guard can finish on its own for up to two seconds
+after verified processes end, within the same overall deadline. Where pidfds are unavailable it only reports what it can identify; use the
 `lsof` hint if it can only see a held lock. With no live owner, remaining or unverified
 processes mean exit 1. If no owner answered but the leftovers all ended, `stop` exits 0
 and prints `{ "phase": "stopped", "owner_alive": false }`. With no owner and no
@@ -1763,9 +1767,9 @@ leftovers to stop, it still exits 1.
 - **While the owner runs,** a refused restart or replacement leaves that module or host
   failed, `on_failure: suspend_deployment` acts as for any failed one, and an `apply`
   ends with the reason. Nothing starts by itself once the way is free.
-- **What to do:** end the process that the message names (on Linux by its pid,
-  otherwise `lsof` of the named file shows it), then run `reiny apply` again.
-  `reiny stop` does not end it.
+- **What to do:** run `reiny stop` first. Check and end any process it still names by
+  hand (on Linux by its PID; otherwise use `lsof` on the named file), then run
+  `reiny apply` again.
 - **A lock file that cannot be opened**, on a disk that does not answer or with too low a
   `ulimit -n`: a new owner starts nothing at all, a running owner only does not start
   that module or host.
