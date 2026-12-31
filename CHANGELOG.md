@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `reiny-build` builds without default features, with or without `descriptors`.
+
 ## 0.13.1 - 2026-12-31
 
 The deployment owner no longer runs out of file descriptors with the usual limit of 1024 when a

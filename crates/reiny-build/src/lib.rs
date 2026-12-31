@@ -528,7 +528,9 @@ fn project_infos(manifest: &Manifest) -> Vec<ProjectInfo> {
 mod discovery;
 mod names;
 use discovery::{find_manifest, keep_in_checkout, parse_manifest, parse_yaml, source_root};
+#[cfg(feature = "descriptors")]
 mod ports;
+#[cfg(feature = "descriptors")]
 pub use ports::compile_ports;
 #[cfg(feature = "compile")]
 mod leaf_ports;
