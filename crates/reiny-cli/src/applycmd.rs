@@ -20,7 +20,7 @@ mod notice;
 mod running;
 mod spare;
 mod stopped;
-use running::{Running, find_owner};
+use running::{Running, find_owner, old_root, says_version};
 use spare::Plan;
 use stopped::StopWatch;
 
@@ -83,6 +83,16 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
         .is_none()
         .then(|| args.path.clone().unwrap_or_else(|| PathBuf::from(".")));
     // Read once: a pipe gives its bytes only once.
+    let loading = args
+        .prepared
+        .as_ref()
+        .map(|path| format!("loading the prepared file {}", path.display()))
+        .unwrap_or_default();
+    let load = |bytes: Result<Vec<u8>>| {
+        bytes
+            .and_then(|bytes| PreparedDeployment::from_slice(&bytes))
+            .context(loading.clone())
+    };
     let file = args.prepared.map(|path| {
         control
             .unless_cancelled(move || {
@@ -102,26 +112,33 @@ fn start(args: crate::StartArgs, control: &Control, began: SystemTime) -> Result
     let running = match Running::at(root.as_deref(), control) {
         Ok(running) => running,
         // The owner is of an older reiny. Whoever is told only to stop it finds out
-        // afterwards that the files are refused: say that first. Nothing is built or sent.
+        // afterwards that the files are refused: say that first where the root alone shows
+        // it. Nothing is resolved, built, sent or written for that.
         Err(older) => {
-            let read = if let Some(bytes) = file {
+            let refused = if let Some(bytes) = file {
                 bytes
-                    .and_then(|bytes| PreparedDeployment::from_slice(&bytes).map(drop))
-                    .context("loading the prepared file")
+                    .ok()
+                    .filter(|bytes| says_version(bytes, [1, 2]))
+                    .and_then(|bytes| load(Ok(bytes)).err())
             } else {
                 let path = args.path.as_deref().unwrap_or(Path::new("."));
-                preparecmd::load(path, &args.build, control).map(drop)
+                // Such a root is refused at its first read.
+                old_root(path)
+                    .then(|| preparecmd::load(path, &args.build, control).err())
+                    .flatten()
             };
-            let error = match read {
-                Err(refused) if format!("{refused:#}").contains(reiny_launch::MIGRATION) => refused,
-                _ => older,
-            };
+            let error = refused.unwrap_or_else(|| {
+                anyhow::anyhow!(
+                    "{older:#}. Before you stop it, `reiny check` tells whether the files are \
+                     ready for this release"
+                )
+            });
             return failed(&protocol, error);
         }
     };
     let prepared = (|| {
         if let Some(bytes) = file {
-            PreparedDeployment::from_slice(&bytes?).context("loading the prepared file")
+            load(bytes)
         } else {
             let path = args.path.as_deref().unwrap_or(Path::new("."));
             let plan = preparecmd::load(path, &args.build, control)?;

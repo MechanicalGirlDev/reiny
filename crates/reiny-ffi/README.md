@@ -33,8 +33,8 @@ with that language's Protobuf implementation. The FFI sends those wire bytes
 unchanged, including empty payloads and embedded NULs. It does not JSON-encode
 messages or generate your application-specific Protobuf classes.
 
-Every session requires an absolute path to prepared version-3 module-bindings
-JSON. Its namespace must equal the session id. The contract owns port names,
+Every session requires an absolute path to prepared module bindings of version 3 or 4 (a
+version 5 deployment writes 4), as JSON. Its namespace must equal the session id. The contract owns port names,
 endpoint namespaces, exact input sources, and endpoint policies.
 Subscriptions receive only their declared sources in the session domain;
 there is no caller source override or wildcard subscription.

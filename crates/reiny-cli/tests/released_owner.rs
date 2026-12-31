@@ -189,7 +189,7 @@ fn the_new_cli_with_a_released_owner() -> Result<()> {
     let first = generation()?;
     // The files are still the ones the old owner reads, then rewritten for this release:
     // files that are refused are told of first, else the old owner is.
-    for (version, told) in [(3, "this file is version 3"), (5, "stop it first")] {
+    for (version, told) in [(3, "this file is version 3"), (5, "`reiny check` tells")] {
         files(&root, version)?;
         let (code, said) = run(NEW, &root, &["status", "--json"])?;
         ensure!(code == Some(0) && said.contains("\"version\": 2"), "{said}");
@@ -201,6 +201,30 @@ fn the_new_cli_with_a_released_owner() -> Result<()> {
             "apply stopped or replaced something"
         );
     }
+    // A module of version 3 under a root of this release: `reiny check` is what tells.
+    files(&root, 5)?;
+    std::fs::write(
+        root.join("node/main.yaml"),
+        "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
+    )?;
+    let (code, said) = run(NEW, &root, &["apply", "--detach"])?;
+    ensure!(
+        code == Some(1) && said.contains("`reiny check` tells"),
+        "{said}"
+    );
+    let (code, said) = run(NEW, &root, &["check"])?;
+    ensure!(
+        code == Some(1) && said.contains("node/main.yaml: this file is version 3"),
+        "{said}"
+    );
+    let (_, said) = run(NEW, &root, &["status", "--json"])?;
+    ensure!(said.contains(&format!("\"pid\": {module}")), "{said}");
+    assert_eq!(generation()?, first);
+    ensure!(
+        signal("-0", &module) && owner.child.try_wait()?.is_none(),
+        "check or apply stopped or replaced something"
+    );
+
     // `stop` acts on the directory, whatever its files say.
     files(&root, 3)?;
     let (_, said) = run(NEW, &root, &["status", "--json"])?;

@@ -29,6 +29,7 @@ $defs:
       modules:
         type: object
         minProperties: 1
+        propertyNames: {$ref: "#/$defs/name"}
         additionalProperties: {$ref: "#/$defs/call"}
   composite:
     type: object
@@ -39,6 +40,7 @@ $defs:
       modules:
         type: object
         minProperties: 1
+        propertyNames: {$ref: "#/$defs/name"}
         additionalProperties:
           type: object
           additionalProperties: false
@@ -90,6 +92,8 @@ $defs:
               properties:
                 type: {type: string, minLength: 1}
                 response: {type: string, minLength: 1}
+                qos: {const: default}
+                retention: {const: volatile}
                 replay: {enum: [live, last]}
                 buffer:
                   oneOf:
@@ -114,6 +118,8 @@ $defs:
                 response: {type: string, minLength: 1}
                 qos: {enum: [default, command, sensor]}
                 retention: {enum: [volatile, last]}
+                replay: {const: live}
+                buffer: {const: fifo}
   name: {type: string, pattern: "^(?!in$)[A-Za-z0-9_-]+$"}
   source:
     oneOf:
