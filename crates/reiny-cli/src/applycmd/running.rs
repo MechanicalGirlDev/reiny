@@ -173,6 +173,20 @@ fn causes(status: &DeploymentStatus) -> String {
     causes
 }
 
+/// `older`, with the `reiny check` of `path` that tells before the stop whether the files are
+/// ready.
+pub(super) fn name_check(older: &anyhow::Error, path: &Path) -> anyhow::Error {
+    let check = if path == Path::new(".") {
+        "reiny check".to_owned()
+    } else {
+        format!("reiny check {}", path.display())
+    };
+    anyhow::anyhow!(
+        "{older:#}. Before you stop it, `{check}` tells whether the files are ready for this \
+         release"
+    )
+}
+
 /// Whether `bytes`, a root manifest or a prepared file, say one of the versions `old`.
 ///
 /// With an older owner running, the files are looked at only to choose what is said: nothing

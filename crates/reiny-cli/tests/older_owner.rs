@@ -209,8 +209,18 @@ const OLDER: &str = "the running deployment belongs to an older reiny (status ve
                      it first with `reiny stop`, then apply again. Before you stop it, `reiny \
                      check` tells whether the files are ready for this release";
 
+/// Beside a prepared file that is not refused: nothing is said of `reiny check`, which would
+/// look at the source files.
+const STOP_FIRST: &str = "the running deployment belongs to an older reiny (status version 2); \
+                          stop it first with `reiny stop`, then apply again";
+
+/// `said` has the line, as `reiny` prints an error.
+fn assert_line(said: &str, expected: &str) {
+    assert!(said.lines().any(|line| line == expected), "{said}");
+}
+
 fn assert_told_of_the_older_owner(said: &str) {
-    assert!(said.lines().any(|line| line == OLDER), "{said}");
+    assert_line(said, OLDER);
 }
 
 /// A Git server that takes connections and never answers them.
@@ -336,7 +346,46 @@ fn a_prepared_file_beside_an_older_owner_is_judged_by_its_version() -> Result<()
         old.contains("loading the prepared file plan.json: prepared file is version 1"),
         "{old}"
     );
-    assert_told_of_the_older_owner(&apply(3)?);
+    assert_line(&apply(3)?, STOP_FIRST);
+    Ok(())
+}
+
+#[test]
+fn the_check_that_is_named_is_the_one_of_the_path_that_was_given() -> Result<()> {
+    for command in ["apply", "run"] {
+        let (_directory, root) = directory()?;
+        let deployment = root.join("dep");
+        std::fs::create_dir_all(deployment.join("node"))?;
+        std::fs::write(
+            deployment.join("node/main.yaml"),
+            "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
+        )?;
+        std::fs::write(
+            deployment.join("main.yaml"),
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders:\n  process: {cargo: {}}\n\
+             modules:\n  node: {source: node}\n",
+        )?;
+        owner(&deployment, 2, "ready")?;
+
+        let beside = reiny(&root, &[command, "--detach", "dep"])?;
+
+        assert_eq!(beside.status.code(), Some(1), "{}", said(&beside));
+        assert_line(
+            &said(&beside),
+            &OLDER.replace("`reiny check`", "`reiny check dep`"),
+        );
+        // What it names does look at those files.
+        let checked = reiny(&root, &["check", "dep"])?;
+        assert_eq!(checked.status.code(), Some(1), "{}", said(&checked));
+        assert!(
+            said(&checked).contains("node/main.yaml: this file is version 3"),
+            "{}",
+            said(&checked)
+        );
+        // `.` adds nothing.
+        let beside = reiny(&deployment, &[command, "--detach", "."])?;
+        assert_told_of_the_older_owner(&said(&beside));
+    }
     Ok(())
 }
 
