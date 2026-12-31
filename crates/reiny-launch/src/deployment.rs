@@ -145,7 +145,7 @@ struct Waiter {
 
 mod client;
 #[doc(hidden)]
-pub use client::stop_leftover_lines;
+pub use client::stop_leftovers;
 mod contracts;
 #[cfg(unix)]
 mod file_limit;

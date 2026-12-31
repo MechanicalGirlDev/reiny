@@ -123,7 +123,7 @@ fn a_lock_that_stays_is_waited_for_and_then_refused() {
 
     assert!(asked.elapsed() >= gate.limit, "{why}");
     assert!(why.contains("still holds"), "{why}");
-    assert!(!why.contains("reiny stop"), "{why}");
+    assert!(why.contains("reiny stop"), "{why}");
     drop(held);
     gate.limit = LIMIT;
     drop(free(&mut gate, "drive"));

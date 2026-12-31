@@ -1723,15 +1723,31 @@ answer `status`.
         yes ─▶ start            no ─▶ wait ≤ 8 s ─▶ refused: nothing is started
 ```
 
-If there is no live owner, or if `stop` cancels an initial `apply` waiting at the gate,
-`stop` checks the local deployment records for up to 250 ms after the stop request.
-On stderr it names the processes it finds. Put the robot in a safe pose first. For a
-process in the recorded group, `stop` suggests `kill <pid>` only if it is still running
-several seconds later. A process outside the group may be a guard that releases the hardware;
-check what it does before ending it. If only a held lock can be seen, use `lsof` as directed.
-If the check runs out of time, `stop` warns that processes may still be running and driving
-hardware. No warning is not proof that nothing is left. This check does not send signals
-or change stdout (including `--json`) or the exit code.
+`reiny stop` also checks for previous processes when there is no live owner or after an
+owner confirms a stop. Put the robot in a safe pose first. On Linux, only processes
+verified to belong to this deployment and to the earlier group can be signalled, through
+individual pidfds. Without a live owner, the first scan and cleanup share a deadline of
+about 6.25 seconds. After the first scan, `stop` allows up to two seconds for a natural
+exit, then requests termination (`SIGTERM` and `SIGCONT`) and allows up to two more
+seconds before `SIGKILL`. Each process gets at least one second after its own `SIGTERM`
+before it can receive `SIGKILL`. A slow scan can shorten the available time; if the
+deadline arrives first, `stop` reports the process instead. Run `stop` again if needed.
+A record that
+cannot be checked is reported without keeping independently verified processes running.
+
+After an owner confirms the stop, the first scan is limited to 250 ms. The owner's
+status is always returned on stdout. An unfinished scan, a lock that cannot be acquired,
+or a process that is only named produces a warning but does not change the successful
+exit code. No warning is printed if a new owner is found holding the lock. `stop` exits
+1 only if a verified process remains running.
+
+Processes outside the recorded group may be guards that release hardware. `stop` does not
+signal them. Without a live owner, a guard can finish on its own for up to two seconds
+after verified processes end, within the same overall deadline. Where pidfds are unavailable it only reports what it can identify; use the
+`lsof` hint if it can only see a held lock. With no live owner, remaining or unverified
+processes mean exit 1. If no owner answered but the leftovers all ended, `stop` exits 0
+and prints `{ "phase": "stopped", "owner_alive": false }`. With no owner and no
+leftovers to stop, it still exits 1.
 
 - **What counts as left:** a process that still has the descriptor open, and on Linux
   one that is still in the process group of the earlier process. A program that was
@@ -1751,9 +1767,9 @@ or change stdout (including `--json`) or the exit code.
 - **While the owner runs,** a refused restart or replacement leaves that module or host
   failed, `on_failure: suspend_deployment` acts as for any failed one, and an `apply`
   ends with the reason. Nothing starts by itself once the way is free.
-- **What to do:** end the process that the message names (on Linux by its pid,
-  otherwise `lsof` of the named file shows it), then run `reiny apply` again.
-  `reiny stop` does not end it.
+- **What to do:** run `reiny stop` first. Check and end any process it still names by
+  hand (on Linux by its PID; otherwise use `lsof` on the named file), then run
+  `reiny apply` again.
 - **A lock file that cannot be opened**, on a disk that does not answer or with too low a
   `ulimit -n`: a new owner starts nothing at all, a running owner only does not start
   that module or host.

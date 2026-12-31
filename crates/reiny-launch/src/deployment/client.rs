@@ -357,23 +357,28 @@ pub fn stop(root: &Path) -> Result<DeploymentStatus> {
     result
 }
 
-/// Report leftovers after the stop and its notice. Used only by the CLI.
+/// End identifiable leftovers after the stop and its notice. Used only by the CLI.
+/// # Errors
+/// Diagnostics if something remains or could not be checked.
 #[doc(hidden)]
-#[must_use]
-pub fn stop_leftover_lines(root: &Path, result: &Result<DeploymentStatus>) -> Vec<String> {
-    match result {
-        Err(error) if error.to_string() == "deployment has no live owner" => {
-            super::gate::stop_lines(root)
-        }
-        // No spawn generations: the stop may have cancelled an initial apply at the gate.
-        Ok(state)
-            if state.modules.values().all(|m| m.generation == 0)
-                && state.component_hosts.values().all(|h| h.generation == 0) =>
-        {
-            super::gate::stop_lines(root)
-        }
-        _ => Vec::new(),
+pub fn stop_leftovers(
+    root: &Path,
+    result: &Result<DeploymentStatus>,
+) -> Result<Vec<String>, Vec<String>> {
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.to_string() != "deployment has no live owner")
+    {
+        return Ok(Vec::new());
     }
+    super::gate::stop_leftovers(
+        root,
+        result
+            .as_ref()
+            .ok()
+            .map(|status| status.owner_generation.as_str()),
+    )
 }
 
 /// Why nothing could be asked to stop.

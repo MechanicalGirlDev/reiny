@@ -1,0 +1,355 @@
+use super::*;
+use std::io::BufRead as _;
+
+struct Driver {
+    root: tempfile::TempDir,
+    child: Child,
+}
+
+impl Driver {
+    fn new(mode: &str) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let gate = path.join(".reiny/alive");
+        std::fs::create_dir_all(&gate)?;
+        std::fs::File::create(path.join(".reiny/owner.lock"))?;
+        let generations = path.join(".reiny/generations");
+        std::fs::create_dir(&generations)?;
+        let script = generations.join("driver.py");
+        std::fs::write(
+            &script,
+            r"import os, pathlib, signal, sys, time
+mode = sys.argv[1]
+if mode in ('mark', 'guard'):
+    def parked(*_):
+        pathlib.Path('term-mark').touch()
+        if mode == 'mark':
+            time.sleep(.5)
+            pathlib.Path('cleanup-mark').touch()
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, parked)
+if mode == 'guard':
+    pid = os.fork()
+    if not pid:
+        import fcntl
+        os.setsid()
+        lock = open('.reiny/alive/drive-test.lock', 'a')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pathlib.Path('guard-ready').touch()
+        deadline = time.monotonic() + 7
+        while not pathlib.Path('term-mark').exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        time.sleep(1)
+        pathlib.Path('guard-finished').touch()
+        sys.exit(0)
+    pathlib.Path('forked').write_text(str(pid))
+    while not pathlib.Path('guard-ready').exists():
+        time.sleep(.01)
+if mode == 'thread-z':
+    import ctypes, threading
+    def drive():
+        while True:
+            pathlib.Path('tick').touch()
+            time.sleep(.025)
+    threading.Thread(target=drive, daemon=True).start()
+if mode == 'kill':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if mode == 'fork':
+    def fork(*_):
+        pid = os.fork()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if pid:
+            pathlib.Path('forked').write_text(str(pid))
+    signal.signal(signal.SIGTERM, fork)
+print('ready', flush=True)
+if mode == 'thread-z':
+    ctypes.CDLL(None).pthread_exit(None)
+if mode == 'natural':
+    while not pathlib.Path('park').exists():
+        time.sleep(.02)
+else:
+    while True:
+        signal.pause()
+",
+        )?;
+        let mut driver = Self {
+            child: Command::new("python3")
+                .arg(script)
+                .arg(mode)
+                .current_dir(path)
+                .process_group(0)
+                .stdout(Stdio::piped())
+                .spawn()?,
+            root,
+        };
+        let mut ready = String::new();
+        std::io::BufReader::new(driver.child.stdout.take().context("driver output")?)
+            .read_line(&mut ready)?;
+        ensure!(ready == "ready\n", "driver did not start: {ready}");
+        let pid = driver.child.id();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let ns = std::fs::read_link("/proc/self/ns/pid")?;
+        std::fs::write(
+            driver.record(),
+            format!("reiny-gate 1\n{}\n{}\n{stat}", boot.trim(), ns.display()),
+        )?;
+        Ok(driver)
+    }
+    fn record(&self) -> PathBuf {
+        self.root.path().join(".reiny/alive/drive-test.lock")
+    }
+    fn stop(path: &Path) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.args(["stop", "--json"])
+            .arg(path)
+            .env("TMPDIR", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+    fn observed_lock(&self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !reiny_launch::root_is_owned(self.root.path())? {
+            ensure!(
+                Instant::now() < deadline,
+                "stop did not take the owner lock"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+    fn ended(&self, stop: &Output, how: &str) -> Result<()> {
+        let said = std::str::from_utf8(&stop.stderr)?;
+        assert!(said.contains(how), "{said}");
+        assert!(!runs(self.child.id()), "driver survived: {said}");
+        Ok(())
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.root.path().join("forked"))
+            && std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .is_ok_and(|path| path == self.root.path())
+        {
+            drop(Command::new("kill").args(["-KILL", &pid]).status());
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn escalates_to_kill_and_finds_forks() -> Result<()> {
+    if !isolated("cleanup::escalates_to_kill_and_finds_forks")? {
+        return Ok(());
+    }
+    for mode in ["kill", "fork"] {
+        let driver = Driver::new(mode)?;
+        let output = Driver::stop(driver.root.path()).output()?;
+        let said = std::str::from_utf8(&output.stderr)?;
+        assert!(output.status.success(), "{said}");
+        driver.ended(&output, "SIGKILL")?;
+        if mode == "fork" {
+            let pid = std::fs::read_to_string(driver.root.path().join("forked"))?.parse()?;
+            assert!(
+                said.contains(&format!("pid {pid} ")) && !runs(pid),
+                "{said}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn natural_exit_and_concurrent_stops() -> Result<()> {
+    if !isolated("cleanup::natural_exit_and_concurrent_stops")? {
+        return Ok(());
+    }
+    let driver = Driver::new("natural")?;
+    let first = Driver::stop(driver.root.path()).spawn()?;
+    driver.observed_lock()?;
+    let second = Driver::stop(driver.root.path()).output()?;
+    std::fs::File::create(driver.root.path().join("park"))?;
+    let first = first.wait_with_output()?;
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(second.status.code(), Some(1));
+    driver.ended(&first, "by itself")
+}
+
+#[test]
+fn copied_live_deployment_and_reused_pid_are_not_signalled() -> Result<()> {
+    if !isolated("cleanup::copied_live_deployment_and_reused_pid_are_not_signalled")? {
+        return Ok(());
+    }
+    let real = Deployment::new("closes", "report")?;
+    real.applied()?;
+    let pid = real.left()?;
+    let copy = tempfile::tempdir()?;
+    let gate = copy.path().join(".reiny/alive");
+    std::fs::create_dir_all(&gate)?;
+    std::fs::File::create(copy.path().join(".reiny/owner.lock"))?;
+    let record = only_alive_record(real.root.path())?;
+    std::fs::copy(&record, gate.join("closes-copied.lock"))?;
+    assert_eq!(Driver::stop(copy.path()).output()?.status.code(), Some(1));
+    assert!(runs(pid));
+    let driver = Driver::new("kill")?;
+    let record = std::fs::read_to_string(driver.record())?;
+    let (before, after) = record.rsplit_once(')').context("stat")?;
+    let mut fields: Vec<_> = after.split_whitespace().map(str::to_owned).collect();
+    fields[19] = (fields[19].parse::<u64>()? + 1).to_string();
+    std::fs::write(driver.record(), format!("{before}) {}", fields.join(" ")))?;
+    assert_eq!(
+        Driver::stop(driver.root.path()).output()?.status.code(),
+        Some(1)
+    );
+    assert!(runs(driver.child.id()));
+    Ok(())
+}
+
+#[test]
+fn broken_record_does_not_keep_another_driver_running_through_symlink() -> Result<()> {
+    if !isolated("cleanup::broken_record_does_not_keep_another_driver_running_through_symlink")? {
+        return Ok(());
+    }
+    let driver = Driver::new("term")?;
+    std::fs::create_dir(driver.root.path().join(".reiny/alive/broken.lock"))?;
+    let alias = driver.root.path().join("alias");
+    std::os::unix::fs::symlink(driver.root.path(), &alias)?;
+    let output = Driver::stop(&alias).output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("broken.lock"));
+    driver.ended(&output, "SIGTERM")
+}
+
+#[test]
+fn answered_stop_with_contended_lock_preserves_status() -> Result<()> {
+    let real = Deployment::new("lingers", "report")?;
+    real.applied()?;
+    let path = real.root.path().join(".reiny/owner.lock");
+    std::fs::rename(&path, path.with_extension("old"))?;
+    let replacement = std::fs::File::create(path)?;
+    replacement.try_lock()?;
+    let stop = Driver::stop(real.root.path()).output()?;
+    assert_answered_stop(&stop)?;
+    let warning = String::from_utf8_lossy(&stop.stderr);
+    assert!(
+        warning.contains("lock") || warning.contains("could not finish checking"),
+        "{stop:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_zombie_leader_with_working_threads_is_named() -> Result<()> {
+    if !isolated("cleanup::a_zombie_leader_with_working_threads_is_named")? {
+        return Ok(());
+    }
+    let driver = Driver::new("thread-z")?;
+    let pid = driver.child.id();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let (_, fields) = stat.rsplit_once(')').context("stat")?;
+        let mut fields = fields.split_whitespace();
+        if fields.next() == Some("Z")
+            && fields.nth(16).context("thread count")?.parse::<u32>()? >= 2
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "leader did not become a zombie while its driver ran"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let stop = Driver::stop(driver.root.path()).output()?;
+    assert_eq!(stop.status.code(), Some(1), "{stop:?}");
+    assert!(
+        String::from_utf8_lossy(&stop.stderr).contains(&format!("pid {pid} ")),
+        "{stop:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn slow_first_look_still_gives_the_driver_term() -> Result<()> {
+    if !isolated("cleanup::slow_first_look_still_gives_the_driver_term")? {
+        return Ok(());
+    }
+    let driver = Driver::new("mark")?;
+    let path = driver.root.path();
+    let source = path.join("slow.c");
+    let shim = path.join("slow.so");
+    std::fs::write(
+        &source,
+        r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+ssize_t read(int fd, void *buf, size_t len) {
+    static _Thread_local int delayed;
+    if (!delayed) {
+        char name[16], ref[48], path[4096];
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        if (!strcmp(name, "reiny-stop-look")) {
+            snprintf(ref, sizeof(ref), "/proc/self/fd/%d", fd);
+            ssize_t n = readlink(ref, path, sizeof(path)-1);
+            if (n > 0) {
+                path[n] = 0;
+                if (strstr(path, "/.reiny/alive/")) { delayed = 1; usleep(4150000); }
+            }
+        }
+    }
+    ssize_t (*next)(int, void *, size_t) = dlsym(RTLD_NEXT, "read");
+    return next(fd, buf, len);
+}
+"#,
+    )?;
+    let compile = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&shim)
+        .arg(source)
+        .output()?;
+    ensure!(
+        compile.status.success(),
+        "compile the slow read fixture: {compile:?}"
+    );
+    let stop = Driver::stop(path).env("LD_PRELOAD", shim).output()?;
+    assert!(
+        path.join("term-mark").exists(),
+        "driver never received TERM: {stop:?}"
+    );
+    // The remaining budget is shorter than this driver's cleanup, so stop must not
+    // skip the TERM grace or extend its own deadline to send a KILL.
+    assert_eq!(stop.status.code(), Some(1), "{stop:?}");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !path.join("cleanup-mark").exists() {
+        ensure!(
+            Instant::now() < deadline && runs(driver.child.id()),
+            "driver could not finish cleanup: {stop:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_guard_can_finish_after_the_driver_ends() -> Result<()> {
+    if !isolated("cleanup::a_guard_can_finish_after_the_driver_ends")? {
+        return Ok(());
+    }
+    let driver = Driver::new("guard")?;
+    let stop = Driver::stop(driver.root.path()).output()?;
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(
+        driver.root.path().join("guard-finished").exists(),
+        "guard did not finish: {stop:?}"
+    );
+    driver.ended(&stop, "by itself")
+}
