@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- On Unix the deployment owner raises its own soft limit of open files when it starts, to 65536
+  at most (10240 on macOS, where this is not tried) and not beyond the hard limit. With the
+  usual 1024, `apply` or `stop` could fail with `Too many open files` from about 16 modules, and
+  the owner could end after `apply` had succeeded. Modules, component hosts and SSH clients keep
+  the limit they had, and `ulimit -n` no longer has to be raised for the owner unless the hard
+  limit itself is low. A running owner keeps its limit: stop the deployment with `reiny stop`
+  and start it again.
+- `reiny_launch::serve` and `serve_remote` do this in the process that calls them, which keeps
+  the raised limit.
+- The owner of `reiny apply` opens its bus sessions after it has taken the deployment, no longer
+  before: where they cannot be opened, `reiny status` shows the deployment as failed with the
+  reason.
+
 ## 0.13.0 - 2026-12-31
 
 A deployment is now written in manifest version 5: a `deployment.yaml` that wires modules, each
