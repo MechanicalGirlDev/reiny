@@ -352,9 +352,9 @@ fn a_prepared_file_beside_an_older_owner_is_judged_by_its_version() -> Result<()
 
 #[test]
 fn the_check_that_is_named_is_the_one_of_the_path_that_was_given() -> Result<()> {
-    for command in ["apply", "run"] {
+    for (command, name, word) in [("apply", "dep", "dep"), ("run", "my dep", "'my dep'")] {
         let (_directory, root) = directory()?;
-        let deployment = root.join("dep");
+        let deployment = root.join(name);
         std::fs::create_dir_all(deployment.join("node"))?;
         std::fs::write(
             deployment.join("node/main.yaml"),
@@ -367,15 +367,15 @@ fn the_check_that_is_named_is_the_one_of_the_path_that_was_given() -> Result<()>
         )?;
         owner(&deployment, 2, "ready")?;
 
-        let beside = reiny(&root, &[command, "--detach", "dep"])?;
+        let beside = reiny(&root, &[command, "--detach", name])?;
 
         assert_eq!(beside.status.code(), Some(1), "{}", said(&beside));
         assert_line(
             &said(&beside),
-            &OLDER.replace("`reiny check`", "`reiny check dep`"),
+            &OLDER.replace("`reiny check`", &format!("`reiny check {word}`")),
         );
         // What it names does look at those files.
-        let checked = reiny(&root, &["check", "dep"])?;
+        let checked = reiny(&root, &["check", name])?;
         assert_eq!(checked.status.code(), Some(1), "{}", said(&checked));
         assert!(
             said(&checked).contains("node/main.yaml: this file is version 3"),

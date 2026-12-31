@@ -179,7 +179,10 @@ pub(super) fn name_check(older: &anyhow::Error, path: &Path) -> anyhow::Error {
     let check = if path == Path::new(".") {
         "reiny check".to_owned()
     } else {
-        format!("reiny check {}", path.display())
+        format!(
+            "reiny check {}",
+            reiny_launch::shell_word(&path.display().to_string())
+        )
     };
     anyhow::anyhow!(
         "{older:#}. Before you stop it, `{check}` tells whether the files are ready for this \
