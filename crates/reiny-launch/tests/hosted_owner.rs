@@ -114,6 +114,10 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     lower_file_limit()?;
     rejected_before_run()?;
+    // `serve`, which ran in this process, leaves the limit of its caller alone.
+    #[cfg(unix)]
+    assert_eq!(soft_file_limit()?, HOST_FILE_LIMIT);
+    reiny_launch::raise_file_limit();
     {
         let mut harness = support::Harness::start(Fault::BlockPrepare, false)?;
         harness.event("failing", EventKind::Prepared)?;
@@ -229,7 +233,7 @@ fn version_5_hosts() -> Result<()> {
     // checks what it was given.
     harness.apply_other_engine_config()?;
     harness.client.wait_ready(support::DEADLINE)?;
-    // The owner, which runs in this process, has raised its limit; its hosts have the one
+    // This process, in which the owner runs, has raised its limit; its hosts have the one
     // of before, those that took the place of others too.
     #[cfg(unix)]
     {

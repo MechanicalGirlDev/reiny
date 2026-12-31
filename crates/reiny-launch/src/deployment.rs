@@ -167,6 +167,16 @@ use io::{
     receive, replace_json, reply, write_frame,
 };
 pub use owner::{serve, serve_remote};
+
+/// Raise the soft limit of open files of this process, which is about to be an owner. What
+/// an owner starts then has the limit of before. On Windows nothing is done.
+///
+/// Public only because the owner of the CLI opens its sessions before [`serve`].
+#[doc(hidden)]
+pub fn raise_file_limit() {
+    #[cfg(unix)]
+    file_limit::raise();
+}
 use process::{OwnedProcess, ProcessLauncher, ProcessObservation};
 pub use remote::{
     RemoteOwnership, RemoteTreeCleanup, SshTarget, reconcile_remote, remote_ownership,

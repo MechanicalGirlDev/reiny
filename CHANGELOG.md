@@ -9,11 +9,6 @@
   the limit they had, and `ulimit -n` no longer has to be raised for the owner unless the hard
   limit itself is low. A running owner keeps its limit: stop the deployment with `reiny stop`
   and start it again.
-- `reiny_launch::serve` and `serve_remote` do this in the process that calls them, which keeps
-  the raised limit.
-- The owner of `reiny apply` opens its bus sessions after it has taken the deployment, no longer
-  before: where they cannot be opened, `reiny status` shows the deployment as failed with the
-  reason.
 
 ## 0.13.0 - 2026-12-31
 
