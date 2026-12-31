@@ -111,6 +111,7 @@ struct Owner<'a> {
 
 impl Drop for Owner<'_> {
     fn drop(&mut self) {
+        self.gate.clear();
         self.children.clear();
         if let Some(hosted) = &mut self.hosted {
             hosted.drop_children();
@@ -143,10 +144,11 @@ impl<'a> Owner<'a> {
             &desired.deployment,
         ))?);
         let global_lock = lock_file(&global.join(format!("{identity}.lock")))?;
-        let gate = Gate::new([
+        let mut gate = Gate::new([
             cache.join("alive"),
             global.join(format!("{identity}.alive")),
         ]);
+        gate.initial_cleanup = true;
         let generation = nonce()?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;

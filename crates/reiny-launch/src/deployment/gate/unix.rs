@@ -464,8 +464,8 @@ fn leftovers(scan: &mut Scan, path: PathBuf) -> std::io::Result<Option<Leftovers
     }))
 }
 
-fn look_leftovers(root: &Path, pending: &mut Vec<String>) -> Vec<Leftovers> {
-    let entries = match std::fs::read_dir(root.join(".reiny/alive")) {
+fn look_leftovers(directory: &Path, pending: &mut Vec<String>) -> Vec<Leftovers> {
+    let entries = match std::fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
             if error.kind() != std::io::ErrorKind::NotFound {
@@ -552,7 +552,7 @@ pub(super) fn stop_leftovers(
     let mut clear = false;
     loop {
         let mut pending = Vec::new();
-        let left = look_leftovers(root, &mut pending);
+        let left = look_leftovers(&root.join(".reiny/alive"), &mut pending);
         let now = Instant::now();
         let start = *began.get_or_insert(now);
         if start >= first {
@@ -603,7 +603,7 @@ pub(super) fn stop_leftovers(
                     };
                     if (stage != 0 || !entry.4)
                         && let Some(sent) =
-                            signal_leftover(root, &module.path, leader, process, stage, end)
+                            signal_leftover(root, &module.path, leader, process, stage, end, Some)
                     {
                         entry.4 = true;
                         if sent {
@@ -625,10 +625,10 @@ pub(super) fn stop_leftovers(
         }
         let guarding = guard && guard_until.is_some_and(|until| now < until);
         let drained = no_records && !live;
-        if drained && (clear || seen.is_empty())
-            || !drained && !candidate && !stuck && !fresh && !guarding && (answered || now >= term)
-            || Instant::now() >= end
-        {
+        let settled = answered && (now.saturating_duration_since(start)).as_millis() >= 500
+            || !answered && now >= term;
+        let only_named = !candidate && !stuck && !fresh && !guarding && !pending.is_empty();
+        if drained && (clear || seen.is_empty()) || only_named && settled || now >= end {
             let failed = !pending.is_empty() && (!answered || stuck);
             ended.extend(pending);
             return finished(failed, ended);
@@ -639,6 +639,81 @@ pub(super) fn stop_leftovers(
             return Err(Vec::new());
         }
         std::thread::sleep(Duration::from_millis(75));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct StartCleanup {
+    signalled: BTreeMap<(u32, u64), (Process, String, Instant, usize)>,
+    announced: Option<Instant>,
+}
+#[cfg(target_os = "linux")]
+impl StartCleanup {
+    pub(super) fn reap(&mut self) -> Option<Blocker> {
+        self.signalled.retain(|_, (process, name, _, stage)| {
+            let alive = still_running(*process);
+            if !alive {
+                let how = if *stage == 2 { "SIGKILL" } else { "SIGTERM" };
+                tracing::warn!(target: "reiny_leftovers", "leftover cleanup: {name} ended after {how}");
+            }
+            alive
+        });
+        let (_, name, _, _) = self.signalled.values().next()?;
+        Some(Blocker::Unknown(format!("{name} is still running")))
+    }
+    pub(super) fn signal(
+        &mut self,
+        directories: &[PathBuf; 2],
+        blocker: &Blocker,
+        end: Instant,
+        cancel: &std::sync::Mutex<bool>,
+    ) {
+        let root = directories[0].parent().and_then(Path::parent);
+        let Some(root) = root else {
+            return;
+        };
+        if self.announced.is_none() && matches!(blocker, Blocker::Held { .. }) {
+            const NOTICE: &[u8] = b"leftover cleanup: Processes of the previous run are still there; reiny will end verified leftovers in about 5 s. Put the robot in a safe pose now.\n";
+            if std::io::Write::write_all(&mut std::io::stderr(), NOTICE).is_ok() {
+                self.announced = Some(Instant::now());
+            }
+        }
+        match self.announced {
+            Some(at) if at.elapsed() >= super::OWNER_LOSS_GRACE => {}
+            _ => return,
+        }
+        let modules = directories
+            .iter()
+            .flat_map(|dir| look_leftovers(dir, &mut Vec::new()));
+        for module in modules {
+            let Some(leader) = module.leader else {
+                continue;
+            };
+            for process in module.processes {
+                if process.group != leader.group {
+                    continue;
+                }
+                let pid = process.pid;
+                let key = (pid, process.started);
+                let stage = match self.signalled.get(&key) {
+                    None => 1,
+                    Some((_, _, term, 1)) if term.elapsed() >= super::TERM_GRACE => 2,
+                    _ => continue,
+                };
+                let description = format!("{}: pid {pid} ({})", module.name, command_line(pid));
+                let permit = |()| {
+                    let lock = cancel.lock().ok()?;
+                    (!*lock).then_some(lock)
+                };
+                if signal_leftover(root, &module.path, leader, process, stage, end, permit)
+                    == Some(true)
+                {
+                    self.signalled
+                        .insert(key, (process, description, Instant::now(), stage));
+                }
+            }
+        }
     }
 }
 
@@ -682,25 +757,27 @@ fn still_running(process: Process) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn signal_leftover(
+fn signal_leftover<T>(
     _: &Path,
     _: &Path,
     _: Process,
     _: Process,
     _: usize,
     _: Instant,
+    _: impl FnOnce(()) -> Option<T>,
 ) -> Option<bool> {
     None
 }
 
 #[cfg(target_os = "linux")]
-fn signal_leftover(
+fn signal_leftover<T>(
     root: &Path,
     path: &Path,
     leader: Process,
     process: Process,
     stage: usize,
     end: Instant,
+    permit: impl FnOnce(()) -> Option<T>,
 ) -> Option<bool> {
     let Ok(pid) = libc::pid_t::try_from(process.pid) else {
         return None;
@@ -718,7 +795,7 @@ fn signal_leftover(
     }
     // SAFETY: this descriptor was opened above and has not been handed to anybody else.
     let pidfd = unsafe { OwnedFd::from_raw_fd(raw) };
-    if !verified(root, path, leader, process) || Instant::now() >= end {
+    if !verified(root, path, leader, process) {
         return None;
     }
     let deliver = |signal: libc::c_int| {
@@ -734,6 +811,10 @@ fn signal_leftover(
         }
     };
     if !deliver(0) {
+        return None;
+    }
+    let _permission = permit(())?;
+    if Instant::now() >= end {
         return None;
     }
     Some(if stage == 0 {
@@ -795,6 +876,9 @@ fn belongs_to(root: &Path, path: &Path, pid: u32) -> bool {
         })
     }) {
         return true;
+    }
+    if path.parent() != Some(root.join(".reiny/alive").as_path()) {
+        return false;
     }
     let Ok(metadata) = path.metadata() else {
         return false;

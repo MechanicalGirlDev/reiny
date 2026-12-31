@@ -180,6 +180,13 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
             append(&root.join("double"), &earlier);
         }
     }
+    if let Some(pid) = lines(&root.join("left"))
+        .first()
+        .and_then(|pid| pid.parse().ok())
+        && runs(pid)
+    {
+        append(&root.join("double"), "old wrapper driver still running");
+    }
     append(&starts, &std::process::id().to_string());
     let _output = cloudy.output::<Sample>("value")?;
     if mode != "lingers" && !root.join("left").exists() {
@@ -198,6 +205,7 @@ async fn serve(cloudy: ModuleContext, mode: String, root: PathBuf) -> reiny::Res
     }
     // A driver that takes its time to park: shorter than the 2 s the SDK allows.
     std::thread::sleep(Duration::from_millis(1500));
+    append(&root.join("parked"), &std::process::id().to_string());
     Ok(())
 }
 
@@ -418,9 +426,15 @@ fn an_apply_right_after_a_killed_owner_waits_for_its_modules() -> Result<()> {
     let runs = std::env::var("REINY_GATE_RUNS").map_or(Ok(1), |runs| runs.parse::<usize>())?;
     let mut refused = Vec::new();
     for run in 1..=runs {
+        let old = deployment.starts().last().context("old driver")?.clone();
         deployment.kill_owner()?;
         let asked = Instant::now();
         let output = deployment.apply()?;
+        assert!(
+            lines(&deployment.root.path().join("parked")).contains(&old),
+            "SDK cleanup was interrupted"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("ended after SIG"));
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);
             refused.push(format!("run {run} after {:?}: {said}", asked.elapsed()));
@@ -433,8 +447,8 @@ fn an_apply_right_after_a_killed_owner_waits_for_its_modules() -> Result<()> {
     Ok(())
 }
 
-fn refused_while_something_stays(mode: &'static str) -> Result<()> {
-    let deployment = Deployment::new(mode, "report")?;
+fn refused_while_something_stays() -> Result<()> {
+    let deployment = Deployment::new("keeps", "report")?;
     deployment.applied()?;
     let left = deployment.left()?;
     deployment.kill_owner()?;
@@ -464,26 +478,15 @@ fn refused_while_something_stays(mode: &'static str) -> Result<()> {
         .output()?;
     let said = String::from_utf8_lossy(&stop.stderr);
     eprintln!("{said}");
-    if mode == "keeps" {
-        assert_eq!(stop.status.code(), Some(1));
-        assert_eq!(stop.stdout, [] as [u8; 0]);
-        assert_stop_names_left(&deployment, &stop, left)?;
-        ensure!(
-            Command::new("kill")
-                .args(["-KILL", &left.to_string()])
-                .status()?
-                .success()
-        );
-    } else {
-        assert!(stop.status.success(), "{said}");
-        assert!(!runs(left), "{said}");
-        assert!(said.contains("sleep 90 'wrapper'"), "{said}");
-        assert!(said.contains("SIGTERM"), "{said}");
-        assert_eq!(
-            serde_json::from_slice::<Value>(&stop.stdout)?,
-            json!({"phase":"stopped", "owner_alive": false})
-        );
-    }
+    assert_eq!(stop.status.code(), Some(1));
+    assert_eq!(stop.stdout, [] as [u8; 0]);
+    assert_stop_names_left(&deployment, &stop, left)?;
+    ensure!(
+        Command::new("kill")
+            .args(["-KILL", &left.to_string()])
+            .status()?
+            .success()
+    );
     deployment.applied()?;
     assert_eq!(deployment.starts().len(), 2);
     Ok(())
@@ -525,15 +528,156 @@ fn assert_stop_names_left(deployment: &Deployment, output: &Output, left: u32) -
 
 #[test]
 fn a_program_that_holds_the_descriptor_refuses_the_next_apply() -> Result<()> {
-    refused_while_something_stays("keeps")
+    refused_while_something_stays()
 }
 
 #[test]
-fn a_program_that_closed_it_and_stays_in_the_group_refuses_the_next_apply() -> Result<()> {
-    if !isolated("a_program_that_closed_it_and_stays_in_the_group_refuses_the_next_apply")? {
+fn first_apply_ends_a_driver_behind_a_wrapper_before_starting() -> Result<()> {
+    if !isolated("first_apply_ends_a_driver_behind_a_wrapper_before_starting")? {
         return Ok(());
     }
-    refused_while_something_stays("closes")
+    reap_before_start("SIGTERM")
+}
+
+#[test]
+fn first_apply_escalates_to_kill_before_starting() -> Result<()> {
+    if !isolated("first_apply_escalates_to_kill_before_starting")? {
+        return Ok(());
+    }
+    reap_before_start("SIGKILL")
+}
+
+#[test]
+fn first_apply_allows_four_and_a_half_seconds_of_cleanup() -> Result<()> {
+    if !isolated("first_apply_allows_four_and_a_half_seconds_of_cleanup")? {
+        return Ok(());
+    }
+    reap_before_start("natural")
+}
+
+fn reap_before_start(signal: &str) -> Result<()> {
+    let deployment = Deployment::new("closes", "report")?;
+    let root = deployment.root.path();
+    std::fs::write(
+        root.join("driver.py"),
+        format!(
+            r"import pathlib, signal, sys, time
+mode = '{signal}'
+def term(*_):
+    pathlib.Path('term-arrived').touch()
+    if mode != 'SIGKILL':
+        sys.exit(0)
+signal.signal(signal.SIGTERM, term)
+pathlib.Path('driver-started').touch()
+if mode == 'natural':
+    while not pathlib.Path('owner-dead').exists():
+        time.sleep(.005)
+    time.sleep(4.5)
+    pathlib.Path('cleanup-finished').touch()
+else:
+    time.sleep(30)
+"
+        ),
+    )?;
+    std::fs::write(
+        root.join("leave.py"),
+        "import pathlib, subprocess\nd = subprocess.DEVNULL\np = subprocess.Popen(['python3', 'driver.py'], cwd=pathlib.Path(__file__).parent, stdin=d, stdout=d, stderr=d)\nprint(p.pid)\n",
+    )?;
+    deployment.applied()?;
+    let left = deployment.left()?;
+    let wait = Instant::now() + Duration::from_secs(2);
+    while !root.join("driver-started").exists() {
+        ensure!(Instant::now() < wait, "fixture driver did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    deployment.kill_owner()?;
+    std::fs::write(root.join("owner-dead"), "")?;
+    let start = Instant::now();
+    let args = [
+        "apply",
+        "--detach",
+        "--events",
+        "jsonl",
+        "--ready-timeout",
+        "60",
+    ];
+    let mut command = deployment.command(&args);
+    if let Some(reference) = std::env::var_os("REINY_REFERENCE_APPLY") {
+        command = Command::new(reference);
+        command
+            .args(args)
+            .arg(root)
+            .env("TMPDIR", root)
+            .stderr(Stdio::piped());
+    }
+    let mut apply = command.stdout(Stdio::piped()).spawn()?;
+    let (captured, warnings, warning_time) =
+        read_cleanup_stderr(apply.stderr.take().context("apply stderr")?)?;
+    let output = apply.wait_with_output()?;
+    let stderr = &captured;
+    eprintln!("leftover {signal}: {:?}\n{stderr}", start.elapsed());
+    assert!(output.status.success(), "{stderr}");
+    assert!(!runs(left), "old driver survived");
+    let term = root.join("term-arrived");
+    if signal == "natural" {
+        assert!(
+            root.join("cleanup-finished").exists() && !term.exists(),
+            "cleanup interrupted: {stderr}"
+        );
+    } else {
+        assert_eq!(warnings, 1, "{stderr}");
+        let delta = term
+            .metadata()?
+            .modified()?
+            .duration_since(warning_time.context("no early warning")?)?;
+        eprintln!("warning preceded TERM by {delta:?}");
+        assert!(
+            delta >= Duration::from_secs(4),
+            "warning only preceded TERM by {delta:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("ended after {signal}")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&format!("pid {left} ")), "{stderr}");
+    }
+    assert_eq!(deployment.doubled(), Vec::<String>::new(), "two drivers");
+    assert_eq!(deployment.starts().len(), 2);
+    let log = std::fs::read_to_string(root.join(".reiny/owner.log"))?;
+    assert_eq!(
+        log.matches("Put the robot in a safe pose now.").count(),
+        1,
+        "{log}"
+    );
+    if signal != "natural" {
+        assert!(log.contains(&format!("ended after {signal}")), "{log}");
+    }
+    for line in String::from_utf8(output.stdout)?.lines() {
+        serde_json::from_str::<Value>(line)?;
+    }
+    Ok(())
+}
+
+fn read_cleanup_stderr(
+    stderr: std::process::ChildStderr,
+) -> Result<(String, usize, Option<std::time::SystemTime>)> {
+    use std::io::BufRead as _;
+    let mut warnings = 0;
+    let mut warning_time = None;
+    let mut captured = String::new();
+    let mut reader = std::io::BufReader::new(stderr);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.contains("verified leftover") {
+            warnings += 1;
+            warning_time = Some(std::time::SystemTime::now());
+        }
+        captured.push_str(&line);
+    }
+    Ok((captured, warnings, warning_time))
 }
 
 #[test]
@@ -913,3 +1057,93 @@ fn apply_cannot_start_beside_a_driver_that_stop_is_ending() -> Result<()> {
 
 #[path = "start_gate/cleanup.rs"]
 mod cleanup;
+
+#[test]
+fn clean_apply_time() -> Result<()> {
+    let deployment = Deployment::new("lingers", "report")?;
+    let mut cmd = deployment.command(&["apply", "--detach", "--ready-timeout", "60"]);
+    if let Some(reference) = std::env::var_os("REINY_REFERENCE_APPLY") {
+        cmd = Command::new(reference);
+        cmd.args(["apply", "--detach", "--ready-timeout", "60"])
+            .arg(deployment.root.path())
+            .env("TMPDIR", deployment.root.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+    }
+    let start = Instant::now();
+    let output = cmd.output()?;
+    eprintln!("clean apply: {:?}", start.elapsed());
+    assert!(output.status.success(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn first_apply_refuses_leftovers_of_another_root() -> Result<()> {
+    if !isolated("first_apply_refuses_leftovers_of_another_root")? {
+        return Ok(());
+    }
+    let original = Deployment::new("closes", "report")?;
+    original.applied()?;
+    let pid = original.left()?;
+    original.kill_owner()?;
+    let copy = Deployment::new("lingers", "report")?;
+    let manifest = copy.root.path().join("main.yaml");
+    let mut value: Value = serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
+    value["deployment"] = json!(original.name);
+    std::fs::write(manifest, serde_yaml::to_string(&value)?)?;
+    let refused = copy
+        .command(&["apply", "--detach", "--ready-timeout", "60"])
+        .env("TMPDIR", original.root.path())
+        .output()?;
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains(&format!("pid {pid} ")),
+        "{said}"
+    );
+    assert!(runs(pid), "another root's driver received a signal");
+    assert_eq!(copy.starts(), Vec::<String>::new());
+    assert!(!said.contains("ended after SIG"), "{said}");
+    Ok(())
+}
+
+#[test]
+fn interrupt_after_term_cancels_the_gate_before_kill() -> Result<()> {
+    if !isolated("interrupt_after_term_cancels_the_gate_before_kill")? {
+        return Ok(());
+    }
+    let deployment = Deployment::new("closes", "report")?;
+    let root = deployment.root.path();
+    std::fs::write(
+        root.join("driver.py"),
+        "import pathlib, signal, time\nsignal.signal(signal.SIGTERM, lambda *_: pathlib.Path('term-arrived').touch())\ntime.sleep(30)\n",
+    )?;
+    std::fs::write(
+        root.join("leave.py"),
+        "import pathlib, subprocess\nd = subprocess.DEVNULL\np = subprocess.Popen(['python3', 'driver.py'], cwd=pathlib.Path(__file__).parent, stdin=d, stdout=d, stderr=d)\nprint(p.pid)\n",
+    )?;
+    deployment.applied()?;
+    let pid = deployment.left()?;
+    deployment.kill_owner()?;
+    let mut apply = deployment.start_apply()?;
+    let until = Instant::now() + Duration::from_secs(7);
+    while !root.join("term-arrived").exists() {
+        ensure!(
+            Instant::now() < until && apply.try_wait()?.is_none(),
+            "TERM did not arrive"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    ensure!(
+        Command::new("kill")
+            .args(["-INT", &apply.id().to_string()])
+            .status()?
+            .success()
+    );
+    let result = apply.wait_with_output()?;
+    assert!(!result.status.success() && runs(pid), "{result:?}");
+    assert_eq!(deployment.starts().len(), 1);
+    assert!(deployment.status().is_err());
+    let log = std::fs::read_to_string(root.join(".reiny/owner.log"))?;
+    assert!(!log.contains("ended after SIGKILL"), "{log}");
+    Ok(())
+}
