@@ -1397,3 +1397,23 @@ fn a_refused_prepared_file_is_named() -> Result<()> {
     assert!(stderr.lines().any(|line| line == expected), "{stderr}");
     Ok(())
 }
+
+#[test]
+fn a_prepared_file_that_cannot_be_read_is_named_once() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let missing = fixture.prepared().with_file_name("missing.json");
+
+    let output = reiny()
+        .args(["apply", "--detach", "--prepared"])
+        .arg(&missing)
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let Err(cause) = std::fs::read(&missing) else {
+        anyhow::bail!("{} is there", missing.display());
+    };
+    let expected = format!("reading prepared file {}: {cause}", missing.display());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.lines().any(|line| line == expected), "{stderr}");
+    Ok(())
+}
