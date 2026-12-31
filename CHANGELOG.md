@@ -9,8 +9,9 @@ the command line of your programs and parts of the Rust API, and every program h
 
 ### Before you update
 
-Coming from 0.12.3 or before, read the steps of 0.12.4 below first, and from 0.12.1 or
-before those of 0.12.2 too: what an earlier release left running is dealt with first.
+Coming from 0.12.3 or before, first read the steps of 0.12.4 below (and, from 0.12.1 or
+before, those of 0.12.2); do what they ask, but leave their update and `apply` to the steps
+here.
 
 Then do the steps in this order:
 
@@ -28,9 +29,9 @@ Then do the steps in this order:
 6. **Run `reiny check` in the directory of the deployment.**
 7. **`reiny apply`**.
 
-Prepared files and bundles made with 0.12 cannot be used: make prepared files again with
-`reiny prepare`, and bundles with `reiny bundle`. An owned child of this release does not start under a parent built with 0.12; build them
-together.
+Prepared files made with 0.12 are refused: make them again with `reiny prepare`. A bundle made
+with 0.12 still starts 0.12 with its own launcher: make it again with `reiny bundle`. An owned
+child of this release does not start under a parent built with 0.12; build them together.
 
 #### A shorter standstill, for compiled programs only
 
@@ -169,6 +170,7 @@ What to watch for:
 | Versions 3 and 4 | Version 5 |
 | --- | --- |
 | `run` | `impl` in the leaf (`bin`, `companions`); how it runs at the call in the root |
+| `owned_children` at the top of a module | `impl.owned_children` in the leaf, beside `bin` |
 | `component: {factory, factory_revision}` | `impl: {component, revision}` |
 | `run.provider`, `restart`, `on_failure`, `kind`, `config`, `config_assets`, `args` | the same keys at the call of the root |
 | `providers` on a call (slot remapping) | `provider:` on a call of the root |
@@ -231,6 +233,8 @@ What to watch for:
 - `DeploymentPlan` and `PreparedDeployment` have a new field `engine`, their modules and
   component hosts a new field `engine_config`, and `reiny_launch::PREPARED_FILE_VERSION`
   is 3.
+- `DeploymentPlan` now has private fields: code outside `reiny-launch` can no longer build it
+  with a struct literal or match it without `..`.
 - The readiness report is version 4 and names the engine in its new field `engine`. Code that
   builds a `ModuleReport` has to set `engine`.
 
