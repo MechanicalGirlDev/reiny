@@ -6,7 +6,7 @@
 //!  before a start:  lock free, and no process left in the group recorded in the file?
 //!                          ├─ yes ─▶ spawn
 //!                          └─ no  ─▶ wait ─▶ refuse at 8 s if still held
-//!                                      └─ first start only: after 4 s, end verified leftovers
+//!                                      └─ first start only: after 5 s, end verified leftovers
 //! ```
 //!
 //! Each process has two such files, one below the root and one beside the deployment's
@@ -30,9 +30,12 @@ use super::Command;
 #[cfg_attr(not(unix), path = "gate/other.rs")]
 mod platform;
 
-/// How long what is left of the generation before may take to end: the owner's lease
-/// needs up to about 4 s.
 pub(super) const LIMIT: Duration = Duration::from_secs(8);
+// Leave the default host cleanup budget intact, then give each TERM two seconds before KILL.
+#[cfg(target_os = "linux")]
+const OWNER_LOSS_GRACE: Duration = Duration::from_secs(5);
+#[cfg(target_os = "linux")]
+const TERM_GRACE: Duration = Duration::from_secs(2);
 /// Past this beyond the limit the check itself hangs.
 const SILENCE: Duration = Duration::from_secs(2);
 /// How long the loop waits for the first answer, which comes at once from a disk that works.
@@ -207,8 +210,9 @@ impl Gate {
         let cancelled = Arc::clone(&cancel);
         let directories = self.directories.clone();
         let limit = self.limit;
+        let cleanup = everything && self.initial_cleanup;
         #[cfg(target_os = "linux")]
-        let mut sweep = (everything && self.initial_cleanup).then(platform::StartCleanup::default);
+        let mut sweep = cleanup.then(platform::StartCleanup::default);
         #[cfg(test)]
         let hang = self.hang;
         std::thread::Builder::new()
@@ -230,18 +234,17 @@ impl Gate {
                     let done = match looked {
                         Ok(locks) => Ok(locks),
                         Err(blocker) if Instant::now() >= end => Err(blocker.refusal()),
-                        Err(_) => {
+                        Err(blocker) => {
                             if !told {
                                 told = true;
                                 // Nobody listens once the check is given up.
                                 let _ = sender.send(Report::Held);
                             }
                             #[cfg(target_os = "linux")]
-                            if let Some(sweep) =
-                                sweep.as_mut().filter(|_| Instant::now() + LIMIT / 2 >= end)
-                            {
-                                sweep.signal(&directories, end, &cancelled);
+                            if let Some(sweep) = &mut sweep {
+                                sweep.signal(&directories, &blocker, end, &cancelled);
                             }
+                            let _ = (cleanup, blocker);
                             std::thread::sleep(Duration::from_millis(50));
                             continue;
                         }

@@ -1711,12 +1711,17 @@ disk does not answer), then it does not start and says why.
 
 On Linux, only the first start of a new owner can end verified leftovers. **Put the
 robot in a safe pose before running `reiny apply` after an owner has died:** ending a
-driver can make a standing robot fall. The gate gives the SDK four seconds to clean up,
-then sends `SIGTERM` and `SIGCONT` to verified processes. It sends `SIGKILL` only if
+driver can make a standing robot fall. An SDK module ends by itself about two seconds
+after its owner dies. A component host has a default cleanup budget of five seconds
+(the host can configure it); `SIGTERM` ends it without finishing its `stop()` cleanup.
+The gate warns on its first blocked look and waits five seconds from that look, then
+sends `SIGTERM` and `SIGCONT` to verified processes. It sends `SIGKILL` only if
 necessary and no sooner than two seconds after that process's `SIGTERM`. A fresh check
 must find nothing left before anything starts. Guards, processes belonging to another
 root, and processes that cannot be verified are only named; the gate still refuses at
 eight seconds. A restart or replacement by a running owner does not signal leftovers.
+A second `apply` while the first one waits cancels automatic termination; it then waits
+and refuses as before.
 `reiny stop` cancels the gate at once,
 and so does Ctrl+C, SIGTERM or SIGHUP at the foreground `run` or `apply` that started the
 deployment. Such a signal at another `apply` that replaces component hosts is answered
@@ -1732,7 +1737,7 @@ answer `status`.
  before the next start of <name>:  lock free?  and, on Linux, is the process group empty?
         yes --> start           no --> wait --> check again --> refuse at 8 s
                                          |
-                                         +--> first start: end verified leftovers after 4 s
+                                         +--> first start: end verified leftovers after 5 s
 ```
 
 `reiny stop` also checks for previous processes when there is no live owner or after an

@@ -646,7 +646,7 @@ pub(super) fn stop_leftovers(
 #[derive(Default)]
 pub(super) struct StartCleanup {
     signalled: BTreeMap<(u32, u64), (Process, String, Instant, usize)>,
-    announced: bool,
+    announced: Option<Instant>,
 }
 #[cfg(target_os = "linux")]
 impl StartCleanup {
@@ -665,6 +665,7 @@ impl StartCleanup {
     pub(super) fn signal(
         &mut self,
         directories: &[PathBuf; 2],
+        blocker: &Blocker,
         end: Instant,
         cancel: &std::sync::Mutex<bool>,
     ) {
@@ -672,6 +673,16 @@ impl StartCleanup {
         let Some(root) = root else {
             return;
         };
+        if self.announced.is_none() && matches!(blocker, Blocker::Held { .. }) {
+            const NOTICE: &[u8] = b"leftover cleanup: Processes of the previous run are still there; reiny will end verified leftovers in about 5 s. Put the robot in a safe pose now.\n";
+            if std::io::Write::write_all(&mut std::io::stderr(), NOTICE).is_ok() {
+                self.announced = Some(Instant::now());
+            }
+        }
+        match self.announced {
+            Some(at) if at.elapsed() >= super::OWNER_LOSS_GRACE => {}
+            _ => return,
+        }
         let modules = directories
             .iter()
             .flat_map(|dir| look_leftovers(dir, &mut Vec::new()));
@@ -687,14 +698,11 @@ impl StartCleanup {
                 let key = (pid, process.started);
                 let stage = match self.signalled.get(&key) {
                     None => 1,
-                    Some((_, _, term, 1)) if term.elapsed().as_secs() >= 2 => 2,
+                    Some((_, _, term, 1)) if term.elapsed() >= super::TERM_GRACE => 2,
                     _ => continue,
                 };
                 let description = format!("{}: pid {pid} ({})", module.name, command_line(pid));
                 let permit = |()| {
-                    if !std::mem::replace(&mut self.announced, true) {
-                        tracing::warn!(target: "reiny_leftovers", "leftover cleanup: reiny will end verified leftovers before starting; keep the robot in a safe pose");
-                    }
                     let lock = cancel.lock().ok()?;
                     (!*lock).then_some(lock)
                 };

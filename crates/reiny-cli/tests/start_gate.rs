@@ -434,7 +434,7 @@ fn an_apply_right_after_a_killed_owner_waits_for_its_modules() -> Result<()> {
             lines(&deployment.root.path().join("parked")).contains(&old),
             "SDK cleanup was interrupted"
         );
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("will end verified leftover"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("ended after SIG"));
         if !output.status.success() {
             let said = String::from_utf8_lossy(&output.stderr);
             refused.push(format!("run {run} after {:?}: {said}", asked.elapsed()));
@@ -536,7 +536,7 @@ fn first_apply_ends_a_driver_behind_a_wrapper_before_starting() -> Result<()> {
     if !isolated("first_apply_ends_a_driver_behind_a_wrapper_before_starting")? {
         return Ok(());
     }
-    reap_before_start("SIGTERM", "")
+    reap_before_start("SIGTERM")
 }
 
 #[test]
@@ -544,16 +544,39 @@ fn first_apply_escalates_to_kill_before_starting() -> Result<()> {
     if !isolated("first_apply_escalates_to_kill_before_starting")? {
         return Ok(());
     }
-    reap_before_start("SIGKILL", "signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+    reap_before_start("SIGKILL")
 }
 
-fn reap_before_start(signal: &str, ignore: &str) -> Result<()> {
+#[test]
+fn first_apply_allows_four_and_a_half_seconds_of_cleanup() -> Result<()> {
+    if !isolated("first_apply_allows_four_and_a_half_seconds_of_cleanup")? {
+        return Ok(());
+    }
+    reap_before_start("natural")
+}
+
+fn reap_before_start(signal: &str) -> Result<()> {
     let deployment = Deployment::new("closes", "report")?;
     let root = deployment.root.path();
     std::fs::write(
         root.join("driver.py"),
         format!(
-            "import pathlib, signal, time\n{ignore}\npathlib.Path('driver-started').touch()\ntime.sleep(30)\n"
+            r"import pathlib, signal, sys, time
+mode = '{signal}'
+def term(*_):
+    pathlib.Path('term-arrived').touch()
+    if mode != 'SIGKILL':
+        sys.exit(0)
+signal.signal(signal.SIGTERM, term)
+pathlib.Path('driver-started').touch()
+if mode == 'natural':
+    while not pathlib.Path('owner-dead').exists():
+        time.sleep(.005)
+    time.sleep(4.5)
+    pathlib.Path('cleanup-finished').touch()
+else:
+    time.sleep(30)
+"
         ),
     )?;
     std::fs::write(
@@ -568,6 +591,7 @@ fn reap_before_start(signal: &str, ignore: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
     deployment.kill_owner()?;
+    std::fs::write(root.join("owner-dead"), "")?;
     let start = Instant::now();
     let args = [
         "apply",
@@ -586,25 +610,74 @@ fn reap_before_start(signal: &str, ignore: &str) -> Result<()> {
             .env("TMPDIR", root)
             .stderr(Stdio::piped());
     }
-    let output = command.stdout(Stdio::piped()).output()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut apply = command.stdout(Stdio::piped()).spawn()?;
+    let (captured, warnings, warning_time) =
+        read_cleanup_stderr(apply.stderr.take().context("apply stderr")?)?;
+    let output = apply.wait_with_output()?;
+    let stderr = &captured;
     eprintln!("leftover {signal}: {:?}\n{stderr}", start.elapsed());
     assert!(output.status.success(), "{stderr}");
     assert!(!runs(left), "old driver survived");
-    assert!(
-        stderr.contains("will end verified leftover")
-            && stderr.contains(&format!("ended after {signal}")),
-        "{stderr}"
-    );
-    assert!(stderr.contains(&format!("pid {left} ")), "{stderr}");
+    let term = root.join("term-arrived");
+    if signal == "natural" {
+        assert!(
+            root.join("cleanup-finished").exists() && !term.exists(),
+            "cleanup interrupted: {stderr}"
+        );
+    } else {
+        assert_eq!(warnings, 1, "{stderr}");
+        let delta = term
+            .metadata()?
+            .modified()?
+            .duration_since(warning_time.context("no early warning")?)?;
+        eprintln!("warning preceded TERM by {delta:?}");
+        assert!(
+            delta >= Duration::from_secs(4),
+            "warning only preceded TERM by {delta:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("ended after {signal}")),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&format!("pid {left} ")), "{stderr}");
+    }
     assert_eq!(deployment.doubled(), Vec::<String>::new(), "two drivers");
     assert_eq!(deployment.starts().len(), 2);
     let log = std::fs::read_to_string(root.join(".reiny/owner.log"))?;
-    assert!(log.contains(&format!("ended after {signal}")), "{log}");
+    assert_eq!(
+        log.matches("Put the robot in a safe pose now.").count(),
+        1,
+        "{log}"
+    );
+    if signal != "natural" {
+        assert!(log.contains(&format!("ended after {signal}")), "{log}");
+    }
     for line in String::from_utf8(output.stdout)?.lines() {
         serde_json::from_str::<Value>(line)?;
     }
     Ok(())
+}
+
+fn read_cleanup_stderr(
+    stderr: std::process::ChildStderr,
+) -> Result<(String, usize, Option<std::time::SystemTime>)> {
+    use std::io::BufRead as _;
+    let mut warnings = 0;
+    let mut warning_time = None;
+    let mut captured = String::new();
+    let mut reader = std::io::BufReader::new(stderr);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if line.contains("verified leftover") {
+            warnings += 1;
+            warning_time = Some(std::time::SystemTime::now());
+        }
+        captured.push_str(&line);
+    }
+    Ok((captured, warnings, warning_time))
 }
 
 #[test]
@@ -1029,7 +1102,7 @@ fn first_apply_refuses_leftovers_of_another_root() -> Result<()> {
     );
     assert!(runs(pid), "another root's driver received a signal");
     assert_eq!(copy.starts(), Vec::<String>::new());
-    assert!(!said.contains("will end verified leftovers"), "{said}");
+    assert!(!said.contains("ended after SIG"), "{said}");
     Ok(())
 }
 
