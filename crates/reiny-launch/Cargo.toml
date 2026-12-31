@@ -24,7 +24,7 @@ sha2 = "0.10"
 tempfile = "3"
 humantime = "2"
 getrandom = "0.4"
-object = { version = "0.40", default-features = false, features = ["read_core", "pe", "std"] }
+object = { version = "0.41", default-features = false, features = ["read_core", "pe", "std"] }
 process-wrap = { version = "10.0.1", default-features = false, features = ["tokio1", "job-object", "process-group", "kill-on-drop"] }
 tokio = { workspace = true }
 
