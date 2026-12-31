@@ -256,6 +256,8 @@ are new required methods.
   neither. `bundle` leaves a `deployment.yaml` of the root directory out of its output.
 - The status version is now 4, and 5 for a hosted deployment. `stop` and `status` still
   serve a deployment that 0.12 runs; `apply` refuses it and changes nothing: stop it first.
+  Run `reiny check` before you stop it: `apply` itself reads no more of the files than the
+  version of the root.
   A 0.12 CLI stops a newer deployment too, but reports a failure, and cannot read its status
   or apply to it, so update the CLI before you use it on such a deployment.
 - `spawn_owned_child` fails at once, `owned child '<name>' is already running`, while a child of

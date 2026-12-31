@@ -204,6 +204,142 @@ fn files_of_an_older_release_are_refused_before_the_older_owner_is_spoken_of() -
     Ok(())
 }
 
+/// The whole of what an `apply` or `run` says where the files do not refuse by themselves.
+const OLDER: &str = "the running deployment belongs to an older reiny (status version 2); stop \
+                     it first with `reiny stop`, then apply again. Before you stop it, `reiny \
+                     check` tells whether the files are ready for this release";
+
+fn assert_told_of_the_older_owner(said: &str) {
+    assert!(said.lines().any(|line| line == OLDER), "{said}");
+}
+
+/// A Git server that takes connections and never answers them.
+fn silent_server() -> Result<(u16, Arc<Mutex<Vec<TcpStream>>>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    let held = Arc::clone(&taken);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().map_while(Result::ok) {
+            if let Ok(mut held) = held.lock() {
+                held.push(stream);
+            }
+        }
+    });
+    Ok((port, taken))
+}
+
+#[test]
+fn an_older_owner_is_told_of_without_fetching_locking_or_writing() -> Result<()> {
+    for command in ["apply", "run"] {
+        let (_directory, root) = directory()?;
+        let (port, taken) = silent_server()?;
+        std::fs::write(
+            root.join("main.yaml"),
+            format!(
+                "version: 5\ndeployment: d\nengine: zenoh\nproviders:\n  \
+                 process: {{cargo: {{}}}}\nmodules:\n  \
+                 node: {{source: {{git: \"http://127.0.0.1:{port}/node.git\", ref: main}}}}\n"
+            ),
+        )?;
+        let pins = "version: 1\nmodules: {}\n";
+        std::fs::write(root.join("lock.yaml"), pins)?;
+        owner(&root, 2, "ready")?;
+        let said = root.join("said");
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_reiny"))
+            .args([command, "--detach"])
+            .current_dir(&root)
+            .env("TMPDIR", &root)
+            .env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&said)?)
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let ended = loop {
+            if let Some(status) = child.try_wait()? {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                child.kill()?;
+                child.wait()?;
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let connections = taken.lock().ok().context("connections")?.len();
+        // Ends a Git that is still waiting for an answer.
+        taken.lock().ok().context("connections")?.clear();
+
+        let ended = ended.context("no answer within 20 s")?;
+        assert_eq!(ended.code(), Some(1), "{command}");
+        assert_told_of_the_older_owner(&std::fs::read_to_string(&said)?);
+        assert_eq!(connections, 0, "{command}");
+        assert_eq!(std::fs::read_to_string(root.join("lock.yaml"))?, pins);
+        for written in [".reiny/source.lock", ".reiny/cache"] {
+            assert!(!root.join(written).exists(), "{command}: {written}");
+        }
+    }
+    Ok(())
+}
+
+/// The root alone is read beside an older owner, so `reiny check` is what finds this.
+#[test]
+fn an_old_module_under_a_new_root_is_left_to_reiny_check() -> Result<()> {
+    for command in ["apply", "run"] {
+        let (_directory, root) = directory()?;
+        std::fs::create_dir(root.join("node"))?;
+        std::fs::write(
+            root.join("node/main.yaml"),
+            "version: 3\nin: {}\nout: {}\nrun: {provider: process, bin: idle}\n",
+        )?;
+        std::fs::write(
+            root.join("main.yaml"),
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders:\n  process: {cargo: {}}\n\
+             modules:\n  node: {source: node}\n",
+        )?;
+        let operations = owner(&root, 2, "ready")?;
+
+        let beside = reiny(&root, &[command, "--detach"])?;
+
+        assert_eq!(beside.status.code(), Some(1), "{}", said(&beside));
+        assert_told_of_the_older_owner(&said(&beside));
+        let before = sent(&operations)?;
+        let checked = reiny(&root, &["check"])?;
+        assert_eq!(checked.status.code(), Some(1), "{}", said(&checked));
+        assert!(
+            said(&checked).contains("node/main.yaml: this file is version 3"),
+            "{}",
+            said(&checked)
+        );
+        assert_eq!(sent(&operations)?, before, "check spoke to the owner");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_prepared_file_beside_an_older_owner_is_judged_by_its_version() -> Result<()> {
+    let (_directory, root) = directory()?;
+    owner(&root, 2, "ready")?;
+    let plan = root.join("plan.json");
+    let apply = |version: u32| -> Result<String> {
+        let text = json!({"version": version, "deployment": {"root": root}}).to_string();
+        std::fs::write(&plan, text)?;
+        let output = reiny(&root, &["apply", "--detach", "--prepared", "plan.json"])?;
+        assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+        Ok(said(&output))
+    };
+
+    let old = apply(1)?;
+    assert!(
+        old.contains("loading the prepared file plan.json: prepared file is version 1"),
+        "{old}"
+    );
+    assert_told_of_the_older_owner(&apply(3)?);
+    Ok(())
+}
+
 /// An older owner may also appear while the plan is prepared; it is asked again then.
 #[test]
 fn apply_leaves_an_older_owner_that_appears_during_preparation() -> Result<()> {

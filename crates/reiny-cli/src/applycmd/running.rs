@@ -173,6 +173,31 @@ fn causes(status: &DeploymentStatus) -> String {
     causes
 }
 
+/// Whether `bytes`, a root manifest or a prepared file, say one of the versions `old`.
+///
+/// With an older owner running, the files are looked at only to choose what is said: nothing
+/// but this number is read unless it is one that is refused.
+pub(super) fn says_version(bytes: &[u8], old: [u64; 2]) -> bool {
+    serde_yaml::from_slice::<serde_yaml::Value>(bytes).is_ok_and(|value| {
+        value
+            .get("version")
+            .and_then(serde_yaml::Value::as_u64)
+            .is_some_and(|version| old.contains(&version))
+    })
+}
+
+/// Whether the root that `path` stands for is of version 3 or 4.
+pub(super) fn old_root(path: &Path) -> bool {
+    let file = if path.is_dir() {
+        reiny_launch::root_manifest(path).ok().flatten()
+    } else {
+        Some(path.to_path_buf())
+    };
+    file.filter(|file| file.is_file())
+        .and_then(|file| std::fs::read(file).ok())
+        .is_some_and(|bytes| says_version(&bytes, [3, 4]))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
