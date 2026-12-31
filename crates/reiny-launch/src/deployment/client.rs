@@ -357,6 +357,25 @@ pub fn stop(root: &Path) -> Result<DeploymentStatus> {
     result
 }
 
+/// Report leftovers after the stop and its notice. Used only by the CLI.
+#[doc(hidden)]
+#[must_use]
+pub fn stop_leftover_lines(root: &Path, result: &Result<DeploymentStatus>) -> Vec<String> {
+    match result {
+        Err(error) if error.to_string() == "deployment has no live owner" => {
+            super::gate::stop_lines(root)
+        }
+        // No spawn generations: the stop may have cancelled an initial apply at the gate.
+        Ok(state)
+            if state.modules.values().all(|m| m.generation == 0)
+                && state.component_hosts.values().all(|h| h.generation == 0) =>
+        {
+            super::gate::stop_lines(root)
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Why nothing could be asked to stop.
 fn without_endpoint(root: &Path) -> anyhow::Error {
     if !root.join(".reiny").is_dir() {
@@ -396,7 +415,11 @@ pub fn root_is_owned(root: &Path) -> Result<bool> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    // Shared, so that two readers do not take each other for an owner.
+    Ok(has_exclusive_holder(&file)?)
+}
+
+/// Ask without keeping a lock or mistaking another reader for an exclusive holder.
+pub(super) fn has_exclusive_holder(file: &std::fs::File) -> std::io::Result<bool> {
     match file.try_lock_shared() {
         // Unlocked, not just closed: a forked child may still hold the descriptor.
         Ok(()) => {
@@ -404,7 +427,7 @@ pub fn root_is_owned(root: &Path) -> Result<bool> {
             Ok(false)
         }
         Err(TryLockError::WouldBlock) => Ok(true),
-        Err(TryLockError::Error(error)) => Err(error.into()),
+        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 
