@@ -72,6 +72,18 @@ static Image image(const std::string & who, int n)
   return message;
 }
 
+// Stand still without spinning, as a start that takes long does.
+static void wait(bool deaf)
+{
+  note("waiting");
+  if (deaf) {
+    std::this_thread::sleep_for(60s);
+  } else {
+    rclcpp::sleep_for(60s);  // ends with the context
+    note("clean");
+  }
+}
+
 static void heard(const std::string & topic, const std::string & who, int n, bool right)
 {
   note("heard", (right ? "" : "BAD ") + topic + " " + who + " " + std::to_string(n));
@@ -85,13 +97,50 @@ int main(int argc, char ** argv)
   const std::string mode = argv[1];
   directory = argv[2];
   name = argv[3];
-  rclcpp::init(argc, argv);
+  note("pid", std::to_string(getpid()));
+  if (mode == "early") {
+    wait(true);
+  }
+  while (mode == "gated" && !std::ifstream(directory + "/gate.open")) {
+    std::this_thread::sleep_for(20ms);
+  }
+  if (mode == "bare") {
+    rclcpp::init(argc, argv, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None);
+  } else {
+    rclcpp::init(argc, argv);
+  }
   auto node = std::make_shared<rclcpp::Node>(name);
   RCLCPP_INFO(node->get_logger(), "this line goes to /rosout");
   const auto latched = rclcpp::QoS(1).transient_local();
   std::vector<std::shared_ptr<void>> keep;
+  std::thread flood;
+  const bool deaf = mode == "unspun-deaf" || mode == "stall-deaf";
 
-  if (mode == "talk") {
+  if (mode == "stall" || deaf || mode == "brief") {
+    auto publisher = node->create_publisher<String>("/text", 10);
+    if (mode == "brief") {
+      publisher->publish(text(name, 1));
+    } else {
+      wait(deaf);
+    }
+    return 0;
+  } else if (mode == "flood") {
+    keep.push_back(node->create_publisher<Path>("/path", 10));
+    auto texts = node->create_publisher<String>("/text", 10);
+    auto images = node->create_publisher<Image>("/image", 10);
+    flood = std::thread([=]() {
+      const auto large = image(name, 1);
+      for (int n = 1; rclcpp::ok(); ++n) {
+        texts->publish(text(name, n));
+        if (n % 10 == 0) {
+          images->publish(large);
+        }
+        if (n == 100) {
+          note("flooding");
+        }
+      }
+    });
+  } else if (mode == "talk" || mode == "bare" || mode == "unspun" || mode == "gated") {
     auto texts = node->create_publisher<String>("/text", 10);
     auto paths = node->create_publisher<Path>("/path", 10);
     auto images = node->create_publisher<Image>("/image", 10);
@@ -104,6 +153,10 @@ int main(int argc, char ** argv)
         images->publish(image(name, *n));
       }
     }));
+    if (mode == "unspun") {
+      wait(false);
+      return 0;
+    }
   } else if (mode == "listen") {
     keep.push_back(node->create_subscription<String>("/text", 10, [](const String & message) {
       std::istringstream words(message.data);
@@ -164,8 +217,10 @@ int main(int argc, char ** argv)
   } else {
     return 2;
   }
-  note("pid", std::to_string(getpid()));
   rclcpp::spin(node);
+  if (flood.joinable()) {
+    flood.join();
+  }
   note("clean");
   rclcpp::shutdown();
   return 0;

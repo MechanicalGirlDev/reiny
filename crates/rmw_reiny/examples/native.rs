@@ -7,11 +7,14 @@
 #![allow(clippy::print_stderr)] // a test program
 
 use std::io::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use prost::Message;
 use reiny::{ModuleContext, RawEnvelope, RuntimeOptions, run_with};
 use reiny_engine_zenoh::ZenohOptions;
+use zenoh::Wait;
 
 const BYTES: u32 = 256 * 8192;
 
@@ -171,6 +174,7 @@ const TYPES: [(&str, &str); 3] = [
     ("image", "sensor_msgs.msg.Image"),
 ];
 
+#[allow(clippy::too_many_lines)] // one mode after the other
 async fn module(
     cloudy: ModuleContext,
     mode: String,
@@ -186,7 +190,7 @@ async fn module(
     };
     let mut publishers = Vec::new();
     match mode.as_str() {
-        "talk" => {
+        "talk" | "unspun" | "gated" => {
             for (port, ty, schema) in ports() {
                 publishers.push(cloudy.raw_output(port, ty, schema)?);
             }
@@ -215,7 +219,6 @@ async fn module(
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let mut input = cloudy.raw_input("map", TYPES[0].1, schemas[0])?;
             cloudy.ready()?;
-            notes.write("pid", &std::process::id().to_string())?;
             let map = input
                 .recv()
                 .await
@@ -229,16 +232,61 @@ async fn module(
         "hang" => {
             let _input = cloudy.raw_input("text", TYPES[0].1, schemas[0])?;
             cloudy.ready()?;
-            notes.write("pid", &std::process::id().to_string())?;
             notes.write("hung", "")?;
-            loop {
-                std::thread::sleep(Duration::from_secs(1));
+            block();
+        }
+        // Waits with only one of its ports open.
+        "stall" | "stall-deaf" | "unspun-deaf" => {
+            let _output = cloudy.raw_output("text", TYPES[0].1, schemas[0])?;
+            if mode == "unspun-deaf" {
+                cloudy.ready()?;
             }
+            notes.write("waiting", "")?;
+            if mode != "stall" {
+                block();
+            }
+            cloudy.shutdown().await;
+            notes.write("clean", "")?;
+            return Ok(());
+        }
+        "brief" => {
+            let output = cloudy.raw_output("text", TYPES[0].1, schemas[0])?;
+            cloudy.ready()?;
+            output.send(text(&name, 1).encode_to_vec())?;
+            return Ok(());
+        }
+        "flood" => {
+            for (port, ty, schema) in ports() {
+                publishers.push(cloudy.raw_output(port, ty, schema)?);
+            }
+            cloudy.ready()?;
+            let large = image(&name, 1).encode_to_vec();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let (flooding, stop) = (notes.clone(), Arc::clone(&stopped));
+            let flood = std::thread::spawn(move || -> reiny::Result<()> {
+                for n in 1.. {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    publishers[0].send(text(&name, n).encode_to_vec())?;
+                    if n % 10 == 0 {
+                        publishers[2].send(large.clone())?;
+                    }
+                    if n == 100 {
+                        flooding.write("flooding", "")?;
+                    }
+                }
+                Ok(())
+            });
+            cloudy.shutdown().await;
+            stopped.store(true, Ordering::Relaxed);
+            let _ = flood.join();
+            notes.write("clean", "")?;
+            return Ok(());
         }
         other => anyhow::bail!("unknown mode {other}"),
     }
     cloudy.ready()?;
-    notes.write("pid", &std::process::id().to_string())?;
     let mut n = 0;
     while !cloudy.is_shutdown() {
         tokio::select! {
@@ -258,6 +306,31 @@ async fn module(
     Ok(())
 }
 
+fn block() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// A zenoh router as a process of its own, which a test can suspend.
+fn router(notes: &Notes) -> reiny::Result<()> {
+    let mut config = zenoh::Config::default();
+    for (key, value) in [
+        ("mode", "'router'"),
+        ("listen/endpoints", "['tcp/127.0.0.1:0']"),
+        ("scouting/multicast/enabled", "false"),
+        ("scouting/gossip/enabled", "false"),
+    ] {
+        let set = config.insert_json5(key, value);
+        set.map_err(|error| anyhow::anyhow!("{key}: {error}"))?;
+    }
+    let session = zenoh::open(config).wait();
+    let session = session.map_err(|error| anyhow::anyhow!("{error}"))?;
+    let locators = session.info().locators().wait();
+    notes.write("endpoint", &locators[0].to_string())?;
+    block()
+}
+
 fn main() -> reiny::Result<()> {
     let arguments: Vec<String> = std::env::args().collect();
     let [_, mode, directory, name, schemas, ..] = arguments.as_slice() else {
@@ -265,6 +338,20 @@ fn main() -> reiny::Result<()> {
         return Ok(());
     };
     let notes = Notes(format!("{directory}/{name}"));
+    notes.write("pid", &std::process::id().to_string())?;
+    match mode.as_str() {
+        "router" => return router(&notes),
+        "early" => {
+            notes.write("waiting", "")?;
+            block();
+        }
+        "gated" => {
+            while !std::path::Path::new(&format!("{directory}/gate.open")).exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        _ => {}
+    }
     let schemas = schemas
         .split(',')
         .map(str::parse)

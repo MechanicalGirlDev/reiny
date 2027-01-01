@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import rclpy
@@ -95,8 +96,59 @@ def listen(node):
         node.create_subscription(kind, f"/{topic}", lambda m, t=topic: received(t, m), 10)
 
 
+def flood(node):
+    """Publish as fast as it goes, beside the thread that spins."""
+    path_publisher = node.create_publisher(JointTrajectory, "/path", 10)
+    texts = node.create_publisher(String, "/text", 10)
+    images = node.create_publisher(Image, "/image", 10)
+    large = image(NAME, 1)
+
+    def run():
+        n = 0
+        try:
+            while path_publisher and rclpy.ok():
+                n += 1
+                texts.publish(text(NAME, n))
+                if n % 10 == 0:
+                    images.publish(large)
+                if n == 100:
+                    note("flooding")
+        except Exception:
+            if rclpy.ok():
+                raise
+
+    threading.Thread(target=run).start()
+
+
+def wait():
+    """Stand still without spinning, as a start that takes long does."""
+    note("waiting")
+    try:
+        time.sleep(60)
+    except KeyboardInterrupt:
+        note("clean")
+    sys.exit()
+
+
+def unspun(node):
+    talk(node)
+    wait()
+
+
+def stall(node):
+    node.create_publisher(String, "/text", 10)
+    wait()
+
+
+def brief(node):
+    """Publish at once, and end."""
+    node.create_publisher(String, "/text", 10).publish(text(NAME, 1))
+    node.destroy_node()
+    rclpy.shutdown()
+    sys.exit()
+
+
 def spin(node):
-    note("pid", str(os.getpid()))
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
@@ -128,7 +180,6 @@ def late(node):
 
 def slow(node):
     node.create_publisher(String, "/text", 10)
-    note("pid", str(os.getpid()))
     time.sleep(2)
     note("opening", str(time.time_ns()))
     node.create_publisher(String, "/more", 10)
@@ -164,6 +215,11 @@ def refusals(node):
 
 
 def main():
+    note("pid", str(os.getpid()))
+    if MODE == "early":
+        wait()
+    while MODE == "gated" and not os.path.exists(f"{DIRECTORY}/gate.open"):
+        time.sleep(0.02)
     rclpy.init()
     if MODE == "again":
         # A node that shuts ROS down and initializes it again is the same module.
@@ -175,14 +231,6 @@ def main():
         rclpy.init()
     node = rclpy.create_node(NAME)
     node.get_logger().info("this line goes to /rosout")
-    if MODE == "unspun":
-        talk(node)
-        note("pid", str(os.getpid()))
-        try:
-            time.sleep(60)
-        except KeyboardInterrupt:
-            note("clean")
-        return
     if MODE == "pair":
         # Two nodes in one process, each with topics of its own.
         other = rclpy.create_node("other", namespace="/inner")
@@ -191,7 +239,6 @@ def main():
         executor.add_node(other)
         talk(node)
         executor.add_node(node)
-        note("pid", str(os.getpid()))
         try:
             executor.spin()
         except (KeyboardInterrupt, ExternalShutdownException):
@@ -200,8 +247,9 @@ def main():
     if MODE == "latch":
         node.create_publisher(String, "/map", LATCHED).publish(String(data=f"{NAME} map"))
     else:
-        {"talk": talk, "again": talk, "listen": listen, "hang": hang, "late": late,
-         "slow": slow, "refusals": refusals,
+        {"talk": talk, "again": talk, "gated": talk, "listen": listen, "hang": hang, "late": late,
+         "slow": slow, "refusals": refusals, "flood": flood, "unspun": unspun,
+         "stall": stall, "brief": brief,
          "undeclared": lambda node: node.create_publisher(String, "/secret", 10),
          }[MODE](node)
     spin(node)

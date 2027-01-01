@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -178,8 +178,56 @@ pub(crate) struct Deployment {
     seen: Arc<Mutex<BTreeMap<String, Instant>>>,
 }
 
+/// A router of its own process.
+pub(crate) struct Router {
+    process: Child,
+    pub(crate) endpoint: String,
+}
+
+impl Router {
+    pub(crate) fn start() -> Self {
+        let notes = tempfile::tempdir().unwrap();
+        let started = Command::new(executables().join("native"))
+            .args(["router", notes.path().to_str().unwrap(), "router", ""])
+            .spawn()
+            .unwrap();
+        let mut router = Self {
+            process: started,
+            endpoint: String::new(),
+        };
+        let file = notes.path().join("router.endpoint");
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let endpoint = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Some(endpoint) = endpoint.strip_suffix('\n') {
+                endpoint.clone_into(&mut router.endpoint);
+                return router;
+            }
+            assert!(Instant::now() < deadline, "no router");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    pub(crate) fn suspend(&self) {
+        signal(i32::try_from(self.process.id()).unwrap(), libc::SIGSTOP);
+    }
+}
+
+impl Drop for Router {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
 impl Deployment {
     pub(crate) fn new(modules: &[Module]) -> Self {
+        Self::behind(None, modules)
+    }
+
+    #[allow(clippy::too_many_lines)] // one file after the other
+    /// As `new`, with the router `endpoint` in place of the one in this process.
+    pub(crate) fn behind(endpoint: Option<String>, modules: &[Module]) -> Self {
         let root = tempfile::tempdir().unwrap();
         let unique = root
             .path()
@@ -198,7 +246,8 @@ impl Deployment {
             config.insert_json5(key, &value.to_string()).unwrap();
         }
         let router = zenoh::open(config).wait().unwrap();
-        let endpoint = router.info().locators().wait().first().unwrap().to_string();
+        let own = router.info().locators().wait().first().unwrap().to_string();
+        let endpoint = endpoint.unwrap_or(own);
         let seen = Arc::new(Mutex::new(BTreeMap::new()));
         for pattern in ["reiny/**", "reiny/**/@out/**", "reiny/**/@in/**"] {
             let seen = Arc::clone(&seen);
@@ -324,6 +373,11 @@ impl Deployment {
         text.lines().map(str::to_owned).collect()
     }
 
+    /// Let the nodes in mode `gated` go on to their `rmw_init`.
+    pub(crate) fn open_the_gate(&self) {
+        std::fs::write(self.root.path().join("notes/gate.open"), "").unwrap();
+    }
+
     pub(crate) fn eventually(&self, what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + PATIENCE;
         while !done() {
@@ -441,6 +495,10 @@ pub(crate) fn gone(pids: &[i32], start: Instant) -> Vec<Duration> {
 }
 
 pub(crate) fn kill(pid: i32) {
+    signal(pid, libc::SIGKILL);
+}
+
+pub(crate) fn signal(pid: i32, signal: libc::c_int) {
     // SAFETY: sends a signal to a process of this test and touches no memory.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
 }

@@ -9,6 +9,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)] // tests may fail by panicking
 
 mod deployment;
+mod stop;
 
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -17,8 +18,6 @@ use deployment::{Deployment, IMAGE, PATH, TEXT, gone, kill, module};
 use serde_json::json;
 
 const KINDS: [&str; 3] = ["py", "cpp", "native"];
-/// A module is killed 2 s after it was asked to stop; the rest is the request and the machine.
-const KILLED_BY: Duration = Duration::from_millis(3500);
 
 /// Every kind of talker to every kind of listener, with nested arrays and 2 MiB of bytes. The
 /// listeners compare every message with what was sent.
@@ -190,135 +189,6 @@ fn millis(times: &[Duration]) -> String {
         .map(|time| format!("{} ms", time.as_millis()))
         .collect();
     times.join(", ")
-}
-
-/// A ROS node ends as fast as a native module, and with its own cleanup.
-#[test]
-#[ignore = "needs ROS 2"]
-fn stop_while_spinning() {
-    for (what, programs) in [
-        ("SIGINT as usual", KINDS),
-        (
-            "SIGINT ignored",
-            ["py-ignoring", "cpp-ignoring", "native-ignoring"],
-        ),
-    ] {
-        let modules = [
-            ("py", programs[0]),
-            ("cpp", programs[1]),
-            ("native", programs[2]),
-        ];
-        let deployment = Deployment::start(
-            &modules.map(|(name, program)| module(name, program, "talk").talks()),
-        );
-        let (stop, times) = deployment.stop(&KINDS);
-        println!(
-            "stop, {what} (py, cpp, native): {}; exit {:?}",
-            millis(&times),
-            stop.status.code()
-        );
-        assert!(
-            stop.status.success(),
-            "{}",
-            String::from_utf8_lossy(&stop.stderr)
-        );
-        for (kind, time) in KINDS.iter().zip(times) {
-            assert!(
-                time < Duration::from_secs(2),
-                "{what}: {kind} took {time:?}"
-            );
-            assert_eq!(
-                deployment.notes(kind, "clean").len(),
-                1,
-                "{what}: {kind} cleaned up\n{}",
-                deployment.logs()
-            );
-        }
-    }
-}
-
-/// A node that hangs is killed when a native module that hangs is, and holds up no other.
-#[test]
-#[ignore = "needs ROS 2"]
-fn stop_with_a_hung_callback() {
-    let deployment = Deployment::start(&[
-        module("talker", "py", "talk").talks(),
-        module("py", "py", "hang").input("text", TEXT, &["talker"]),
-        module("cpp", "cpp", "hang").input("text", TEXT, &["talker"]),
-        module("native", "native", "hang").input("text", TEXT, &["talker"]),
-    ]);
-    for kind in KINDS {
-        deployment.eventually(kind, || !deployment.notes(kind, "hung").is_empty());
-    }
-    let (stop, times) = deployment.stop(&["talker", "py", "cpp", "native"]);
-    println!(
-        "stop, hung callback (talker, then hung py, cpp, native): {}; exit {:?}",
-        millis(&times),
-        stop.status.code()
-    );
-    assert!(
-        stop.status.success(),
-        "{}",
-        String::from_utf8_lossy(&stop.stderr)
-    );
-    assert!(
-        times[0] < Duration::from_secs(2),
-        "the talker waited for the others"
-    );
-    assert!(times.iter().all(|time| *time < KILLED_BY), "{times:?}");
-    assert_eq!(deployment.notes("talker", "clean").len(), 1);
-}
-
-/// Between its start and its first `spin` a node is stopped as well.
-#[test]
-#[ignore = "needs ROS 2"]
-fn stop_before_the_first_spin() {
-    let deployment = Deployment::start(&[
-        module("node", "py", "unspun").talks(),
-        module("ignoring", "py-ignoring", "unspun").talks(),
-    ]);
-    let (stop, times) = deployment.stop(&["node", "ignoring"]);
-    println!(
-        "stop before spin (py, py ignoring SIGINT): {}",
-        millis(&times)
-    );
-    assert!(stop.status.success());
-    assert!(times[1] < KILLED_BY, "{times:?}");
-    // As under any other middleware: SIGINT wakes it out of its sleep.
-    let clean = deployment.notes("node", "clean").len();
-    assert_eq!(clean, 1, "{}", deployment.logs());
-    assert!(times[0] < Duration::from_secs(2), "{times:?}");
-}
-
-/// The owner is killed: each node ends by itself.
-#[test]
-#[ignore = "needs ROS 2"]
-fn the_end_of_the_owner_ends_the_nodes() {
-    let deployment = Deployment::start(&[
-        module("talker", "py", "talk").talks(),
-        module("cpp", "cpp", "talk").talks(),
-        module("native", "native", "talk").talks(),
-        module("hung", "cpp", "hang").input("text", TEXT, &["talker"]),
-        module("hungnative", "native", "hang").input("text", TEXT, &["talker"]),
-    ]);
-    deployment.eventually("hung", || !deployment.notes("hung", "hung").is_empty());
-    let times = deployment.kill_owner(&["talker", "cpp", "native", "hung", "hungnative"]);
-    println!(
-        "owner killed (py, cpp, native, hung cpp, hung native): {}",
-        millis(&times)
-    );
-    assert!(
-        times[..3].iter().all(|time| *time < Duration::from_secs(2)),
-        "{times:?}"
-    );
-    assert!(times[3..].iter().all(|time| *time < KILLED_BY), "{times:?}");
-    for kind in ["talker", "cpp", "native"] {
-        assert_eq!(
-            deployment.notes(kind, "clean").len(),
-            1,
-            "{kind} cleaned up"
-        );
-    }
 }
 
 /// A node that is killed is started again by the owner and is heard again.
