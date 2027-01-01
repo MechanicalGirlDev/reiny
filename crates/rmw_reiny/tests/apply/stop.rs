@@ -10,7 +10,7 @@ use crate::deployment::{Deployment, Module, Router, TEXT, module, signal};
 const DEFECT: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, Debug)]
-enum End {
+pub(crate) enum End {
     /// `reiny stop`.
     Stop,
     /// SIGKILL to the owner: the end of its lease.
@@ -18,7 +18,7 @@ enum End {
 }
 
 /// End the deployment. Each row is a native module and the nodes that are in its situation.
-fn compare(what: &str, deployment: &Deployment, end: End, rows: &[(&str, &[&str])]) {
+pub(crate) fn compare(what: &str, deployment: &Deployment, end: End, rows: &[(&str, &[&str])]) {
     let names: Vec<&str> = rows
         .iter()
         .flat_map(|(native, nodes)| std::iter::once(native).chain(*nodes))
@@ -51,7 +51,7 @@ fn compare(what: &str, deployment: &Deployment, end: End, rows: &[(&str, &[&str]
 }
 
 /// These ended by themselves, with their own cleanup, and were not killed.
-fn cleaned_up(deployment: &Deployment, names: &[&str]) {
+pub(crate) fn cleaned_up(deployment: &Deployment, names: &[&str]) {
     for name in names {
         assert_eq!(
             deployment.notes(name, "clean").len(),
@@ -62,7 +62,7 @@ fn cleaned_up(deployment: &Deployment, names: &[&str]) {
     }
 }
 
-fn wait_for(deployment: &Deployment, what: &str, names: &[&str]) {
+pub(crate) fn wait_for(deployment: &Deployment, what: &str, names: &[&str]) {
     for name in names {
         deployment.eventually(name, || !deployment.notes(name, what).is_empty());
     }
@@ -90,7 +90,7 @@ fn while_starting(deployment: &Deployment, what: &str, names: &[&str], test: imp
     });
 }
 
-const BOTH: [End; 2] = [End::Stop, End::OwnerKilled];
+pub(crate) const BOTH: [End; 2] = [End::Stop, End::OwnerKilled];
 
 #[test]
 #[ignore = "needs ROS 2"]
@@ -296,6 +296,8 @@ fn stop_while_sending_cannot_get_on() {
             // Until every buffer on the way is full.
             let full = Instant::now() + Duration::from_secs(2);
             std::thread::sleep(full - Instant::now());
+            let held = FLOODS.map(|name| format!("{name} {} MiB", deployment.resident(name)));
+            println!("MEMORY publishing, {what}: {}", held.join(", "));
             compare(what, &deployment, end, &[("native", &["py", "cpp"])]);
             // The native module may be killed here, and the time alone would hide a lost SIGINT.
             cleaned_up(&deployment, &["py", "cpp"]);

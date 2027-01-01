@@ -1,7 +1,7 @@
 // Calls the middleware functions directly, as rcl does, and writes down what is wrong.
 //
 // usage: direct MODE DIRECTORY NAME
-// Topics of its leaf: out /text, /map (retention: last), /limits; in /back (its own /text).
+// For the mode `services`: out /serve and /text, in /ask (its own /serve). Otherwise topics of its leaf: out /text, /map (retention: last), /limits; in /back (its own /text).
 
 #include <link.h>
 #include <sys/mman.h>
@@ -11,6 +11,8 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,6 +36,7 @@
 #include <rosidl_runtime_c/string_functions.h>
 #include <std_msgs/msg/string.h>
 #include <std_msgs/msg/string.hpp>
+#include <rcl_interfaces/srv/get_parameters.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 
 using String = std_msgs::msg::String;
@@ -99,6 +102,10 @@ static void open()
   OK(rmw_init(&options, &context));
   MADE(made, rmw_create_node(&context, name.c_str(), "/"));
   node = made;
+}
+
+static void open_topics()
+{
   const auto & qos = rmw_qos_profile_default;
   auto latched = qos;
   latched.depth = 1;
@@ -413,6 +420,229 @@ static void counts()
   OK(rmw_destroy_publisher(node, rosout));
 }
 
+using SetBool = std_srvs::srv::SetBool;
+static const auto * const SWITCH =
+  rosidl_typesupport_cpp::get_service_type_support_handle<SetBool>();
+
+static void say_why(const std::string & what)
+{
+  note("said", what + ": " + rcutils_get_error_string().str);
+  rcutils_reset_error();
+}
+
+// Wait on a wait set as rcl does, until the service or the client has something.
+static bool comes(rmw_wait_set_t * set, rmw_service_t * service, rmw_client_t * client)
+{
+  void * of_service[] = {service ? service->data : nullptr};
+  void * of_client[] = {client ? client->data : nullptr};
+  rmw_services_t services = {service ? 1u : 0u, of_service};
+  rmw_clients_t clients = {client ? 1u : 0u, of_client};
+  const rmw_time_t patience = {2, 0};
+  return rmw_wait(nullptr, nullptr, &services, &clients, nullptr, set, &patience) == RMW_RET_OK;
+}
+
+static void services()
+{
+  const auto qos = rmw_qos_profile_services_default;
+  MADE(topic, rmw_create_publisher(node, TEXT, "/text", &qos, &PUBLISHER));
+  MADE(set, rmw_create_wait_set(&context, 0));
+  const auto * get = rosidl_typesupport_cpp::get_service_type_support_handle<
+    rcl_interfaces::srv::GetParameters>();
+  check("the type of the leaf", !rmw_create_client(node, get, "/ask", &qos));
+  say_why("not the type of the leaf");
+  MADE(client, rmw_create_client(node, SWITCH, "/ask", &qos));
+  MADE(other, rmw_create_client(node, SWITCH, "/ask", &qos));
+  MADE(service, rmw_create_service(node, SWITCH, "/serve", &qos));
+
+  check("a second server", !rmw_create_service(node, SWITCH, "/serve", &qos));
+  say_why("second server");
+  check("another type", !rmw_create_client(node, get, "/ask", &qos));
+  say_why("other type");
+  check("a topic", !rmw_create_publisher(node, TEXT, "/serve", &qos, &PUBLISHER));
+  say_why("as a topic");
+  check("a service", !rmw_create_service(node, SWITCH, "/text", &qos));
+  say_why("topic as a service");
+  check("a call", !rmw_create_client(node, SWITCH, "/serve", &qos));
+  say_why("call what it offers");
+  check("an offer", !rmw_create_service(node, SWITCH, "/ask", &qos));
+  say_why("offer what it calls");
+
+  bool flag = false;
+  check("available", eventually([&]() {
+      OK(rmw_service_server_is_available(node, client, &flag));
+      return flag;
+    }));
+  size_t count = 99;
+  for (const auto & [name, clients, servers] :
+    {std::make_tuple("/ask", 2u, 1u), std::make_tuple("/serve", 1u, 1u),
+      std::make_tuple("/text", 0u, 0u)})
+  {
+    OK(rmw_count_clients(node, name, &count));
+    check(std::string("clients of ") + name + " " + std::to_string(count), count == clients);
+    OK(rmw_count_services(node, name, &count));
+    check(std::string("servers of ") + name + " " + std::to_string(count), count == servers);
+  }
+  OK(rmw_count_publishers(node, "/serve", &count));
+  check("a service is no topic", count == 0);
+  rmw_gid_t one, two;
+  OK(rmw_get_gid_for_client(client, &one));
+  OK(rmw_get_gid_for_client(other, &two));
+  OK(rmw_compare_gids_equal(&one, &two, &flag));
+  check("two clients have two gids", !flag);
+  rmw_qos_profile_t actual;
+  OK(rmw_client_request_publisher_get_actual_qos(client, &actual));
+  OK(rmw_client_response_subscription_get_actual_qos(client, &actual));
+  OK(rmw_service_request_subscription_get_actual_qos(service, &actual));
+  OK(rmw_service_response_publisher_get_actual_qos(service, &actual));
+  check("depth", actual.depth == 256 && actual.history == RMW_QOS_POLICY_HISTORY_KEEP_LAST);
+
+  // Two clients at once, answered in the other order.
+  SetBool::Request request;
+  SetBool::Response response;
+  rmw_service_info_t info, second;
+  int64_t number = 0, others = 0;
+  const auto take = [&](rmw_service_info_t & into) {
+      bool taken = false;
+      check("a request comes", comes(set, service, nullptr));
+      OK(rmw_take_request(service, &into, &request, &taken));
+      check("a request is taken", taken);
+    };
+  const auto hear = [&](rmw_client_t * from, int64_t expected, const std::string & text) {
+      bool taken = false;
+      rmw_service_info_t header;
+      check("an answer comes", comes(set, nullptr, from));
+      OK(rmw_take_response(from, &header, &response, &taken));
+      check("answer " + response.message, taken && response.message == text);
+      check("number", header.request_id.sequence_number == expected);
+      check("time", header.source_timestamp == 0 && header.received_timestamp > 0);
+    };
+  request.data = true;
+  OK(rmw_send_request(client, &request, &number));
+  take(info);
+  check("the first request", request.data);
+  request.data = false;
+  OK(rmw_send_request(other, &request, &others));
+  take(second);
+  check("the second request", !request.data);
+  response.message = "to the other";
+  OK(rmw_send_response(service, &second.request_id, &response));
+  response.message = "to the first";
+  OK(rmw_send_response(service, &info.request_id, &response));
+  hear(client, number, "to the first");
+  hear(other, others, "to the other");
+
+  // Answers that nobody waits for.
+  check("twice", rmw_send_response(service, &info.request_id, &response) == RMW_RET_TIMEOUT);
+  say_why("answered twice");
+  info.request_id.sequence_number = INT64_MAX;
+  check("never", rmw_send_response(service, &info.request_id, &response) == RMW_RET_ERROR);
+  say_why("never asked");
+
+  // An answer that cannot be sent is an error here, and no answer there.
+  OK(rmw_send_request(client, &request, &number));
+  take(info);
+  response.message = std::string("a\0b", 3);
+  check("NUL", rmw_send_response(service, &info.request_id, &response) == RMW_RET_ERROR);
+  say_why("NUL in an answer");
+
+  // The client goes with its request open. The late answer harms nobody.
+  OK(rmw_send_request(other, &request, &others));
+  take(info);
+  OK(rmw_destroy_client(node, other));
+  response.message = "late";
+  OK(rmw_send_response(service, &info.request_id, &response));
+  bool taken = true;
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  OK(rmw_take_response(client, &info, &response, &taken));
+  check("nobody gets what was for another", !taken);
+
+  // On and off in the order of the calls: the last one decides what a motor does.
+  std::mt19937 random(7);
+  std::vector<bool> sent, arrived;
+  for (int i = 0; i < 200; ++i) {
+    request.data = random() % 2;
+    sent.push_back(request.data);
+    OK(rmw_send_request(client, &request, &number));
+  }
+  while (arrived.size() < sent.size() && comes(set, service, nullptr)) {
+    OK(rmw_take_request(service, &info, &request, &taken));
+    if (taken) {
+      arrived.push_back(request.data);
+      OK(rmw_send_response(service, &info.request_id, &response));
+    }
+  }
+  check("requests in another order", sent == arrived);
+  for (size_t i = 0; i < sent.size() && comes(set, nullptr, client); ++i) {
+    OK(rmw_take_response(client, &info, &response, &taken));
+  }
+
+  // Nobody takes them: reiny holds 256, one is ready, one is on its way, and the rest is refused.
+  // 256 may wait to be sent, so give them time.
+  for (int i = 0; i < 400; ++i) {
+    OK(rmw_send_request(client, &request, &number));
+    std::this_thread::sleep_for(std::chrono::milliseconds(i % 100 ? 0 : 200));
+  }
+  // All have arrived before the first is taken, which makes room for another.
+  std::this_thread::sleep_for(std::chrono::seconds(1));
+  std::set<int64_t> numbers;
+  while (comes(set, service, nullptr)) {
+    OK(rmw_take_request(service, &info, &request, &taken));
+    if (taken) {
+      check("a request came twice", numbers.insert(info.request_id.sequence_number).second);
+    }
+  }
+  note("said", "bounded: " + std::to_string(numbers.size()) + " of 400 requests");
+  check("the bound", numbers.size() > 200 && numbers.size() <= 258);
+
+  // Without its service the port refuses, and a new service does not get old requests.
+  OK(rmw_destroy_service(node, service));
+  OK(rmw_count_services(node, "/serve", &count));
+  check("no server", count == 0);
+  OK(rmw_send_request(client, &request, &number));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  MADE(next, rmw_create_service(node, SWITCH, "/serve", &qos));
+  service = next;
+  check("an old request", !comes(set, service, nullptr));
+  OK(rmw_send_request(client, &request, &number));
+  take(info);
+  response.message = "anew";
+  OK(rmw_send_response(service, &info.request_id, &response));
+  hear(client, number, "anew");
+
+  // What waits for a service that goes is not for the next one, and an answer to one of its
+  // requests is none to a request of the next one.
+  request.data = false;
+  OK(rmw_send_request(client, &request, &number));
+  take(info);
+  for (int i = 0; i < 50; ++i) {
+    OK(rmw_send_request(client, &request, &number));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  OK(rmw_destroy_service(node, service));
+  MADE(last, rmw_create_service(node, SWITCH, "/serve", &qos));
+  service = last;
+  check("a request to the one before", !comes(set, service, nullptr));
+  while (comes(set, service, nullptr)) {
+    OK(rmw_take_request(service, &second, &request, &taken));
+  }
+  request.data = true;
+  OK(rmw_send_request(client, &request, &number));
+  take(second);
+  check("the new request", request.data);
+  response.message = "to the old one";
+  check("an old answer",
+    rmw_send_response(service, &info.request_id, &response) == RMW_RET_TIMEOUT);
+  say_why("old answer");
+  response.message = "to the new one";
+  OK(rmw_send_response(service, &second.request_id, &response));
+  hear(client, number, "to the new one");
+
+  OK(rmw_destroy_service(node, service));
+  OK(rmw_destroy_client(node, client));
+  OK(rmw_destroy_wait_set(set));
+  OK(rmw_destroy_publisher(node, topic));
+}
+
 int main(int argc, char ** argv)
 {
   if (argc < 4) {
@@ -423,6 +653,14 @@ int main(int argc, char ** argv)
   name = argv[3];
   note("pid", std::to_string(getpid()));
   open();
+  if (mode == "services") {
+    services();
+    note("done", mode);
+    for (;;) {
+      pause();
+    }
+  }
+  open_topics();
   if (mode == "errors") {
     errors();
   } else if (mode == "exceptions") {

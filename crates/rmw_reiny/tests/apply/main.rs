@@ -10,6 +10,7 @@
 
 mod deployment;
 mod interface;
+mod services;
 mod stop;
 
 use std::process::Command;
@@ -318,30 +319,14 @@ fn a_process_that_reiny_did_not_start_sees_nothing_and_says_nothing() {
 /// A setting that this version cannot carry out is refused at the start, by name.
 #[test]
 #[ignore = "needs ROS 2"]
-fn open_mode_and_services_are_refused_for_now() {
-    let service = json!({
-        "type": "std_srvs.srv.SetBool_Request", "response": "std_srvs.srv.SetBool_Response",
-    });
-    for (module, reason) in [
-        (
-            module("node", "py", "talk")
-                .talks()
-                .call("undeclared_topics", "open"),
-            "`undeclared_topics: open` is not supported yet",
-        ),
-        (
-            module("node", "cpp", "talk")
-                .talks()
-                .output("enable", service),
-            "`/enable` is a service, which rmw_reiny does not support yet",
-        ),
-    ] {
-        let deployment = Deployment::new(&[module]);
-        assert!(!deployment.apply().status.success());
-        let logs = deployment.logs();
-        assert!(logs.contains(reason), "{logs}");
-        assert_eq!(deployment.published(), Vec::<String>::new());
-    }
+fn open_mode_is_refused_for_now() {
+    let talker = module("node", "py", "talk").talks();
+    let deployment = Deployment::new(&[talker.call("undeclared_topics", "open")]);
+    assert!(!deployment.apply().status.success());
+    let logs = deployment.logs();
+    let reason = "`undeclared_topics: open` is not supported yet";
+    assert!(logs.contains(reason), "{logs}");
+    assert_eq!(deployment.published(), Vec::<String>::new());
 }
 
 /// A node answers `@schema`, with the type that `protoc` makes of the same message.

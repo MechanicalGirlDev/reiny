@@ -130,6 +130,12 @@ def wait():
     sys.exit()
 
 
+def nul(node):
+    """A string that rclcpp cannot send."""
+    publisher = node.create_publisher(String, "/text", 10)
+    node.create_timer(0.05, lambda: publisher.publish(String(data="cut here\0and lost")))
+
+
 def unspun(node):
     talk(node)
     wait()
@@ -241,7 +247,7 @@ def main():
     else:
         {"talk": talk, "again": talk, "gated": talk, "listen": listen, "hang": hang, "late": late,
          "slow": slow, "refusals": refusals, "flood": flood, "unspun": unspun,
-         "stall": stall,
+         "stall": stall, "nul": nul,
          "undeclared": lambda node: node.create_publisher(String, "/secret", 10),
          }[MODE](node)
     spin(node)

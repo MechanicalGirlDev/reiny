@@ -7,12 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reiny::bindings::{EndpointContract, Replay};
-use reiny::engine::{Engine, Guard, Key, Presence, SCHEMA_CHUNK};
+use reiny::bindings::{EndpointContract, PortKind, Replay};
+use reiny::engine::{Engine, Guard, Key, Presence, SCHEMA_CHUNK, SERVICE_CHUNK};
 use reiny::{DeclaredPublisher, RawEnvelope};
 
+use super::calls::{ServerPort, TypedClient};
 use super::message::MessageType;
 use super::module::Module;
+use super::names;
 use super::waiting::{Queue, lock};
 
 /// Names a port, here and in every other process. reiny carries no identity below that, so all
@@ -35,8 +37,10 @@ pub(crate) type Samples = Queue<Arc<Sample>>;
 pub(crate) struct Ports {
     outputs: Mutex<BTreeMap<String, Arc<Output>>>,
     inputs: Mutex<BTreeMap<String, Arc<Input>>>,
+    pub(crate) servers: Mutex<BTreeMap<String, Arc<ServerPort>>>,
+    pub(crate) clients: Mutex<BTreeMap<String, TypedClient>>,
     announced: AtomicBool,
-    /// The ports read by the inputs of this leaf that somebody publishes on now.
+    /// The ports behind the inputs of this leaf that somebody publishes on or serves now.
     alive: Mutex<BTreeSet<Gid>>,
     watches: Mutex<Vec<Guard>>,
 }
@@ -65,13 +69,16 @@ pub(crate) struct Input {
 }
 
 impl Module {
-    /// Follow the presence of everything that the inputs of this leaf read.
+    /// Follow the presence of everything that the inputs of this leaf read or call.
     pub(crate) fn watch_sources(&'static self) -> anyhow::Result<()> {
         for input in self.bindings.inputs.values() {
             for source in &input.sources {
                 let (namespace, port) = (&source.namespace, &source.port);
                 let ty = &input.contract.type_name;
-                let key = Key::output(self.context.domain(), namespace, port, ty);
+                let mut key = Key::output(self.context.domain(), namespace, port, ty);
+                if input.contract.kind == PortKind::Rpc {
+                    key = key.with_chunk(SERVICE_CHUNK);
+                }
                 let gid = gid(namespace, port);
                 let follow = move |event| {
                     let mut alive = lock(&self.ports.alive);
@@ -87,17 +94,29 @@ impl Module {
         Ok(())
     }
 
+    /// The port of a declared topic or service, and whether it is an output.
+    pub(crate) fn declared(&self, name: &str, service: bool) -> Option<(&str, bool)> {
+        let (port, contract, output) = names::declared(Some(self.leaf()), name)?;
+        ((contract.kind == PortKind::Rpc) == service).then_some((port, output))
+    }
+
+    /// How many of the ports behind the input `port` are present.
+    pub(crate) fn count_present(&self, port: &str) -> usize {
+        let sources = self.bindings.inputs.get(port).map(|input| &input.sources);
+        let alive = lock(&self.ports.alive);
+        let gids = sources.into_iter().flatten();
+        gids.filter(|source| alive.contains(&gid(&source.namespace, &source.port)))
+            .count()
+    }
+
     /// How many publishers the declared `topic` has: of an output those of this process, of an
     /// input the ports it reads that are present.
     pub(crate) fn count_publishers(&self, topic: &str) -> usize {
-        let Some(port) = self.settings.topics.get(topic) else {
+        let Some((port, output)) = self.declared(topic, false) else {
             return 0;
         };
-        if let Some(input) = self.bindings.inputs.get(port) {
-            let alive = lock(&self.ports.alive);
-            let sources = input.sources.iter();
-            let gids = sources.map(|source| gid(&source.namespace, &source.port));
-            return gids.filter(|gid| alive.contains(gid)).count();
+        if !output {
+            return self.count_present(port);
         }
         // The map has one share of it, each publisher another.
         let outputs = lock(&self.ports.outputs);
@@ -110,10 +129,10 @@ impl Module {
     /// presence of an input does not say what it reads, and tools have none. So it is one,
     /// "somebody may listen": a node that saves its work for nobody must not fall silent.
     pub(crate) fn count_subscriptions(&self, topic: &str) -> usize {
-        let Some(port) = self.settings.topics.get(topic) else {
+        let Some((port, output)) = self.declared(topic, false) else {
             return 0;
         };
-        if self.bindings.outputs.contains_key(port) {
+        if output {
             return 1;
         }
         let inputs = lock(&self.ports.inputs);
@@ -236,10 +255,12 @@ impl Module {
         })
     }
 
-    /// Announce readiness once every declared topic has been opened.
-    fn announce_when_complete(&'static self) -> anyhow::Result<()> {
-        let complete = lock(&self.ports.outputs).len() == self.bindings.outputs.len()
-            && lock(&self.ports.inputs).len() == self.bindings.inputs.len();
+    /// Announce readiness once every declared topic and service has been opened.
+    pub(crate) fn announce_when_complete(&'static self) -> anyhow::Result<()> {
+        let outputs = lock(&self.ports.outputs).len() + lock(&self.ports.servers).len();
+        let inputs = lock(&self.ports.inputs).len() + lock(&self.ports.clients).len();
+        let complete =
+            outputs == self.bindings.outputs.len() && inputs == self.bindings.inputs.len();
         if complete && !self.ports.announced.swap(true, Ordering::SeqCst) {
             self.announce()?;
         }
@@ -257,18 +278,9 @@ impl Input {
 
 impl Opened {
     fn new(engine: &dyn Engine, key: &Key, ty: &MessageType) -> anyhow::Result<Self> {
-        let key = key.with_chunk(format!("{SCHEMA_CHUNK}/{}", ty.name));
-        let (reply, descriptor) = (key.clone(), ty.descriptor.clone());
-        let schema = engine.respond(
-            &key,
-            Box::new(move |query| {
-                // Who asked has gone: nobody is left to tell.
-                let _ = query.reply(&reply, descriptor.clone(), None);
-            }),
-        )?;
         Ok(Self {
             fingerprint: ty.fingerprint,
-            _schema: schema,
+            _schema: describe(engine, key, ty)?,
         })
     }
 
@@ -281,6 +293,19 @@ impl Opened {
         );
         Ok(())
     }
+}
+
+/// Answer `@schema` of the port at `key` for `ty`.
+pub(crate) fn describe(engine: &dyn Engine, key: &Key, ty: &MessageType) -> anyhow::Result<Guard> {
+    let key = key.with_chunk(format!("{SCHEMA_CHUNK}/{}", ty.name));
+    let (reply, descriptor) = (key.clone(), ty.descriptor.clone());
+    engine.respond(
+        &key,
+        Box::new(move |query| {
+            // Who asked has gone: nobody is left to tell.
+            let _ = query.reply(&reply, descriptor.clone(), None);
+        }),
+    )
 }
 
 /// The subscriptions on one input, and with `replay: last` the latest value of each publisher:
@@ -337,7 +362,7 @@ impl Readers {
     }
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()

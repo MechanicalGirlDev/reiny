@@ -9,7 +9,7 @@ use super::module::Module;
 use super::names::{Direction, Route};
 use super::node::node;
 use super::ports::{Input, Sample, Samples, gid};
-use super::publisher::{because, c_gid, route};
+use super::publisher::{because, c_gid, no_unique_flow, route};
 use super::qos;
 use super::sys::{
     self, rmw_message_info_t, rmw_node_t, rmw_qos_profile_t, rmw_ret_t, rmw_subscription_t,
@@ -59,8 +59,8 @@ exports! {
         // SAFETY: not null, or checked by the function called; otherwise what the header asks.
         let (node, topic, asked, options) =
             unsafe { (node(owner)?, string(topic, "topic name")?, &*asked, &*options) };
-        let flow = options.require_unique_network_flow_endpoints;
-        let subscription = match (route(node, topic, flow, Direction::Subscribe)?, node.module) {
+        no_unique_flow(options.require_unique_network_flow_endpoints)?;
+        let subscription = match (route(node, topic, Direction::Subscribe)?, node.module) {
             (Route::Port(port, contract), Some(module)) => {
                 let qos = qos::resolve(asked, contract, Direction::Subscribe)
                     .map_err(because(topic, port))?;

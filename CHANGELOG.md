@@ -5,10 +5,10 @@
 ### Added
 
 - Add experimental ROS 2 leaf declarations. Launching a declared ROS node requires `rmw_reiny`,
-  built from source. Services and a call with `undeclared_topics: open` are accepted in the
-  manifests, but `rmw_reiny` refuses both at the start of the node for now.
+  built from source. A call with `undeclared_topics: open` is accepted in the manifests, but
+  `rmw_reiny` refuses it at the start of the node for now.
 - Add the experimental `rmw_reiny`, a ROS 2 Jazzy middleware that runs an unchanged rclcpp or
-  rclpy node as a module: topics, readiness and stop, over zenoh, without services yet.
+  rclpy node as a module: topics, services, readiness and stop, over zenoh.
 - Add `reiny-rmw-sys` with ROS 2 Jazzy ABI bindings and runtime library loading.
 - **Breaking for Rust code that builds these values itself:** `reiny_launch::RunSpec` and
   `reiny_core::bindings::Leaf` have a new field `ros`; write `ros: None`.

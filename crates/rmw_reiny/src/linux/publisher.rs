@@ -22,35 +22,30 @@ pub(crate) struct Publisher {
 
 handle!(rmw_publisher_t, Publisher, "publisher");
 
-/// Check the name and say where the topic leads, for both kinds of endpoint.
-pub(crate) fn route<'a>(
-    node: &'a Node,
-    topic: &str,
-    unique_flow: sys::rmw_unique_network_flow_endpoints_requirement_t,
-    direction: Direction,
-) -> Result<Route<'a>> {
-    if !names::is_full_name(topic) {
-        return Err(Fail::invalid(format!("invalid topic name `{topic}`")));
+/// Check the name and say where the topic or service leads, for all four kinds of endpoint.
+pub(crate) fn route<'a>(node: &'a Node, name: &str, direction: Direction) -> Result<Route<'a>> {
+    if !names::is_full_name(name) {
+        return Err(Fail::invalid(format!("invalid name `{name}`")));
     }
-    if unique_flow == sys::RMW_UNIQUE_NETWORK_FLOW_ENDPOINTS_STRICTLY_REQUIRED {
-        return Err(Fail::unsupported("unique network flow endpoints"));
-    }
-    let leaf = node
-        .module
-        .map(|module| (&module.settings, &module.bindings));
-    let route = names::topic(leaf, topic, direction).map_err(Fail::error)?;
+    let leaf = node.module.map(Module::leaf);
+    let route = names::route(leaf, &node.path, name, direction).map_err(Fail::error)?;
     if route == Route::Local {
         super::service::say_what_stays_inside(node.module);
     }
     Ok(route)
 }
 
-fn refused(topic: &str, port: &str, why: impl std::fmt::Display) -> Fail {
-    Fail::error(format!("topic `{topic}`, port `{port}`: {why}"))
+pub(crate) fn no_unique_flow(
+    asked: sys::rmw_unique_network_flow_endpoints_requirement_t,
+) -> Result<()> {
+    if asked == sys::RMW_UNIQUE_NETWORK_FLOW_ENDPOINTS_STRICTLY_REQUIRED {
+        return Err(Fail::unsupported("unique network flow endpoints"));
+    }
+    Ok(())
 }
 
-pub(crate) fn because<E: std::fmt::Display>(topic: &str, port: &str) -> impl Fn(E) -> Fail {
-    move |why| refused(topic, port, why)
+pub(crate) fn because<E: std::fmt::Display>(name: &str, port: &str) -> impl Fn(E) -> Fail {
+    move |why| Fail::error(format!("`{name}`, port `{port}`: {why}"))
 }
 
 exports! {
@@ -67,15 +62,15 @@ exports! {
         // SAFETY: not null, or checked by the function called; otherwise what the header asks.
         let (node, topic, asked, options) =
             unsafe { (node(owner)?, string(topic, "topic name")?, &*asked, &*options) };
-        let flow = options.require_unique_network_flow_endpoints;
-        let publisher = match (route(node, topic, flow, Direction::Publish)?, node.module) {
+        no_unique_flow(options.require_unique_network_flow_endpoints)?;
+        let publisher = match (route(node, topic, Direction::Publish)?, node.module) {
             (Route::Port(port, contract), Some(module)) => {
                 let qos = qos::resolve(asked, contract, Direction::Publish)
                     .map_err(because(topic, port))?;
                 // SAFETY: a live type support, which stays loaded as long as the node.
                 let message = unsafe { Message::of(support)? };
                 let output = module.output(port, message.ty)
-                    .map_err(|error| refused(topic, port, format!("{error:#}")))?;
+                    .map_err(|error| because(topic, port)(format!("{error:#}")))?;
                 Publisher {
                     topic: c_string(topic)?,
                     qos,

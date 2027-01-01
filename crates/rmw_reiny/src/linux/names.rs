@@ -27,63 +27,75 @@ pub(crate) enum Route<'a> {
     Local,
 }
 
+/// What the node does with a name.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Direction {
     Publish,
     Subscribe,
+    Serve,
+    Call,
 }
 
-/// The place of a topic, or why the node may not open it. Without a leaf there is no bus.
-pub(crate) fn topic<'a>(
-    leaf: Option<(&'a Settings, &'a ModuleBindings)>,
+type Leaf<'a> = Option<(&'a Settings, &'a ModuleBindings)>;
+
+/// The port that the leaf declares for `name`, its contract, and whether it is an output.
+pub(crate) fn declared<'a>(
+    leaf: Leaf<'a>,
+    name: &str,
+) -> Option<(&'a str, &'a EndpointContract, bool)> {
+    let (settings, bindings) = leaf?;
+    let port = settings.topics.get(name)?;
+    if let Some(output) = bindings.outputs.get(port) {
+        return Some((port, &output.contract, true));
+    }
+    let input = bindings.inputs.get(port)?;
+    Some((port, &input.contract, false))
+}
+
+/// The place of a topic or service, or why the node may not open it. `node` is the full name of
+/// the node. Without a leaf there is no bus.
+pub(crate) fn route<'a>(
+    leaf: Leaf<'a>,
+    node: &str,
     name: &str,
     direction: Direction,
 ) -> Result<Route<'a>, String> {
-    let declared = leaf.and_then(|(settings, bindings)| {
-        Some((settings, bindings, settings.topics.get(name)?.as_str()))
-    });
-    if let Some((settings, bindings, port)) = declared {
-        let (found, way) = match direction {
-            Direction::Publish => (
-                bindings.outputs.get(port).map(|output| &output.contract),
-                "an input, and the node publishes on it",
-            ),
-            Direction::Subscribe => (
-                bindings.inputs.get(port).map(|input| &input.contract),
-                "an output, and the node subscribes to it",
-            ),
-        };
-        let leaf = &settings.name;
-        let contract =
-            found.ok_or_else(|| format!("leaf `{leaf}` declares topic `{name}` as {way}"))?;
-        if contract.kind != PortKind::Stream {
-            return Err(format!("leaf `{leaf}` declares `{name}` as a service"));
+    let (what, out, does) = match direction {
+        Direction::Publish => ("topic", true, "publishes on"),
+        Direction::Subscribe => ("topic", false, "subscribes to"),
+        Direction::Serve => ("service", true, "offers"),
+        Direction::Call => ("service", false, "calls"),
+    };
+    if let (Some((port, contract, output)), Some((settings, _))) = (declared(leaf, name), leaf) {
+        let declares = format!("leaf `{}` declares", settings.name);
+        if (contract.kind == PortKind::Rpc) != (what == "service") {
+            return Err(format!("{declares} `{name}`, but not as a {what}"));
+        }
+        if output != out {
+            let side = if output { "an output" } else { "an input" };
+            return Err(format!(
+                "{declares} {what} `{name}` as {side}, and the node {does} it"
+            ));
         }
         return Ok(Route::Port(port, contract));
     }
-    if name == PARAMETER_EVENTS || name == ROSOUT && direction == Direction::Publish {
-        return Ok(Route::Local);
-    }
-    Err(undeclared(
-        leaf.map(|(settings, _)| settings),
-        "topic",
-        name,
-    ))
-}
-
-/// Whether the service `name` of the node `node` (its full name) works, which today only those
-/// inside the process do.
-pub(crate) fn service(leaf: Option<&Settings>, node: &str, name: &str) -> Result<(), String> {
     let own = name
         .strip_prefix(node)
         .and_then(|rest| rest.strip_prefix('/'));
-    if own.is_some_and(|own| NODE_SERVICES.contains(&own)) {
-        return Ok(());
+    let inside = match direction {
+        Direction::Publish => name == ROSOUT || name == PARAMETER_EVENTS,
+        Direction::Subscribe => name == PARAMETER_EVENTS,
+        Direction::Serve => own.is_some_and(|own| NODE_SERVICES.contains(&own)),
+        // It would wait for ever: no request arrives at a service inside the process.
+        Direction::Call => false,
+    };
+    if inside {
+        return Ok(Route::Local);
     }
-    Err(undeclared(leaf, "service", name))
+    Err(undeclared(leaf.map(|(settings, _)| settings), what, name))
 }
 
-pub(crate) fn undeclared(leaf: Option<&Settings>, what: &str, name: &str) -> String {
+fn undeclared(leaf: Option<&Settings>, what: &str, name: &str) -> String {
     match leaf {
         Some(settings) => format!(
             "leaf `{}` does not declare {what} `{name}`: list it under `ros` in its main.yaml",
@@ -126,16 +138,25 @@ fn is_token(token: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn topic<'a>(leaf: Leaf<'a>, name: &str, way: Direction) -> Result<Route<'a>, String> {
+        route(leaf, "/n", name, way)
+    }
+
     fn leaf() -> (Settings, ModuleBindings) {
         let settings = serde_json::from_value(serde_json::json!({
             "version": 1, "domain": "lab", "name": "demo/lidar", "bindings": "/b.json",
             "engine": "zenoh", "engine_config": null, "undeclared_topics": "strict",
-            "topics": {"/scan": "scan", "/cmd": "cmd", "/enable": "enable"},
+            "topics": {"/scan": "scan", "/cmd": "cmd", "/enable": "enable",
+                "/reset": "reset"},
         }));
         let stream = serde_json::json!({"type": "a.msg.B"});
         let bindings = serde_json::from_value(serde_json::json!({
             "version": 4, "namespace": "demo/lidar", "endpoint_namespace": "demo/lidar",
-            "inputs": {"cmd": {"contract": stream, "sources": []}},
+            "inputs": {
+                "cmd": {"contract": stream, "sources": []},
+                "reset": {"contract": {"type": "a.srv.C", "kind": "rpc", "response": "a.srv.D"},
+                    "sources": []},
+            },
             "outputs": {
                 "scan": {"contract": stream},
                 "enable": {"contract": {"type": "a.srv.C", "kind": "rpc", "response": "a.srv.D"}},
@@ -182,22 +203,56 @@ mod tests {
             ] {
                 assert_eq!(topic(leaf, name, direction), Ok(Route::Local));
             }
-            let leaf = leaf.map(|(settings, _)| settings);
+            let service = |name: &str| route(leaf, "/a/n", name, Direction::Serve);
             for name in NODE_SERVICES {
-                assert_eq!(service(leaf, "/a/n", &format!("/a/n/{name}")), Ok(()));
+                let name = &format!("/a/n/{name}");
+                assert_eq!(service(name), Ok(Route::Local));
+                assert!(route(leaf, "/a/n", name, Direction::Call).is_err());
+            }
+            for name in NODE_SERVICES {
                 // Only below the name of the node itself.
                 for other in [
                     format!("/a/{name}"),
                     format!("/a/nn/{name}"),
                     format!("/a/n{name}"),
                 ] {
-                    assert!(service(leaf, "/a/n", &other).is_err(), "{other}");
+                    assert!(service(&other).is_err(), "{other}");
                 }
             }
-            assert!(service(leaf, "/a/n", "/a/n/reset").is_err());
+            assert!(service("/a/n/reset").is_err());
         }
         let error = topic(None, "/scan", Direction::Publish).unwrap_err();
         assert!(error.contains("/scan") && error.contains("not started by reiny"));
+    }
+
+    #[test]
+    fn a_declared_service_leads_to_its_port_in_its_direction_only() {
+        let (mut settings, bindings) = leaf();
+        let own = "/n/get_parameters";
+        settings.topics.insert(own.into(), "enable".into());
+        let leaf = Some((&settings, &bindings));
+        let port = |name, direction| match topic(leaf, name, direction) {
+            Ok(Route::Port(port, _)) => Ok(port),
+            Ok(Route::Local) => Ok("local"),
+            Err(error) => Err(error),
+        };
+        assert_eq!(port("/enable", Direction::Serve), Ok("enable"));
+        assert_eq!(port("/reset", Direction::Call), Ok("reset"));
+        assert_eq!(port(own, Direction::Serve), Ok("enable"));
+        for (name, direction) in [
+            ("/enable", Direction::Call),
+            ("/reset", Direction::Serve),
+            ("/scan", Direction::Serve),
+            ("/cmd", Direction::Call),
+            ("/other", Direction::Serve),
+            ("/other", Direction::Call),
+        ] {
+            let error = port(name, direction).unwrap_err();
+            assert!(
+                error.contains("demo/lidar") && error.contains(name),
+                "{error}"
+            );
+        }
     }
 
     #[test]

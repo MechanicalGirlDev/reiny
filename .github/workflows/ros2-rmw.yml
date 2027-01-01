@@ -76,7 +76,7 @@ jobs:
       - name: Build the middleware, the CLI and the test programs
         run: |
           cargo build --locked -p rmw_reiny --features jazzy -p reiny-cli
-          cargo build --locked -p rmw_reiny --features jazzy --example native
+          cargo build --locked -p rmw_reiny --features jazzy --examples
           cargo test --locked -p rmw_reiny --features jazzy --no-run
       # One after the other: the stop tests compare times within one deployment.
       - name: Run ROS nodes under reiny apply

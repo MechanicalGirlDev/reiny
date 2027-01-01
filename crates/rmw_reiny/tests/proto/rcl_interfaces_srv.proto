@@ -1,0 +1,12 @@
+syntax = "proto3";
+package rcl_interfaces.srv;
+
+import "rcl_interfaces_msg.proto";
+
+message SetParameters_Request {
+  repeated rcl_interfaces.msg.Parameter parameters = 1;
+}
+
+message SetParameters_Response {
+  repeated rcl_interfaces.msg.SetParametersResult results = 1;
+}

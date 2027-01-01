@@ -149,6 +149,21 @@ fn intra_process_communication_drops_nothing() {
     assert_eq!(refused.len(), 1, "{refused:?}");
 }
 
+/// rclpy hands a string over as C does, where it ends at the first NUL.
+#[test]
+#[ignore = "needs ROS 2"]
+fn a_string_of_rclpy_is_cut_at_a_nul() {
+    let deployment = Deployment::start(&[
+        module("talker", "py", "nul").output("text", TEXT),
+        module("watcher", "cpp", "watch").input("text", TEXT, &["talker"]),
+    ]);
+    deployment.eventually("a message", || {
+        !deployment.notes("watcher", "heard").is_empty()
+    });
+    assert_eq!(deployment.notes("watcher", "heard")[0], "text cut here");
+    assert!(!deployment.logs().contains("cannot serialize"));
+}
+
 /// A wait set of rclcpp grows after it was created, which rcl does not tell the middleware.
 #[test]
 #[ignore = "needs ROS 2"]

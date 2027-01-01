@@ -40,12 +40,20 @@ fn executables() -> &'static Path {
         let bin = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         // By a process of its own: this one would keep the file open for writing while it forks.
-        let python = sources().join("nodes/node.py");
-        run(Command::new("install").arg(python).arg(bin.join("py")));
-        let native = built().join("examples/native");
-        run(Command::new("install").arg(native).arg(bin.join("native")));
+        for (program, source) in [
+            ("py", sources().join("nodes/node.py")),
+            ("py-services", sources().join("nodes/services.py")),
+            ("native", built().join("examples/native")),
+            ("native-services", built().join("examples/native-services")),
+        ] {
+            run(Command::new("install").arg(source).arg(bin.join(program)));
+        }
         let ros = PathBuf::from(std::env::var("AMENT_PREFIX_PATH").expect("source ROS first"));
-        for (program, source) in [("cpp", "node.cpp"), ("direct", "direct.cpp")] {
+        for (program, source) in [
+            ("cpp", "node.cpp"),
+            ("cpp-services", "services.cpp"),
+            ("direct", "direct.cpp"),
+        ] {
             let mut compile = Command::new("g++");
             compile
                 .args(["-std=c++17", "-O1", "-o"])
@@ -70,6 +78,7 @@ fn executables() -> &'static Path {
                 "std_msgs__rosidl_typesupport_c",
                 "std_msgs__rosidl_generator_c",
                 "std_srvs__rosidl_typesupport_cpp",
+                "rcl_interfaces__rosidl_typesupport_cpp",
                 "rcl_interfaces__rosidl_typesupport_c",
                 "rcl_interfaces__rosidl_generator_c",
                 "sensor_msgs__rosidl_typesupport_cpp",
@@ -112,7 +121,13 @@ pub(crate) fn fingerprint(ty: &str) -> u64 {
             .arg(&proto)
             .arg("-o")
             .arg(&set);
-        for file in ["std_msgs", "sensor_msgs", "trajectory_msgs"] {
+        for file in [
+            "std_msgs",
+            "sensor_msgs",
+            "trajectory_msgs",
+            "std_srvs",
+            "rcl_interfaces_srv",
+        ] {
             protoc.arg(proto.join(format!("{file}.proto")));
         }
         run(&mut protoc);
@@ -128,6 +143,8 @@ pub(crate) struct Module {
     mode: &'static str,
     /// Topic and port, its type with the policies, and the ports an input reads.
     ports: Vec<(&'static str, Value, Option<Vec<String>>)>,
+    /// The ROS names of ports that are not called after them.
+    names: BTreeMap<&'static str, &'static str>,
     call: Value,
 }
 
@@ -137,6 +154,7 @@ pub(crate) fn module(name: &'static str, program: &'static str, mode: &'static s
         program,
         mode,
         ports: Vec::new(),
+        names: BTreeMap::new(),
         call: json!({}),
     }
 }
@@ -164,6 +182,11 @@ impl Module {
 
     pub(crate) fn call(mut self, key: &str, value: impl Into<Value>) -> Self {
         self.call[key] = value.into();
+        self
+    }
+
+    pub(crate) fn named(mut self, port: &'static str, name: &'static str) -> Self {
+        self.names.insert(port, name);
         self
     }
 
@@ -310,16 +333,23 @@ impl Deployment {
             let mut args = vec![module.mode.to_owned(), notes.display().to_string()];
             args.push(module.name.to_owned());
             if module.program.starts_with("native") {
-                args.push(
-                    [TEXT, PATH, IMAGE]
-                        .map(|ty| fingerprint(ty).to_string())
-                        .join(","),
-                );
+                let types: &[&str] = if module.program == "native-services" {
+                    &[
+                        "std_srvs.srv.SetBool_Request",
+                        "std_srvs.srv.SetBool_Response",
+                        "rcl_interfaces.srv.SetParameters_Request",
+                        "rcl_interfaces.srv.SetParameters_Response",
+                    ]
+                } else {
+                    &[TEXT, PATH, IMAGE]
+                };
+                let prints: Vec<_> = types.iter().map(|ty| fingerprint(ty).to_string()).collect();
+                args.push(prints.join(","));
             } else {
-                let ports = module
-                    .ports
-                    .iter()
-                    .map(|(port, ..)| (format!("/{port}"), json!(port)));
+                let ports = module.ports.iter().map(|(port, ..)| {
+                    let name = module.names.get(port).map(|name| (*name).to_owned());
+                    (name.unwrap_or_else(|| format!("/{port}")), json!(port))
+                });
                 leaf["ros"] = Value::Object(ports.collect());
             }
             write(&format!("{}/main.yaml", module.name), leaf);
@@ -383,6 +413,15 @@ impl Deployment {
             .join(format!("{module}.{what}"));
         let text = std::fs::read_to_string(file).unwrap_or_default();
         text.lines().map(str::to_owned).collect()
+    }
+
+    /// The memory that `module` holds, in MiB.
+    pub(crate) fn resident(&self, module: &str) -> u64 {
+        let path = format!("/proc/{}/status", self.pid(module));
+        let status = std::fs::read_to_string(path).unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+        let size = line.unwrap().trim().trim_end_matches(" kB");
+        size.parse::<u64>().unwrap() / 1024
     }
 
     /// Let the nodes in mode `gated` go on to their `rmw_init`.

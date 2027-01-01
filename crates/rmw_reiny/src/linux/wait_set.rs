@@ -4,8 +4,10 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::client::Client;
 use super::context::Context;
 use super::ffi::{Fail, IDENTIFIER, Result, data};
+use super::service::Service;
 use super::subscription::Subscription;
 use super::sys::{
     self, rmw_context_t, rmw_guard_condition_t, rmw_ret_t, rmw_time_t, rmw_wait_set_t,
@@ -77,44 +79,50 @@ exports! {
         timeout: *const rmw_time_t,
     ) -> rmw_ret_t {
         // SAFETY: each is null or what the header asks for, and only this call uses them now.
-        let (subscriptions, guards, never, timeout) = unsafe {
+        let (subscriptions, guards, services, clients, events, timeout) = unsafe {
             data(set)?;
             (
                 Entries::of(subscriptions, |set| (set.subscribers, set.subscriber_count))?,
                 Entries::of(guard_conditions, |set| {
                     (set.guard_conditions, set.guard_condition_count)
                 })?,
-                // Services inside the process get no request; clients and events do not exist.
-                [
-                    Entries::of(services, |set| (set.services, set.service_count))?,
-                    Entries::of(clients, |set| (set.clients, set.client_count))?,
-                    Entries::of(events, |set| (set.events, set.event_count))?,
-                ],
+                Entries::of(services, |set| (set.services, set.service_count))?,
+                Entries::of(clients, |set| (set.clients, set.client_count))?,
+                Entries::of(events, |set| (set.events, set.event_count))?,
                 timeout.as_ref().map(duration),
             )
         };
         let mut slots = Vec::new();
         let mut all: Vec<Arc<dyn Waitable>> = Vec::new();
-        // SAFETY: the slots lie in their arrays. Each holds null or the data of a live handle of
-        // its kind, whose state is shared here: it outlives the wait even if the handle does not.
+        let mut hang = |slot: *mut *mut c_void, waitable: Option<Arc<dyn Waitable>>| {
+            if let Some(waitable) = waitable {
+                slots.push(slot);
+                all.push(waitable);
+            } else {
+                // Nothing can arrive there.
+                // SAFETY: a slot of one of the arrays.
+                unsafe { slot.write(std::ptr::null_mut()) };
+            }
+        };
+        // SAFETY: the slots lie in their arrays. Each holds the data of a live handle of its
+        // kind, as `of` has seen, whose state is shared here: it outlives the wait even if the
+        // handle does not.
         unsafe {
             for slot in subscriptions.slots() {
-                match (*slot).cast::<Subscription>().as_ref().and_then(Subscription::queue) {
-                    Some(queue) => {
-                        slots.push(slot);
-                        all.push(queue);
-                    }
-                    None => slot.write(std::ptr::null_mut()),
-                }
+                let queue = (*(*slot).cast::<Subscription>()).queue();
+                hang(slot, queue.map(|queue| queue as Arc<dyn Waitable>));
             }
             for slot in guards.slots() {
-                if let Some(guard) = (*slot).cast::<Arc<Guard>>().as_ref() {
-                    slots.push(slot);
-                    all.push(Arc::<Guard>::clone(guard));
-                }
+                hang(slot, Some(Arc::<Guard>::clone(&*(*slot).cast::<Arc<Guard>>())));
             }
-            for slot in never.into_iter().flat_map(Entries::slots) {
-                slot.write(std::ptr::null_mut());
+            for slot in services.slots() {
+                hang(slot, (*(*slot).cast::<Service>()).waitable());
+            }
+            for slot in clients.slots() {
+                hang(slot, Some((*(*slot).cast::<Client>()).waitable()));
+            }
+            for slot in events.slots() {
+                hang(slot, None);
             }
         }
         let ready = wait(&all, timeout);
