@@ -1719,7 +1719,11 @@ sends `SIGTERM` and `SIGCONT` to verified processes. It sends `SIGKILL` only if
 necessary and no sooner than two seconds after that process's `SIGTERM`. A fresh check
 must find nothing left before anything starts. Guards, processes belonging to another
 root, and processes that cannot be verified are only named; the gate still refuses at
-eight seconds. A restart or replacement by a running owner does not signal leftovers.
+eight seconds. If the owner cannot write the warning (for example, when the disk is full),
+it signals nothing and refuses after eight seconds. If the first look is late, it may
+refuse at eight seconds without sending `SIGTERM` or `SIGKILL`, even after warning that
+it will end leftovers in about five seconds. A restart or replacement by a running owner
+does not signal leftovers.
 A second `apply` while the first one waits cancels automatic termination; it then waits
 and refuses as before.
 `reiny stop` cancels the gate at once,
@@ -1744,11 +1748,15 @@ answer `status`.
 owner confirms a stop. Put the robot in a safe pose first. On Linux, only processes
 verified to belong to this deployment and to the earlier group can be signalled, through
 individual pidfds. Without a live owner, the first scan and cleanup share a deadline of
-about 6.25 seconds. After the first scan, `stop` allows up to two seconds for a natural
-exit, then requests termination (`SIGTERM` and `SIGCONT`) and allows up to two more
-seconds before `SIGKILL`. Each process gets at least one second after its own `SIGTERM`
-before it can receive `SIGKILL`. A slow scan can shorten the available time; if the
-deadline arrives first, `stop` reports the process instead. Run `stop` again if needed.
+about 6.25 seconds for a deployment of ordinary modules and 9.25 seconds when the last
+saved status lists component hosts. If no saved status can be read, the ordinary
+module timings apply. After the first scan, `stop` waits up to two seconds
+for ordinary modules and up to five seconds for a deployment of component hosts to exit
+on their own, then requests termination (`SIGTERM` and `SIGCONT`). A host configured to
+clean up for longer than five seconds can still be cut off. `SIGKILL` is scheduled two
+seconds after the scheduled `SIGTERM`; each process gets at least one second after its
+own `SIGTERM`. A slow scan can shorten the available time; if the deadline arrives first,
+`stop` reports the process instead. Run `stop` again if needed.
 A record that
 cannot be checked is reported without keeping independently verified processes running.
 
