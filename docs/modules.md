@@ -137,6 +137,37 @@ host). `companions` and `owned_children` go with `bin` only. `in` ports may say 
 value is an error. A leaf says nothing about how it runs: provider, restart, failure policy,
 configuration and arguments are written at the call in the root.
 
+### ROS 2 leaves (experimental)
+
+This needs `rmw_reiny`, which is not released. Source the ROS installation before
+starting the owner. Point a `bin_dir` provider at the installed executables; the
+launcher stages the executable as it does for other modules.
+
+```yaml
+version: 5
+impl: {bin: lidar_node}
+out:
+  scan: sensor_msgs.msg.LaserScan
+  enable: {type: std_srvs.srv.SetBool_Request, response: std_srvs.srv.SetBool_Response}
+ros:
+  /scan: scan
+  /enable_motor: enable
+```
+
+`ros` maps absolute topic or service names to ports. Name each port exactly once;
+an RPC server belongs in `out` and a client in `in`. `qos: command` and explicit
+input `buffer` are not allowed. At the root, a call to a ROS leaf may set
+`undeclared_topics: open` to opt out of strict mode for undeclared topics. Leave
+it out for strict mode. The leaf itself cannot set the mode.
+
+A ROS leaf is one local executable, not a component or an SSH process host. It
+cannot delegate ports to owned children. Pass ROS parameters through the call's
+`args`, not `config` or `config_assets`. The owner adds no arguments and sets
+`RMW_IMPLEMENTATION=rmw_reiny` and `REINY_ROS_MODULE` (the absolute path of its
+private JSON settings). Readiness and stop use the normal module lifecycle.
+Changing the map or the mode replaces only the affected module if the rest of
+the deployment is unchanged. Bundles and prepared files retain both settings.
+
 ### Components in a host
 
 A component leaf names a factory registration and its application-defined revision:

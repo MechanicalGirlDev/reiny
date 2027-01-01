@@ -53,8 +53,19 @@ $defs:
     type: object
     additionalProperties: false
     required: [version, impl]
+    dependentSchemas:
+      ros:
+        properties:
+          impl: {required: [bin], properties: {owned_children: {maxProperties: 0}}}
+          in: {additionalProperties: {properties: {buffer: false}}}
+          out: {additionalProperties: {properties: {qos: {not: {const: command}}}}}
     properties:
       version: {const: 5}
+      ros:
+        description: "Experimental; needs the unreleased rmw_reiny. Absolute ROS topic or service name to port."
+        type: object
+        propertyNames: {maxLength: 247, pattern: "^(/[A-Za-z_][A-Za-z0-9_]*)+$"}
+        additionalProperties: {$ref: "#/$defs/name"}
       impl:
         oneOf:
           - type: object
@@ -184,6 +195,9 @@ $defs:
       in: {$ref: "#/$defs/connections"}
       provider: {type: string}
       host: {type: string}
+      undeclared_topics:
+        description: "Experimental; needs the unreleased rmw_reiny. Root calls of ROS leaves only; omit for strict mode."
+        const: open
       restart: {enum: [manual, on_failure, always]}
       on_failure: {$ref: "#/$defs/onFailure"}
       kind: {enum: [service, task]}

@@ -175,6 +175,28 @@ pub struct RunSpec {
     /// Unrecoverable failure behavior.
     #[serde(default)]
     pub on_failure: FailurePolicy,
+    /// Startup data present only for a ROS leaf.
+    // Leave native fingerprints unchanged. Older readers reject this field on a ROS plan
+    // through RunSpec's deny_unknown_fields, including plans on the owner control wire.
+    #[doc(hidden)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ros: Option<RosModule>,
+}
+
+// Public only because reiny-launch users can construct a RunSpec for native modules.
+#[doc(hidden)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RosModule {
+    pub(crate) topics: std::collections::BTreeMap<String, String>,
+    pub(crate) undeclared_topics: UndeclaredTopics,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum UndeclaredTopics {
+    Strict,
+    Open,
 }
 
 impl RunSpec {
