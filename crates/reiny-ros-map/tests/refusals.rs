@@ -316,3 +316,26 @@ fn truncated_and_random_input() {
         }
     }
 }
+
+const TEXT: MessageShape<'static> = test_shape!(K::String(None));
+
+#[test]
+fn a_string_with_a_nul_inside_is_refused_in_both_directions() {
+    let error = proto_to_cdr(&TEXT, b"\x0a\x03a\0b")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("NUL") && error.contains("data"), "{error}");
+    let error = cdr_to_proto(&TEXT, b"\0\x01\0\0\x04\0\0\0a\0b\0")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("NUL") && error.contains("data"), "{error}");
+}
+
+#[test]
+fn a_replaced_string_still_has_to_be_utf_8() {
+    let error = proto_to_cdr(&TEXT, b"\x0a\x01\xff\x0a\x01x")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("UTF-8"), "{error}");
+    assert!(proto_to_cdr(&TEXT, b"\x0a\x01y\x0a\x01x").is_ok());
+}

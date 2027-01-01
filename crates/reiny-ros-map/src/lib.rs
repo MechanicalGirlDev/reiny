@@ -14,6 +14,8 @@
 //! alignment bytes and no tail padding. An empty ROS message has one synthetic CDR
 //! byte, ignored on read and written as zero; it has no protobuf fields. A zero
 //! CDR string length also denotes an empty string; output uses a NUL terminator.
+//! A string with a NUL character inside is an error in both directions, since a ROS
+//! node in C or Python would silently read only the part before it.
 //!
 //! Protobuf readers skip unknown fields, including well-formed groups. Singular
 //! scalars, strings and byte arrays take the last value; singular messages merge.

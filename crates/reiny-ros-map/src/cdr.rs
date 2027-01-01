@@ -102,6 +102,10 @@ fn check_count(count: usize, array: Option<(bool, u32)>) -> Result<()> {
 
 fn text(raw: &[u8], bound: Option<u32>) -> Result<&[u8]> {
     std::str::from_utf8(raw).map_err(|_| Error::new("invalid UTF-8"))?;
+    // A node in C or Python would read the string only up to there.
+    if raw.contains(&0) {
+        return Err(Error::new("string with a NUL character"));
+    }
     if bound.is_some_and(|n| raw.len() as u64 > u64::from(n)) {
         return Err(Error::new("string bound exceeded"));
     }
@@ -301,12 +305,16 @@ fn decode_field(kind: K<'_>, values: &[Value<'_>], out: &mut Vec<u8>, depth: usi
         );
     } else {
         let default = [Value::Body(&[])];
-        let values = if array.is_some() {
-            values
-        } else {
-            values
-                .last()
-                .map_or(default.as_slice(), std::slice::from_ref)
+        let values = match values {
+            _ if array.is_some() => values,
+            [] => &default,
+            [replaced @ .., last] => {
+                // Without effect, but a protobuf reader refuses the message for them too.
+                for &value in replaced {
+                    text(body(value)?, None)?;
+                }
+                std::slice::from_ref(last)
+            }
         };
         for &value in values {
             let bytes = body(value)?;
