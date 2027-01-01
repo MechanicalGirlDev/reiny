@@ -1,0 +1,128 @@
+//! Wait sets. What a wait needs lives only as long as the wait, so a wait set is just a handle.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::context::Context;
+use super::ffi::{Fail, IDENTIFIER, data};
+use super::subscription::Subscription;
+use super::sys::{
+    self, rmw_context_t, rmw_guard_condition_t, rmw_ret_t, rmw_time_t, rmw_wait_set_t,
+};
+use super::waiting::{Guard, Waitable, wait};
+
+handle!(rmw_wait_set_t, (), "wait set");
+
+/// One array of things to wait for. ROS hands over the `data` of each handle, and wants those
+/// that are not ready set to null.
+#[derive(Clone, Copy)]
+struct Entries(*mut *mut c_void, usize);
+
+impl Entries {
+    /// # Safety
+    /// `set` is null or points to a live array struct, and `parts` reads its fields.
+    unsafe fn of<T>(set: *const T, parts: impl Fn(&T) -> (*mut *mut c_void, usize)) -> Self {
+        // SAFETY: null or live by the caller's word.
+        let (entries, count) = unsafe { set.as_ref() }.map_or((std::ptr::null_mut(), 0), parts);
+        Self(entries, if entries.is_null() { 0 } else { count })
+    }
+
+    fn slots(self) -> impl Iterator<Item = *mut *mut c_void> {
+        // The pointers stay inside the array: `of` was given its length.
+        (0..self.1).map(move |index| self.0.wrapping_add(index))
+    }
+}
+
+exports! {
+    fn rmw_create_wait_set(
+        context: *mut rmw_context_t,
+        _max_conditions: usize,
+    ) -> *mut rmw_wait_set_t {
+        // SAFETY: null or a context.
+        unsafe { Context::running(context)? };
+        Ok(Box::into_raw(Box::new(rmw_wait_set_t {
+            implementation_identifier: IDENTIFIER.as_ptr(),
+            guard_conditions: std::ptr::null_mut(),
+            data: std::ptr::NonNull::<()>::dangling().as_ptr().cast(),
+        })))
+    }
+
+    fn rmw_destroy_wait_set(set: *mut rmw_wait_set_t) -> rmw_ret_t {
+        // SAFETY: null or live, and the caller gives it up with this call.
+        unsafe {
+            data(set)?;
+            drop(Box::from_raw(set));
+        }
+        Ok(())
+    }
+
+    fn rmw_wait(
+        subscriptions: *mut sys::rmw_subscriptions_t,
+        guard_conditions: *mut sys::rmw_guard_conditions_t,
+        services: *mut sys::rmw_services_t,
+        clients: *mut sys::rmw_clients_t,
+        events: *mut sys::rmw_events_t,
+        set: *mut rmw_wait_set_t,
+        timeout: *const rmw_time_t,
+    ) -> rmw_ret_t {
+        // SAFETY: each is null or what the header asks for, and only this call uses them now.
+        let (subscriptions, guards, never, timeout) = unsafe {
+            data(set)?;
+            (
+                Entries::of(subscriptions, |set| (set.subscribers, set.subscriber_count)),
+                Entries::of(guard_conditions, |set| {
+                    (set.guard_conditions, set.guard_condition_count)
+                }),
+                // Services inside the process get no request; clients and events do not exist.
+                [
+                    Entries::of(services, |set| (set.services, set.service_count)),
+                    Entries::of(clients, |set| (set.clients, set.client_count)),
+                    Entries::of(events, |set| (set.events, set.event_count)),
+                ],
+                timeout.as_ref().map(duration),
+            )
+        };
+        let mut slots = Vec::new();
+        let mut all: Vec<Arc<dyn Waitable>> = Vec::new();
+        // SAFETY: the slots lie in their arrays. Each holds null or the data of a live handle of
+        // its kind, whose state is shared here: it outlives the wait even if the handle does not.
+        unsafe {
+            for slot in subscriptions.slots() {
+                match (*slot).cast::<Subscription>().as_ref().and_then(Subscription::queue) {
+                    Some(queue) => {
+                        slots.push(slot);
+                        all.push(queue);
+                    }
+                    None => slot.write(std::ptr::null_mut()),
+                }
+            }
+            for slot in guards.slots() {
+                if let Some(guard) = (*slot).cast::<Arc<Guard>>().as_ref() {
+                    slots.push(slot);
+                    all.push(Arc::<Guard>::clone(guard));
+                }
+            }
+            for slot in never.into_iter().flat_map(Entries::slots) {
+                slot.write(std::ptr::null_mut());
+            }
+        }
+        let ready = wait(&all, timeout);
+        for (slot, _) in slots.into_iter().zip(&ready).filter(|(_, ready)| !**ready) {
+            // SAFETY: as above.
+            unsafe { slot.write(std::ptr::null_mut()) };
+        }
+        if ready.contains(&true) {
+            Ok(())
+        } else {
+            Err(Fail { code: sys::RMW_RET_TIMEOUT, text: String::new() })
+        }
+    }
+}
+
+fn duration(time: &rmw_time_t) -> Duration {
+    Duration::from_secs(time.sec).saturating_add(Duration::from_nanos(time.nsec))
+}
+
+// The guard conditions of ROS hold `Arc<Guard>`, which `rmw_wait` relies on.
+const _: fn(&<rmw_guard_condition_t as super::ffi::Handle>::Data) -> &Arc<Guard> = |guard| guard;

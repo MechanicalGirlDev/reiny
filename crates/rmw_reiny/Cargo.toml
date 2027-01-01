@@ -1,0 +1,41 @@
+[package]
+name = "rmw_reiny"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "ROS 2 middleware (RMW) that runs unmodified ROS 2 nodes as reiny modules"
+# Loaded by ROS from a directory on the library path: of no use from crates.io.
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# ROS 2 Jazzy. The binary interface differs between distributions, so there is no default.
+jazzy = ["reiny-rmw-sys/jazzy"]
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+reiny = { path = "../reiny" }
+reiny-build = { path = "../reiny-build", default-features = false, features = ["descriptors"] }
+reiny-core = { path = "../reiny-core", features = ["bindings"] }
+reiny-engine-zenoh = { path = "../reiny-engine-zenoh" }
+reiny-rmw-sys = { path = "../reiny-rmw-sys" }
+reiny-ros-map = { path = "../reiny-ros-map" }
+anyhow.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json = "1"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+prost.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

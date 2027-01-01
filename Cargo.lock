@@ -3518,6 +3518,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmw_reiny"
+version = "0.13.2"
+dependencies = [
+ "anyhow",
+ "libc",
+ "prost",
+ "reiny",
+ "reiny-build",
+ "reiny-core",
+ "reiny-engine-zenoh",
+ "reiny-rmw-sys",
+ "reiny-ros-map",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ron"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
