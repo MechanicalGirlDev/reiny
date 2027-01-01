@@ -36,7 +36,8 @@ providers: {ros: {bin_dir: /opt/ros/jazzy/lib/demo_nodes_cpp}}
 modules: {talker: {source: talker, provider: ros}}
 ```
 
-The launcher sets `RMW_IMPLEMENTATION` for such a module. The manifest is described in
+The processes find each other by multicast. Where there is none, name a router in a zenoh file and
+give that as `engine_config`. The launcher sets `RMW_IMPLEMENTATION` for such a module. The manifest is described in
 [docs/modules.md](../../docs/modules.md#ros-2-leaves-experimental). `package/msg/Type` is
 `package.msg.Type` on the bus, a protobuf message in which field *k* of the `.msg` has number
 *k*, counted from 1.
