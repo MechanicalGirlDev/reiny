@@ -202,6 +202,7 @@ fn prepared(directory: &Path) -> Result<PreparedDeployment> {
         config_dir: None,
         config_bundle_dir: None,
         run: RunSpec {
+            ros: None,
             kind: RunKind::Service,
             provider: "process".into(),
             bin: "module".into(),

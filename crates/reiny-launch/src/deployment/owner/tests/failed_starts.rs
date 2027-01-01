@@ -223,6 +223,7 @@ pub(in crate::deployment::owner) fn one_module(
     );
     let namespace = format!("{deployment}/module");
     let mut run = RunSpec {
+        ros: None,
         kind: RunKind::Service,
         provider: "process".into(),
         bin: "sh".into(),

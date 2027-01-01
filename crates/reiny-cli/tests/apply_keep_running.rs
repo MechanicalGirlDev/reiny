@@ -2962,3 +2962,138 @@ fn status_with_another_deployments_manifest_warns() -> Result<()> {
     }
     Ok(())
 }
+
+/// Shell stand-ins use the ordinary ready token, report, ownership and stop path. Only
+/// their source of launch data differs; this does not test `rmw_reiny` itself.
+#[test]
+fn ros_apply_keeps_arguments_and_replaces_only_the_changed_module() -> Result<()> {
+    use std::path::Path;
+
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("ros", Behaviour::Producer), ("native", Behaviour::Healthy)])?;
+    let root = deployment.root.path();
+    let manifest = root.join("deployment.yaml");
+    std::fs::rename(root.join("main.yaml"), &manifest)?;
+    let leaf = root.join("ros/main.yaml");
+    let mut calls: Value = serde_yaml::from_str(&std::fs::read_to_string(&manifest)?)?;
+    for module in ["ros", "native"] {
+        let args = calls["modules"][module]["args"]
+            .as_array_mut()
+            .context("args")?;
+        let script = args[1].as_str().context("script")?;
+        args[1] = format!(
+            "{{ printf '%s\\n' \"${{RMW_IMPLEMENTATION-}}\" \"${{REINY_ROS_MODULE-}}\" \"$0\" \"$@\"; }} | tee observed; {script}"
+        ).into();
+        args.extend([json!("--ros-args"), json!("-p"), json!("rate:=10")]);
+    }
+    let write_calls = |calls: &Value| -> Result<()> {
+        Ok(std::fs::write(&manifest, serde_yaml::to_string(calls)?)?)
+    };
+    let apply = || -> Result<()> {
+        let applied = deployment
+            .command(&["apply", "--detach", "--ready-timeout", READY])
+            .env("RMW_IMPLEMENTATION", "not_the_rmws_choice")
+            .env("REINY_ROS_MODULE", "/not/the/module/file")
+            .output()?;
+        ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+        Ok(())
+    };
+    // Keep the producer contract in the fixture's readiness report.
+    let declaration: Value = serde_yaml::from_str(&std::fs::read_to_string(&leaf)?)?;
+    let manifest_with_topic = |topic: &str| -> Result<()> {
+        let mut declaration = declaration.clone();
+        declaration["ros"] = json!({(topic): "value"});
+        Ok(std::fs::write(&leaf, serde_yaml::to_string(&declaration)?)?)
+    };
+    write_calls(&calls)?;
+    manifest_with_topic("/one")?;
+    let checked = deployment.command(&["check"]).output()?;
+    ensure!(checked.status.success(), "check: {}", stderr(&checked));
+    apply()?;
+    let status = deployment.status()?;
+    let ros = deployment.pid(&status, "ros")?;
+    let native = deployment.pid(&status, "native")?;
+    let observed = std::fs::read_to_string(root.join("ros/observed"))?;
+    let lines: Vec<_> = observed.lines().collect();
+    assert_eq!(lines[0], "rmw_reiny");
+    assert_eq!(&lines[2..], &["--ros-args", "-p", "rate:=10"]);
+    let file = Path::new(lines[1]);
+    assert!(file.is_absolute());
+    assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, 0o600);
+    let read = |file| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(file)?)?) };
+    let settings = read(file)?;
+    assert_eq!(settings["version"], 1);
+    assert_eq!(settings["domain"], deployment.name);
+    assert_eq!(settings["name"], format!("{}/ros", deployment.name));
+    assert_eq!(settings["engine"], "zenoh");
+    for key in ["bindings", "engine_config"] {
+        let path = Path::new(settings[key].as_str().context(key)?);
+        assert!(path.is_absolute() && path.is_file(), "{key}: {path:?}");
+    }
+    assert_eq!(settings["topics"], json!({"/one": "value"}));
+    assert_eq!(settings["undeclared_topics"], "strict");
+    let neighbour = std::fs::read_to_string(root.join("native/observed"))?;
+    assert!(
+        neighbour.starts_with("\n\n--ros-args\n-p\nrate:=10\n--name\n"),
+        "{neighbour:?}"
+    );
+
+    manifest_with_topic("/two")?;
+    apply()?;
+    let changed = deployment.status()?;
+    let replaced = deployment.pid(&changed, "ros")?;
+    assert_ne!(ros, replaced);
+    assert!(!alive(ros)?);
+    assert_eq!(deployment.pid(&changed, "native")?, native);
+    let observed = std::fs::read_to_string(root.join("ros/observed"))?;
+    assert_eq!(
+        read(Path::new(observed.lines().nth(1).context("settings path")?))?["topics"],
+        json!({"/two": "value"})
+    );
+
+    calls["modules"]["ros"]["undeclared_topics"] = json!("open");
+    write_calls(&calls)?;
+    apply()?;
+    let changed = deployment.status()?;
+    assert_ne!(deployment.pid(&changed, "ros")?, replaced);
+    assert_eq!(deployment.pid(&changed, "native")?, native);
+    let observed = std::fs::read_to_string(root.join("ros/observed"))?;
+    assert_eq!(
+        read(Path::new(observed.lines().nth(1).context("settings path")?))?["undeclared_topics"],
+        "open"
+    );
+    let stopped = deployment.command(&["stop"]).output()?;
+    ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+    Ok(())
+}
+
+#[test]
+fn ros_and_native_stand_ins_have_the_same_forced_stop_grace() -> Result<()> {
+    let measure = |ros: bool| -> Result<Duration> {
+        let mut deployment = Deployment::new()?;
+        deployment.describe(&[("node", Behaviour::Healthy)])?;
+        if ros {
+            let leaf = deployment.root.path().join("node/main.yaml");
+            let body = std::fs::read_to_string(&leaf)?;
+            std::fs::write(leaf, format!("{body}ros: {{}}\n"))?;
+        }
+        let applied = deployment.apply(READY)?;
+        ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+        let pid = deployment.pid(&deployment.status()?, "node")?;
+        let now = Instant::now();
+        let stopped = deployment.command(&["stop"]).output()?;
+        let elapsed = now.elapsed();
+        ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
+        assert!(!alive(pid)?);
+        Ok(elapsed)
+    };
+    let native = measure(false)?;
+    let ros = measure(true)?;
+    eprintln!("forced stop: native {native:?}, ROS {ros:?}");
+    assert!(native >= Duration::from_secs(2) && ros >= Duration::from_secs(2));
+    assert!(
+        ros.abs_diff(native) < Duration::from_millis(750),
+        "native {native:?}, ROS {ros:?}"
+    );
+    Ok(())
+}

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add experimental ROS 2 leaf declarations and per-call `undeclared_topics: open`.
+  Launching a declared ROS node requires the unreleased `rmw_reiny`.
+
 ### Fixed
 
 - `reiny apply` no longer misses the line about a leftover process that ended just before the

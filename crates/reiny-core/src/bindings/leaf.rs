@@ -34,6 +34,8 @@ pub struct Leaf {
     pub inputs: BTreeMap<String, EndpointContract>,
     /// The `out` ports; a port with a response is an RPC server.
     pub outputs: BTreeMap<String, EndpointContract>,
+    /// An absolute ROS topic or service name for each port of a ROS leaf.
+    pub ros: Option<BTreeMap<String, String>>,
 }
 
 /// What implements the ports of a [`Leaf`].
@@ -152,6 +154,8 @@ struct RawLeaf {
     inputs: Unique<RawPort>,
     #[serde(default, rename = "out")]
     outputs: Unique<RawPort>,
+    #[serde(default, deserialize_with = "not_null")]
+    ros: Option<Unique<String>>,
 }
 
 #[derive(Deserialize)]
@@ -262,11 +266,16 @@ impl TryFrom<RawLeaf> for Leaf {
                 raw.version
             ));
         }
+        let ros = raw.ros.is_some();
         let leaf = Self {
             implementation: implementation(raw.implementation)?,
-            inputs: ports(raw.inputs, true)?,
-            outputs: ports(raw.outputs, false)?,
+            inputs: ports(raw.inputs, true, ros)?,
+            outputs: ports(raw.outputs, false, ros)?,
+            ros: raw.ros.map(|table| table.0),
         };
+        if let Some(table) = &leaf.ros {
+            leaf.validate_ros(table)?;
+        }
         if let LeafImpl::Bin { owned_children, .. } = &leaf.implementation
             && let Some((child, port)) =
                 misdelegated_port(owned_children, &leaf.inputs, &leaf.outputs)
@@ -278,6 +287,58 @@ impl TryFrom<RawLeaf> for Leaf {
         }
         Ok(leaf)
     }
+}
+
+impl Leaf {
+    fn validate_ros(&self, table: &BTreeMap<String, String>) -> Result<(), String> {
+        match &self.implementation {
+            LeafImpl::Component { .. } => return Err("ros requires impl.bin".into()),
+            LeafImpl::Bin { owned_children, .. } if !owned_children.is_empty() => {
+                return Err("ros is incompatible with impl.owned_children".into());
+            }
+            LeafImpl::Bin { .. } => {}
+        }
+        if let Some(port) = self
+            .inputs
+            .keys()
+            .find(|port| self.outputs.contains_key(*port))
+        {
+            return Err(format!("ros: port `{port}` is both an input and an output"));
+        }
+        let mut named = BTreeSet::new();
+        for (name, port) in table {
+            if !absolute_ros_name(name) {
+                return Err(format!("ros: invalid absolute ROS name `{name}`"));
+            }
+            if !self.inputs.contains_key(port) && !self.outputs.contains_key(port) {
+                return Err(format!("ros.{name}: unknown port `{port}`"));
+            }
+            if !named.insert(port) {
+                return Err(format!("ros.{name}: port `{port}` is named twice"));
+            }
+        }
+        if let Some(port) = self
+            .inputs
+            .keys()
+            .chain(self.outputs.keys())
+            .find(|port| !named.contains(port))
+        {
+            return Err(format!("ros: missing port `{port}`"));
+        }
+        Ok(())
+    }
+}
+
+fn absolute_ros_name(name: &str) -> bool {
+    name.strip_prefix('/').is_some_and(|path| {
+        path.split('/').all(|token| {
+            let mut bytes = token.bytes();
+            bytes
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+    })
 }
 
 fn implementation(raw: RawImpl) -> Result<LeafImpl, String> {
@@ -337,7 +398,11 @@ fn implementation(raw: RawImpl) -> Result<LeafImpl, String> {
     }
 }
 
-fn ports(raw: Unique<RawPort>, input: bool) -> Result<BTreeMap<String, EndpointContract>, String> {
+fn ports(
+    raw: Unique<RawPort>,
+    input: bool,
+    ros: bool,
+) -> Result<BTreeMap<String, EndpointContract>, String> {
     raw.0
         .into_iter()
         .map(|(name, port)| {
@@ -345,6 +410,16 @@ fn ports(raw: Unique<RawPort>, input: bool) -> Result<BTreeMap<String, EndpointC
                 return Err(format!(
                     "invalid port name `{name}`; use letters, digits, '_' or '-'"
                 ));
+            }
+            if ros && let RawPort::Long(port) = &port {
+                if port.qos == Some(QosProfile::Command) {
+                    return Err(format!(
+                        "ros: port `{name}` is incompatible with qos: command"
+                    ));
+                }
+                if input && port.buffer.is_some() {
+                    return Err(format!("ros: input `{name}` cannot set buffer"));
+                }
             }
             let contract = contract(&name, port)?;
             contract

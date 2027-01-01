@@ -10,8 +10,8 @@ use serde_yaml::Value;
 use super::grammar::{Call, Composite, Definition, read_definition};
 use super::{Scope, Translation};
 use crate::modules::{
-    ComponentSpec, Declaration, Instance, ModuleError, PortSources, PortSpec, RunSpec, absolute,
-    invalid, validate_module, validate_name,
+    ComponentSpec, Declaration, Instance, ModuleError, PortSources, PortSpec, RosModule, RunSpec,
+    UndeclaredTopics, absolute, invalid, validate_module, validate_name,
 };
 
 impl Translation<'_> {
@@ -45,7 +45,13 @@ impl Translation<'_> {
         if let Some(checkout) = &checkout {
             self.checkouts.insert(namespace.clone(), checkout.clone());
         }
-        let definition = read_definition(&path)?;
+        let definition = read_definition(&path).map_err(|error| match error {
+            ModuleError::Yaml { path, source } => invalid(
+                path.display().to_string(),
+                format!("{at} ({namespace}): {source}"),
+            ),
+            error => error,
+        })?;
         self.files.insert(namespace.clone(), path.clone());
         match definition {
             Definition::Leaf(leaf) => {
@@ -84,6 +90,7 @@ impl Translation<'_> {
             ("args", call.args.is_some()),
             ("engine_config", call.engine_config.is_some()),
             ("host", call.host.is_some()),
+            ("undeclared_topics", call.undeclared_topics.is_some()),
         ];
         match written
             .iter()
@@ -201,6 +208,26 @@ impl Translation<'_> {
             outputs: ports(&leaf.outputs),
             ..Declaration::default()
         };
+        if leaf.ros.is_none() && call.undeclared_topics.is_some() {
+            return Err(self.error(format!(
+                "{at}.undeclared_topics requires a ROS leaf; {} has no ros key",
+                leaf_path.display()
+            )));
+        }
+        if leaf.ros.is_some() {
+            for (key, written) in [
+                ("host", call.host.is_some()),
+                ("config", call.config.is_some()),
+                ("config_assets", call.config_assets.is_some()),
+            ] {
+                if written {
+                    return Err(self.error(format!(
+                        "{at}.{key} is not supported for a ROS leaf ({})",
+                        leaf_path.display()
+                    )));
+                }
+            }
+        }
         // Paths of a call are the root's; `config_assets` stay beside the chosen config.
         let config = call
             .config
@@ -226,6 +253,14 @@ impl Translation<'_> {
                     companions,
                     config,
                     config_assets,
+                    ros: leaf.ros.map(|topics| RosModule {
+                        topics,
+                        undeclared_topics: if call.undeclared_topics.is_some() {
+                            UndeclaredTopics::Open
+                        } else {
+                            UndeclaredTopics::Strict
+                        },
+                    }),
                     ..run
                 });
             }
@@ -282,6 +317,7 @@ impl Translation<'_> {
             args: call.args.clone().unwrap_or_default(),
             restart: call.restart.unwrap_or_default(),
             on_failure: call.on_failure.unwrap_or_default(),
+            ros: None,
         })
     }
 
