@@ -1,7 +1,7 @@
 # ROS 2 RMW support (design)
 
-> **Nothing in this document is implemented.** Names of new crates, keys and variables are proposals
-> (section 9). `file:line` points at reiny `f87cdd16` (0.13.2). ROS facts come from the headers, the
+> **Nothing in this document is implemented yet.** The owner settled section 9 on 2027-01-01, every
+> point as recommended, and B is built before A (section 7). `file:line` points at reiny `f87cdd16` (0.13.2). ROS facts come from the headers, the
 > libraries and short throwaway programs in `ros:humble-ros-base`, `ros:jazzy-ros-base` and
 > `ros:lyrical-ros-base` without a network; section 10 lists them with versions. What was not tried is
 > named in section 8.
@@ -61,7 +61,7 @@ What neither gives:
 - No mapping of ROS parameters to module config, or of actions to jobs. An action is five ordinary topics and services for an RMW, so B carries it once they are declared.
 - No better real-time behaviour. Both add a conversion and a thread.
 
-B brings more to a user than A. Section 7 says what that means for the order.
+B brings more to a user than A, so it is built first (section 7).
 
 ## 2. A: `reiny-engine-rmw`
 
@@ -237,7 +237,7 @@ The fingerprint of a descriptor made at run time equals that of the same type co
 
 `rosidl_typesupport_protobuf` from the eCAL project maps the same way in principle but numbers fields by a CRC-32 of the name. We do not follow it: the numbers are large, each field costs up to 5 bytes instead of 1, and the fingerprint already refuses a changed type.
 
-P1 stays in first place because it is small, needs no ROS to test, and settles decision 1 before anything depends on it. Nothing in the first part of A needs it.
+P1 stays in first place because it is small, needs no ROS to test, and everything in B depends on its rule.
 
 ## 5. Building, linking, distributions
 
@@ -305,6 +305,9 @@ Jazzy first, Humble and Lyrical in P4. A test in each container compares the che
 
 Product lines without tests and without generated bindings. **The author stops and asks** when a PR passes 1.3 times its estimate or 1,300 product lines, or when a test needs a change in `reiny` or `reiny-engine`.
 
+**Order: P1, P3a to P3c, P4a to P4c, then P2a and P2b.** The numbers are those of the first draft, which
+had A before B. `reiny-rmw-sys` therefore comes with P3b, as a PR of its own before it.
+
 | PR | Content | Lines | Proof |
 | --- | --- | --- | --- |
 | P1 | `reiny-ros-map` | 500 | samples of about 30 types from each of the three images as test data: both directions, equal fingerprints, every refusal. In the container: all installed types |
@@ -319,9 +322,12 @@ Product lines without tests and without generated bindings. **The author stops a
 
 In all about 5,000 lines. Every PR from P1 on runs in `ros:jazzy` on GitHub-hosted runners, in a workflow of its own (`ros2-rmw.yml`) beside the one for the bridge, with discovery limited to the local host.
 
-- **First useful result: P2b** (reiny data in RViz without a closure). **Largest: P3b** (a ROS driver under `reiny apply`).
-- **P3 needs only `reiny-rmw-sys` from P2a.** If a driver under `reiny apply` matters more than RViz, P3 can go before the rest of A without extra work. The order here is the decided one.
-- **Releases.** P1, P2a and P2b together as one minor release, since the map alone is of no use. P3a to P3c as the next, with `rmw_reiny` built from source and called experimental. P4 in parts. Until the first release that contains P1, the rule of section 4 can still change; afterwards a change breaks the bus for every ROS type.
+- **First useful result, and the largest PR: P3b** (a ROS driver under `reiny apply`).
+- P3a needs nothing from P1, so both can be written at the same time.
+- **Releases.** P1 and P3a to P3c together as one minor release, since the map alone is of no use, with
+  `rmw_reiny` built from source and called experimental. P4 in parts, then A. Until the first release
+  that contains P1, the rule of section 4 can still change; afterwards a change breaks the bus for every
+  ROS type.
 
 ## 8. Risks and assumptions
 
@@ -348,7 +354,10 @@ In all about 5,000 lines. Every PR from P1 on runs in `ros:jazzy` on GitHub-host
 - That `rmw_fastrtps_cpp` is installed. It is in all three images; on a system without it B cannot convert messages and says so in `rmw_init`.
 - Strings that are not UTF-8 are rare. A node that publishes one gets an error from `publish`, which it may not catch.
 
-## 9. Decisions for the owner
+## 9. Decisions
+
+Settled on 2027-01-01: the recommended option holds in all eight points. The alternatives stay here as
+the reason.
 
 1. **What does a ROS message look like on the reiny bus?** *Recommended: protobuf by the rule of section 4.* A Rust module reads a lidar's `/scan` like any other input, and `reiny topic echo` and `reiny bag` show it. Alternative: the ROS bytes (CDR) unchanged. About 250 lines less and no conversion (3 to 4 ms per direction for a 6 MB image), but ROS nodes then only understand each other, and reiny modules still need the bridge.
 2. **When is a ROS node ready?** *Recommended: when every topic and service in its leaf is open.* It is the rule of native modules, and a forgotten topic shows at the start. A lifecycle node that nobody configures within 30 s is stopped. Alternative: when it first waits for events (`spin`). Lifecycle nodes then work, but a node that never opened its command topic counts as ready.
