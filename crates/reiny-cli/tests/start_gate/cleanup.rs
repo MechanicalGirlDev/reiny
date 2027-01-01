@@ -52,6 +52,12 @@ if mode == 'thread-z':
             pathlib.Path('tick').touch()
             time.sleep(.025)
     threading.Thread(target=drive, daemon=True).start()
+if mode.startswith('host-'):
+    def host_term(*_):
+        pathlib.Path('term-mark').touch()
+        if mode == 'host-natural':
+            sys.exit(1)
+    signal.signal(signal.SIGTERM, host_term)
 if mode == 'kill':
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if mode == 'fork':
@@ -71,9 +77,12 @@ if mode == 'race':
     if forked:
         pathlib.Path('forked').write_text(str(forked))
         sys.exit(0)
-if mode == 'natural':
+if mode in ('natural', 'host-natural'):
     while not pathlib.Path('park').exists():
         time.sleep(.02)
+    if mode == 'host-natural':
+        time.sleep(4)
+        pathlib.Path('host-end').touch()
 else:
     while True:
         signal.pause()
@@ -93,15 +102,19 @@ else:
         std::io::BufReader::new(driver.child.stdout.take().context("driver output")?)
             .read_line(&mut ready)?;
         ensure!(ready == "ready\n", "driver did not start: {ready}");
-        let pid = driver.child.id();
+        driver.record_child()?;
+        Ok(driver)
+    }
+    fn record_child(&self) -> Result<()> {
+        let pid = self.child.id();
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
         let ns = std::fs::read_link("/proc/self/ns/pid")?;
         std::fs::write(
-            driver.record(),
+            self.record(),
             format!("reiny-gate 1\n{}\n{}\n{stat}", boot.trim(), ns.display()),
         )?;
-        Ok(driver)
+        Ok(())
     }
     fn record(&self) -> PathBuf {
         self.root.path().join(".reiny/alive/drive-test.lock")
@@ -494,5 +507,79 @@ ssize_t read(int fd, void *buf, size_t size) {
     assert_eq!(stop.status.code(), Some(1), "{stop:?}");
     let said = String::from_utf8_lossy(&stop.stderr);
     assert!(said.contains(&format!("pid {child} ")), "{said}");
+    Ok(())
+}
+
+// A hosted owner persists the host map with no PID before the first spawn.
+fn hosted_leftover(mode: &str) -> Result<Driver> {
+    let host = Driver::new(mode)?;
+    let root = host.root.path();
+    let state = serde_json::json!({
+        "version": 5, "root": root, "deployment": "cell", "domain": "cell",
+        "owner_generation": "dead-owner", "owner_pid": 1, "owner_alive": true,
+        "revision": 1, "phase": "starting", "modules": {},
+        "component_hosts": {"drive": {
+            "pid": null, "generation": 0, "graph_generation": 0,
+            "desired_fingerprint": "fixture", "phase": "authenticating", "cleanup_errors": []
+        }}
+    });
+    std::fs::write(root.join(".reiny/state.json"), serde_json::to_vec(&state)?)?;
+    assert!(
+        !reiny_launch::last_status(root)?
+            .context("missing hosted state")?
+            .component_hosts
+            .is_empty()
+    );
+    Ok(host)
+}
+
+#[test]
+fn hosted_stop_leaves_time_for_cleanup() -> Result<()> {
+    if !isolated("cleanup::hosted_stop_leaves_time_for_cleanup")? {
+        return Ok(());
+    }
+    let host = hosted_leftover("host-natural")?;
+    let root = host.root.path();
+    let stop = Driver::stop(root).spawn()?;
+    host.observed_lock()?;
+    std::fs::File::create(root.join("park"))?;
+    let output = stop.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!root.join("term-mark").exists(), "{output:?}");
+    assert!(root.join("host-end").exists(), "{output:?}");
+    host.ended(&output, "by itself")
+}
+
+#[test]
+fn hosted_stop_escalates_at_host_deadlines() -> Result<()> {
+    if !isolated("cleanup::hosted_stop_escalates_at_host_deadlines")? {
+        return Ok(());
+    }
+    let mut host = hosted_leftover("host-stuck")?;
+    let root = host.root.path();
+    let started = Instant::now();
+    let stop = Driver::stop(root).spawn()?;
+    while !root.join("term-mark").exists() {
+        ensure!(
+            started.elapsed() < Duration::from_secs(10),
+            "host did not receive TERM"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let term = started.elapsed().as_secs_f64();
+    while host.child.try_wait()?.is_none() {
+        ensure!(
+            started.elapsed() < Duration::from_secs(10),
+            "host did not exit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let kill = started.elapsed().as_secs_f64();
+    let output = stop.wait_with_output()?;
+    eprintln!("host stop: TERM {term:.3} s, KILL {kill:.3} s");
+    assert!(output.status.success(), "{output:?}");
+    host.ended(&output, "SIGKILL")?;
+    assert!((5.0..6.0).contains(&term), "TERM at {term:.3} s");
+    assert!((7.0..8.0).contains(&kill), "KILL at {kill:.3} s");
     Ok(())
 }
