@@ -3067,9 +3067,15 @@ fn ros_apply_keeps_arguments_and_replaces_only_the_changed_module() -> Result<()
     Ok(())
 }
 
-/// Both in one deployment and under one `stop`, so that a slow machine delays both alike.
+/// Both in one deployment and under one `stop`. Compared is only what was seen for certain,
+/// one alive after the other had ended, so that a late look of this test proves nothing.
 #[test]
 fn ros_and_native_stand_ins_have_the_same_forced_stop_grace() -> Result<()> {
+    struct Seen {
+        pid: u32,
+        alive: Duration,
+        ended: Option<Duration>,
+    }
     let mut deployment = Deployment::new()?;
     deployment.describe(&[("ros", Behaviour::Healthy), ("native", Behaviour::Healthy)])?;
     let leaf = deployment.root.path().join("ros/main.yaml");
@@ -3078,34 +3084,34 @@ fn ros_and_native_stand_ins_have_the_same_forced_stop_grace() -> Result<()> {
     let applied = deployment.apply(READY)?;
     ensure!(applied.status.success(), "apply: {}", stderr(&applied));
     let status = deployment.status()?;
-    let pids = [
-        deployment.pid(&status, "ros")?,
-        deployment.pid(&status, "native")?,
-    ];
-    let mut ended = [None; 2];
+    let mut seen = Vec::new();
+    for module in ["ros", "native"] {
+        seen.push(Seen {
+            pid: deployment.pid(&status, module)?,
+            alive: Duration::ZERO,
+            ended: None,
+        });
+    }
     let start = Instant::now();
     let mut stop = deployment.command(&["stop"]).spawn()?;
-    while ended.contains(&None) {
-        ensure!(
-            start.elapsed() < Duration::from_secs(30),
-            "still alive: {ended:?}"
-        );
-        for (pid, ended) in pids.iter().zip(&mut ended) {
-            if ended.is_none() && !alive(*pid)? {
-                *ended = Some(start.elapsed());
+    while seen.iter().any(|process| process.ended.is_none()) {
+        ensure!(start.elapsed() < Duration::from_secs(30), "still alive");
+        for process in seen.iter_mut().filter(|process| process.ended.is_none()) {
+            let before = start.elapsed();
+            if alive(process.pid)? {
+                process.alive = before;
+            } else {
+                process.ended = Some(start.elapsed());
             }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
     ensure!(stop.wait()?.success(), "stop failed");
-    let [Some(ros), Some(native)] = ended else {
-        anyhow::bail!("{ended:?}");
-    };
-    eprintln!("forced stop: native {native:?}, ROS {ros:?}");
-    assert!(native >= Duration::from_secs(2) && ros >= Duration::from_secs(2));
-    assert!(
-        ros.abs_diff(native) < Duration::from_millis(300),
-        "native {native:?}, ROS {ros:?}"
-    );
+    for (one, other) in [(&seen[0], &seen[1]), (&seen[1], &seen[0])] {
+        let ended = one.ended.context("not ended")?;
+        assert!(ended >= Duration::from_secs(2), "{ended:?}");
+        let longer = other.alive.saturating_sub(ended);
+        assert!(longer < Duration::from_millis(300), "{longer:?} longer");
+    }
     Ok(())
 }
