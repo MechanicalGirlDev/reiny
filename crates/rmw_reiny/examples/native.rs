@@ -249,12 +249,6 @@ async fn module(
             notes.write("clean", "")?;
             return Ok(());
         }
-        "brief" => {
-            let output = cloudy.raw_output("text", TYPES[0].1, schemas[0])?;
-            cloudy.ready()?;
-            output.send(text(&name, 1).encode_to_vec())?;
-            return Ok(());
-        }
         "flood" => {
             for (port, ty, schema) in ports() {
                 publishers.push(cloudy.raw_output(port, ty, schema)?);

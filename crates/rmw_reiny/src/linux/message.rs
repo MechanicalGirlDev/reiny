@@ -88,9 +88,13 @@ impl Message {
     pub(crate) unsafe fn encode(self, message: *const c_void) -> Result<Vec<u8>> {
         let ros = ros()?;
         // SAFETY: the functions are those of the installed ROS with the signatures of its
-        // headers. The buffer starts in its zero state and belongs to this function.
+        // headers. The buffer starts in its zero state and belongs to this function. All of it
+        // is initialized, also what `rmw_serialize` leaves behind the message: see `zeroed`.
         unsafe {
-            let allocator = (ros.rcutils_get_default_allocator)();
+            let allocator = sys::rcutils_allocator_t {
+                reallocate: Some(zeroed),
+                ..(ros.rcutils_get_default_allocator)()
+            };
             let mut buffer = Buffer((ros.rcutils_get_zero_initialized_uint8_array)());
             if (ros.rcutils_uint8_array_init)(&raw mut buffer.0, 0, &raw const allocator)
                 != sys::RMW_RET_OK
@@ -131,6 +135,16 @@ impl Message {
     fn failed(self, what: &str) -> Fail {
         Fail::error(format!("rmw_fastrtps_cpp cannot {what} a {}", self.ty.name))
     }
+}
+
+/// Gives an empty buffer its memory, for `free` of the default allocator. `rmw_serialize` asks
+/// once; a buffer that has memory already is not enlarged, as the new part would not be zeroed.
+unsafe extern "C" fn zeroed(old: *mut c_void, size: usize, _: *mut c_void) -> *mut c_void {
+    if !old.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: allocates and touches no other memory.
+    unsafe { libc::calloc(1, size) }
 }
 
 /// A buffer of ROS, given back when dropped.

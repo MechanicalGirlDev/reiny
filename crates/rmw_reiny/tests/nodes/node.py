@@ -140,14 +140,6 @@ def stall(node):
     wait()
 
 
-def brief(node):
-    """Publish at once, and end."""
-    node.create_publisher(String, "/text", 10).publish(text(NAME, 1))
-    node.destroy_node()
-    rclpy.shutdown()
-    sys.exit()
-
-
 def spin(node):
     try:
         rclpy.spin(node)
@@ -249,7 +241,7 @@ def main():
     else:
         {"talk": talk, "again": talk, "gated": talk, "listen": listen, "hang": hang, "late": late,
          "slow": slow, "refusals": refusals, "flood": flood, "unspun": unspun,
-         "stall": stall, "brief": brief,
+         "stall": stall,
          "undeclared": lambda node: node.create_publisher(String, "/secret", 10),
          }[MODE](node)
     spin(node)

@@ -3,6 +3,8 @@
 // usage: node_cpp MODE DIRECTORY NAME [--ros-args ...]
 // It does and writes the same as node.py.
 
+#include <signal.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -72,6 +74,15 @@ static Image image(const std::string & who, int n)
   return message;
 }
 
+// How SIGINT came: 1 sent to the main thread, 2 in any other way.
+static volatile sig_atomic_t interrupted = 0;
+
+static void on_interrupt(int, siginfo_t * info, void *)
+{
+  const bool on_main = syscall(SYS_gettid) == getpid();
+  interrupted = on_main && info->si_code == SI_TKILL ? 1 : 2;
+}
+
 // Stand still without spinning, as a start that takes long does.
 static void wait(bool deaf)
 {
@@ -116,13 +127,20 @@ int main(int argc, char ** argv)
   std::thread flood;
   const bool deaf = mode == "unspun-deaf" || mode == "stall-deaf";
 
-  if (mode == "stall" || deaf || mode == "brief") {
+  if (mode == "handler") {
+    struct sigaction action = {};
+    action.sa_sigaction = on_interrupt;
+    action.sa_flags = SA_SIGINFO;
+    sigaction(SIGINT, &action, nullptr);
     auto publisher = node->create_publisher<String>("/text", 10);
-    if (mode == "brief") {
-      publisher->publish(text(name, 1));
-    } else {
-      wait(deaf);
+    while (!interrupted) {
+      usleep(10000);
     }
+    note("interrupted", interrupted == 1 ? "main thread" : "process");
+    return 0;
+  } else if (mode == "stall" || deaf) {
+    auto publisher = node->create_publisher<String>("/text", 10);
+    wait(deaf);
     return 0;
   } else if (mode == "flood") {
     keep.push_back(node->create_publisher<Path>("/path", 10));

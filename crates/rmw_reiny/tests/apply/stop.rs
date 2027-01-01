@@ -171,6 +171,22 @@ fn stop_before_the_first_spin() {
     }
 }
 
+/// A SIGINT to the process can be taken by any thread, also by one that is just starting, and then
+/// does not wake the main thread out of a sleep. That is rare: so the node looks how it came.
+#[test]
+#[ignore = "needs ROS 2"]
+fn the_main_thread_gets_the_sigint() {
+    for end in BOTH {
+        let deployment =
+            Deployment::start(&[module("node", "cpp", "handler").output("text", TEXT)]);
+        match end {
+            End::Stop => drop(deployment.stop(&["node"])),
+            End::OwnerKilled => drop(deployment.kill_owner(&["node"])),
+        }
+        assert_eq!(deployment.notes("node", "interrupted"), ["main thread"]);
+    }
+}
+
 /// Before `rmw_init` nothing of reiny runs in the process yet, as before `run_with`.
 #[test]
 #[ignore = "needs ROS 2"]
