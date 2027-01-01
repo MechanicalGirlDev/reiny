@@ -165,12 +165,11 @@ Open: an undeclared topic `/robot1/scan` is published as port `robot1.scan` belo
 ### The leaf of a ROS node
 
 ```yaml
-# lidar/main.yaml
+# lidar/main.yaml: a service that the node offers is an output, one that it calls an input
 version: 5
 impl: {bin: lidar_node}
 out:
   scan: sensor_msgs.msg.LaserScan
-in:
   enable: {type: std_srvs.srv.SetBool_Request, response: std_srvs.srv.SetBool_Response}
 ros:                       # topic or service name -> port; this key makes it a ROS leaf
   /scan: scan
