@@ -258,7 +258,8 @@ fn two_nodes_in_one_process_and_a_second_init() {
     );
 }
 
-/// What a pre-shutdown callback publishes is the last that goes out.
+/// What a pre-shutdown callback publishes is the last that goes out, if the process lives on for a
+/// moment.
 #[test]
 #[ignore = "needs ROS 2"]
 fn the_last_word_of_a_pre_shutdown_callback_arrives() {

@@ -241,5 +241,9 @@ int main(int argc, char ** argv)
   }
   note("clean");
   rclcpp::shutdown();
+  if (mode == "farewell") {
+    // A process that ends at once can take its last message with it.
+    std::this_thread::sleep_for(200ms);
+  }
   return 0;
 }

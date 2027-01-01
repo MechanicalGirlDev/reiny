@@ -53,10 +53,12 @@ The launcher sets `RMW_IMPLEMENTATION` for such a module. The manifest is descri
   node itself.
 - ROS parameters go through `args`: `["--ros-args", "-p", "rate:=10"]`.
 - **The last messages after a stop are lost.** SIGINT ends the ROS context at once, with every
-  middleware, and what a node publishes after that goes nowhere; only a pre-shutdown callback of
-  rclcpp still sends. A motor therefore needs a timeout of its own on the age of its commands.
-- A node that publishes and ends at once can lose that message: of 80 rclcpp processes that
-  returned from `main` right after `publish`, 70 got theirs out; with 200 ms in between all did.
+  middleware, and what a node publishes after that goes nowhere. A motor therefore needs a
+  timeout of its own on the age of its commands. Do not rely on a pre-shutdown callback of rclcpp
+  either: it can still publish, but see the next point.
+- A process that ends right after a `publish` can take the message with it. Of 80 rclcpp processes
+  that returned from `main` at once, 70 got theirs out, and 60 of 64 that published in a
+  pre-shutdown callback. With 200 ms before the end all did.
 - A node that does not react to SIGINT is killed 2 s after the stop, as any module. rclpy that
   was started with SIGINT ignored (in the background of a script) and sleeps outside of `spin` is
   one; it does not end under `rmw_fastrtps_cpp` either.
@@ -66,7 +68,7 @@ The launcher sets `RMW_IMPLEMENTATION` for such a module. The manifest is descri
   profile (256 for `keep all`) and drop their oldest sample.
 
 Measured from `reiny stop` to the end of the process (debug build, one desktop machine): native
-module 30 ms, rclcpp 30 ms, rclpy 60 ms; after the death of the owner 5, 5 and 40 ms.
+module 30 ms, rclcpp 30 ms, rclpy 70 ms; after the death of the owner 10, 5 and 50 ms.
 
 ## Development
 
