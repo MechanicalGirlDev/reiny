@@ -196,6 +196,7 @@ fn check(settings: &Settings, bindings: &ModuleBindings) -> anyhow::Result<()> {
 fn stop(module: &Module) {
     module.runtime.block_on(module.context.shutdown());
     interrupt();
+    tracing::info!("reiny asked this module to stop: sent SIGINT to the node");
 }
 
 /// Send SIGINT to this process. Where nobody has asked for it and it is ignored, as in a process
@@ -215,8 +216,32 @@ fn interrupt() {
                 libc::sigaction(libc::SIGINT, &raw const now, std::ptr::null_mut());
             }
         }
-        libc::kill(libc::getpid(), libc::SIGINT);
+        // To the main thread, as a terminal's SIGINT in effect is: a signal to the whole process
+        // can be taken by a thread that is just starting (the SDK starts one to answer `@stop`),
+        // and would then not wake the main thread out of a sleep.
+        let process = libc::getpid();
+        if !main_thread_takes_interrupts()
+            || libc::syscall(libc::SYS_tgkill, process, process, libc::SIGINT) != 0
+        {
+            libc::kill(process, libc::SIGINT);
+        }
     }
+}
+
+/// Whether the main thread still runs and does not block SIGINT, as it does in a program that
+/// waits for signals on another thread.
+fn main_thread_takes_interrupts() -> bool {
+    let process = std::process::id();
+    let status = std::fs::read_to_string(format!("/proc/self/task/{process}/status"));
+    status.is_ok_and(|status| takes_interrupts(&status))
+}
+
+/// Read that out of the `status` file of a thread.
+fn takes_interrupts(status: &str) -> bool {
+    let field = |name| status.lines().find_map(|line| line.strip_prefix(name));
+    let blocked = field("SigBlk:").and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok());
+    let ended = field("State:").is_none_or(|state| state.trim().starts_with(['Z', 'X']));
+    !ended && blocked.is_some_and(|mask| mask & (1 << (libc::SIGINT - 1)) == 0)
 }
 
 /// The zenoh source of every module, which also keeps the engine it opened. The SDK opens it
@@ -249,5 +274,28 @@ impl EngineSource for Opening {
         host: &'a str,
     ) -> BoxFuture<'a, Result<Arc<dyn Engine>, reiny_core::host_protocol::FailureCode>> {
         self.0.open_hosted(transport, host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::takes_interrupts;
+
+    #[test]
+    fn a_main_thread_that_blocks_sigint_or_has_ended_is_not_sent_one() {
+        let status = |state: &str, blocked: &str| {
+            format!("Name:\tnode\nState:\t{state}\nSigPnd:\t0\nSigBlk:\t{blocked}\n")
+        };
+        assert!(takes_interrupts(&status(
+            "S (sleeping)",
+            "0000000000000000"
+        )));
+        assert!(takes_interrupts(&status("R (running)", "fffffffffffffffd")));
+        assert!(!takes_interrupts(&status(
+            "S (sleeping)",
+            "0000000000000002"
+        )));
+        assert!(!takes_interrupts(&status("Z (zombie)", "0000000000000000")));
+        assert!(!takes_interrupts(""));
     }
 }

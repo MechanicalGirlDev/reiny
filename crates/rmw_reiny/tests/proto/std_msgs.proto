@@ -1,0 +1,13 @@
+syntax = "proto3";
+package std_msgs.msg;
+
+import "builtin_interfaces.proto";
+
+message String {
+  string data = 1;
+}
+
+message Header {
+  builtin_interfaces.msg.Time stamp = 1;
+  string frame_id = 2;
+}

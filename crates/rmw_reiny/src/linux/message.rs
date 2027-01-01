@@ -10,7 +10,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::mem::{offset_of, size_of};
 use std::sync::Mutex;
 
-use reiny_ros_map::{FieldKind, FieldShape, MessageShape, cdr_to_proto, proto_to_cdr};
+use reiny_ros_map::{FieldKind, FieldShape, MessageShape, cdr_buffer_to_proto, proto_to_cdr};
 
 use super::ffi::{Fail, Result, present, reset_error, ros, string};
 use super::sys;
@@ -101,7 +101,8 @@ impl Message {
                 return Err(self.failed("serialize"));
             }
             let bytes = std::slice::from_raw_parts(buffer.0.buffer, buffer.0.buffer_length);
-            cdr_to_proto(&self.ty.shape, bytes).map_err(|error| Fail::error(error.to_string()))
+            cdr_buffer_to_proto(&self.ty.shape, bytes)
+                .map_err(|error| Fail::error(error.to_string()))
         }
     }
 

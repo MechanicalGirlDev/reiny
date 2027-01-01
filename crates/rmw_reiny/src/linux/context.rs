@@ -1,9 +1,8 @@
 //! Init options, contexts, and starting and shutting down.
 
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::ffi::{Fail, IDENTIFIER, Result, ours, present, ros};
+use super::ffi::{Fail, IDENTIFIER, Result, ours, present, reset_error, ros};
 use super::module::{self, Module};
 use super::sys::{self, rcutils_allocator_t, rmw_context_t, rmw_init_options_t, rmw_ret_t};
 
@@ -64,69 +63,87 @@ unsafe fn initialized(options: *const rmw_init_options_t) -> Result<()> {
     ours(identifier, "init options")
 }
 
-/// Deep copy `from` into the zero-initialized `to`.
-///
-/// # Safety
-/// `from` holds initialized options, and `to` is writable and holds nothing.
-unsafe fn copy_options(from: *const rmw_init_options_t, to: *mut rmw_init_options_t) -> Result<()> {
-    // INTERIM until reiny-rmw-sys offers the helpers of librmw.
-    // SAFETY: the strings and peers are live with the options, and copied whole.
-    unsafe {
-        let from = &*from;
-        let allocator = copy_allocator(&from.allocator)?;
-        let duplicate = |bytes: *const u8, length: usize| -> Result<*mut u8> {
-            if bytes.is_null() || length == 0 {
-                return Ok(null_mut());
-            }
-            let copy: *mut u8 = allocator.allocate.map_or(null_mut(), |allocate| {
-                allocate(length, allocator.state).cast()
-            });
-            present(copy, "memory")?;
-            std::ptr::copy_nonoverlapping(bytes, copy, length);
-            Ok(copy)
-        };
-        let text = |text: *mut std::ffi::c_char| -> Result<*mut std::ffi::c_char> {
-            if text.is_null() {
-                return Ok(null_mut());
-            }
-            let length = std::ffi::CStr::from_ptr(text).to_bytes_with_nul().len();
-            Ok(duplicate(text.cast(), length)?.cast())
-        };
-        let peers = &from.discovery_options;
-        let size = size_of::<sys::rmw_peer_address_t>() * peers.static_peers_count;
-        to.write(rmw_init_options_t {
-            security_options: sys::rmw_security_options_t {
-                enforce_security: from.security_options.enforce_security,
-                security_root_path: text(from.security_options.security_root_path)?,
-            },
-            discovery_options: sys::rmw_discovery_options_t {
-                static_peers: duplicate(peers.static_peers.cast(), size)?.cast(),
-                allocator: copy_allocator(&from.allocator)?,
-                ..*peers
-            },
-            enclave: text(from.enclave)?,
-            allocator: copy_allocator(&from.allocator)?,
-            ..*from
-        });
+/// Pass on what a helper of ROS returned, which has set its own error text.
+fn helped(code: rmw_ret_t, what: &str) -> Result<()> {
+    if code == sys::RMW_RET_OK {
+        return Ok(());
     }
-    Ok(())
+    reset_error();
+    Err(Fail {
+        code,
+        text: format!("ROS cannot {what}"),
+    })
 }
 
+/// A deep copy of initialized options.
+///
+/// # Safety
+/// `from` holds initialized options.
+unsafe fn copy_options(from: *const rmw_init_options_t) -> Result<rmw_init_options_t> {
+    let ros = ros()?;
+    // SAFETY: the helpers are those of the installed ROS. Each part is copied with the allocator
+    // that later frees it, and what was copied is freed if a later part fails.
+    unsafe {
+        let mut allocator = copy_allocator(&(*from).allocator)?;
+        let mut to = rmw_init_options_t {
+            security_options: (ros.rmw_get_zero_initialized_security_options)(),
+            discovery_options: (ros.rmw_get_zero_initialized_discovery_options)(),
+            enclave: std::ptr::null_mut(),
+            allocator: copy_allocator(&allocator)?,
+            ..from.read()
+        };
+        let copied = (|| {
+            let security = &raw const (*from).security_options;
+            let to_security = &raw mut to.security_options;
+            helped(
+                (ros.rmw_security_options_copy)(security, &raw const allocator, to_security),
+                "copy the security options",
+            )?;
+            let discovery = &raw const (*from).discovery_options;
+            let to_discovery = &raw mut to.discovery_options;
+            helped(
+                (ros.rmw_discovery_options_copy)(discovery, &raw mut allocator, to_discovery),
+                "copy the discovery options",
+            )?;
+            if !(*from).enclave.is_null() {
+                to.enclave = (ros.rcutils_strdup)((*from).enclave, copy_allocator(&allocator)?);
+                present(to.enclave, "the copy of the enclave")?;
+            }
+            Ok(())
+        })();
+        if let Err(fail) = copied {
+            let _ = free_options(&raw mut to);
+            return Err(fail);
+        }
+        Ok(to)
+    }
+}
+
+/// Free what the options hold and leave them zero-initialized.
+///
 /// # Safety
 /// `options` holds initialized options, which the caller gives up.
 unsafe fn free_options(options: *mut rmw_init_options_t) -> Result<()> {
-    // SAFETY: all three were allocated with this allocator.
+    let ros = ros()?;
+    // SAFETY: each part was allocated with the allocator of the options.
     unsafe {
-        let options = &*options;
-        let Some(free) = options.allocator.deallocate else {
-            return Err(Fail::invalid("the allocator is not valid"));
+        let allocator = copy_allocator(&(*options).allocator)?;
+        if let Some(free) = allocator.deallocate {
+            free((*options).enclave.cast(), allocator.state);
+        }
+        let security = &raw mut (*options).security_options;
+        let security = (ros.rmw_security_options_fini)(security, &raw const allocator);
+        // Options that were copied from none have no allocator of their own.
+        let discovery = &raw mut (*options).discovery_options;
+        let discovery = if (*discovery).static_peers.is_null() {
+            sys::RMW_RET_OK
+        } else {
+            (ros.rmw_discovery_options_fini)(discovery)
         };
-        let state = options.allocator.state;
-        free(options.enclave.cast(), state);
-        free(options.security_options.security_root_path.cast(), state);
-        free(options.discovery_options.static_peers.cast(), state);
+        options.write((ros.rmw_get_zero_initialized_init_options)());
+        helped(security, "free the security options")?;
+        helped(discovery, "free the discovery options")
     }
-    Ok(())
 }
 
 exports! {
@@ -135,30 +152,26 @@ exports! {
         allocator: rcutils_allocator_t,
     ) -> rmw_ret_t {
         present(options, "init options")?;
-        let inner = copy_allocator(&allocator)?;
-        // SAFETY: not null and writable. Zero is the state that the header asks for.
+        let mut allocator = copy_allocator(&allocator)?;
+        let ros = ros()?;
+        // SAFETY: not null and writable, and the helpers are those of the installed ROS.
         unsafe {
             if !(*options).implementation_identifier.is_null() {
                 return Err(Fail::invalid("the init options are not zero-initialized"));
             }
+            let mut discovery_options = (ros.rmw_get_zero_initialized_discovery_options)();
+            let discovery = &raw mut discovery_options;
+            helped(
+                (ros.rmw_discovery_options_init)(discovery, 0, &raw mut allocator),
+                "initialize the discovery options",
+            )?;
             options.write(rmw_init_options_t {
-                instance_id: 0,
                 implementation_identifier: IDENTIFIER.as_ptr(),
                 domain_id: sys::RMW_DEFAULT_DOMAIN_ID,
-                security_options: sys::rmw_security_options_t {
-                    enforce_security: sys::RMW_SECURITY_ENFORCEMENT_PERMISSIVE,
-                    security_root_path: null_mut(),
-                },
-                localhost_only: sys::RMW_LOCALHOST_ONLY_DEFAULT,
-                discovery_options: sys::rmw_discovery_options_t {
-                    automatic_discovery_range: sys::RMW_AUTOMATIC_DISCOVERY_RANGE_NOT_SET,
-                    static_peers: null_mut(),
-                    static_peers_count: 0,
-                    allocator: inner,
-                },
-                enclave: null_mut(),
+                security_options: (ros.rmw_get_default_security_options)(),
+                discovery_options,
                 allocator,
-                impl_: null_mut(),
+                ..(ros.rmw_get_zero_initialized_init_options)()
             });
         }
         Ok(())
@@ -175,23 +188,23 @@ exports! {
             if !(*to).implementation_identifier.is_null() {
                 return Err(Fail::invalid("the destination is not zero-initialized"));
             }
-            copy_options(from, to)
+            to.write(copy_options(from)?);
         }
+        Ok(())
     }
 
     fn rmw_init_options_fini(options: *mut rmw_init_options_t) -> rmw_ret_t {
         // SAFETY: null or init options, which the caller gives up with this call.
         unsafe {
             initialized(options)?;
-            free_options(options)?;
-            options.write(std::mem::zeroed());
+            free_options(options)
         }
-        Ok(())
     }
 
     fn rmw_init(options: *const rmw_init_options_t, context: *mut rmw_context_t) -> rmw_ret_t {
         present(context, "context")?;
-        // SAFETY: null or init options, and a context, as the header asks for.
+        // SAFETY: null or init options, and a context, as the header asks for. The context is
+        // filled only once nothing can fail any more.
         unsafe {
             initialized(options)?;
             present((*options).enclave, "the enclave of the init options")?;
@@ -203,17 +216,12 @@ exports! {
             {
                 return Err(Fail::unsupported("security (SROS 2), which is enforced here"));
             }
-        }
-        // Before anything is opened: without it no message could be converted.
-        ros()?;
-        let inside = Box::new(Context {
-            module: module::join()?,
-            shut_down: AtomicBool::new(false),
-        });
-        // SAFETY: checked above. The context is filled only once nothing can fail any more.
-        unsafe {
-            let mut copy: rmw_init_options_t = std::mem::zeroed();
-            copy_options(options, &raw mut copy)?;
+            // Before the module starts: without them no message could be converted.
+            ros()?;
+            let inside = Box::new(Context {
+                module: module::join()?,
+                shut_down: AtomicBool::new(false),
+            });
             context.write(rmw_context_t {
                 instance_id: (*options).instance_id,
                 implementation_identifier: IDENTIFIER.as_ptr(),
@@ -222,7 +230,7 @@ exports! {
                     sys::RMW_DEFAULT_DOMAIN_ID => 0,
                     domain => domain,
                 },
-                options: copy,
+                options: copy_options(options)?,
                 impl_: Box::into_raw(inside).cast(),
             });
         }
@@ -237,7 +245,8 @@ exports! {
     }
 
     fn rmw_context_fini(context: *mut rmw_context_t) -> rmw_ret_t {
-        // SAFETY: null or a context, which the caller gives up with this call.
+        // SAFETY: null or a context, which the caller gives up with this call. All-zero bytes
+        // are the zero-initialized context of ROS.
         unsafe {
             if !Context::of(context)?.shut_down.load(Ordering::SeqCst) {
                 return Err(Fail::invalid("the context has not been shut down"));

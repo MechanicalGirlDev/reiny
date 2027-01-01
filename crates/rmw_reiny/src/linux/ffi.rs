@@ -151,7 +151,14 @@ pub(crate) fn run<R: Returned>(function: &str, body: impl FnOnce() -> Result<R::
     if fail.code != sys::RMW_RET_TIMEOUT {
         let text = format!("{function}: {}", fail.text);
         // A panic here (out of memory) must not cross into C either.
-        let _ = catch_unwind(AssertUnwindSafe(|| set_error(&text)));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            // rcl replaces the text of a subscription by one of its own ("invalid allocator"),
+            // so what was refused is in the log too.
+            if function.starts_with("rmw_create_") {
+                tracing::error!("{text}");
+            }
+            set_error(&text);
+        }));
     }
     R::failed(fail.code)
 }

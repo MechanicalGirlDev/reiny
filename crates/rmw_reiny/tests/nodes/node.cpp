@@ -1,0 +1,172 @@
+// The rclcpp node of the tests: an ordinary ROS 2 program that knows nothing of reiny.
+//
+// usage: node_cpp MODE DIRECTORY NAME [--ros-args ...]
+// It does and writes the same as node.py.
+
+#include <unistd.h>
+
+#include <chrono>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <thread>
+
+#include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
+#include <std_msgs/msg/string.hpp>
+#include <trajectory_msgs/msg/joint_trajectory.hpp>
+
+using namespace std::chrono_literals;
+using Image = sensor_msgs::msg::Image;
+using String = std_msgs::msg::String;
+using Path = trajectory_msgs::msg::JointTrajectory;
+
+static std::string directory, name;
+static const size_t BYTES = 256 * 8192;
+
+static void note(const std::string & what, const std::string & text = "")
+{
+  std::ofstream(directory + "/" + name + "." + what, std::ios::app) << text << "\n";
+}
+
+static String text(const std::string & who, int n)
+{
+  String message;
+  message.data = who + " " + std::to_string(n);
+  return message;
+}
+
+static Path path(const std::string & who, int n)
+{
+  Path message;
+  message.header.stamp.sec = n;
+  message.header.stamp.nanosec = 7;
+  message.header.frame_id = who;
+  message.joint_names = {who, "j1"};
+  for (int shift : {0, 1}) {
+    trajectory_msgs::msg::JointTrajectoryPoint point;
+    point.positions = {double(n), n + 0.5};
+    point.accelerations = {-double(n)};
+    point.time_from_start.sec = -n - shift;
+    point.time_from_start.nanosec = n;
+    message.points.push_back(point);
+  }
+  return message;
+}
+
+static Image image(const std::string & who, int n)
+{
+  Image message;
+  message.header.frame_id = who;
+  message.height = 1;
+  message.width = n;
+  message.encoding = "mono8";
+  message.is_bigendian = 1;
+  message.step = BYTES;
+  message.data.resize(BYTES);
+  for (size_t i = 0; i < BYTES; ++i) {
+    message.data[i] = static_cast<uint8_t>(i * 7 + n);
+  }
+  return message;
+}
+
+static void heard(const std::string & topic, const std::string & who, int n, bool right)
+{
+  note("heard", (right ? "" : "BAD ") + topic + " " + who + " " + std::to_string(n));
+}
+
+int main(int argc, char ** argv)
+{
+  if (argc < 4) {
+    return 2;
+  }
+  const std::string mode = argv[1];
+  directory = argv[2];
+  name = argv[3];
+  rclcpp::init(argc, argv);
+  auto node = std::make_shared<rclcpp::Node>(name);
+  RCLCPP_INFO(node->get_logger(), "this line goes to /rosout");
+  const auto latched = rclcpp::QoS(1).transient_local();
+  std::vector<std::shared_ptr<void>> keep;
+
+  if (mode == "talk") {
+    auto texts = node->create_publisher<String>("/text", 10);
+    auto paths = node->create_publisher<Path>("/path", 10);
+    auto images = node->create_publisher<Image>("/image", 10);
+    auto n = std::make_shared<int>(0);
+    keep.push_back(node->create_wall_timer(50ms, [=]() {
+      ++*n;
+      texts->publish(text(name, *n));
+      paths->publish(path(name, *n));
+      if (*n % 10 == 0) {
+        images->publish(image(name, *n));
+      }
+    }));
+  } else if (mode == "listen") {
+    keep.push_back(node->create_subscription<String>("/text", 10, [](const String & message) {
+      std::istringstream words(message.data);
+      std::string who;
+      int n = 0;
+      words >> who >> n;
+      heard("text", who, n, message == text(who, n));
+    }));
+    keep.push_back(node->create_subscription<Path>("/path", 10, [](const Path & message) {
+      const int n = message.header.stamp.sec;
+      const auto & who = message.header.frame_id;
+      heard("path", who, n, message == path(who, n));
+    }));
+    keep.push_back(node->create_subscription<Image>("/image", 10, [](const Image & message) {
+      const int n = message.width;
+      const auto & who = message.header.frame_id;
+      heard("image", who, n, message == image(who, n));
+    }));
+  } else if (mode == "latch") {
+    auto publisher = node->create_publisher<String>("/map", latched);
+    String message;
+    message.data = name + " map";
+    publisher->publish(message);
+    keep.push_back(publisher);
+  } else if (mode == "late") {
+    std::this_thread::sleep_for(1500ms);
+    for (const char * turn : {"first", "second", ""}) {
+      auto got = std::make_shared<std::string>("nothing");
+      auto subscription = node->create_subscription<String>(
+        "/map", latched, [got](const String & message) {*got = message.data;});
+      if (!*turn) {
+        keep.push_back(subscription);
+        break;
+      }
+      const auto end = std::chrono::steady_clock::now() + 10s;
+      while (*got == "nothing" && std::chrono::steady_clock::now() < end && rclcpp::ok()) {
+        rclcpp::spin_some(node);
+        std::this_thread::sleep_for(20ms);
+      }
+      note("heard", std::string(turn) + " " + *got);
+    }
+  } else if (mode == "undeclared") {
+    keep.push_back(node->create_publisher<String>("/secret", 10));
+  } else if (mode == "hang") {
+    keep.push_back(node->create_subscription<String>("/text", 10, [](const String &) {
+      note("hung");
+      for (;;) {
+        std::this_thread::sleep_for(1s);
+      }
+    }));
+  } else if (mode == "farewell") {
+    // What a pre-shutdown callback publishes still goes out; nothing after it does.
+    auto publisher = node->create_publisher<String>("/text", 10);
+    node->get_node_base_interface()->get_context()->add_pre_shutdown_callback([publisher]() {
+      publisher->publish(text("farewell", 1));
+    });
+    keep.push_back(publisher);
+  } else {
+    return 2;
+  }
+  note("pid", std::to_string(getpid()));
+  rclcpp::spin(node);
+  note("clean");
+  rclcpp::shutdown();
+  return 0;
+}

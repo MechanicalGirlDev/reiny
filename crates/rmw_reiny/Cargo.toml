@@ -34,8 +34,19 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# The native module and the deployments of the container tests.
+reiny = { path = "../reiny" }
+reiny-build = { path = "../reiny-build", default-features = false, features = ["descriptors"] }
+reiny-engine-zenoh = { path = "../reiny-engine-zenoh" }
+anyhow.workspace = true
+libc = "0.2"
 prost.workspace = true
+protoc-bin-vendored.workspace = true
+serde_json = "1"
 tempfile = "3"
+tokio.workspace = true
+# The test router listens on port 0 and asks where, an unstable interface.
+zenoh = { workspace = true, features = ["unstable"] }
 
 [lints]
 workspace = true
