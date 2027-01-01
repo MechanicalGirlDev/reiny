@@ -1,17 +1,65 @@
 # Changelog
 
-## Unreleased
+## 0.13.2 - 2027-01-01
 
-- **Behavior change:** On Linux a new deployment owner can end verified leftovers at the start gate. Put the robot in a safe pose before running `reiny apply` after an owner has died; ending a driver can make the robot fall. Restarts and replacements by a live owner still only wait and refuse.
+`reiny stop` and `reiny apply` now end the processes that a dead deployment owner left behind
+(Linux). Apart from that there are small fixes and updated dependencies.
 
-- **Behavior change:** `reiny stop` now ends verified Linux leftovers of a dead owner and exits 0 if they all end. Without a live owner it exits 1 if there is nothing to stop, or something remains or cannot be verified. A confirmed stop still prints the owner status and succeeds unless a verified leftover remains running.
+### Before you update
 
-- `reiny` now requires `tracing-subscriber` 0.3.16 or newer for `log_internal_errors`.
+Coming from 0.12.5 or before, follow the steps of 0.13.0 below instead, with this release in
+place of 0.13.0. Coming from 0.13.0 or 0.13.1:
+
+1. Bring the robot to a safe posture, then stop every deployment with `reiny stop`.
+2. Update the CLI.
+3. Build every component host of the deployment again with reiny 0.13.2 (`cargo update` where a
+   `Cargo.lock` pins an older release), those in Python with the `component_process_protocol.py`
+   of this release: an owner accepts only hosts of exactly its own release. Modules built with
+   0.13.0 or 0.13.1 can stay. A program that owns component hosts itself (`ProcessStepOwner`) and
+   those hosts stay on one release: leave both, or build both again.
+4. Make prepared files again with `reiny prepare`: one from an older release is refused. Make
+   bundles again with `reiny bundle`: a bundle carries its own launcher.
+5. `reiny apply`.
+
+### Changed behaviour
+
+Both apply only after the owner has died, for example by `kill -KILL` or for lack of memory.
+Ending a driver can make a standing robot fall: **put the robot in a safe pose first.**
+
+- `reiny apply` and `reiny run` (Linux) say at once that processes of the previous run are left,
+  end those that they can verify after 5 s and then start. Before, they waited 8 s and refused.
+  They still refuse at 8 s if something remains or cannot be verified. A restart or a
+  replacement by a living owner ends nothing, as before.
+- `reiny stop` (Linux) ends what it can verify and says what it ended and how. It first waits up
+  to 2 s, or 5 s for a deployment of component hosts, for the processes to end by themselves. It
+  exits 0 if all of them ended; before, it exited 1 and ended nothing. Without a living owner it
+  still exits 1 if there was nothing to stop, or if something remains or cannot be verified.
+- After an owner confirmed the stop, `reiny stop` also looks for leftovers. It prints the status
+  on stdout as before, and exits 1 only if a verified leftover could not be ended.
+
+A process that left the process group of its module is only named, never ended. On macOS,
+`reiny stop` only names leftovers; on Windows it does not look for them.
+
+### Fixed
+
 - `reiny-build` builds without default features, with or without `descriptors`.
-- A failed fetch of an abbreviated Git commit ID now suggests using the full ID.
-- `reiny status <file>` warns on stderr if the file declares a different deployment from the state shown.
-- Git fetches keep a nonempty `GIT_SSH_COMMAND` and append `-oBatchMode=yes`.
+- Git fetches keep a nonempty `GIT_SSH_COMMAND` and append `-oBatchMode=yes`. Before, the
+  variable was replaced; the command has to accept `-o`.
+- A failed fetch of an abbreviated Git commit ID suggests using the full ID.
+- `reiny status <file>` warns on stderr if the file declares a different deployment from the
+  state shown.
 - `reiny bundle` warns when it copies an earlier bundle from a module source tree.
+- `reiny` requires `tracing-subscriber` 0.3.16 or newer, which `log_internal_errors` needs.
+
+### Known limits
+
+Those of 0.13.1 stay. In addition:
+
+- A helper that called `setsid` and closed every inherited descriptor is not found, so a second
+  driver can start beside it.
+- `reiny stop` chooses between 2 s and 5 s by the last saved state. If the owner dies while a
+  deployment changes between ordinary modules and component hosts, that state can be of the other
+  kind: a host may then get only 2 s, or an ordinary module up to 5 s.
 
 ## 0.13.1 - 2026-12-31
 
