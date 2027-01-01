@@ -2,10 +2,13 @@
 
 ## Unreleased
 
+### Added
+
 - Add experimental ROS 2 leaf declarations and per-call `undeclared_topics: open`.
   Launching a declared ROS node requires the unreleased `rmw_reiny`.
 - **Breaking for Rust code that builds these values itself:** `reiny_launch::RunSpec` and
   `reiny_core::bindings::Leaf` have a new field `ros`; write `ros: None`.
+- `reiny-ros-map` maps ROS message shapes and converts CDR and protobuf without a ROS installation.
 
 ### Fixed
 
