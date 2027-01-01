@@ -10,7 +10,8 @@
 //! Alignment starts after the header and padding bytes are unspecified. The reader
 //! accepts the header's announced tail padding (0–3 bytes) or, with zero options,
 //! exactly enough otherwise-unannounced bytes to reach a four-byte boundary. Other
-//! trailing bytes and encapsulations are errors. Output is little-endian with zero
+//! trailing bytes and encapsulations are errors; [`cdr_buffer_to_proto`] ignores what
+//! follows the message. Output is little-endian with zero
 //! alignment bytes and no tail padding. An empty ROS message has one synthetic CDR
 //! byte, ignored on read and written as zero; it has no protobuf fields. A zero
 //! CDR string length also denotes an empty string; output uses a NUL terminator.
@@ -58,7 +59,7 @@ mod schema;
 mod shape;
 mod wire;
 
-pub use cdr::{cdr_to_proto, proto_to_cdr};
+pub use cdr::{cdr_buffer_to_proto, cdr_to_proto, proto_to_cdr};
 pub use schema::{file_descriptor_set, proto_source};
 pub use shape::{FieldKind, FieldShape, MessageShape};
 

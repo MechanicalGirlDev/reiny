@@ -7,16 +7,32 @@ use crate::{
 /// Convert CDR1 with a four-byte encapsulation header to protobuf.
 /// Accepts both byte orders; CDR alignment starts after the header.
 pub fn cdr_to_proto(shape: &MessageShape<'_>, bytes: &[u8]) -> Result<Vec<u8>> {
+    let (out, rest, implicit_padding) = convert(shape, bytes)?;
+    if rest != 0 && rest != implicit_padding {
+        return Err(Error::new("trailing CDR bytes").at(shape.name));
+    }
+    Ok(out)
+}
+
+/// As [`cdr_to_proto`], for a buffer that may go on behind the message. What follows the last
+/// field is ignored. `rmw_serialize` of `rmw_fastrtps_cpp` gives such buffers: their length is an
+/// upper estimate, and the bytes after the message are uninitialized.
+pub fn cdr_buffer_to_proto(shape: &MessageShape<'_>, bytes: &[u8]) -> Result<Vec<u8>> {
+    convert(shape, bytes).map(|(out, ..)| out)
+}
+
+/// The protobuf, how many bytes are left, and how many may be left as unannounced padding.
+fn convert(shape: &MessageShape<'_>, bytes: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
     let (mut input, announced_padding) = Cdr::new(bytes).map_err(|error| error.at(shape.name))?;
     ordered_shapes(shape)?;
     let mut out = Vec::new();
     encode(shape, &mut input, &mut out).map_err(|error| error.at(shape.name))?;
-    let consumed = input.position();
-    let implicit_padding = announced_padding == 0 && input.rest.len() == padding(consumed, 4);
-    if !input.rest.is_empty() && !implicit_padding {
-        return Err(Error::new("trailing CDR bytes").at(shape.name));
-    }
-    Ok(out)
+    let implicit_padding = if announced_padding == 0 {
+        padding(input.position(), 4)
+    } else {
+        0
+    };
+    Ok((out, input.rest.len(), implicit_padding))
 }
 
 /// Convert protobuf to little-endian CDR1, with zero alignment padding.

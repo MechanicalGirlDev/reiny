@@ -1,6 +1,8 @@
 //! Wire contracts independent of ROS.
 #![allow(clippy::unwrap_used)]
-use reiny_ros_map::{FieldKind as K, FieldShape, MessageShape, cdr_to_proto, proto_to_cdr};
+use reiny_ros_map::{
+    FieldKind as K, FieldShape, MessageShape, cdr_buffer_to_proto, cdr_to_proto, proto_to_cdr,
+};
 
 fn shape(kind: K<'_>) -> MessageShape<'_> {
     MessageShape {
@@ -29,6 +31,20 @@ fn both_endiannesses() {
     assert_eq!(cdr_to_proto(&shape, &le).unwrap(), [8, 1, 16, 5]);
     assert_eq!(cdr_to_proto(&shape, &be).unwrap(), [8, 1, 16, 5]);
     assert_eq!(proto_to_cdr(&shape, &[8, 1, 16, 5]).unwrap(), le);
+}
+
+// `rmw_serialize` reports 16 bytes too many for one empty `JointTrajectoryPoint`.
+#[test]
+fn a_buffer_may_go_on_behind_the_message() {
+    let shape = shape(K::UInt32);
+    let message = [0, 1, 0, 0, 7, 0, 0, 0];
+    for extra in [0, 1, 3, 4, 16, 156] {
+        let mut buffer = message.to_vec();
+        buffer.resize(message.len() + extra, 0xaa);
+        assert_eq!(cdr_buffer_to_proto(&shape, &buffer).unwrap(), [8, 7]);
+        assert_eq!(cdr_to_proto(&shape, &buffer).is_ok(), extra == 0, "{extra}");
+    }
+    assert!(cdr_buffer_to_proto(&shape, &message[..7]).is_err());
 }
 
 #[test]
