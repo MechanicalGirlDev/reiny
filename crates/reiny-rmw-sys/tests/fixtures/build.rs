@@ -1,5 +1,6 @@
 use std::{
     fs,
+    os::unix::fs::{DirBuilderExt as _, PermissionsExt as _},
     path::PathBuf,
     process::{Command, Output},
 };
@@ -10,8 +11,15 @@ impl Scratch {
     pub(crate) fn new(case: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("reiny-rmw-sys-{}-{case}", std::process::id()));
-        fs::create_dir(&path).expect("create test's private scratch directory");
-        Self(path)
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .expect("create test's private scratch directory");
+        let scratch = Self(path);
+        // Creation grants no access to others. Restore owner bits masked by the umask.
+        fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700))
+            .expect("set exact scratch directory permissions");
+        scratch
     }
 }
 

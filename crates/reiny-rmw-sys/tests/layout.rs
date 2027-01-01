@@ -88,6 +88,18 @@ fn every_complete_binding_has_a_layout_case() {
     }
 }
 
+#[test]
+fn scratch_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = build::Scratch::new("permissions");
+    let mode = fs::metadata(&scratch.0)
+        .expect("read scratch directory metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o700);
+}
+
 fn check_layouts(layouts: &[Layout], cpp: bool) {
     let (compiler, source, language, align) = if cpp {
         ("c++", "probe.cpp", "-std=c++17", "alignof")
@@ -102,6 +114,10 @@ fn check_layouts(layouts: &[Layout], cpp: bool) {
     }
     program.push_str("\nint main(void) {\n");
     let mut expected = Vec::new();
+    if !cpp {
+        program.push_str("printf(\"%zu\\n\", (size_t)RMW_DEFAULT_DOMAIN_ID);\n");
+        expected.push(("RMW_DEFAULT_DOMAIN_ID".into(), RMW_DEFAULT_DOMAIN_ID));
+    }
     for case in layouts {
         let name = case.rust_name;
         let c = case.c_name;
@@ -144,6 +160,7 @@ fn check_layouts(layouts: &[Layout], cpp: bool) {
 #[ignore = "requires the installed Jazzy C headers and compiler"]
 fn jazzy_c_layout_and_signatures() {
     check_layouts(C, false);
+    assert_eq!(RMW_DEFAULT_DOMAIN_ID, usize::MAX);
     assert_eq!(size_of::<rmw_init_options_t>(), 168);
     assert_eq!(offset_of!(rmw_init_options_t, enclave), 112);
     assert_eq!(size_of::<rmw_context_t>(), 200);

@@ -9,6 +9,10 @@
 //! upstream function's ownership, validity, and threading rules. Do not create
 //! Rust references into memory that ROS may change.
 //!
+//! Never call the callbacks in the C++ introspection (`_cpp`) tables from Rust.
+//! They can throw C++ exceptions through their non-unwinding `extern "C"` pointers.
+//! Read only the metadata, such as names, kinds, bounds and offsets.
+//!
 //! For a Rust RMW implementation, contain panics inside each exported `extern "C"`
 //! entry point (and callback) with `catch_unwind` and return the appropriate error
 //! value. If state cannot safely be recovered, abort instead of resuming the call.
@@ -27,6 +31,13 @@ mod opaque;
 /// Jazzy C ABI, including metadata for C and C++ message and service introspection.
 ///
 /// Generated from the installed ROS headers. Their API contracts also apply here.
+///
+/// # C++ introspection
+///
+/// Never call the callbacks in the C++ introspection (`_cpp`) tables from Rust,
+/// including the init, fini, resize and assign functions. A C++ exception escaping
+/// through their `extern "C"` ABI is undefined behavior. Use the tables only to read
+/// metadata such as names, kinds, bounds and offsets.
 #[cfg(all(
     feature = "jazzy",
     target_os = "linux",

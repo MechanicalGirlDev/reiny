@@ -17,5 +17,16 @@ SIG(rcutils_uint8_array_resize, rcutils_ret_t, rcutils_uint8_array_t *, size_t);
 SIG(rcutils_string_array_init, rcutils_ret_t, rcutils_string_array_t *, size_t, const rcutils_allocator_t *);
 SIG(rcutils_string_array_fini, rcutils_ret_t, rcutils_string_array_t *);
 
+SIG(rmw_get_zero_initialized_init_options, rmw_init_options_t, void);
+SIG(rmw_get_zero_initialized_discovery_options, rmw_discovery_options_t, void);
+SIG(rmw_discovery_options_init, rmw_ret_t, rmw_discovery_options_t *, size_t, rcutils_allocator_t *);
+SIG(rmw_discovery_options_copy, rmw_ret_t, const rmw_discovery_options_t *, rcutils_allocator_t *, rmw_discovery_options_t *);
+SIG(rmw_discovery_options_fini, rmw_ret_t, rmw_discovery_options_t *);
+SIG(rmw_get_default_security_options, rmw_security_options_t, void);
+SIG(rmw_get_zero_initialized_security_options, rmw_security_options_t, void);
+SIG(rmw_security_options_copy, rmw_ret_t, const rmw_security_options_t *, const rcutils_allocator_t *, rmw_security_options_t *);
+SIG(rmw_security_options_fini, rmw_ret_t, rmw_security_options_t *, const rcutils_allocator_t *);
+SIG(rcutils_strdup, char *, const char *, rcutils_allocator_t);
+
 _Static_assert(RMW_DEFAULT_DOMAIN_ID == SIZE_MAX, "default domain sentinel");
 _Static_assert(RMW_RET_UNSUPPORTED == 3, "RMW_RET_UNSUPPORTED");

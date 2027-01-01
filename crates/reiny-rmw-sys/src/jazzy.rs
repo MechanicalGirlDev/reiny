@@ -84,6 +84,12 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn rcutils_reset_error();
 }
+unsafe extern "C" {
+    pub fn rcutils_strdup(
+        str_: *const ::core::ffi::c_char,
+        allocator: rcutils_allocator_t,
+    ) -> *mut ::core::ffi::c_char;
+}
 #[repr(C)]
 pub struct rcutils_string_array_s {
     pub size: usize,
@@ -127,6 +133,48 @@ unsafe extern "C" {
         uint8_array: *mut rcutils_uint8_array_t,
         new_size: usize,
     ) -> rcutils_ret_t;
+}
+pub type rmw_ret_t = i32;
+pub const RMW_AUTOMATIC_DISCOVERY_RANGE_NOT_SET: rmw_automatic_discovery_range_e = 0;
+pub const RMW_AUTOMATIC_DISCOVERY_RANGE_OFF: rmw_automatic_discovery_range_e = 1;
+pub const RMW_AUTOMATIC_DISCOVERY_RANGE_LOCALHOST: rmw_automatic_discovery_range_e = 2;
+pub const RMW_AUTOMATIC_DISCOVERY_RANGE_SUBNET: rmw_automatic_discovery_range_e = 3;
+pub const RMW_AUTOMATIC_DISCOVERY_RANGE_SYSTEM_DEFAULT: rmw_automatic_discovery_range_e = 4;
+pub type rmw_automatic_discovery_range_e = ::core::ffi::c_uint;
+pub use self::rmw_automatic_discovery_range_e as rmw_automatic_discovery_range_t;
+#[repr(C)]
+pub struct rmw_peer_address_s {
+    pub peer_address: [::core::ffi::c_char; 256usize],
+}
+pub type rmw_peer_address_t = rmw_peer_address_s;
+#[repr(C)]
+pub struct rmw_discovery_options_s {
+    pub automatic_discovery_range: rmw_automatic_discovery_range_t,
+    pub static_peers: *mut rmw_peer_address_t,
+    pub static_peers_count: usize,
+    pub allocator: rcutils_allocator_t,
+}
+pub type rmw_discovery_options_t = rmw_discovery_options_s;
+unsafe extern "C" {
+    pub fn rmw_get_zero_initialized_discovery_options() -> rmw_discovery_options_t;
+}
+unsafe extern "C" {
+    pub fn rmw_discovery_options_init(
+        discovery_options: *mut rmw_discovery_options_t,
+        size: usize,
+        allocator: *mut rcutils_allocator_t,
+    ) -> rmw_ret_t;
+}
+unsafe extern "C" {
+    pub fn rmw_discovery_options_copy(
+        src: *const rmw_discovery_options_t,
+        allocator: *mut rcutils_allocator_t,
+        dst: *mut rmw_discovery_options_t,
+    ) -> rmw_ret_t;
+}
+unsafe extern "C" {
+    pub fn rmw_discovery_options_fini(discovery_options: *mut rmw_discovery_options_t)
+    -> rmw_ret_t;
 }
 #[repr(C)]
 pub struct rosidl_runtime_c__String {
@@ -175,27 +223,6 @@ pub struct rosidl_message_type_support_t {
     pub get_type_description_sources_func: rosidl_message_get_type_description_sources_function,
 }
 pub type rcutils_time_point_value_t = i64;
-pub type rmw_ret_t = i32;
-pub const RMW_AUTOMATIC_DISCOVERY_RANGE_NOT_SET: rmw_automatic_discovery_range_e = 0;
-pub const RMW_AUTOMATIC_DISCOVERY_RANGE_OFF: rmw_automatic_discovery_range_e = 1;
-pub const RMW_AUTOMATIC_DISCOVERY_RANGE_LOCALHOST: rmw_automatic_discovery_range_e = 2;
-pub const RMW_AUTOMATIC_DISCOVERY_RANGE_SUBNET: rmw_automatic_discovery_range_e = 3;
-pub const RMW_AUTOMATIC_DISCOVERY_RANGE_SYSTEM_DEFAULT: rmw_automatic_discovery_range_e = 4;
-pub type rmw_automatic_discovery_range_e = ::core::ffi::c_uint;
-pub use self::rmw_automatic_discovery_range_e as rmw_automatic_discovery_range_t;
-#[repr(C)]
-pub struct rmw_peer_address_s {
-    pub peer_address: [::core::ffi::c_char; 256usize],
-}
-pub type rmw_peer_address_t = rmw_peer_address_s;
-#[repr(C)]
-pub struct rmw_discovery_options_s {
-    pub automatic_discovery_range: rmw_automatic_discovery_range_t,
-    pub static_peers: *mut rmw_peer_address_t,
-    pub static_peers_count: usize,
-    pub allocator: rcutils_allocator_t,
-}
-pub type rmw_discovery_options_t = rmw_discovery_options_s;
 pub const RMW_LOCALHOST_ONLY_DEFAULT: rmw_localhost_only_e = 0;
 pub const RMW_LOCALHOST_ONLY_ENABLED: rmw_localhost_only_e = 1;
 pub const RMW_LOCALHOST_ONLY_DISABLED: rmw_localhost_only_e = 2;
@@ -211,6 +238,25 @@ pub struct rmw_security_options_s {
     pub security_root_path: *mut ::core::ffi::c_char,
 }
 pub type rmw_security_options_t = rmw_security_options_s;
+unsafe extern "C" {
+    pub fn rmw_get_zero_initialized_security_options() -> rmw_security_options_t;
+}
+unsafe extern "C" {
+    pub fn rmw_get_default_security_options() -> rmw_security_options_t;
+}
+unsafe extern "C" {
+    pub fn rmw_security_options_copy(
+        src: *const rmw_security_options_t,
+        allocator: *const rcutils_allocator_t,
+        dst: *mut rmw_security_options_t,
+    ) -> rmw_ret_t;
+}
+unsafe extern "C" {
+    pub fn rmw_security_options_fini(
+        security_options: *mut rmw_security_options_t,
+        allocator: *const rcutils_allocator_t,
+    ) -> rmw_ret_t;
+}
 #[repr(C)]
 pub struct rmw_init_options_impl_s {
     _unused: [u8; 0],
