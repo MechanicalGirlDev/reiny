@@ -3459,6 +3459,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "reiny-rmw-sys"
+version = "0.13.2"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "reiny-ros2"
 version = "0.13.2"
 dependencies = [
