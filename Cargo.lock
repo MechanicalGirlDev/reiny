@@ -3466,6 +3466,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "reiny-ros-map"
+version = "0.13.2"
+dependencies = [
+ "prost",
+ "prost-reflect",
+ "prost-types",
+ "protoc-bin-vendored",
+ "reiny-build",
+ "serde_json",
+]
+
+[[package]]
 name = "reiny-ros2"
 version = "0.13.2"
 dependencies = [

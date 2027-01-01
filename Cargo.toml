@@ -14,6 +14,7 @@ members = [
     "crates/reiny-engine-iceoryx2",
     "crates/reiny-rmw-sys",
     "crates/reiny-ros2",
+    "crates/reiny-ros-map",
     "crates/reiny-ffi",
 ]
 # Everyday SDK, CLI, and codegen development. Supporting libraries are built as
