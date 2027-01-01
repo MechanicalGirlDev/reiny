@@ -2,7 +2,7 @@
 //! it and stays open until the process ends: a node that creates a subscription again must not
 //! withdraw its readiness. Several endpoints on one topic share its port.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,7 +15,8 @@ use super::message::MessageType;
 use super::module::Module;
 use super::waiting::{Queue, lock};
 
-/// Names a publisher, here and in every other process: made from its port.
+/// Names a port, here and in every other process. reiny carries no identity below that, so all
+/// publishers of one topic in a leaf have the same.
 pub(crate) type Gid = [u8; 16];
 
 pub(crate) struct Sample {
@@ -27,11 +28,17 @@ pub(crate) struct Sample {
     pub(crate) received: u64,
 }
 
+/// What one subscription has not taken yet.
+pub(crate) type Samples = Queue<Arc<Sample>>;
+
 #[derive(Default)]
 pub(crate) struct Ports {
     outputs: Mutex<BTreeMap<String, Arc<Output>>>,
     inputs: Mutex<BTreeMap<String, Arc<Input>>>,
     announced: AtomicBool,
+    /// The ports read by the inputs of this leaf that somebody publishes on now.
+    alive: Mutex<BTreeSet<Gid>>,
+    watches: Mutex<Vec<Guard>>,
 }
 
 /// The type that a port was opened with. A later endpoint on it needs the same.
@@ -44,6 +51,9 @@ struct Opened {
 pub(crate) struct Output {
     opened: Opened,
     pub(crate) publisher: DeclaredPublisher,
+    /// What its publishers tell the node, which is not the gid that readers see. rclcpp drops a
+    /// message with the gid of a publisher in its process, as delivered inside already; but what
+    /// comes over the bus never was: a leaf does not read a topic that it publishes on.
     pub(crate) gid: Gid,
 }
 
@@ -55,6 +65,63 @@ pub(crate) struct Input {
 }
 
 impl Module {
+    /// Follow the presence of everything that the inputs of this leaf read.
+    pub(crate) fn watch_sources(&'static self) -> anyhow::Result<()> {
+        for input in self.bindings.inputs.values() {
+            for source in &input.sources {
+                let (namespace, port) = (&source.namespace, &source.port);
+                let ty = &input.contract.type_name;
+                let key = Key::output(self.context.domain(), namespace, port, ty);
+                let gid = gid(namespace, port);
+                let follow = move |event| {
+                    let mut alive = lock(&self.ports.alive);
+                    match event {
+                        Presence::Joined(_) => alive.insert(gid),
+                        Presence::Left(_) => alive.remove(&gid),
+                    };
+                };
+                let watch = self.engine.watch_alive(&key, Box::new(follow))?;
+                lock(&self.ports.watches).push(watch);
+            }
+        }
+        Ok(())
+    }
+
+    /// How many publishers the declared `topic` has: of an output those of this process, of an
+    /// input the ports it reads that are present.
+    pub(crate) fn count_publishers(&self, topic: &str) -> usize {
+        let Some(port) = self.settings.topics.get(topic) else {
+            return 0;
+        };
+        if let Some(input) = self.bindings.inputs.get(port) {
+            let alive = lock(&self.ports.alive);
+            let sources = input.sources.iter();
+            let gids = sources.map(|source| gid(&source.namespace, &source.port));
+            return gids.filter(|gid| alive.contains(gid)).count();
+        }
+        // The map has one share of it, each publisher another.
+        let outputs = lock(&self.ports.outputs);
+        outputs
+            .get(port)
+            .map_or(0, |output| Arc::strong_count(output) - 1)
+    }
+
+    /// How many subscriptions the declared `topic` has. Who reads an output is not known: the
+    /// presence of an input does not say what it reads, and tools have none. So it is one,
+    /// "somebody may listen": a node that saves its work for nobody must not fall silent.
+    pub(crate) fn count_subscriptions(&self, topic: &str) -> usize {
+        let Some(port) = self.settings.topics.get(topic) else {
+            return 0;
+        };
+        if self.bindings.outputs.contains_key(port) {
+            return 1;
+        }
+        let inputs = lock(&self.ports.inputs);
+        inputs
+            .get(port)
+            .map_or(0, |input| lock(&input.readers.0).queues.len())
+    }
+
     /// The output `port` of this leaf, opened with `ty`.
     pub(crate) fn output(
         &'static self,
@@ -73,7 +140,7 @@ impl Module {
             let output = Arc::new(Output {
                 opened: Opened::new(self.engine.as_ref(), &key, ty)?,
                 publisher,
-                gid: gid(namespace, port),
+                gid: gid(namespace, &format!("{port}/publishers")),
             });
             outputs.insert(port.to_owned(), Arc::clone(&output));
             output
@@ -88,19 +155,20 @@ impl Module {
         port: &str,
         contract: &EndpointContract,
         ty: &MessageType,
-        queue: &Arc<Queue<Arc<Sample>>>,
+        queue: &Arc<Samples>,
+        ignored: Vec<Gid>,
     ) -> anyhow::Result<Arc<Input>> {
         let input = {
             let mut inputs = lock(&self.ports.inputs);
             if let Some(input) = inputs.get(port) {
                 input.opened.check(ty)?;
-                input.readers.add(queue);
+                input.readers.add(queue, ignored);
                 return Ok(Arc::clone(input));
             }
             let keeps = contract.replay == Replay::Last;
             let readers = Arc::new(Readers::new(keeps));
             // The first sample can arrive before the port is opened.
-            readers.add(queue);
+            readers.add(queue, ignored);
             let input = Arc::new(self.open_input(port, ty, readers, keeps)?);
             inputs.insert(port.to_owned(), Arc::clone(&input));
             input
@@ -180,10 +248,10 @@ impl Module {
 }
 
 impl Input {
-    pub(crate) fn leave(&self, queue: &Arc<Queue<Arc<Sample>>>) {
+    pub(crate) fn leave(&self, queue: &Arc<Samples>) {
         lock(&self.readers.0)
             .queues
-            .retain(|other| !Arc::ptr_eq(other, queue));
+            .retain(|(other, _)| !Arc::ptr_eq(other, queue));
     }
 }
 
@@ -220,7 +288,8 @@ impl Opened {
 struct Readers(Mutex<Reading>);
 
 struct Reading {
-    queues: Vec<Arc<Queue<Arc<Sample>>>>,
+    /// Each with the publishers that it does not want to hear.
+    queues: Vec<(Arc<Samples>, Vec<Gid>)>,
     latest: Option<BTreeMap<Gid, Arc<Sample>>>,
 }
 
@@ -232,12 +301,14 @@ impl Readers {
         }))
     }
 
-    fn add(&self, queue: &Arc<Queue<Arc<Sample>>>) {
+    fn add(&self, queue: &Arc<Samples>, ignored: Vec<Gid>) {
         let mut reading = lock(&self.0);
         for sample in reading.latest.iter().flat_map(BTreeMap::values) {
-            queue.push(Arc::clone(sample));
+            if !ignored.contains(&sample.gid) {
+                queue.push(Arc::clone(sample));
+            }
         }
-        reading.queues.push(Arc::clone(queue));
+        reading.queues.push((Arc::clone(queue), ignored));
     }
 
     fn hand_on(&self, envelope: RawEnvelope) {
@@ -251,8 +322,10 @@ impl Readers {
         if let Some(latest) = &mut reading.latest {
             latest.insert(sample.gid, Arc::clone(&sample));
         }
-        for queue in &reading.queues {
-            queue.push(Arc::clone(&sample));
+        for (queue, ignored) in &reading.queues {
+            if !ignored.contains(&sample.gid) {
+                queue.push(Arc::clone(&sample));
+            }
         }
     }
 
@@ -297,7 +370,7 @@ mod tests {
         }
     }
 
-    fn values(queue: &Queue<Arc<Sample>>) -> Vec<u8> {
+    fn values(queue: &Samples) -> Vec<u8> {
         std::iter::from_fn(|| queue.pop())
             .map(|sample| sample.payload[0])
             .collect()
@@ -307,13 +380,13 @@ mod tests {
     fn a_later_subscription_gets_the_latest_value_of_each_living_publisher() {
         let readers = Readers::new(true);
         let first = Arc::new(Queue::new(10));
-        readers.add(&first);
+        readers.add(&first, Vec::new());
         for (source, value) in [("a", 1), ("b", 2), ("a", 3), ("c", 4)] {
             readers.hand_on(envelope(source, value));
         }
         readers.forget(&gid("c", "out"));
         let second = Arc::new(Queue::new(10));
-        readers.add(&second);
+        readers.add(&second, Vec::new());
         readers.hand_on(envelope("b", 5));
         assert_eq!(values(&first), [1, 2, 3, 4, 5]);
         let mut late = values(&second);
@@ -326,9 +399,21 @@ mod tests {
         let readers = Readers::new(false);
         readers.hand_on(envelope("a", 1));
         let queue = Arc::new(Queue::new(10));
-        readers.add(&queue);
+        readers.add(&queue, Vec::new());
         readers.hand_on(envelope("a", 2));
         assert_eq!(values(&queue), [2]);
+    }
+
+    #[test]
+    fn an_ignored_publisher_pushes_nothing_out_of_the_queue() {
+        let readers = Readers::new(true);
+        readers.hand_on(envelope("own", 1));
+        let queue = Arc::new(Queue::new(1));
+        readers.add(&queue, vec![gid("own", "out")]);
+        readers.hand_on(envelope("other", 2));
+        readers.hand_on(envelope("own", 3));
+        assert_eq!(values(&queue), [2]);
+        assert_eq!(queue.dropped(), 0);
     }
 
     #[test]

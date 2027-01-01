@@ -138,6 +138,7 @@ fn start(path: &Path) -> anyhow::Result<&'static Module> {
     std::thread::Builder::new()
         .name("rmw_reiny-stop".into())
         .spawn(|| stop(module))?;
+    module.watch_sources()?;
     if module.bindings.inputs.is_empty() && module.bindings.outputs.is_empty() {
         module.announce()?;
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::context::Context;
-use super::ffi::{Fail, IDENTIFIER, data};
+use super::ffi::{Fail, IDENTIFIER, Result, data};
 use super::subscription::Subscription;
 use super::sys::{
     self, rmw_context_t, rmw_guard_condition_t, rmw_ret_t, rmw_time_t, rmw_wait_set_t,
@@ -22,10 +22,19 @@ struct Entries(*mut *mut c_void, usize);
 impl Entries {
     /// # Safety
     /// `set` is null or points to a live array struct, and `parts` reads its fields.
-    unsafe fn of<T>(set: *const T, parts: impl Fn(&T) -> (*mut *mut c_void, usize)) -> Self {
+    unsafe fn of<T>(
+        set: *const T,
+        parts: impl Fn(&T) -> (*mut *mut c_void, usize),
+    ) -> Result<Self> {
         // SAFETY: null or live by the caller's word.
         let (entries, count) = unsafe { set.as_ref() }.map_or((std::ptr::null_mut(), 0), parts);
-        Self(entries, if entries.is_null() { 0 } else { count })
+        let entries = Self(entries, count);
+        // SAFETY: the array is there and has `count` entries.
+        let is_null = |slot: *mut *mut c_void| unsafe { *slot }.is_null();
+        if count > 0 && (entries.0.is_null() || entries.slots().any(is_null)) {
+            return Err(Fail::invalid("an entry to wait for is null"));
+        }
+        Ok(entries)
     }
 
     fn slots(self) -> impl Iterator<Item = *mut *mut c_void> {
@@ -37,6 +46,7 @@ impl Entries {
 exports! {
     fn rmw_create_wait_set(
         context: *mut rmw_context_t,
+        // No limit: a wait set of rclcpp grows later, and rcl does not say so here.
         _max_conditions: usize,
     ) -> *mut rmw_wait_set_t {
         // SAFETY: null or a context.
@@ -70,15 +80,15 @@ exports! {
         let (subscriptions, guards, never, timeout) = unsafe {
             data(set)?;
             (
-                Entries::of(subscriptions, |set| (set.subscribers, set.subscriber_count)),
+                Entries::of(subscriptions, |set| (set.subscribers, set.subscriber_count))?,
                 Entries::of(guard_conditions, |set| {
                     (set.guard_conditions, set.guard_condition_count)
-                }),
+                })?,
                 // Services inside the process get no request; clients and events do not exist.
                 [
-                    Entries::of(services, |set| (set.services, set.service_count)),
-                    Entries::of(clients, |set| (set.clients, set.client_count)),
-                    Entries::of(events, |set| (set.events, set.event_count)),
+                    Entries::of(services, |set| (set.services, set.service_count))?,
+                    Entries::of(clients, |set| (set.clients, set.client_count))?,
+                    Entries::of(events, |set| (set.events, set.event_count))?,
                 ],
                 timeout.as_ref().map(duration),
             )

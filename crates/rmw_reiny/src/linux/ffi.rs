@@ -68,6 +68,19 @@ fn errors() -> Option<(SetError, ResetError)> {
     })
 }
 
+/// The error that a ROS function left behind, if there is one.
+pub(crate) fn error_text() -> Option<String> {
+    let ros = ros().ok()?;
+    // SAFETY: it copies the error state of this thread into a C string.
+    let text = unsafe {
+        let text = (ros.rcutils_get_error_string)();
+        CStr::from_ptr(text.str_.as_ptr())
+            .to_string_lossy()
+            .into_owned()
+    };
+    (text != "error not set").then_some(text)
+}
+
 /// Forget the error that a ROS function left behind.
 pub(crate) fn reset_error() {
     if let Some((_, reset)) = errors() {

@@ -16,7 +16,11 @@ crate-type = ["cdylib"]
 
 [features]
 # ROS 2 Jazzy. The binary interface differs between distributions, so there is no default.
-jazzy = ["reiny-rmw-sys/jazzy"]
+jazzy = ["dep:cc", "reiny-rmw-sys/jazzy"]
+
+[build-dependencies]
+# For `shim.cpp`, which is built with a distribution only.
+cc = { version = "1", optional = true }
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 reiny = { path = "../reiny" }

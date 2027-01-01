@@ -3522,6 +3522,7 @@ name = "rmw_reiny"
 version = "0.13.2"
 dependencies = [
  "anyhow",
+ "cc",
  "libc",
  "prost",
  "protoc-bin-vendored",

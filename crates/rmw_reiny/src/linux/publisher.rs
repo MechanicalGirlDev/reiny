@@ -85,7 +85,7 @@ exports! {
             }
             _ => Publisher {
                 topic: c_string(topic)?,
-                qos: qos::copy(asked),
+                qos: qos::inside(asked),
                 gid: gid(&node.path, topic),
                 bus: None,
             },
@@ -125,6 +125,18 @@ exports! {
             output.publisher.send(payload)?;
         }
         Ok(())
+    }
+
+    fn rmw_publisher_count_matched_subscriptions(
+        publisher: *const rmw_publisher_t,
+        count: *mut usize,
+    ) -> rmw_ret_t {
+        // SAFETY: null or a live publisher.
+        let publisher = unsafe { data(publisher)? };
+        // One or none: see `Module::count_subscriptions`.
+        let matched = usize::from(publisher.bus.is_some());
+        // SAFETY: null or writable.
+        unsafe { put(count, "count", matched) }
     }
 
     fn rmw_publisher_get_actual_qos(

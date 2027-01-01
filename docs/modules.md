@@ -142,25 +142,29 @@ configuration and arguments are written at the call in the root.
 This needs [`rmw_reiny`](../crates/rmw_reiny/README.md), built from source for ROS 2
 Jazzy and on the library path of the owner. It runs on zenoh only, and does not
 support services or `undeclared_topics: open` yet: a leaf with either fails at its
-start. Source the ROS installation before starting the owner. Point a `bin_dir` provider at the installed executables; the
-launcher stages the executable as it does for other modules.
+start. Source the ROS installation before starting the owner. Point a `bin_dir`
+provider at the installed executables; the launcher stages the executable as it does
+for other modules.
 
 ```yaml
 version: 5
 impl: {bin: lidar_node}
 out:
   scan: sensor_msgs.msg.LaserScan
-  enable: {type: std_srvs.srv.SetBool_Request, response: std_srvs.srv.SetBool_Response}
 ros:
   /scan: scan
-  /enable_motor: enable
 ```
 
-`ros` maps absolute topic or service names to ports. Name each port exactly once;
-an RPC server belongs in `out` and a client in `in`. `qos: command` and explicit
-input `buffer` are not allowed. At the root, a call to a ROS leaf may set
-`undeclared_topics: open` to opt out of strict mode for undeclared topics. Leave
-it out for strict mode. The leaf itself cannot set the mode.
+`ros` maps absolute topic names to ports. Name each port exactly once. `qos: command`
+and explicit input `buffer` are not allowed.
+
+Two things are accepted in the manifest and for later; today the node fails at its start:
+
+- A service, as in `enable: {type: std_srvs.srv.SetBool_Request, response:
+  std_srvs.srv.SetBool_Response}` with `/enable_motor: enable` under `ros`. A server
+  belongs in `out` and a client in `in`.
+- `undeclared_topics: open` at the call in the root, to opt out of strict mode for
+  undeclared topics. Leave it out for strict mode. The leaf itself cannot set the mode.
 
 A ROS leaf is one local executable, not a component or an SSH process host. It
 cannot delegate ports to owned children. Pass ROS parameters through the call's

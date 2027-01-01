@@ -11,7 +11,7 @@
 //!            v                                                       how it is waited for: waiting
 //!        module (engine, ModuleContext, ready, stop)
 //!            v
-//!        ports (one reiny port per declared topic), message (ROS <-> protobuf)
+//!        ports (one reiny port per declared topic), message (ROS <-> protobuf), shim (C++ calls)
 //! ```
 //!
 //! The crate is empty without a distribution feature and outside Linux.
@@ -35,6 +35,7 @@ mod linux {
     mod publisher;
     mod qos;
     mod service;
+    mod shim;
     mod subscription;
     mod wait_set;
     mod waiting;

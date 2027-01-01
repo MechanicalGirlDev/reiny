@@ -45,37 +45,43 @@ fn executables() -> &'static Path {
         let native = built().join("examples/native");
         run(Command::new("install").arg(native).arg(bin.join("native")));
         let ros = PathBuf::from(std::env::var("AMENT_PREFIX_PATH").expect("source ROS first"));
-        let mut compile = Command::new("g++");
-        compile
-            .args(["-std=c++17", "-O1", "-o"])
-            .arg(bin.join("cpp"));
-        compile.arg(sources().join("nodes/node.cpp"));
-        for package in std::fs::read_dir(ros.join("include")).unwrap() {
-            compile.arg("-I").arg(package.unwrap().path());
+        for (program, source) in [("cpp", "node.cpp"), ("direct", "direct.cpp")] {
+            let mut compile = Command::new("g++");
+            compile
+                .args(["-std=c++17", "-O1", "-o"])
+                .arg(bin.join(program));
+            compile.arg(sources().join("nodes").join(source));
+            for package in std::fs::read_dir(ros.join("include")).unwrap() {
+                compile.arg("-I").arg(package.unwrap().path());
+            }
+            compile.arg("-L").arg(ros.join("lib"));
+            for library in [
+                "rclcpp",
+                "rcl",
+                "rmw_implementation",
+                "rmw",
+                "rcutils",
+                "rcpputils",
+                "tracetools",
+                "rosidl_runtime_c",
+                "rosidl_typesupport_c",
+                "rosidl_typesupport_cpp",
+                "std_msgs__rosidl_typesupport_cpp",
+                "std_msgs__rosidl_typesupport_c",
+                "std_msgs__rosidl_generator_c",
+                "std_srvs__rosidl_typesupport_cpp",
+                "rcl_interfaces__rosidl_typesupport_c",
+                "rcl_interfaces__rosidl_generator_c",
+                "sensor_msgs__rosidl_typesupport_cpp",
+                "trajectory_msgs__rosidl_typesupport_cpp",
+                "builtin_interfaces__rosidl_typesupport_cpp",
+                "statistics_msgs__rosidl_typesupport_cpp",
+                "libstatistics_collector",
+            ] {
+                compile.arg(format!("-l{library}"));
+            }
+            run(&mut compile);
         }
-        compile.arg("-L").arg(ros.join("lib"));
-        compile.args([
-            "-lrclcpp",
-            "-lrcl",
-            "-lrmw",
-            "-lrcutils",
-            "-lrcpputils",
-            "-ltracetools",
-        ]);
-        compile.args(["-lrosidl_runtime_c", "-lrosidl_typesupport_cpp"]);
-        for package in [
-            "std_msgs",
-            "sensor_msgs",
-            "trajectory_msgs",
-            "builtin_interfaces",
-        ] {
-            compile.arg(format!("-l{package}__rosidl_typesupport_cpp"));
-        }
-        compile.args([
-            "-llibstatistics_collector",
-            "-lstatistics_msgs__rosidl_typesupport_cpp",
-        ]);
-        run(&mut compile);
         for kind in ["py", "cpp", "native"] {
             // As a program that the background of a script starts: SIGINT is ignored.
             let script = bin.join(format!("{kind}-ignoring.sh"));
@@ -144,7 +150,13 @@ impl Module {
     pub(crate) fn input(mut self, port: &'static str, ty: impl Into<Value>, from: &[&str]) -> Self {
         let from = from
             .iter()
-            .map(|module| format!("{module}.{port}"))
+            .map(|from| {
+                if from.contains('.') {
+                    (*from).to_owned()
+                } else {
+                    format!("{from}.{port}")
+                }
+            })
             .collect();
         self.ports.push((port, ty.into(), Some(from)));
         self

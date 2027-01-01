@@ -52,7 +52,7 @@ exports! {
         say_what_stays_inside(node.module);
         let service = Box::new(Service {
             name: c_string(name)?,
-            qos: qos::copy(asked),
+            qos: qos::inside(asked),
         });
         Ok(Box::into_raw(Box::new(rmw_service_t {
             implementation_identifier: IDENTIFIER.as_ptr(),

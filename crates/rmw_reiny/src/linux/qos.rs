@@ -4,10 +4,13 @@
 //! endpoint is created, with the reason. Reliable never becomes a send that blocks: that would
 //! delay a stop.
 
+use std::ffi::c_char;
+
 use reiny::bindings::{EndpointContract, QosProfile, Replay, Retention};
 
+use super::ffi::{present, put};
 use super::names::Direction;
-use super::sys::{self, rmw_qos_profile_t as Qos, rmw_time_t};
+use super::sys::{self, rmw_qos_profile_t as Qos, rmw_ret_t, rmw_time_t};
 
 /// The queue of a subscription that keeps all or leaves it open: that of every reiny input.
 pub(crate) const KEEP_ALL: usize = 256;
@@ -21,8 +24,58 @@ pub(crate) fn copy(qos: &Qos) -> Qos {
     }
 }
 
+/// What was left open is for ever.
 fn time(time: &rmw_time_t) -> rmw_time_t {
-    rmw_time_t { ..*time }
+    if is_finite(time) {
+        return rmw_time_t { ..*time };
+    }
+    rmw_time_t {
+        sec: 9_223_372_036,
+        nsec: 854_775_807,
+    }
+}
+
+/// The quality of service of an endpoint that stays inside the process: what the node asked for,
+/// and the values of an open port for what it left open.
+pub(crate) fn inside(asked: &Qos) -> Qos {
+    let mut qos = copy(asked);
+    if matches!(
+        qos.reliability,
+        sys::RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT
+            | sys::RMW_QOS_POLICY_RELIABILITY_BEST_AVAILABLE
+    ) {
+        qos.reliability = sys::RMW_QOS_POLICY_RELIABILITY_RELIABLE;
+    }
+    if is_open(qos.durability) {
+        qos.durability = sys::RMW_QOS_POLICY_DURABILITY_VOLATILE;
+    }
+    if matches!(
+        qos.liveliness,
+        sys::RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT
+            | sys::RMW_QOS_POLICY_LIVELINESS_BEST_AVAILABLE
+    ) {
+        qos.liveliness = sys::RMW_QOS_POLICY_LIVELINESS_AUTOMATIC;
+    }
+    settle_history(&mut qos);
+    qos
+}
+
+/// Whether a durability is left to the middleware.
+fn is_open(durability: sys::rmw_qos_durability_policy_e) -> bool {
+    matches!(
+        durability,
+        sys::RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT
+            | sys::RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE
+    )
+}
+
+fn settle_history(qos: &mut Qos) {
+    if qos.history == sys::RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT {
+        qos.history = sys::RMW_QOS_POLICY_HISTORY_KEEP_LAST;
+    }
+    if qos.history == sys::RMW_QOS_POLICY_HISTORY_KEEP_LAST && qos.depth == 0 {
+        qos.depth = KEEP_ALL;
+    }
 }
 
 /// Whether `time` asks for something: it is neither left open nor for ever. "Best available" is
@@ -88,9 +141,10 @@ pub(crate) fn resolve(
     } else {
         (contract.replay == Replay::Last, "replay")
     };
-    let keep_all = match qos.history {
+    let more_than_one = match qos.history {
         sys::RMW_QOS_POLICY_HISTORY_KEEP_ALL => true,
-        sys::RMW_QOS_POLICY_HISTORY_KEEP_LAST | sys::RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT => false,
+        sys::RMW_QOS_POLICY_HISTORY_KEEP_LAST => qos.depth > 1,
+        sys::RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT => false,
         _ => return Err("unknown history".into()),
     };
     qos.durability = match qos.durability {
@@ -102,32 +156,20 @@ pub(crate) fn resolve(
         sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL if !kept => {
             return Err(format!("transient local needs `{key}: last` on the port"));
         }
-        sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL
-            if publish && (keep_all || qos.depth > 1) =>
-        {
-            return Err("transient local keeps one value here: use keep last with depth 1".into());
-        }
         asked @ (sys::RMW_QOS_POLICY_DURABILITY_VOLATILE
         | sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL) => asked,
-        sys::RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT
-        | sys::RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE
-            if kept =>
-        {
-            sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL
-        }
-        sys::RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT
-        | sys::RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE => sys::RMW_QOS_POLICY_DURABILITY_VOLATILE,
+        open if is_open(open) && kept => sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+        open if is_open(open) => sys::RMW_QOS_POLICY_DURABILITY_VOLATILE,
         _ => return Err("unknown durability".into()),
     };
 
-    if !keep_all {
-        qos.history = sys::RMW_QOS_POLICY_HISTORY_KEEP_LAST;
-        if publish && kept {
-            qos.depth = 1;
-        } else if qos.depth == 0 {
-            qos.depth = KEEP_ALL;
+    if publish && kept {
+        if more_than_one {
+            return Err("transient local keeps one value here: use keep last with depth 1".into());
         }
+        qos.depth = 1;
     }
+    settle_history(&mut qos);
     Ok(qos)
 }
 
@@ -137,6 +179,40 @@ pub(crate) fn queue_depth(qos: &Qos) -> usize {
         KEEP_ALL
     } else {
         qos.depth
+    }
+}
+
+exports! {
+    /// Whether two endpoints of this middleware can talk. rclcpp asks this for what it delivers
+    /// inside the process. Only a late value that is not kept stands between them, as for ports.
+    fn rmw_qos_profile_check_compatible(
+        publisher: Qos,
+        subscription: Qos,
+        compatibility: *mut sys::rmw_qos_compatibility_type_t,
+        reason: *mut c_char,
+        size: usize,
+    ) -> rmw_ret_t {
+        let (result, why) = match (publisher.durability, subscription.durability) {
+            (
+                sys::RMW_QOS_POLICY_DURABILITY_VOLATILE,
+                sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL,
+            ) => (
+                sys::RMW_QOS_COMPATIBILITY_ERROR,
+                c"ERROR: Volatile publisher and transient local subscription;",
+            ),
+            (one, other) if is_open(one) || is_open(other) => (
+                sys::RMW_QOS_COMPATIBILITY_WARNING,
+                c"WARNING: The durability is left to the middleware;",
+            ),
+            _ => (sys::RMW_QOS_COMPATIBILITY_OK, c""),
+        };
+        if size > 0 {
+            present(reason, "reason")?;
+            // SAFETY: not null, with room for `size` characters. The text ends within them.
+            unsafe { libc::snprintf(reason, size, c"%s".as_ptr(), why.as_ptr()) };
+        }
+        // SAFETY: null or writable.
+        unsafe { put(compatibility, "compatibility", result) }
     }
 }
 
@@ -205,6 +281,9 @@ mod tests {
             (Publish, &default, RELIABLE, TRANSIENT, LAST, 1, false),
             (Publish, &last, RELIABLE, TRANSIENT, LAST, 2, false),
             (Publish, &last, RELIABLE, TRANSIENT, ALL, 1, false),
+            (Publish, &last, RELIABLE, OPEN_DURABILITY, ALL, 0, false),
+            (Publish, &last, RELIABLE, ANY_DURABILITY, ALL, 0, false),
+            (Publish, &last, RELIABLE, OPEN_DURABILITY, LAST, 2, false),
             (Publish, &default, RELIABLE, VOLATILE, ALL, 0, true),
             (Subscribe, &default, RELIABLE, VOLATILE, LAST, 10, true),
             (Subscribe, &default, BEST_EFFORT, VOLATILE, LAST, 10, true),
@@ -246,9 +325,10 @@ mod tests {
                 assert_eq!(taken, (RELIABLE, VOLATILE, LAST, 256));
                 let actual = resolve(&open, &port(QosProfile::Sensor, true), way).unwrap();
                 assert_eq!(
-                    (actual.reliability, actual.durability),
-                    (BEST_EFFORT, TRANSIENT)
+                    (actual.reliability, actual.durability, actual.history),
+                    (BEST_EFFORT, TRANSIENT, LAST)
                 );
+                assert_eq!(actual.depth, if way == Publish { 1 } else { 256 });
             }
         }
     }

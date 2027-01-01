@@ -8,7 +8,7 @@ reiny modules read and write. `reiny apply` waits until they are all open, and `
 reaches the node as SIGINT.
 
 ROS 2 Jazzy on Linux (x86-64; the AArch64 ABI is untested), over zenoh only. It is not on
-crates.io: build it from source.
+crates.io: build it from source, which also needs a C++ compiler.
 
 ## Use
 
@@ -44,8 +44,13 @@ The launcher sets `RMW_IMPLEMENTATION` for such a module. The manifest is descri
 ## Limits
 
 - **No services yet.** A service in `ros` is refused at the start, as is
-  `undeclared_topics: open`. The parameter and type description services of a node, `/rosout` and
-  `/parameter_events` work inside the process and do not reach the bus.
+  `undeclared_topics: open`. Every service client is refused too, also a parameter client for the
+  own node.
+- What every node opens by itself can be created, and that is all. The parameter and type
+  description services get no request. What is published on `/rosout` and `/parameter_events` goes
+  nowhere, and a subscription to `/parameter_events` receives nothing from here (what rclcpp
+  delivers inside a process by itself does not use a middleware). A node still declares,
+  reads and sets its own parameters, and its log lines go to standard error.
 - A topic that the leaf does not declare is refused, and the node normally ends. The log names
   the leaf and the topic.
 - **One leaf is one process.** Several nodes in that process are fine. A wrapper that starts the
@@ -62,6 +67,15 @@ The launcher sets `RMW_IMPLEMENTATION` for such a module. The manifest is descri
 - A node that does not react to SIGINT is killed 2 s after the stop, as any module. rclpy that
   was started with SIGINT ignored (in the background of a script) and sleeps outside of `spin` is
   one; it does not end under `rmw_fastrtps_cpp` either.
+- A message that Fast CDR cannot serialize makes `publish` fail with the type and the reason: a
+  string with a NUL character, or a sequence longer than its bound.
+- The number of subscriptions is 1 for every declared output, "somebody may listen": reiny does
+  not know who reads an output. Code that publishes only for readers, such as `image_transport`,
+  therefore always publishes. The number of publishers of an input is real. Topics that stay
+  inside the process have 0 of both.
+- A gid names a port, not an endpoint: all publishers of one topic in a leaf have the same. The
+  gid in a received message is never that of a publisher in the own process.
+- A wait set takes any number of entries, whatever it was created for: those of rclcpp grow.
 - The graph is empty: `ros2 topic list` shows nothing. Use `reiny topic` instead. Events, loaned
   and serialized messages, content filters and wide strings are not supported.
 - A reliable subscription does not make a publisher wait. Queues have the depth of the QoS

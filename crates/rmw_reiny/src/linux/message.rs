@@ -12,9 +12,9 @@ use std::sync::Mutex;
 
 use reiny_ros_map::{FieldKind, FieldShape, MessageShape, cdr_buffer_to_proto, proto_to_cdr};
 
-use super::ffi::{Fail, Result, present, reset_error, ros, string};
-use super::sys;
+use super::ffi::{Fail, Result, error_text, present, reset_error, ros, string};
 use super::waiting::lock;
+use super::{shim, sys};
 use sys::rosidl_message_type_support_t as TypeSupport;
 use sys::rosidl_typesupport_introspection_c__MessageMember as Member;
 use sys::rosidl_typesupport_introspection_c__MessageMembers as Members;
@@ -87,23 +87,21 @@ impl Message {
     /// `message` points to a live ROS message of this type.
     pub(crate) unsafe fn encode(self, message: *const c_void) -> Result<Vec<u8>> {
         let ros = ros()?;
-        // SAFETY: the functions are those of the installed ROS with the signatures of its
-        // headers. The buffer starts in its zero state and belongs to this function. All of it
-        // is initialized, also what `rmw_serialize` leaves behind the message: see `zeroed`.
+        // SAFETY: the function is that of the installed ROS. The buffer starts empty, in a zero
+        // state made here: the function of rcutils for it writes to memory that threads share. All
+        // of it is initialized, also what `rmw_serialize` leaves behind the message: see `zeroed`.
         unsafe {
-            let allocator = sys::rcutils_allocator_t {
-                reallocate: Some(zeroed),
-                ..(ros.rcutils_get_default_allocator)()
-            };
-            let mut buffer = Buffer((ros.rcutils_get_zero_initialized_uint8_array)());
-            if (ros.rcutils_uint8_array_init)(&raw mut buffer.0, 0, &raw const allocator)
-                != sys::RMW_RET_OK
-            {
-                return Err(Fail::error("no memory for the serialized message"));
-            }
-            if (ros.rmw_serialize)(message, self.support, &raw mut buffer.0) != sys::RMW_RET_OK {
-                return Err(self.failed("serialize"));
-            }
+            let mut buffer = Buffer(sys::rmw_serialized_message_t {
+                buffer: std::ptr::null_mut(),
+                buffer_length: 0,
+                buffer_capacity: 0,
+                allocator: sys::rcutils_allocator_t {
+                    reallocate: Some(zeroed),
+                    ..(ros.rcutils_get_default_allocator)()
+                },
+            });
+            let to = (&raw mut buffer.0).cast();
+            self.convert(ros.rmw_serialize as *const c_void, message, to, "serialize")?;
             let bytes = std::slice::from_raw_parts(buffer.0.buffer, buffer.0.buffer_length);
             cdr_buffer_to_proto(&self.ty.shape, bytes)
                 .map_err(|error| Fail::error(error.to_string()))
@@ -117,23 +115,50 @@ impl Message {
         let mut cdr = proto_to_cdr(&self.ty.shape, payload)
             .map_err(|error| Fail::error(error.to_string()))?;
         // SAFETY: as in `encode`. The view of `cdr` is only read, and never given back.
-        let read = unsafe {
+        unsafe {
             let view = sys::rmw_serialized_message_t {
                 buffer: cdr.as_mut_ptr(),
                 buffer_length: cdr.len(),
                 buffer_capacity: cdr.capacity(),
                 allocator: (ros.rcutils_get_default_allocator)(),
             };
-            (ros.rmw_deserialize)(&raw const view, self.support, message)
-        };
-        if read != sys::RMW_RET_OK {
-            return Err(self.failed("deserialize"));
+            let from = (&raw const view).cast();
+            self.convert(
+                ros.rmw_deserialize as *const c_void,
+                from,
+                message,
+                "deserialize",
+            )
         }
-        Ok(())
     }
 
-    fn failed(self, what: &str) -> Fail {
-        Fail::error(format!("rmw_fastrtps_cpp cannot {what} a {}", self.ty.name))
+    /// # Safety
+    /// `function` is `rmw_serialize` or `rmw_deserialize`, with its arguments for this type.
+    unsafe fn convert(
+        self,
+        function: *const c_void,
+        from: *const c_void,
+        to: *mut c_void,
+        what: &str,
+    ) -> Result<()> {
+        // SAFETY: passed on.
+        let failed = match unsafe { shim::convert(function, from, self.support, to) } {
+            Ok(sys::RMW_RET_OK) => None,
+            // The C code of a message only prints that a sequence exceeds its bound.
+            Ok(_) => Some(error_text().unwrap_or_else(|| {
+                "ROS gives no reason; a sequence or string longer than its bound is one".into()
+            })),
+            Err(thrown) => Some(thrown),
+        };
+        // They leave a text behind also when they succeed: with a C++ type they look for C first.
+        reset_error();
+        match failed {
+            None => Ok(()),
+            Some(why) => Err(Fail::error(format!(
+                "cannot {what} a {}: {why}",
+                self.ty.name
+            ))),
+        }
     }
 }
 
@@ -175,17 +200,19 @@ unsafe fn look_up(
     // SAFETY: live by the caller's word.
     let find = unsafe { (*support).func }
         .ok_or_else(|| Fail::invalid("a type support without its lookup function"))?;
+    let mut why = String::new();
     for identifier in identifiers {
-        // SAFETY: the lookup function of this very handle, and a C string.
-        let found = unsafe { find(support, identifier.as_ptr()) };
-        if !found.is_null() {
-            return Ok(found);
+        // SAFETY: the lookup function of this very handle.
+        match unsafe { shim::find(find as *const c_void, support, identifier) } {
+            Ok(found) if !found.is_null() => return Ok(found),
+            Ok(_) => why = error_text().unwrap_or_default(),
+            Err(thrown) => why = thrown,
         }
         // Not finding one is an error to ROS, and the next one is still to be tried.
         reset_error();
     }
     Err(Fail::error(format!(
-        "the message package offers none of these type supports: {identifiers:?}"
+        "the message package offers none of these type supports: {identifiers:?}: {why}"
     )))
 }
 

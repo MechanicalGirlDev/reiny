@@ -3,7 +3,8 @@
 
 use std::ffi::{c_char, c_void};
 
-use super::ffi::{Fail, IDENTIFIER, data, present, put};
+use super::ffi::{Fail, IDENTIFIER, data, present, put, string};
+use super::module::Module;
 use super::sys::{self, rmw_node_t, rmw_ret_t};
 
 #[unsafe(no_mangle)]
@@ -129,51 +130,29 @@ exports! {
         present(topic, "topic name")?;
         present(infos, "subscriptions")
     }
-
-    fn rmw_publisher_count_matched_subscriptions(
-        publisher: *const sys::rmw_publisher_t,
-        count: *mut usize,
-    ) -> rmw_ret_t {
-        // SAFETY: null or a live publisher, and null or writable.
-        unsafe {
-            data(publisher)?;
-            put(count, "count", 0)
-        }
-    }
-
-    fn rmw_subscription_count_matched_publishers(
-        subscription: *const sys::rmw_subscription_t,
-        count: *mut usize,
-    ) -> rmw_ret_t {
-        // SAFETY: null or a live subscription, and null or writable.
-        unsafe {
-            data(subscription)?;
-            put(count, "count", 0)
-        }
-    }
 }
 
-macro_rules! count_nothing {
-    ($($name:ident),+) => {
+macro_rules! count {
+    ($($name:ident: $count:expr;)+) => {
         exports! {$(
             fn $name(node: *const rmw_node_t, name: *const c_char, count: *mut usize) -> rmw_ret_t {
-                present(name, "name")?;
-                // SAFETY: null or a live node, and null or writable.
+                // SAFETY: null or a live node, null or a C string, and null or writable.
                 unsafe {
-                    data(node)?;
-                    put(count, "count", 0)
+                    let (node, name) = (data(node)?, string(name, "name")?);
+                    let of: fn(&Module, &str) -> usize = $count;
+                    put(count, "count", node.module.map_or(0, |module| of(module, name)))
                 }
             }
         )+}
     };
 }
 
-count_nothing!(
-    rmw_count_publishers,
-    rmw_count_subscribers,
-    rmw_count_clients,
-    rmw_count_services
-);
+count! {
+    rmw_count_publishers: Module::count_publishers;
+    rmw_count_subscribers: Module::count_subscriptions;
+    rmw_count_clients: |_, _| 0;
+    rmw_count_services: |_, _| 0;
+}
 
 macro_rules! unsupported {
     ($($what:literal: $(fn $name:ident($($ty:ty),*);)+)+) => {$($(
@@ -276,11 +255,6 @@ unsupported! {
 
     "manual liveliness":
     fn rmw_publisher_assert_liveliness(Publisher);
-
-    "comparing quality of service yet":
-    fn rmw_qos_profile_check_compatible(
-        Qos, Qos, *mut sys::rmw_qos_compatibility_type_t, *mut c_char, usize
-    );
 
     "setting a log level; its lines go to standard error from `info` on":
     fn rmw_set_log_severity(sys::rmw_log_severity_t);

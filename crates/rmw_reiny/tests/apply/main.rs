@@ -9,6 +9,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)] // tests may fail by panicking
 
 mod deployment;
+mod interface;
 mod stop;
 
 use std::process::Command;

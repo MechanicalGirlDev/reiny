@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use super::ffi::{IDENTIFIER, Result, c_string, data, present, put, string};
 use super::message::Message;
+use super::module::Module;
 use super::names::{Direction, Route};
 use super::node::node;
-use super::ports::{Gid, Input, Sample, gid};
+use super::ports::{Input, Sample, Samples, gid};
 use super::publisher::{because, c_gid, route};
 use super::qos;
 use super::sys::{
@@ -23,18 +24,17 @@ pub(crate) struct Subscription {
 }
 
 struct Reading {
+    module: &'static Module,
     message: Message,
     input: Arc<Input>,
-    queue: Arc<Queue<Arc<Sample>>>,
-    /// The publisher not to be heard: with `ignore_local_publications`, every port of this leaf.
-    ignored: Vec<Gid>,
+    queue: Arc<Samples>,
 }
 
 handle!(rmw_subscription_t, Subscription, "subscription");
 
 impl Subscription {
     /// What a wait set waits for, if anything can arrive.
-    pub(crate) fn queue(&self) -> Option<Arc<Queue<Arc<Sample>>>> {
+    pub(crate) fn queue(&self) -> Option<Arc<Samples>> {
         self.bus.as_ref().map(|bus| Arc::clone(&bus.queue))
     }
 }
@@ -67,20 +67,20 @@ exports! {
                 // SAFETY: a live type support, which stays loaded as long as the node.
                 let message = unsafe { Message::of(support)? };
                 let queue = Arc::new(Queue::new(qos::queue_depth(&qos)));
-                let input = module.read(port, contract, message.ty, &queue)
-                    .map_err(|error| because(topic, port)(format!("{error:#}")))?;
                 let outputs = module.bindings.outputs.keys();
                 let own = outputs.map(|port| gid(&module.bindings.endpoint_namespace, port));
                 let ignored = own.filter(|_| options.ignore_local_publications).collect();
+                let input = module.read(port, contract, message.ty, &queue, ignored)
+                    .map_err(|error| because(topic, port)(format!("{error:#}")))?;
                 Subscription {
                     topic: c_string(topic)?,
                     qos,
-                    bus: Some(Reading { message, input, queue, ignored }),
+                    bus: Some(Reading { module, message, input, queue }),
                 }
             }
             _ => Subscription {
                 topic: c_string(topic)?,
-                qos: qos::copy(asked),
+                qos: qos::inside(asked),
                 bus: None,
             },
         };
@@ -156,6 +156,19 @@ exports! {
         }
     }
 
+    fn rmw_subscription_count_matched_publishers(
+        subscription: *const rmw_subscription_t,
+        count: *mut usize,
+    ) -> rmw_ret_t {
+        // SAFETY: null or a live subscription.
+        let subscription = unsafe { data(subscription)? };
+        let topic = subscription.topic.to_str().unwrap_or_default();
+        let bus = subscription.bus.as_ref();
+        let matched = bus.map_or(0, |bus| bus.module.count_publishers(topic));
+        // SAFETY: null or writable.
+        unsafe { put(count, "count", matched) }
+    }
+
     fn rmw_subscription_get_actual_qos(
         subscription: *const rmw_subscription_t,
         to: *mut rmw_qos_profile_t,
@@ -186,9 +199,6 @@ unsafe fn take(
         return Ok(None);
     };
     while let Some(sample) = bus.queue.pop() {
-        if bus.ignored.contains(&sample.gid) {
-            continue;
-        }
         // SAFETY: a message of the type that this subscription was created with.
         match unsafe { bus.message.decode(&sample.payload, message) } {
             Ok(()) => {

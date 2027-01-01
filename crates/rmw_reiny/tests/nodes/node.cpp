@@ -193,6 +193,72 @@ int main(int argc, char ** argv)
       const auto & who = message.header.frame_id;
       heard("image", who, n, message == image(who, n));
     }));
+  } else if (mode == "lazy") {
+    auto texts = node->create_publisher<String>("/text", 10);
+    String nul;
+    nul.data = std::string("a\0b", 3);
+    try {
+      texts->publish(nul);
+      note("refused", "accepted");
+    } catch (const std::exception & error) {
+      note("refused", error.what());
+    }
+    auto n = std::make_shared<int>(0);
+    keep.push_back(node->create_wall_timer(50ms, [=]() {
+      if (texts->get_subscription_count() > 0 && node->count_subscribers("/text") > 0) {
+        texts->publish(text(name, ++*n));
+      }
+    }));
+  } else if (mode == "watch") {
+    auto subscription = node->create_subscription<String>("/text", 10, [](const String & message) {
+      note("heard", "text " + message.data);
+    });
+    keep.push_back(subscription);
+    auto last = std::make_shared<std::string>();
+    keep.push_back(node->create_wall_timer(5ms, [=]() {
+      const auto count = std::to_string(subscription->get_publisher_count()) + " " +
+        std::to_string(node->count_publishers("/text"));
+      if (count != *last) {
+        *last = count;
+        note("publishers", count);
+      }
+    }));
+  } else if (mode == "intra") {
+    node = std::make_shared<rclcpp::Node>(
+      "inner", rclcpp::NodeOptions().use_intra_process_comms(true));
+    auto one = node->create_publisher<String>("/text", 10);
+    auto two = node->create_publisher<String>("/text", 10);
+    try {
+      node->create_subscription<String>("/text", 10, [](const String &) {});
+    } catch (const std::exception & error) {
+      note("refused", error.what());
+    }
+    keep.push_back(node->create_subscription<String>("/back", 10, [](const String & message) {
+      note("heard", "back " + message.data);
+    }));
+    auto n = std::make_shared<int>(0);
+    keep.push_back(node->create_wall_timer(50ms, [=]() {
+      ++*n;
+      one->publish(std::make_unique<String>(text("one", *n)));
+      two->publish(std::make_unique<String>(text("two", *n)));
+    }));
+  } else if (mode == "grow") {
+    std::vector<std::shared_ptr<rclcpp::Subscription<String>>> subscriptions;
+    for (int i = 0; i < 4; ++i) {
+      subscriptions.push_back(
+        node->create_subscription<String>("/text", 10, [](const String &) {}));
+    }
+    auto guard = std::make_shared<rclcpp::GuardCondition>();
+    rclcpp::WaitSet set({}, {guard});
+    for (auto & subscription : subscriptions) {
+      set.add_subscription(subscription);
+    }
+    try {
+      const auto result = set.wait(20s);
+      note("waited", result.kind() == rclcpp::WaitResultKind::Ready ? "ready" : "not ready");
+    } catch (const std::exception & error) {
+      note("waited", error.what());
+    }
   } else if (mode == "latch") {
     auto publisher = node->create_publisher<String>("/map", latched);
     String message;
