@@ -6,12 +6,12 @@
 //! forwards to, and the rules for what a node may open.
 //!
 //! ```text
-//! rcl -> context, node, publisher, subscription, service, wait_set   the C functions
+//! rcl -> context, node, publisher, subscription, service, client, wait_set   the C functions
 //!            |         names, qos                                    what a node may open
 //!            v                                                       how it is waited for: waiting
 //!        module (engine, ModuleContext, ready, stop)
 //!            v
-//!        ports (one reiny port per declared topic), message (ROS <-> protobuf), shim (C++ calls)
+//!        ports, calls (one reiny port per declared topic or service), message (ROS <-> protobuf), shim (C++ calls)
 //! ```
 //!
 //! The crate is empty without a distribution feature and outside Linux.
@@ -26,6 +26,8 @@ mod linux {
     mod ffi;
 
     mod absent;
+    mod calls;
+    mod client;
     mod context;
     mod message;
     mod module;

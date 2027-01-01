@@ -8,7 +8,7 @@ a zenoh router on loopback.
 ```sh
 source /opt/ros/jazzy/setup.bash
 cargo build -p rmw_reiny --features jazzy -p reiny-cli
-cargo build -p rmw_reiny --features jazzy --example native
+cargo build -p rmw_reiny --features jazzy --examples
 cargo test -p rmw_reiny --features jazzy --test apply -- --ignored --nocapture --test-threads=1
 ```
 

@@ -160,8 +160,8 @@ pub(crate) fn run<R: Returned>(function: &str, body: impl FnOnce() -> Result<R::
         Ok(Err(fail)) => fail,
         Err(_) => Fail::error("internal error (panic)"),
     };
-    // A timeout is an answer, not an error.
-    if fail.code != sys::RMW_RET_TIMEOUT {
+    // That nothing came in time is an answer of a wait, and has no text.
+    if !fail.text.is_empty() {
         let text = format!("{function}: {}", fail.text);
         // A panic here (out of memory) must not cross into C either.
         let _ = catch_unwind(AssertUnwindSafe(|| {

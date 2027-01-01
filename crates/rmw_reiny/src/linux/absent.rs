@@ -150,8 +150,8 @@ macro_rules! count {
 count! {
     rmw_count_publishers: Module::count_publishers;
     rmw_count_subscribers: Module::count_subscriptions;
-    rmw_count_clients: |_, _| 0;
-    rmw_count_services: |_, _| 0;
+    rmw_count_clients: Module::count_clients;
+    rmw_count_services: Module::count_servers;
 }
 
 macro_rules! unsupported {
@@ -166,30 +166,18 @@ macro_rules! unsupported {
 
 type Publisher = *const sys::rmw_publisher_t;
 type Subscription = *const sys::rmw_subscription_t;
-type Client = *const sys::rmw_client_t;
 type Message = *const sys::rosidl_message_type_support_t;
 type Bounds = *const sys::rosidl_runtime_c__Sequence__bound;
 type ForPublisher = *mut sys::rmw_publisher_allocation_t;
 type ForSubscription = *mut sys::rmw_subscription_allocation_t;
 type Serialized = sys::rmw_serialized_message_t;
 type Info = *mut sys::rmw_message_info_t;
-type Qos = sys::rmw_qos_profile_t;
 type Filter = sys::rmw_subscription_content_filter_options_t;
 type Flows = *mut sys::rmw_network_flow_endpoint_array_t;
 type Callback = sys::rmw_event_callback_t;
 type Dynamic = *mut sys::rosidl_dynamic_typesupport_dynamic_data_t;
 
 unsupported! {
-    "service calls yet":
-    fn rmw_destroy_client(*mut rmw_node_t, *mut sys::rmw_client_t);
-    fn rmw_send_request(Client, *const c_void, *mut i64);
-    fn rmw_take_response(Client, *mut sys::rmw_service_info_t, *mut c_void, *mut bool);
-    fn rmw_send_response(*const sys::rmw_service_t, *mut sys::rmw_request_id_t, *mut c_void);
-    fn rmw_client_request_publisher_get_actual_qos(Client, *mut Qos);
-    fn rmw_client_response_subscription_get_actual_qos(Client, *mut Qos);
-    fn rmw_get_gid_for_client(Client, *mut sys::rmw_gid_t);
-    fn rmw_service_server_is_available(*const rmw_node_t, Client, *mut bool);
-
     "serialized messages yet":
     fn rmw_serialize(*const c_void, Message, *mut Serialized);
     fn rmw_deserialize(*const Serialized, Message, *mut c_void);

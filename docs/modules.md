@@ -141,8 +141,7 @@ configuration and arguments are written at the call in the root.
 
 This needs [`rmw_reiny`](../crates/rmw_reiny/README.md), built from source for ROS 2
 Jazzy and on the library path of the owner. It runs on zenoh only, and does not
-support services or `undeclared_topics: open` yet: a leaf with either fails at its
-start. Source the ROS installation before starting the owner. Point a `bin_dir`
+support `undeclared_topics: open` yet: such a leaf fails at its start. Source the ROS installation before starting the owner. Point a `bin_dir`
 provider at the installed executables; the launcher stages the executable as it does
 for other modules.
 
@@ -151,27 +150,28 @@ version: 5
 impl: {bin: lidar_node}
 out:
   scan: sensor_msgs.msg.LaserScan
+  enable: {type: std_srvs.srv.SetBool_Request, response: std_srvs.srv.SetBool_Response}
 ros:
   /scan: scan
+  /enable_motor: enable
 ```
 
-`ros` maps absolute topic names to ports. Name each port exactly once. `qos: command`
-and explicit input `buffer` are not allowed.
+`ros` maps absolute topic or service names to ports. Name each port exactly once;
+an RPC server belongs in `out` and a client in `in`. `qos: command` and explicit
+input `buffer` are not allowed. A ROS client gets no answer when a call fails, and
+needs a timeout of its own.
 
-Two things are accepted in the manifest and for later; today the node fails at its start:
-
-- A service, as in `enable: {type: std_srvs.srv.SetBool_Request, response:
-  std_srvs.srv.SetBool_Response}` with `/enable_motor: enable` under `ros`. A server
-  belongs in `out` and a client in `in`.
-- `undeclared_topics: open` at the call in the root, to opt out of strict mode for
-  undeclared topics. Leave it out for strict mode. The leaf itself cannot set the mode.
+One thing is accepted in the manifest and for later; today the node fails at its
+start: `undeclared_topics: open` at the call in the root, to opt out of strict mode
+for undeclared topics. Leave it out for strict mode. The leaf itself cannot set the
+mode.
 
 A ROS leaf is one local executable, not a component or an SSH process host. It
 cannot delegate ports to owned children. Pass ROS parameters through the call's
 `args`, not `config` or `config_assets`. The owner adds no arguments and sets
 `RMW_IMPLEMENTATION=rmw_reiny` and `REINY_ROS_MODULE` (the absolute path of its
 private JSON settings). The module is ready when the node has opened every declared
-topic. A stop, or the end of the owner, reaches the node as SIGINT, and the usual 2 s
+topic and service. A stop, or the end of the owner, reaches the node as SIGINT, and the usual 2 s
 later it is killed. What a node publishes after the SIGINT is lost, so a motor needs
 a timeout of its own. The executable must be the node itself: one that starts the node
 as a child, such as a launch wrapper, does not work.

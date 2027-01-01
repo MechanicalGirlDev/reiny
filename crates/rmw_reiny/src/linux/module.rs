@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context as _, ensure};
-use reiny::bindings::{ModuleBindings, PortKind};
+use reiny::bindings::ModuleBindings;
 use reiny::engine::{BoxFuture, ChildEngineConfig, Engine, EngineSource};
 use reiny::{ModuleContext, RuntimeOptions};
 use reiny_engine_zenoh::ZenohOptions;
@@ -70,6 +70,10 @@ pub(crate) fn join() -> anyhow::Result<Option<&'static Module>> {
 }
 
 impl Module {
+    pub(crate) fn leaf(&self) -> (&Settings, &ModuleBindings) {
+        (&self.settings, &self.bindings)
+    }
+
     /// A forked copy has none of the threads that receive, send and stop.
     pub(crate) fn ensure_same_process(&self) -> anyhow::Result<()> {
         ensure!(
@@ -85,7 +89,7 @@ impl Module {
             .name("rmw_reiny-ready".into())
             .spawn(|| {
                 match self.context.ready() {
-                    Ok(()) => tracing::info!("every declared topic is open; ready"),
+                    Ok(()) => tracing::info!("every declared topic and service is open; ready"),
                     Err(_) if self.context.is_shutdown() => {}
                     // As with a native module that never gets ready, the owner ends this one.
                     Err(error) => tracing::error!("cannot become ready: {error:#}"),
@@ -179,14 +183,9 @@ fn check(settings: &Settings, bindings: &ModuleBindings) -> anyhow::Result<()> {
         settings.engine
     );
     for (name, port) in &settings.topics {
-        let input = bindings.inputs.get(port).map(|input| &input.contract);
-        let output = bindings.outputs.get(port).map(|output| &output.contract);
-        let contract = input
-            .or(output)
-            .with_context(|| format!("leaf `{leaf}`: `{name}` names no port of its bindings"))?;
         ensure!(
-            contract.kind == PortKind::Stream,
-            "leaf `{leaf}`: `{name}` is a service, which rmw_reiny does not support yet"
+            bindings.inputs.contains_key(port) || bindings.outputs.contains_key(port),
+            "leaf `{leaf}`: `{name}` names no port of its bindings"
         );
     }
     Ok(())

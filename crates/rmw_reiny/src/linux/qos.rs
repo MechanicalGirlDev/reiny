@@ -60,6 +60,15 @@ pub(crate) fn inside(asked: &Qos) -> Qos {
     qos
 }
 
+/// The quality of service of both ways of a declared service. Its depth is not what the node asked
+/// for: a request or an answer is never pushed out by the next one.
+pub(crate) fn of_service(asked: &Qos, contract: &EndpointContract) -> Result<Qos, String> {
+    let mut qos = resolve(asked, contract, Direction::Serve)?;
+    qos.history = sys::RMW_QOS_POLICY_HISTORY_KEEP_LAST;
+    qos.depth = super::calls::OPEN;
+    Ok(qos)
+}
+
 /// Whether a durability is left to the middleware.
 fn is_open(durability: sys::rmw_qos_durability_policy_e) -> bool {
     matches!(
@@ -94,7 +103,7 @@ pub(crate) fn resolve(
     direction: Direction,
 ) -> Result<Qos, String> {
     let mut qos = copy(asked);
-    let publish = direction == Direction::Publish;
+    let publish = matches!(direction, Direction::Publish | Direction::Serve);
     for (what, time) in [
         ("deadline", &qos.deadline),
         ("lifespan", &qos.lifespan),

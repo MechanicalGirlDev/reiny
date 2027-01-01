@@ -41,6 +41,7 @@ tracing-subscriber.workspace = true
 # The native module and the deployments of the container tests.
 reiny = { path = "../reiny" }
 reiny-build = { path = "../reiny-build", default-features = false, features = ["descriptors"] }
+reiny-core = { path = "../reiny-core" }
 reiny-engine-zenoh = { path = "../reiny-engine-zenoh" }
 anyhow.workspace = true
 libc = "0.2"

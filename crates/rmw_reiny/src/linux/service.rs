@@ -1,23 +1,51 @@
-//! Services. Those that every node offers by itself work inside the process, where no request
-//! arrives. Declared services are the next part: a service then holds a reiny RPC server and a
-//! queue of requests, as a subscription holds its input, and a client the same for replies.
+//! Services. One that the leaf declares takes the requests of a reiny RPC port. Those that every
+//! node offers by itself and the leaf does not declare work inside the process, where no request
+//! arrives.
 
 use std::ffi::{CString, c_char, c_void};
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
+use super::calls::{Requests, ServerPort, Types, info};
 use super::ffi::{Fail, IDENTIFIER, c_string, data, present, put, string};
 use super::module::Module;
-use super::names;
+use super::names::{Direction, Route};
 use super::node::node;
+use super::ports::{Gid, gid};
+use super::publisher::{because, route};
 use super::qos;
-use super::sys::{self, rmw_client_t, rmw_node_t, rmw_qos_profile_t, rmw_ret_t, rmw_service_t};
+use super::sys::{self, rmw_node_t, rmw_qos_profile_t, rmw_ret_t, rmw_service_t};
+use super::waiting::Waitable;
 
 pub(crate) struct Service {
     name: CString,
     qos: rmw_qos_profile_t,
+    /// `None` for a service that stays inside the process.
+    bus: Option<Serving>,
+}
+
+struct Serving {
+    module: &'static Module,
+    types: Types,
+    port: Arc<ServerPort>,
+    requests: Arc<Requests>,
+    /// Stands for every caller: reiny does not say who asks.
+    callers: Gid,
 }
 
 handle!(rmw_service_t, Service, "service");
+
+impl Service {
+    /// What a wait set waits for, if anything can arrive.
+    pub(crate) fn waitable(&self) -> Option<Arc<dyn Waitable>> {
+        Some(Arc::clone(&self.bus.as_ref()?.requests.next) as _)
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.port.leave(self.module);
+    }
+}
 
 pub(crate) fn say_what_stays_inside(module: Option<&Module>) {
     static SAID: Once = Once::new();
@@ -44,16 +72,19 @@ exports! {
         // SAFETY: not null, or checked by the function called; otherwise what the header asks.
         let (node, name, asked) =
             unsafe { (node(owner)?, string(name, "service name")?, &*asked) };
-        if !names::is_full_name(name) {
-            return Err(Fail::invalid(format!("invalid service name `{name}`")));
-        }
-        let leaf = node.module.map(|module| &module.settings);
-        names::service(leaf, &node.path, name).map_err(Fail::error)?;
-        say_what_stays_inside(node.module);
-        let service = Box::new(Service {
-            name: c_string(name)?,
-            qos: qos::inside(asked),
-        });
+        let (qos, bus) = match (route(node, name, Direction::Serve)?, node.module) {
+            (Route::Port(port, contract), Some(module)) => {
+                let qos = qos::of_service(asked, contract).map_err(because(name, port))?;
+                // SAFETY: a live type support, which stays loaded as long as the node.
+                let types = unsafe { Types::of(support)? };
+                let (served, requests) = module.serve(port, types)
+                    .map_err(|error| because(name, port)(format!("{error:#}")))?;
+                let callers = gid(&module.bindings.endpoint_namespace, &format!("{port}/callers"));
+                (qos, Some(Serving { module, types, port: served, requests, callers }))
+            }
+            _ => (qos::inside(asked), None),
+        };
+        let service = Box::new(Service { name: c_string(name)?, qos, bus });
         Ok(Box::into_raw(Box::new(rmw_service_t {
             implementation_identifier: IDENTIFIER.as_ptr(),
             service_name: service.name.as_ptr(),
@@ -78,11 +109,67 @@ exports! {
         taken: *mut bool,
     ) -> rmw_ret_t {
         // SAFETY: null or a live service.
-        unsafe { data(service)? };
+        let service = unsafe { data(service)? };
         present(header, "request header")?;
         present(request, "ROS request")?;
         // SAFETY: null or writable.
-        unsafe { put(taken, "taken", false) }
+        unsafe { put(taken, "taken", false)? };
+        let Some(bus) = &service.bus else {
+            return Ok(());
+        };
+        let Some((asked, received)) = bus.requests.pop() else {
+            return Ok(());
+        };
+        // SAFETY: a request of the type that this service was created with.
+        if let Err(fail) = unsafe { bus.types.request.decode(asked.payload(), request) } {
+            tracing::warn!(service = ?service.name, "refusing a request: {}", fail.text);
+            bus.module.runtime.spawn(asked.reply_err(fail.text));
+            return Ok(());
+        }
+        let number = bus.requests.take(bus.module, asked);
+        // SAFETY: both are not null and writable.
+        unsafe {
+            put(header, "request header", info(number, bus.callers, received))?;
+            put(taken, "taken", true)
+        }
+    }
+
+    fn rmw_send_response(
+        service: *const rmw_service_t,
+        header: *mut sys::rmw_request_id_t,
+        response: *mut c_void,
+    ) -> rmw_ret_t {
+        // SAFETY: null or a live service.
+        let service = unsafe { data(service)? };
+        present(header, "request header")?;
+        present(response, "ROS response")?;
+        // SAFETY: not null, and a header that a request was taken with.
+        let number = unsafe { (*header).sequence_number };
+        let bus = service.bus.as_ref();
+        let (asked, known) = bus.map_or((None, false), |bus| bus.requests.answered(number));
+        let (Some(bus), Some(asked)) = (bus, asked) else {
+            let text = format!("no request {number} waits for an answer");
+            // The client libraries warn of a timeout, and end the node for an error.
+            let code = if known { sys::RMW_RET_TIMEOUT } else { sys::RMW_RET_ERROR };
+            return Err(Fail { code, text });
+        };
+        bus.module.ensure_same_process()?;
+        // SAFETY: a response of the type that this service was created with.
+        match unsafe { bus.types.response.encode(response) } {
+            Ok(payload) => {
+                bus.module.runtime.spawn(async move {
+                    if let Err(error) = asked.reply(payload).await {
+                        tracing::warn!("cannot send an answer: {error:#}");
+                    }
+                });
+                Ok(())
+            }
+            Err(fail) => {
+                // The request was carried out: a reiny client gets to know that and why.
+                bus.module.runtime.spawn(asked.reply_err(fail.text.clone()));
+                Err(fail)
+            }
+        }
     }
 
     fn rmw_service_request_subscription_get_actual_qos(
@@ -99,17 +186,5 @@ exports! {
     ) -> rmw_ret_t {
         // SAFETY: null or a live service, and null or writable.
         unsafe { put(to, "qos", qos::copy(&data(service)?.qos)) }
-    }
-
-    fn rmw_create_client(
-        owner: *const rmw_node_t,
-        _support: *const sys::rosidl_service_type_support_t,
-        name: *const c_char,
-        _asked: *const rmw_qos_profile_t,
-    ) -> *mut rmw_client_t {
-        // SAFETY: null or live, and null or a C string.
-        let (node, name) = unsafe { (node(owner)?, string(name, "service name")?) };
-        let leaf = node.module.map(|module| &module.settings);
-        Err(Fail::error(names::undeclared(leaf, "service", name)))
     }
 }
