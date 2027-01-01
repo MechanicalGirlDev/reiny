@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use reiny::bindings::{
     EndpointAddress, EndpointContract, InputBinding, MODULE_BINDINGS_VERSION, ModuleBindings,
     OutputBinding, PortKind,
@@ -189,21 +189,23 @@ async fn exchange() -> Result<()> {
     let caller = app.rpc_client::<SetFlag>("on_ros")?;
     let ros = Ros::new(&bridge, "reiny_interop_bridge")?;
     register_routes(&ros)?;
+    // The peer asks again if a reply was lost, so answer until the topics are done.
     let serve = async {
-        let request = server.recv().await.context("Reiny service closed")?;
-        ensure!(!request.value.data, "Reiny service expected false");
-        request
-            .reply(FlagSet {
-                success: true,
-                message: "Reiny received false".into(),
-            })
-            .await?;
-        Ok(())
+        while let Some(request) = server.recv().await {
+            ensure!(!request.value.data, "Reiny service expected false");
+            request
+                .reply(FlagSet {
+                    success: true,
+                    message: "Reiny received false".into(),
+                })
+                .await?;
+        }
+        Err::<(), _>(anyhow!("Reiny service closed"))
     };
     let topics = async {
         loop {
             // The volatile DDS publisher may start before discovery. Keep sending until
-            // the peer has checked our value and sent back its own value over DDS.
+            // the peer has checked our value and our service reply, and sent back its own value.
             states
                 .send(Text {
                     data: "from reiny: caf\u{e9}".into(),
@@ -221,13 +223,26 @@ async fn exchange() -> Result<()> {
         }
     };
     timeout(Duration::from_secs(36), async {
-        tokio::try_join!(serve, topics)
+        tokio::select! {
+            outcome = serve => outcome,
+            outcome = topics => outcome,
+        }
     })
     .await
     .context("topic exchange or ROS -> Reiny service timed out")??;
-    let response = timeout(Duration::from_secs(12), caller.call(SetFlag { data: true }))
-        .await
-        .context("Reiny -> ROS service timed out")??;
+    // A request sent before the bridge has discovered the ROS server is lost: ask again.
+    let response = timeout(Duration::from_secs(24), async {
+        loop {
+            match caller.call(SetFlag { data: true }).await {
+                Err(err) if format!("{err:#}").contains("timed out") => {
+                    eprintln!("Reiny -> ROS request repeated: {err:#}");
+                }
+                outcome => return outcome,
+            }
+        }
+    })
+    .await
+    .context("Reiny -> ROS service timed out")??;
     ensure!(
         response.success && response.message == "ROS received true",
         "wrong ROS service reply: {response:?}"
@@ -258,7 +273,8 @@ async fn real_ros2_interoperability() -> Result<()> {
         .spawn()
         .context("start the rclpy peer")?;
     let mut input = peer.stdin.take().expect("piped stdin");
-    let outcome = timeout(Duration::from_secs(55), async {
+    // Longer than both steps of the exchange (36 s + 24 s), shorter than the peer's own limit.
+    let outcome = timeout(Duration::from_secs(75), async {
         tokio::select! {
             status = peer.wait() => bail!("rclpy peer exited before exchange completed: {}", status?),
             outcome = exchange() => outcome?,
