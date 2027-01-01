@@ -16,6 +16,7 @@ members = [
     "crates/reiny-ros2",
     "crates/reiny-ros-map",
     "crates/reiny-ffi",
+    "crates/rmw_reiny",
 ]
 # Everyday SDK, CLI, and codegen development. Supporting libraries are built as
 # dependencies; select their own tests or integrations with `-p` or `--workspace`.

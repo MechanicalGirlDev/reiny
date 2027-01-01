@@ -1,0 +1,12 @@
+syntax = "proto3";
+package builtin_interfaces.msg;
+
+message Time {
+  sint32 sec = 1;
+  uint32 nanosec = 2;
+}
+
+message Duration {
+  sint32 sec = 1;
+  uint32 nanosec = 2;
+}
