@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `reiny apply` shows every leftover process that it ended. One that ended just before the
+  deployment became ready could be missing on the terminal; `.reiny/owner.log` had it.
+
 ## 0.13.2 - 2027-01-01
 
 `reiny stop` and `reiny apply` now end the processes that a dead deployment owner left behind
