@@ -81,7 +81,7 @@ if mode in ('natural', 'host-natural'):
     while not pathlib.Path('park').exists():
         time.sleep(.02)
     if mode == 'host-natural':
-        time.sleep(4.5)
+        time.sleep(4)
         pathlib.Path('host-end').touch()
 else:
     while True:
