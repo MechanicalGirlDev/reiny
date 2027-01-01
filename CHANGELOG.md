@@ -23,7 +23,8 @@ place of 0.13.0. Coming from 0.13.0 or 0.13.1:
 
 ### Changed behaviour
 
-Both apply only after the owner has died, for example by `kill -KILL` or for lack of memory.
+The first two apply only after the owner has died, for example by `kill -KILL` or for lack of
+memory.
 Ending a driver can make a standing robot fall: **put the robot in a safe pose first.**
 
 - `reiny apply` and `reiny run` (Linux) say at once that processes of the previous run are left,
