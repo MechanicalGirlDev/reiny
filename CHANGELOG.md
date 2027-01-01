@@ -4,8 +4,8 @@
 
 ### Fixed
 
-- `reiny apply` shows every leftover process that it ended. One that ended just before the
-  deployment became ready could be missing on the terminal; `.reiny/owner.log` had it.
+- `reiny apply` no longer misses the line about a leftover process that ended just before the
+  deployment became ready. It could be absent on the terminal; `.reiny/owner.log` had it.
 
 ## 0.13.2 - 2027-01-01
 
