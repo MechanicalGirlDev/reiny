@@ -193,6 +193,14 @@ fn kept_host_fails(net: &Net, main: &Deployment, root: &Path, by_cli: bool) -> R
     wait("the owner to see the crash", || {
         Ok(pid(main, PRODUCER)?.is_none())
     })?;
+    // The record can lag behind the answers: a `starting` of the first start that is still
+    // there would pass for the replacement below.
+    let state = root.join(".reiny/state.json");
+    let recorded = |phase: &str| {
+        let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state)?)?;
+        Ok(state["phase"] == phase)
+    };
+    wait("the crash to be recorded", || recorded("degraded"))?;
     let held = hold(root, PRODUCER)?;
     // Asked before: the owner answers nothing while it replaces hosts.
     let steady = pid(main, STEADY)?.context("steady")?;
@@ -212,10 +220,8 @@ fn kept_host_fails(net: &Net, main: &Deployment, root: &Path, by_cli: bool) -> R
             )
         });
         // The owner answers nothing meanwhile: its record says where it is.
-        let state = root.join(".reiny/state.json");
         wait("the replacement to wait at the gate", || {
-            let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&state)?)?;
-            Ok(state["phase"] == "starting")
+            recorded("starting")
         })?;
         std::thread::sleep(Duration::from_millis(500));
         ensure!(!apply.is_finished(), "did not wait");

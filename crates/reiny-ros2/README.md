@@ -44,8 +44,6 @@ async fn main(cloudy: ModuleContext) -> reiny::Result<()> {
 - The ROS distribution is a feature (`jazzy` by default, `humble` … `lyrical`),
   passed through to `ros2-client`.
 
-Tested against a ros2-client node in the same process (RustDDS loopback);
-interoperability with `rmw_fastrtps` / `rmw_connextdds` is what `ros2-client`
-verifies upstream.
+Tested in-process with RustDDS and in CI against rclpy with Fast DDS on Humble, Jazzy, and Lyrical (topics and services in both directions).
 
 License: MIT

@@ -1,0 +1,86 @@
+name: ROS 2 interoperability
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/reiny-ros2/**"
+      - "crates/reiny/**"
+      - "crates/reiny-engine/**"
+      - "crates/reiny-core/**"
+      - "crates/reiny-macros/**"
+      - "crates/reiny-build/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/ros2.yml"
+  pull_request:
+    paths:
+      - "crates/reiny-ros2/**"
+      - "crates/reiny/**"
+      - "crates/reiny-engine/**"
+      - "crates/reiny-core/**"
+      - "crates/reiny-macros/**"
+      - "crates/reiny-build/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/ros2.yml"
+
+concurrency:
+  group: ros2-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  interop:
+    name: ROS 2 (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    container: ros:${{ matrix.distro }}-ros-base
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy, lyrical]
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      REINY_ROS2_FEATURE: ${{ matrix.distro }}
+      ROS_DOMAIN_ID: 97
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git
+      - uses: actions/checkout@v7
+      - name: Install repository Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install
+          cargo --version
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.distro }}
+      - name: Build the interoperability test
+        run: |
+          cargo test --locked -p reiny-ros2 --no-default-features \
+            --features "$REINY_ROS2_FEATURE" --test ros2_interop --no-run
+      - name: Test against rclpy and Fast DDS
+        run: |
+          test "$ROS_DISTRO" = "$REINY_ROS2_FEATURE"
+          source "/opt/ros/$ROS_DISTRO/setup.bash"
+          cargo test --locked --offline -p reiny-ros2 --no-default-features \
+            --features "$REINY_ROS2_FEATURE" --test ros2_interop -- \
+            --ignored --exact real_ros2_interoperability | tee "$RUNNER_TEMP/ros2-test.log"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/ros2-test.log"
