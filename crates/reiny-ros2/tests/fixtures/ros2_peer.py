@@ -34,14 +34,16 @@ def exchange(node):
     publisher = node.create_publisher(String, "/reiny_interop_in", 10)
     node.create_service(SetBool, "/reiny_interop_on_ros", reply)
     client = node.create_client(SetBool, "/reiny_interop_on_reiny")
-    response = None
+    responses = []
     response_checked = False
     ask_again = 0.0
     deadline = time.monotonic() + 85
     print("ROS endpoints created")
     while time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=0.1)
-        if response is not None and response.done() and not response_checked:
+        # Every request counts: the reply to an earlier one may be the first to arrive.
+        for response in [response for response in responses if response.done()]:
+            responses.remove(response)
             result = response.result()
             assert (result.success, result.message) == (True, "Reiny received false"), repr(result)
             response_checked = True
@@ -49,7 +51,7 @@ def exchange(node):
         now = time.monotonic()
         # A reply sent before the bridge has discovered this client is lost: ask again.
         if message_received and not response_checked and now >= ask_again and client.service_is_ready():
-            response = client.call_async(SetBool.Request(data=False))
+            responses.append(client.call_async(SetBool.Request(data=False)))
             ask_again = now + 3
             print("ROS -> Reiny SetBool request sent")
         # Ends the first step on the Rust side, so only once our own request is answered.
@@ -59,7 +61,7 @@ def exchange(node):
             assert sys.stdin.readline() == "done\n", "Reiny ended without confirming the exchange"
             return
     raise TimeoutError(
-        f"message_received={message_received}, request_sent={response is not None}, "
+        f"message_received={message_received}, requests_unanswered={len(responses)}, "
         f"response_checked={response_checked}, service_called={service_called}"
     )
 
