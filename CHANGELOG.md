@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `reiny-ros-map` maps ROS message shapes and converts CDR and protobuf without a ROS installation.
+
 ### Fixed
 
 - `reiny apply` no longer misses the line about a leftover process that ended just before the

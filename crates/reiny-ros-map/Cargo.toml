@@ -1,0 +1,25 @@
+[package]
+name = "reiny-ros-map"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+description = "Map ROS message shapes between CDR and Protocol Buffers"
+keywords = ["reiny", "ros2", "cdr", "protobuf"]
+categories = ["encoding", "robotics"]
+
+[dependencies]
+prost.workspace = true
+prost-types.workspace = true
+
+[dev-dependencies]
+reiny-build = { path = "../reiny-build", default-features = false, features = ["descriptors"] }
+protoc-bin-vendored.workspace = true
+prost-reflect = "0.16"
+serde_json = "1"
+
+[lints]
+workspace = true
