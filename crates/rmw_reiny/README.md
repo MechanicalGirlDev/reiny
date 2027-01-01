@@ -69,7 +69,8 @@ give that as `engine_config`. The launcher sets `RMW_IMPLEMENTATION` for such a 
   was started with SIGINT ignored (in the background of a script) and sleeps outside of `spin` is
   one; it does not end under `rmw_fastrtps_cpp` either.
 - A message that Fast CDR cannot serialize makes `publish` fail with the type and the reason: a
-  string with a NUL character, or a sequence longer than its bound.
+  sequence longer than its bound, or in rclcpp a string with a NUL character. In rclpy such a
+  string is cut at the NUL without an error, as under `rmw_fastrtps_cpp`.
 - The number of subscriptions is 1 for every declared output, "somebody may listen": reiny does
   not know who reads an output. Code that publishes only for readers, such as `image_transport`,
   therefore always publishes. The number of publishers of an input is real. Topics that stay

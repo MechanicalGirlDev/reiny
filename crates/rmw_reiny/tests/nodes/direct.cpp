@@ -253,7 +253,7 @@ static void refused(const char * what, rmw_ret_t ret)
   rcutils_reset_error();
 }
 
-// Fast CDR throws for both.
+// Fast CDR throws for the first; for the second the C code of the message reports a failure.
 static void exceptions()
 {
   const auto nul = say(std::string("a\0b", 3));
