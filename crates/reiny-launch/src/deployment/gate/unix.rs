@@ -539,7 +539,8 @@ pub(super) fn stop_leftovers(
     confirmed: Option<&str>,
     first: Instant,
     end: Instant,
-    send: &std::sync::mpsc::Sender<CleanupReport>,
+    grace: Duration,
+    send: &std::sync::mpsc::SyncSender<CleanupReport>,
 ) -> Cleanup {
     let answered = confirmed.is_some();
     let lock = match cleanup_lock(root, confirmed, first) {
@@ -563,9 +564,11 @@ pub(super) fn stop_leftovers(
         }
 
         let no_records = left.is_empty();
-        let kill =
-            (start + Duration::from_secs(4)).min(end.checked_sub(super::FIRST).unwrap_or(end));
-        let term = (start + Duration::from_secs(2)).min(kill);
+        let mut kill = start + grace + super::TERM_GRACE;
+        if grace == super::TERM_GRACE {
+            kill = kill.min(end.checked_sub(super::FIRST).unwrap_or(end));
+        }
+        let term = (start + grace).min(kill);
         let retry_forks = !answered || seen.values().any(|entry| entry.4);
         let (mut candidate, mut fresh) = (false, false);
         for module in left {

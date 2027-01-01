@@ -32,9 +32,9 @@ mod platform;
 
 pub(super) const LIMIT: Duration = Duration::from_secs(8);
 // Leave the default host cleanup budget intact, then give each TERM two seconds before KILL.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const OWNER_LOSS_GRACE: Duration = Duration::from_secs(5);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const TERM_GRACE: Duration = Duration::from_secs(2);
 /// Past this beyond the limit the check itself hangs.
 const SILENCE: Duration = Duration::from_secs(2);
@@ -266,6 +266,7 @@ type Cleanup = Result<Vec<String>, Vec<String>>;
 
 #[cfg(unix)]
 enum CleanupReport {
+    End(Instant),
     Seen(Vec<String>, bool),
     Done(Cleanup),
 }
@@ -280,20 +281,39 @@ pub(super) fn stop_leftovers(root: &std::path::Path, confirmed: Option<&str>) ->
     let root = root.to_owned();
     let confirmed = confirmed.map(str::to_owned);
     let answered = confirmed.is_some();
-    let (send, answer) = std::sync::mpsc::channel();
+    let (send, answer) = std::sync::mpsc::sync_channel(0);
     let short = Instant::now() + FIRST;
-    let end = short + Duration::from_secs(6);
+    let mut end = short + Duration::from_secs(6);
     let first = if answered { short } else { end };
     let _ = std::thread::Builder::new()
         .name("reiny-stop-look".into())
         .spawn(move || {
-            let result = platform::stop_leftovers(&root, confirmed.as_deref(), first, end, &send);
+            let (first, end, grace) = if cfg!(target_os = "linux")
+                && !answered
+                && super::client::last_status(&root)
+                    .is_ok_and(|state| state.is_some_and(|s| !s.component_hosts.is_empty()))
+            {
+                let end = end + OWNER_LOSS_GRACE.saturating_sub(TERM_GRACE);
+                // If the caller timed out reading the state, do not start cleanup later.
+                if send.send(CleanupReport::End(end)).is_err() {
+                    return;
+                }
+                (end, end, OWNER_LOSS_GRACE)
+            } else {
+                (first, end, TERM_GRACE)
+            };
+            let result =
+                platform::stop_leftovers(&root, confirmed.as_deref(), first, end, grace, &send);
             let _ = send.send(CleanupReport::Done(result));
         });
     let mut deadline = first;
     let (mut lines, mut stuck) = (Vec::new(), false);
     loop {
         match answer.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(CleanupReport::End(longer)) => {
+                end = longer;
+                deadline = end;
+            }
             Ok(CleanupReport::Seen(seen, verified)) => {
                 lines = seen;
                 stuck = verified;
