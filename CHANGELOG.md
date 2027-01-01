@@ -5,11 +5,14 @@
 ### Added
 
 - Add experimental ROS 2 leaf declarations and per-call `undeclared_topics: open`.
-  Launching a declared ROS node requires the unreleased `rmw_reiny`.
+  Launching a declared ROS node requires `rmw_reiny`, built from source.
+- Add the experimental `rmw_reiny`, a ROS 2 Jazzy middleware that runs an unchanged rclcpp or
+  rclpy node as a module: topics, readiness and stop, over zenoh, without services yet.
 - Add `reiny-rmw-sys` with ROS 2 Jazzy ABI bindings and runtime library loading.
 - **Breaking for Rust code that builds these values itself:** `reiny_launch::RunSpec` and
   `reiny_core::bindings::Leaf` have a new field `ros`; write `ros: None`.
 - `reiny-ros-map` maps ROS message shapes and converts CDR and protobuf without a ROS installation.
+  `cdr_buffer_to_proto` also takes the buffers of `rmw_serialize`, which go on behind the message.
 
 ### Fixed
 

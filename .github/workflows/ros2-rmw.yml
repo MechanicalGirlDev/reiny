@@ -1,0 +1,88 @@
+name: ROS 2 middleware
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/rmw_reiny/**"
+      - "crates/reiny-rmw-sys/**"
+      - "crates/reiny-ros-map/**"
+      - "crates/reiny/**"
+      - "crates/reiny-engine/**"
+      - "crates/reiny-engine-zenoh/**"
+      - "crates/reiny-core/**"
+      - "crates/reiny-launch/**"
+      - "crates/reiny-cli/**"
+      - "crates/reiny-build/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/ros2-rmw.yml"
+  pull_request:
+    paths:
+      - "crates/rmw_reiny/**"
+      - "crates/reiny-rmw-sys/**"
+      - "crates/reiny-ros-map/**"
+      - "crates/reiny/**"
+      - "crates/reiny-engine/**"
+      - "crates/reiny-engine-zenoh/**"
+      - "crates/reiny-core/**"
+      - "crates/reiny-launch/**"
+      - "crates/reiny-cli/**"
+      - "crates/reiny-build/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/ros2-rmw.yml"
+
+concurrency:
+  group: ros2-rmw-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  nodes:
+    name: ROS 2 nodes as modules (jazzy)
+    runs-on: ubuntu-latest
+    container: ros:jazzy-ros-base
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_BUILD_JOBS: 4
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      ROS_LOCALHOST_ONLY: 1
+      ROS_AUTOMATIC_DISCOVERY_RANGE: LOCALHOST
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git
+      - uses: actions/checkout@v7
+      - name: Install repository Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 --retry 3 --max-time 120 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          export PATH="$HOME/.cargo/bin:$PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install
+          cargo --version
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+      - name: Build the middleware, the CLI and the test programs
+        run: |
+          cargo build --locked -p rmw_reiny --features jazzy -p reiny-cli
+          cargo build --locked -p rmw_reiny --features jazzy --example native
+          cargo test --locked -p rmw_reiny --features jazzy --no-run
+      # One after the other: the stop tests compare times within one deployment.
+      - name: Run ROS nodes under reiny apply
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          cargo test --locked --offline -p rmw_reiny --features jazzy --lib
+          cargo test --locked --offline -p rmw_reiny --features jazzy --test apply -- \
+            --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rmw-test.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/rmw-test.log"
