@@ -329,16 +329,19 @@ impl Leaf {
     }
 }
 
+/// As `rmw_validate_full_topic_name` has it, with its limit of 247 bytes.
 fn absolute_ros_name(name: &str) -> bool {
-    name.strip_prefix('/').is_some_and(|path| {
-        path.split('/').all(|token| {
-            let mut bytes = token.bytes();
-            bytes
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-                && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    const MAX: usize = 247;
+    name.len() <= MAX
+        && name.strip_prefix('/').is_some_and(|path| {
+            path.split('/').all(|token| {
+                let mut bytes = token.bytes();
+                bytes
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                    && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
         })
-    })
 }
 
 fn implementation(raw: RawImpl) -> Result<LeafImpl, String> {

@@ -831,7 +831,8 @@ ros_refusal!(
     ", config: cfg.yaml",
     "deployment.yaml",
     "modules.a.config",
-    "ROS leaf"
+    "ROS leaf",
+    "pass ROS parameters in args"
 );
 ros_refusal!(
     ros_not_on_a_component_host,
@@ -841,6 +842,19 @@ ros_refusal!(
     "modules.a.host",
     "ROS leaf"
 );
+
+#[test]
+fn ros_names_may_have_247_bytes_as_in_ros() {
+    let load = |bytes: usize| {
+        let name = format!("/{}", "a".repeat(bytes - 1));
+        ros_fixture(
+            &format!("impl: {{bin: a}}\nout: {{x: p.X}}\nros: {{{name}: x}}\n"),
+            "",
+        )
+    };
+    assert!(load(247).is_ok());
+    assert!(load(248).is_err());
+}
 
 #[test]
 fn ros_leaf_accepts_a_service_server_as_an_output() {

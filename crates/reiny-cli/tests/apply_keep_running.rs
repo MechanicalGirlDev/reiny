@@ -3067,32 +3067,44 @@ fn ros_apply_keeps_arguments_and_replaces_only_the_changed_module() -> Result<()
     Ok(())
 }
 
+/// Both in one deployment and under one `stop`, so that a slow machine delays both alike.
 #[test]
 fn ros_and_native_stand_ins_have_the_same_forced_stop_grace() -> Result<()> {
-    let measure = |ros: bool| -> Result<Duration> {
-        let mut deployment = Deployment::new()?;
-        deployment.describe(&[("node", Behaviour::Healthy)])?;
-        if ros {
-            let leaf = deployment.root.path().join("node/main.yaml");
-            let body = std::fs::read_to_string(&leaf)?;
-            std::fs::write(leaf, format!("{body}ros: {{}}\n"))?;
+    let mut deployment = Deployment::new()?;
+    deployment.describe(&[("ros", Behaviour::Healthy), ("native", Behaviour::Healthy)])?;
+    let leaf = deployment.root.path().join("ros/main.yaml");
+    let body = std::fs::read_to_string(&leaf)?;
+    std::fs::write(leaf, format!("{body}ros: {{}}\n"))?;
+    let applied = deployment.apply(READY)?;
+    ensure!(applied.status.success(), "apply: {}", stderr(&applied));
+    let status = deployment.status()?;
+    let pids = [
+        deployment.pid(&status, "ros")?,
+        deployment.pid(&status, "native")?,
+    ];
+    let mut ended = [None; 2];
+    let start = Instant::now();
+    let mut stop = deployment.command(&["stop"]).spawn()?;
+    while ended.contains(&None) {
+        ensure!(
+            start.elapsed() < Duration::from_secs(30),
+            "still alive: {ended:?}"
+        );
+        for (pid, ended) in pids.iter().zip(&mut ended) {
+            if ended.is_none() && !alive(*pid)? {
+                *ended = Some(start.elapsed());
+            }
         }
-        let applied = deployment.apply(READY)?;
-        ensure!(applied.status.success(), "apply: {}", stderr(&applied));
-        let pid = deployment.pid(&deployment.status()?, "node")?;
-        let now = Instant::now();
-        let stopped = deployment.command(&["stop"]).output()?;
-        let elapsed = now.elapsed();
-        ensure!(stopped.status.success(), "stop: {}", stderr(&stopped));
-        assert!(!alive(pid)?);
-        Ok(elapsed)
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ensure!(stop.wait()?.success(), "stop failed");
+    let [Some(ros), Some(native)] = ended else {
+        anyhow::bail!("{ended:?}");
     };
-    let native = measure(false)?;
-    let ros = measure(true)?;
     eprintln!("forced stop: native {native:?}, ROS {ros:?}");
     assert!(native >= Duration::from_secs(2) && ros >= Duration::from_secs(2));
     assert!(
-        ros.abs_diff(native) < Duration::from_millis(750),
+        ros.abs_diff(native) < Duration::from_millis(300),
         "native {native:?}, ROS {ros:?}"
     );
     Ok(())

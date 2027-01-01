@@ -53,12 +53,18 @@ $defs:
     type: object
     additionalProperties: false
     required: [version, impl]
+    dependentSchemas:
+      ros:
+        properties:
+          impl: {required: [bin], properties: {owned_children: {maxProperties: 0}}}
+          in: {additionalProperties: {properties: {buffer: false}}}
+          out: {additionalProperties: {properties: {qos: {not: {const: command}}}}}
     properties:
       version: {const: 5}
       ros:
         description: "Experimental; needs the unreleased rmw_reiny. Absolute ROS topic or service name to port."
         type: object
-        propertyNames: {pattern: "^(/[A-Za-z_][A-Za-z0-9_]*)+$"}
+        propertyNames: {maxLength: 247, pattern: "^(/[A-Za-z_][A-Za-z0-9_]*)+$"}
         additionalProperties: {$ref: "#/$defs/name"}
       impl:
         oneOf:

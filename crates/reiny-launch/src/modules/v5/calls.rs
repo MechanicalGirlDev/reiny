@@ -45,13 +45,7 @@ impl Translation<'_> {
         if let Some(checkout) = &checkout {
             self.checkouts.insert(namespace.clone(), checkout.clone());
         }
-        let definition = read_definition(&path).map_err(|error| match error {
-            ModuleError::Yaml { path, source } => invalid(
-                path.display().to_string(),
-                format!("{at} ({namespace}): {source}"),
-            ),
-            error => error,
-        })?;
+        let definition = read_definition(&path)?;
         self.files.insert(namespace.clone(), path.clone());
         match definition {
             Definition::Leaf(leaf) => {
@@ -215,14 +209,19 @@ impl Translation<'_> {
             )));
         }
         if leaf.ros.is_some() {
-            for (key, written) in [
-                ("host", call.host.is_some()),
-                ("config", call.config.is_some()),
-                ("config_assets", call.config_assets.is_some()),
+            const PARAMETERS: &str = "pass ROS parameters in args";
+            for (key, written, instead) in [
+                (
+                    "host",
+                    call.host.is_some(),
+                    "it runs as a process of its own",
+                ),
+                ("config", call.config.is_some(), PARAMETERS),
+                ("config_assets", call.config_assets.is_some(), PARAMETERS),
             ] {
                 if written {
                     return Err(self.error(format!(
-                        "{at}.{key} is not supported for a ROS leaf ({})",
+                        "{at}.{key} is not supported for a ROS leaf ({}): remove it; {instead}",
                         leaf_path.display()
                     )));
                 }
