@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)] // test assertions
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -190,9 +191,11 @@ async fn exchange() -> Result<()> {
     let ros = Ros::new(&bridge, "reiny_interop_bridge")?;
     register_routes(&ros)?;
     // The peer asks again if a reply was lost, so answer until the topics are done.
+    let reached = Cell::new(false);
     let serve = async {
         while let Some(request) = server.recv().await {
             ensure!(!request.value.data, "Reiny service expected false");
+            reached.set(true);
             request
                 .reply(FlagSet {
                     success: true,
@@ -230,6 +233,10 @@ async fn exchange() -> Result<()> {
     })
     .await
     .context("topic exchange or ROS -> Reiny service timed out")??;
+    ensure!(
+        reached.get(),
+        "the ROS request never reached the Reiny service"
+    );
     // A request sent before the bridge has discovered the ROS server is lost: ask again.
     let response = timeout(Duration::from_secs(24), async {
         loop {

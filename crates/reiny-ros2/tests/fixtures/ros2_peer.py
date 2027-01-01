@@ -41,17 +41,17 @@ def exchange(node):
     print("ROS endpoints created")
     while time.monotonic() < deadline:
         rclpy.spin_once(node, timeout_sec=0.1)
+        if response is not None and response.done() and not response_checked:
+            result = response.result()
+            assert (result.success, result.message) == (True, "Reiny received false"), repr(result)
+            response_checked = True
+            print("ROS -> Reiny SetBool response checked")
         now = time.monotonic()
         # A reply sent before the bridge has discovered this client is lost: ask again.
         if message_received and not response_checked and now >= ask_again and client.service_is_ready():
             response = client.call_async(SetBool.Request(data=False))
             ask_again = now + 3
             print("ROS -> Reiny SetBool request sent")
-        if response is not None and response.done() and not response_checked:
-            result = response.result()
-            assert (result.success, result.message) == (True, "Reiny received false"), repr(result)
-            response_checked = True
-            print("ROS -> Reiny SetBool response checked")
         # Ends the first step on the Rust side, so only once our own request is answered.
         if response_checked:
             publisher.publish(String(data="from ROS: na\N{LATIN SMALL LETTER I WITH DIAERESIS}ve"))
