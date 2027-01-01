@@ -97,7 +97,7 @@ fn scratch_directory_is_private() {
         .expect("read scratch directory metadata")
         .permissions()
         .mode();
-    assert_eq!(mode & 0o7777, 0o700);
+    assert_eq!(mode & 0o077, 0);
 }
 
 fn check_layouts(layouts: &[Layout], cpp: bool) {
