@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::deployment::{Deployment, Module, TEXT, gone, kill, module};
+use crate::deployment::{Deployment, Module, Router, TEXT, gone, kill, module, signal};
 use crate::stop::{BOTH, cleaned_up, compare, wait_for};
 
 const KINDS: [&str; 3] = ["py-services", "cpp-services", "native-services"];
@@ -104,6 +104,7 @@ fn a_server_that_comes_later() {
             server("server", kind, "opening"),
             client("py", ROS[0], "early", "server"),
             client("cpp", ROS[1], "early", "server"),
+            client("orphan", ROS[0], "orphan", "server"),
         ]);
         std::thread::scope(|scope| {
             let apply = scope.spawn(|| deployment.apply());
@@ -112,6 +113,14 @@ fn a_server_that_comes_later() {
                 let early = deployment.notes(name, "early");
                 assert_eq!(early, ["available False", "answered False"], "{name}");
             }
+            wait_for(&deployment, "early", &["orphan"]);
+            deployment.eventually("the log", || {
+                deployment
+                    .logs()
+                    .matches("gets no answer: no reply")
+                    .count()
+                    == 3
+            });
             assert!(deployment.ready_since("server").is_none());
             deployment.open_the_gate();
             assert!(apply.join().unwrap().status.success());
@@ -128,7 +137,7 @@ fn a_server_that_comes_later() {
         let said = deployment.logs();
         assert_eq!(
             said.matches("gets no answer: no reply").count(),
-            2,
+            3,
             "{said}"
         );
     }
@@ -237,6 +246,106 @@ fn stop_with_an_open_request() {
     }
 }
 
+/// "Stop the motor", and the client is cleaned up at once: the request still goes out.
+#[test]
+#[ignore = "needs ROS 2"]
+fn a_request_outlives_its_client() {
+    for kind in ROS {
+        let deployment = Deployment::start(&[
+            server("server", KINDS[2], "serve"),
+            client("node", kind, "drop", "server"),
+        ]);
+        wait_for(&deployment, "sent", &["node"]);
+        let served = || deployment.notes("server", "served");
+        let last = Instant::now() + Duration::from_secs(10);
+        while served().len() < 200 && Instant::now() < last {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("{kind}: {} of 200 requests were served", served().len());
+        let numbers: Vec<_> = served()
+            .iter()
+            .map(|line| line.rsplit_once(' ').unwrap().1.parse::<usize>().unwrap())
+            .collect();
+        assert_eq!(numbers, (1..=200).collect::<Vec<_>>(), "{kind}");
+    }
+}
+
+/// Large requests while nothing takes them: a node gets an error before they fill the memory, and
+/// stops like a native module.
+#[test]
+#[ignore = "needs ROS 2"]
+fn stop_while_calls_cannot_get_on() {
+    let clients = ["py", "cpp", "native"];
+    for end in BOTH {
+        for what in ["server suspended", "router suspended"] {
+            let router = Router::start();
+            let mut modules = vec![server("server", KINDS[2], "sink")];
+            modules.extend(
+                clients
+                    .iter()
+                    .zip(KINDS)
+                    .map(|(name, kind)| client(name, kind, "flood", "server")),
+            );
+            let deployment = Deployment::behind(Some(router.endpoint.clone()), &modules);
+            let apply = deployment.apply();
+            assert!(apply.status.success(), "{}", deployment.logs());
+            wait_for(&deployment, "flooding", &clients);
+            if what == "server suspended" {
+                signal(deployment.pid("server"), libc::SIGSTOP);
+            } else {
+                router.suspend();
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            let held = clients.map(|name| deployment.resident(name));
+            println!("MEMORY calling, {what}: py, cpp, native {held:?} MiB");
+            compare(what, &deployment, end, &[("native", &["py", "cpp"])]);
+            cleaned_up(&deployment, &["py", "cpp"]);
+            for (name, held) in ["py", "cpp"].iter().zip(held) {
+                // 256 requests of 1 MiB, and the node itself.
+                assert!(held < 600, "{name} holds {held} MiB");
+                let refused = deployment.notes(name, "refused");
+                assert!(
+                    refused
+                        .first()
+                        .is_some_and(|line| line.contains("wait to be sent")),
+                    "{name}: {:?}",
+                    refused.first()
+                );
+            }
+        }
+    }
+}
+
+/// Bytes that are no message of the type: the caller gets the reason, the node never sees them,
+/// and the service goes on.
+#[test]
+#[ignore = "needs ROS 2"]
+fn a_request_that_cannot_be_converted() {
+    for kind in ROS {
+        let deployment = Deployment::start(&[
+            server("server", kind, "serve"),
+            client("caller", KINDS[2], "garbage", "server"),
+        ]);
+        deployment.eventually("answers", || deployment.notes("caller", "heard").len() == 6);
+        no_bad_answer(&deployment, &["caller"]);
+        assert_eq!(deployment.notes("server", "served").len(), 6);
+        let failed = deployment.notes("caller", "failed");
+        println!("{kind}: {failed:?}");
+        assert_eq!(failed.len(), 1);
+        let why = failed[0]
+            .strip_prefix("server replied with error: ")
+            .unwrap();
+        let logs = deployment.logs();
+        let said = logs
+            .lines()
+            .find(|line| line.contains("refusing a request"));
+        assert!(
+            said.is_some_and(|line| line.contains(why) && line.contains("/set")),
+            "{logs}"
+        );
+    }
+}
+
 /// A leaf can let one of the services that every node has onto the bus.
 #[test]
 #[ignore = "needs ROS 2"]
@@ -296,7 +405,10 @@ fn the_functions_of_services() {
             "NUL in an answer",
             "cannot serialize a std_srvs.srv.SetBool_Response",
         ),
-        ("never asked", "no request 99 waits for an answer"),
+        (
+            "never asked",
+            "no request 9223372036854775807 waits for an answer",
+        ),
         ("answered twice", "waits for an answer"),
     ] {
         let line = said.iter().find(|line| line.starts_with(what));

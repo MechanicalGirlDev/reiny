@@ -162,6 +162,9 @@ async fn serve(
                 request.reply(Enabled { success, message }.encode_to_vec()).await?;
             }
             Some(request) = setting.recv() => {
+                if mode == "sink" {
+                    continue;
+                }
                 let asked = notes.served(&request)?;
                 if mode == "serve" {
                     request.reply(results(&asked).encode_to_vec()).await?;
@@ -243,10 +246,27 @@ async fn ask(
             }
             return Ok(());
         }
-        "burst" => BURST,
+        "burst" | "garbage" => BURST,
         _ => i64::MAX,
     };
+    if mode == "garbage" {
+        // No protobuf message, under the right type.
+        if let Err(error) = setting.call(vec![0xff]).await {
+            notes.write("failed", &error.to_string())?;
+        }
+    }
     let mut n = 0;
+    while mode == "flood" && !cloudy.is_shutdown() {
+        let mut large = question(&who, 1);
+        large.parameters[1].name = "x".repeat(1 << 20);
+        let setting = Arc::clone(&setting);
+        tokio::spawn(async move { setting.call(large.encode_to_vec()).await });
+        n += 1;
+        if n == 50 {
+            notes.write("flooding", "")?;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
     while n < calls && !cloudy.is_shutdown() {
         n += 1;
         tokio::spawn(call(Arc::clone(&setting), who.clone(), n, notes.clone()));
@@ -281,7 +301,7 @@ fn main() -> reiny::Result<()> {
     let options = RuntimeOptions::from_args(name, ZenohOptions::default());
     let (mode, name) = (mode.clone(), name.clone());
     match mode.as_str() {
-        "serve" | "defer" | "mute" => {
+        "serve" | "defer" | "mute" | "sink" => {
             run_with(options, |cloudy| serve(cloudy, mode, name, notes, types))
         }
         _ => run_with(options, |cloudy| ask(cloudy, mode, name, notes, types)),

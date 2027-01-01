@@ -37,10 +37,10 @@ modules: {talker: {source: talker, provider: ros}}
 ```
 
 The processes find each other by multicast. Where there is none, name a router in a zenoh file and
-give that as `engine_config`. The launcher sets `RMW_IMPLEMENTATION` for such a module. The manifest is described in
-[docs/modules.md](../../docs/modules.md#ros-2-leaves-experimental). `package/msg/Type` is
-`package.msg.Type` on the bus, a protobuf message in which field *k* of the `.msg` has number
-*k*, counted from 1.
+give that as `engine_config`. The launcher sets `RMW_IMPLEMENTATION` for such a module. The
+manifest is described in [docs/modules.md](../../docs/modules.md#ros-2-leaves-experimental).
+`package/msg/Type` is `package.msg.Type` on the bus, a protobuf message in which field *k* of the
+`.msg` has number *k*, counted from 1.
 
 ## Services
 
@@ -53,17 +53,26 @@ ros: {/enable_motor: enable}
 
 - **A call without an answer stays open, so give the client a timeout of its own.** ROS has no
   error reply. No server, a full one, one that dies or refuses, an answer that cannot be sent: the
-  client hears nothing, and only the log of its process says why. `rclcpp` and `rclpy` drop a
+  client hears nothing, and only the log of its process says why (the 1st, 2nd, 4th, 8th... time
+  of a client, and up to 10 s after it was destroyed). `rclcpp` and `rclpy` drop a
   request that the caller gives up (`remove_pending_request`) without telling the middleware.
 - **A request runs at most once.** It is never repeated, neither when the server was absent nor
-  when it died. No answer does not mean that the server did nothing. The requests of one client
-  arrive in the order of its calls.
+  when it died. No answer does not mean that the server did nothing. The requests of a leaf to one
+  service arrive in the order of the calls, also when the client is destroyed right after a call.
+- **A command for a motor needs a deadline or a time in the request, and the server must check
+  it.** A request that waits is carried out when the server gets to it, even if its caller gave up
+  long ago. The callback cannot see its age: `source_timestamp` is 0, for unknown. The same holds
+  for a native module.
+- When requests cannot get out, up to 256 to one service wait in the process. One more is refused:
+  `async_send_request` of rclcpp throws and `call_async` of rclpy raises `RCLError`, which ends a
+  node that does not catch it. The request is then not sent.
 - A server can answer later and in any order. At a stop, open requests are given up at once.
 - 256 requests wait for a server; more are refused. A server that holds more than 256 without an
   answer, or a client with more than 256 open calls, gives up the oldest. A call is given up after
   one hour.
 - `wait_for_service` sees whether the bound server is present. A service that the node destroys
   stays present until its process ends, and refuses requests.
+- An action works when its three services and two topics are declared (tried with rclpy only).
 - The parameter and type description services of a node stay inside the process, where no request
   arrives, unless `ros` lists them, as in `/talker/get_parameters: parameters`.
 
@@ -84,9 +93,11 @@ ros: {/enable_motor: enable}
   middleware, and what a node publishes after that goes nowhere. A motor therefore needs a
   timeout of its own on the age of its commands. Do not rely on a pre-shutdown callback of rclcpp
   either: it can still publish, but see the next point.
-- A process that ends right after a `publish` can take the message with it, and likewise an answer. Of 80 rclcpp processes
-  that returned from `main` at once, 70 got theirs out, and 60 of 64 that published in a
-  pre-shutdown callback. With 200 ms before the end all did.
+- A process that ends right after a `publish` can take the message with it, and likewise a service
+  request or an answer. Of 80 rclcpp processes that returned from `main` at once, 70 got their
+  message out, and 60 of 64 that published in a pre-shutdown callback. Of 64 that returned right
+  after a service call, 56 got the request out. Nothing logs such a loss. With 200 ms before the
+  end all arrived.
 - A node that does not react to SIGINT is killed 2 s after the stop, as any module. rclpy that
   was started with SIGINT ignored (in the background of a script) and sleeps outside of `spin` is
   one; it does not end under `rmw_fastrtps_cpp` either.

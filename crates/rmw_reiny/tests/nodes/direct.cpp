@@ -534,7 +534,7 @@ static void services()
   // Answers that nobody waits for.
   check("twice", rmw_send_response(service, &info.request_id, &response) == RMW_RET_TIMEOUT);
   say_why("answered twice");
-  info.request_id.sequence_number = 99;
+  info.request_id.sequence_number = INT64_MAX;
   check("never", rmw_send_response(service, &info.request_id, &response) == RMW_RET_ERROR);
   say_why("never asked");
 
@@ -577,8 +577,10 @@ static void services()
   }
 
   // Nobody takes them: reiny holds 256, one is ready, one is on its way, and the rest is refused.
+  // 256 may wait to be sent, so give them time.
   for (int i = 0; i < 400; ++i) {
     OK(rmw_send_request(client, &request, &number));
+    std::this_thread::sleep_for(std::chrono::milliseconds(i % 100 ? 0 : 200));
   }
   // All have arrived before the first is taken, which makes room for another.
   std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -606,6 +608,34 @@ static void services()
   response.message = "anew";
   OK(rmw_send_response(service, &info.request_id, &response));
   hear(client, number, "anew");
+
+  // What waits for a service that goes is not for the next one, and an answer to one of its
+  // requests is none to a request of the next one.
+  request.data = false;
+  OK(rmw_send_request(client, &request, &number));
+  take(info);
+  for (int i = 0; i < 50; ++i) {
+    OK(rmw_send_request(client, &request, &number));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  OK(rmw_destroy_service(node, service));
+  MADE(last, rmw_create_service(node, SWITCH, "/serve", &qos));
+  service = last;
+  check("a request to the one before", !comes(set, service, nullptr));
+  while (comes(set, service, nullptr)) {
+    OK(rmw_take_request(service, &second, &request, &taken));
+  }
+  request.data = true;
+  OK(rmw_send_request(client, &request, &number));
+  take(second);
+  check("the new request", request.data);
+  response.message = "to the old one";
+  check("an old answer",
+    rmw_send_response(service, &info.request_id, &response) == RMW_RET_TIMEOUT);
+  say_why("old answer");
+  response.message = "to the new one";
+  OK(rmw_send_response(service, &second.request_id, &response));
+  hear(client, number, "to the new one");
 
   OK(rmw_destroy_service(node, service));
   OK(rmw_destroy_client(node, client));

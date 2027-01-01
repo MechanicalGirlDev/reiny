@@ -141,9 +141,9 @@ configuration and arguments are written at the call in the root.
 
 This needs [`rmw_reiny`](../crates/rmw_reiny/README.md), built from source for ROS 2
 Jazzy and on the library path of the owner. It runs on zenoh only, and does not
-support `undeclared_topics: open` yet: such a leaf fails at its start. Source the ROS installation before starting the owner. Point a `bin_dir`
-provider at the installed executables; the launcher stages the executable as it does
-for other modules.
+support `undeclared_topics: open` yet: such a leaf fails at its start. Source the ROS
+installation before starting the owner. Point a `bin_dir` provider at the installed
+executables; the launcher stages the executable as it does for other modules.
 
 ```yaml
 version: 5
@@ -171,10 +171,10 @@ cannot delegate ports to owned children. Pass ROS parameters through the call's
 `args`, not `config` or `config_assets`. The owner adds no arguments and sets
 `RMW_IMPLEMENTATION=rmw_reiny` and `REINY_ROS_MODULE` (the absolute path of its
 private JSON settings). The module is ready when the node has opened every declared
-topic and service. A stop, or the end of the owner, reaches the node as SIGINT, and the usual 2 s
-later it is killed. What a node publishes after the SIGINT is lost, so a motor needs
-a timeout of its own. The executable must be the node itself: one that starts the node
-as a child, such as a launch wrapper, does not work.
+topic and service. A stop, or the end of the owner, reaches the node as SIGINT, and
+the usual 2 s later it is killed. What a node publishes after the SIGINT is lost, so a
+motor needs a timeout of its own. The executable must be the node itself: one that
+starts the node as a child, such as a launch wrapper, does not work.
 Changing the map or the mode replaces only the affected module if the rest of
 the deployment is unchanged. Bundles and prepared files retain both settings.
 

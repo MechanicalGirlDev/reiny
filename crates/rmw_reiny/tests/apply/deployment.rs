@@ -415,6 +415,15 @@ impl Deployment {
         text.lines().map(str::to_owned).collect()
     }
 
+    /// The memory that `module` holds, in MiB.
+    pub(crate) fn resident(&self, module: &str) -> u64 {
+        let path = format!("/proc/{}/status", self.pid(module));
+        let status = std::fs::read_to_string(path).unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+        let size = line.unwrap().trim().trim_end_matches(" kB");
+        size.parse::<u64>().unwrap() / 1024
+    }
+
     /// Let the nodes in mode `gated` go on to their `rmw_init`.
     pub(crate) fn open_the_gate(&self) {
         std::fs::write(self.root.path().join("notes/gate.open"), "").unwrap();

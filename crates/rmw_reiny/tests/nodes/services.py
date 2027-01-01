@@ -15,6 +15,7 @@ from rcl_interfaces.msg import Parameter, ParameterValue, SetParametersResult
 from rcl_interfaces.srv import GetParameters, SetParameters
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException
+from rclpy.impl.implementation_singleton import rclpy_implementation
 from rclpy.task import Future
 from std_srvs.srv import SetBool
 
@@ -22,6 +23,7 @@ MODE, DIRECTORY, NAME = sys.argv[1:4]
 # Another one after a restart.
 WHO = f"{NAME}-{os.getpid()}"
 BURST = 6
+RCLError = rclpy_implementation.RCLError
 
 
 def note(what, text=""):
@@ -184,6 +186,46 @@ def waiting(node):
     sys.exit()
 
 
+def flood(node):
+    """Call with 1 MiB every 2 ms, whatever becomes of it."""
+    _, setting = clients(node)
+    large = question(1)
+    large.parameters[1].name = "x" * (1 << 20)
+    state = {"n": 0}
+
+    def tick():
+        state["n"] += 1
+        if state["n"] == 50:
+            note("flooding")
+        try:
+            setting.call_async(large)
+        except RCLError as error:
+            note("refused", error)
+
+    node.create_timer(0.002, tick)
+
+
+def drop(node):
+    """Call 200 times, each with a client of its own that is destroyed at once."""
+    clients(node)
+    for n in range(1, 201):
+        client = node.create_client(SetParameters, "/set")
+        client.call_async(question(n))
+        node.destroy_client(client)
+    note("sent")
+
+
+def orphan(node):
+    """Call a service that is not there, with a client that is destroyed at once."""
+    enabling = node.create_client(SetBool, "/enable")
+    setting = node.create_client(SetParameters, "/set")
+    while not enabling.wait_for_service(1):
+        pass
+    setting.call_async(question(1))
+    node.destroy_client(setting)
+    note("early", "sent")
+
+
 def parameters(node):
     """Look at a parameter of another node, whose leaf declares that service."""
     client = node.create_client(GetParameters, "/parameters")
@@ -200,7 +242,8 @@ def main():
     try:
         {"serve": serve, "defer": defer, "mute": mute, "once": once, "opening": opening,
          "ask": ask, "burst": burst, "early": early, "again": again, "waiting": waiting,
-         "parameters": parameters, "idle": lambda node: None}[MODE](node)
+         "parameters": parameters, "flood": flood, "drop": drop,
+         "orphan": orphan, "idle": lambda node: None}[MODE](node)
         rclpy.spin(node)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass

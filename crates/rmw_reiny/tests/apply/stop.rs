@@ -296,6 +296,8 @@ fn stop_while_sending_cannot_get_on() {
             // Until every buffer on the way is full.
             let full = Instant::now() + Duration::from_secs(2);
             std::thread::sleep(full - Instant::now());
+            let held = FLOODS.map(|name| format!("{name} {} MiB", deployment.resident(name)));
+            println!("MEMORY publishing, {what}: {}", held.join(", "));
             compare(what, &deployment, end, &[("native", &["py", "cpp"])]);
             // The native module may be killed here, and the time alone would hide a lost SIGINT.
             cleaned_up(&deployment, &["py", "cpp"]);

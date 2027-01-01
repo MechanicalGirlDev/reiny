@@ -227,6 +227,26 @@ int main(int argc, char ** argv)
               " " + server);
           });
       }));
+    } else if (mode == "flood") {
+      auto large = question(1);
+      large->parameters[1].name = std::string(1 << 20, 'x');
+      auto n = std::make_shared<int>(0);
+      keep.push_back(node->create_wall_timer(2ms, [=]() {
+        if (++*n == 50) {
+          note("flooding");
+        }
+        try {
+          setting->async_send_request(large, [](Setting::SharedFuture) {});
+        } catch (const std::exception & error) {
+          note("refused", error.what());
+        }
+      }));
+    } else if (mode == "drop") {
+      for (int n = 1; n <= 200; ++n) {
+        auto client = node->create_client<SetParameters>("/set");
+        client->async_send_request(question(n), [](Setting::SharedFuture) {});
+      }
+      note("sent");
     } else if (mode == "burst") {
       for (size_t n = 1; n <= BURST; ++n) {
         call(setting, int(n));

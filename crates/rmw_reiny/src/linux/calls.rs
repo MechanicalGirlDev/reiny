@@ -8,18 +8,18 @@
 
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
 use reiny::encoded::EncodedType;
 use reiny::engine::{Guard, Key};
-use reiny::{DeclaredRequest, DeclaredRpcClient};
-use tokio::sync::{Semaphore, oneshot};
+use reiny::{CallError, DeclaredRequest, DeclaredRpcClient, DeclaredRpcServer};
+use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::AbortHandle;
 
-use super::ffi::{Result, present};
+use super::ffi::{Fail, Result, present};
 use super::message::{Message, MessageType};
 use super::module::Module;
 use super::ports::{Gid, describe, gid, now};
@@ -30,6 +30,8 @@ use super::waiting::{Queue, lock};
 pub(crate) const OPEN: usize = 256;
 /// ROS has no limit for a call, and a client that gives up does not say so here.
 const PATIENCE: Duration = Duration::from_hours(1);
+/// How long the calls of a client that is gone are still followed, to log those that fail.
+const LINGER: Duration = Duration::from_secs(10);
 
 /// The two types of a service.
 #[derive(Clone, Copy)]
@@ -62,29 +64,31 @@ impl Types {
     }
 }
 
-/// An RPC client of the leaf, with the types that it was opened with.
-pub(crate) type TypedClient = ([EncodedType; 2], Arc<DeclaredRpcClient>);
+/// The way out of an RPC client of the leaf, with the types that it was opened with.
+pub(crate) type TypedClient = ([EncodedType; 2], Way);
+pub(crate) type Way = mpsc::Sender<Outgoing>;
+/// A request that waits to be sent, and its number.
+pub(crate) type Outgoing = (Arc<Calls>, i64, Vec<u8>);
+
+/// The last number given to a request. No two in the process have the same: an answer to a service
+/// that has gone must not fit a request to the next one.
+static LAST: AtomicI64 = AtomicI64::new(0);
 
 /// Numbered entries, of which only the latest [`OPEN`] are kept.
-pub(crate) struct Open<T> {
-    last: i64,
-    entries: BTreeMap<i64, T>,
-}
+pub(crate) struct Open<T>(BTreeMap<i64, T>);
 
 impl<T> Open<T> {
     fn none() -> Mutex<Self> {
-        let entries = BTreeMap::new();
-        Mutex::new(Self { last: 0, entries })
+        Mutex::new(Self(BTreeMap::new()))
     }
 
-    /// Add what `entry` makes of its number. Returns the number, and the oldest entry if it had
-    /// to go.
-    fn add(&mut self, entry: impl FnOnce(i64) -> T) -> (i64, Option<T>) {
-        self.last += 1;
-        self.entries.insert(self.last, entry(self.last));
-        let full = self.entries.len() > OPEN;
-        let oldest = full.then(|| self.entries.pop_first()).flatten();
-        (self.last, oldest.map(|(_, entry)| entry))
+    /// Returns the number of the new entry, and the oldest entry if it had to go.
+    fn add(&mut self, entry: T) -> (i64, Option<T>) {
+        let number = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        self.0.insert(number, entry);
+        let full = self.0.len() > OPEN;
+        let oldest = full.then(|| self.0.pop_first()).flatten();
+        (number, oldest.map(|(_, entry)| entry))
     }
 }
 
@@ -109,7 +113,7 @@ impl Requests {
 
     /// Keep a request until its answer. Returns its number.
     pub(crate) fn take(&self, module: &'static Module, request: DeclaredRequest) -> i64 {
-        let (number, oldest) = lock(&self.taken).add(|_| request);
+        let (number, oldest) = lock(&self.taken).add(request);
         if let Some(oldest) = oldest {
             module.runtime.spawn(async move {
                 tracing::warn!("giving up the oldest of {OPEN} requests without an answer");
@@ -121,78 +125,143 @@ impl Requests {
 
     /// The request `number`, if it still waits for its answer, and whether there ever was one.
     pub(crate) fn answered(&self, number: i64) -> (Option<DeclaredRequest>, bool) {
-        let mut taken = lock(&self.taken);
-        let known = (1..=taken.last).contains(&number);
-        (taken.entries.remove(&number), known)
+        let known = (1..=LAST.load(Ordering::Relaxed)).contains(&number);
+        (lock(&self.taken).0.remove(&number), known)
     }
 }
 
 /// One RPC server of the leaf, and the service of the node that gets its requests now.
 pub(crate) struct ServerPort {
     types: [EncodedType; 2],
-    current: Arc<Mutex<Option<Arc<Requests>>>>,
+    current: Arc<Mutex<Current>>,
+    left: Arc<Notify>,
     _schemas: [Guard; 2],
+}
+
+struct Current {
+    requests: Option<Arc<Requests>>,
+    /// A service has gone, and what waits in reiny was for it, not for the next one.
+    stale: bool,
 }
 
 impl ServerPort {
     /// End the service. What it has not answered gets no answer: its callers are told so.
     pub(crate) fn leave(&self, module: &'static Module) {
-        if let Some(requests) = lock(&self.current).take() {
+        let mut current = lock(&self.current);
+        current.stale = true;
+        if let Some(requests) = current.requests.take() {
             requests.room.close();
             module.runtime.spawn(async move { drop(requests) });
         }
+        self.left.notify_one();
+    }
+}
+
+/// Hand the requests to the service of the node, one after the other.
+async fn serve(mut server: DeclaredRpcServer, current: Arc<Mutex<Current>>, left: Arc<Notify>) {
+    loop {
+        let request = tokio::select! {
+            biased;
+            () = left.notified() => None,
+            // Never after a stop: to end this task would close the port.
+            Some(request) = server.recv() => Some(request),
+        };
+        let received = now();
+        let (requests, stale) = {
+            let mut current = lock(&current);
+            (current.requests.clone(), std::mem::take(&mut current.stale))
+        };
+        if let Some(request) = request {
+            if let Some(requests) = requests.filter(|_| !stale)
+                && let Ok(room) = requests.room.acquire().await
+            {
+                room.forget();
+                requests.next.push((request, received));
+            } else {
+                refuse(request).await;
+            }
+        }
+        if stale {
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(request) = server.recv() => refuse(request).await,
+                    () = std::future::ready(()) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn refuse(request: DeclaredRequest) {
+    if let Err(error) = request.reply_err("the service is closed").await {
+        tracing::warn!("cannot refuse a request: {error:#}");
     }
 }
 
 /// The calls of one client of the node.
 pub(crate) struct Calls {
-    /// The RPC client of the leaf, which all clients of the node for this service share.
-    port: Arc<DeclaredRpcClient>,
     pub(crate) gid: Gid,
-    open: Mutex<Open<AbortHandle>>,
-    /// Ends when the latest request is on its way: they go out in the order of the calls.
-    sent: Mutex<Option<oneshot::Receiver<()>>>,
+    /// Without an answer yet, and what waits for that once the request is sent.
+    open: Mutex<Open<Option<AbortHandle>>>,
     /// Number, payload and time of arrival.
     pub(crate) answers: Arc<Queue<(i64, Vec<u8>, u64)>>,
     failed: AtomicU64,
 }
 
+/// Send the requests in the order of the calls. This can wait for the network.
+async fn send(port: Arc<DeclaredRpcClient>, mut requests: mpsc::Receiver<Outgoing>) {
+    while let Some((calls, number, payload)) = requests.recv().await {
+        let port = Arc::clone(&port);
+        let mut call = Box::pin(async move { port.call_with_timeout(payload, PATIENCE).await });
+        // reiny sends with the first poll. To drop the call later only gives up its answer.
+        let first = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
+        let mut open = lock(&calls.open);
+        match first {
+            Poll::Ready(Err(error @ CallError::Engine(_))) => {
+                open.0.remove(&number);
+                tracing::warn!("a service request was not sent: {error}");
+            }
+            Poll::Ready(answer) => {
+                drop(open);
+                calls.end(number, answer);
+            }
+            Poll::Pending => {
+                if let Some(waiting) = open.0.get_mut(&number) {
+                    let calls = Arc::clone(&calls);
+                    let wait = async move { calls.end(number, call.await) };
+                    *waiting = Some(tokio::spawn(wait).abort_handle());
+                }
+            }
+        }
+    }
+}
+
 impl Calls {
-    /// Send a request once. Returns its number.
-    pub(crate) fn send(self: &Arc<Self>, module: &'static Module, payload: Vec<u8>) -> i64 {
-        // Held until the call is in the table: its answer looks there.
+    /// Accept a request, which then is sent once whatever becomes of the client. Returns its
+    /// number.
+    pub(crate) fn send(self: &Arc<Self>, out: &Way, payload: Vec<u8>) -> Result<i64> {
+        // Held over both, so that the numbers are in the order of sending.
         let mut open = lock(&self.open);
-        let (sending, sent) = oneshot::channel::<()>();
-        let before = lock(&self.sent).replace(sent);
-        let (number, oldest) = open.add(|number| {
-            let calls = Arc::clone(self);
-            let call = module.runtime.spawn(async move {
-                if let Some(before) = before {
-                    // An error says the same: its sender is gone.
-                    let _ = before.await;
-                }
-                let mut call = std::pin::pin!(calls.port.call_with_timeout(payload, PATIENCE));
-                // reiny sends with the first poll.
-                let first = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await;
-                drop(sending);
-                let answer = match first {
-                    Poll::Ready(answer) => answer,
-                    Poll::Pending => call.await,
-                };
-                lock(&calls.open).entries.remove(&number);
-                match answer {
-                    Ok(payload) => calls.answers.push((number, payload, now())),
-                    Err(error) => calls.unanswered(&error),
-                }
-            });
-            call.abort_handle()
-        });
+        let way = out
+            .try_reserve()
+            .map_err(|_| Fail::error(format!("{OPEN} requests wait to be sent already")))?;
+        let (number, oldest) = open.add(None);
+        way.send((Arc::clone(self), number, payload));
+        drop(open);
         if let Some(oldest) = oldest {
-            // The server may still carry it out. Only the answer is given up.
-            oldest.abort();
+            oldest.inspect(AbortHandle::abort);
             self.unanswered(&format!("the oldest of {OPEN} open requests is given up"));
         }
-        number
+        Ok(number)
+    }
+
+    fn end(&self, number: i64, answer: std::result::Result<Vec<u8>, CallError>) {
+        lock(&self.open).0.remove(&number);
+        match answer {
+            Ok(payload) => self.answers.push((number, payload, now())),
+            Err(error) => self.unanswered(&error),
+        }
     }
 
     /// The 1st, 2nd, 4th, 8th... time: a node may ask again and again.
@@ -203,11 +272,11 @@ impl Calls {
         }
     }
 
-    /// Forget every open call. An answer that still comes is dropped by reiny.
-    pub(crate) fn abandon(&self) {
-        for call in lock(&self.open).entries.values() {
-            call.abort();
-        }
+    /// The client is gone. What is not sent yet still goes out, and soon nothing waits any more.
+    pub(crate) async fn abandon(self: Arc<Self>) {
+        tokio::time::sleep(LINGER).await;
+        let open = std::mem::take(&mut lock(&self.open).0);
+        open.into_values().flatten().for_each(|call| call.abort());
     }
 }
 
@@ -229,10 +298,10 @@ impl Module {
                 check(&served.types, types)?;
                 let mut current = lock(&served.current);
                 anyhow::ensure!(
-                    current.is_none(),
+                    current.requests.is_none(),
                     "this leaf offers the service already, and each request has one receiver"
                 );
-                *current = Some(Arc::clone(&requests));
+                current.requests = Some(Arc::clone(&requests));
                 Arc::clone(served)
             } else {
                 // With its receiver from the start: a caller may see it at once.
@@ -252,30 +321,20 @@ impl Module {
         first: Arc<Requests>,
     ) -> anyhow::Result<ServerPort> {
         let [request, response] = types.encoded()?;
-        let mut server = self.context.raw_rpc_server(port, &request, &response)?;
+        let server = self.context.raw_rpc_server(port, &request, &response)?;
         let namespace = &self.bindings.endpoint_namespace;
         let key = Key::output(self.context.domain(), namespace, port, request.type_name());
-        let current = Arc::new(Mutex::new(Some(first)));
-        let serving = Arc::clone(&current);
-        self.runtime.spawn(async move {
-            while let Some(request) = server.recv().await {
-                let received = now();
-                let requests = lock(&serving).clone();
-                if let Some(requests) = requests
-                    && let Ok(room) = requests.room.acquire().await
-                {
-                    room.forget();
-                    requests.next.push((request, received));
-                } else if let Err(error) = request.reply_err("the service is closed").await {
-                    tracing::warn!("cannot refuse a request: {error:#}");
-                }
-            }
-            // To drop it is to close the port.
-            std::future::pending::<()>().await;
-        });
+        let current = Arc::new(Mutex::new(Current {
+            requests: Some(first),
+            stale: false,
+        }));
+        let left = Arc::new(Notify::new());
+        self.runtime
+            .spawn(serve(server, Arc::clone(&current), Arc::clone(&left)));
         Ok(ServerPort {
             types: [request, response],
             current,
+            left,
             _schemas: [
                 describe(self.engine.as_ref(), &key, types.request.ty)?,
                 describe(self.engine.as_ref(), &key, types.response.ty)?,
@@ -284,31 +343,35 @@ impl Module {
     }
 
     /// Open the input `port` of this leaf for one client of the node.
-    pub(crate) fn caller(&'static self, port: &str, types: Types) -> anyhow::Result<Arc<Calls>> {
+    pub(crate) fn caller(
+        &'static self,
+        port: &str,
+        types: Types,
+    ) -> anyhow::Result<(Way, Arc<Calls>)> {
         static CLIENTS: AtomicU64 = AtomicU64::new(0);
 
-        let client = {
+        let out = {
             let mut clients = lock(&self.ports.clients);
             if !clients.contains_key(port) {
                 let [request, response] = types.encoded()?;
                 let client = self.context.raw_rpc_client(port, &request, &response)?;
-                clients.insert(port.to_owned(), ([request, response], Arc::new(client)));
+                let (out, requests) = mpsc::channel(OPEN);
+                self.runtime.spawn(send(Arc::new(client), requests));
+                clients.insert(port.to_owned(), ([request, response], out));
             }
-            let (opened, client) = &clients[port];
+            let (opened, out) = &clients[port];
             check(opened, types)?;
-            Arc::clone(client)
+            out.clone()
         };
         self.announce_when_complete()?;
-        let number = CLIENTS.fetch_add(1, Ordering::Relaxed);
-        let namespace = &self.bindings.endpoint_namespace;
-        Ok(Arc::new(Calls {
-            port: client,
-            gid: gid(namespace, &format!("{port}/clients/{number}")),
+        let name = format!("{port}/clients/{}", CLIENTS.fetch_add(1, Ordering::Relaxed));
+        let calls = Arc::new(Calls {
+            gid: gid(&self.bindings.endpoint_namespace, &name),
             open: Open::none(),
-            sent: Mutex::default(),
             answers: Arc::new(Queue::new(OPEN)),
             failed: AtomicU64::new(0),
-        }))
+        });
+        Ok((out, calls))
     }
 
     /// How many servers the declared `service` has: here, or present at the other side.
@@ -320,8 +383,8 @@ impl Module {
             return self.count_present(port);
         }
         let servers = lock(&self.ports.servers);
-        let served = servers.get(port);
-        served.map_or(0, |served| usize::from(lock(&served.current).is_some()))
+        let here = servers.get(port);
+        usize::from(here.is_some_and(|here| lock(&here.current).requests.is_some()))
     }
 
     /// How many clients the declared `service` has. Who calls a server is not known: it is one,
@@ -336,7 +399,7 @@ impl Module {
         // The map has one share of it, each client another.
         let clients = lock(&self.ports.clients);
         let client = clients.get(port);
-        client.map_or(0, |(_, client)| Arc::strong_count(client) - 1)
+        client.map_or(0, |(_, out)| out.strong_count() - 1)
     }
 }
 
@@ -369,13 +432,11 @@ mod tests {
     fn only_the_latest_stay_open() {
         let open = Open::none();
         let mut open = lock(&open);
-        let limit = i64::try_from(OPEN).unwrap_or(0);
-        for number in 1..=limit {
-            assert_eq!(open.add(|number| number), (number, None));
-        }
-        assert_eq!(open.add(|number| number), (limit + 1, Some(1)));
-        assert_eq!(open.entries.remove(&2), Some(2));
-        assert_eq!(open.add(|number| number), (limit + 2, None));
-        assert_eq!(open.entries.len(), OPEN);
+        let numbers: Vec<_> = (0..OPEN).map(|n| open.add(n).0).collect();
+        assert!(numbers.is_sorted_by(|one, next| one < next));
+        assert_eq!(open.add(OPEN).1, Some(0));
+        assert_eq!(open.0.remove(&numbers[1]), Some(1));
+        assert_eq!(open.add(OPEN + 1).1, None);
+        assert_eq!(open.0.len(), OPEN);
     }
 }

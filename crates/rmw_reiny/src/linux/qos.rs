@@ -63,6 +63,9 @@ pub(crate) fn inside(asked: &Qos) -> Qos {
 /// The quality of service of both ways of a declared service. Its depth is not what the node asked
 /// for: a request or an answer is never pushed out by the next one.
 pub(crate) fn of_service(asked: &Qos, contract: &EndpointContract) -> Result<Qos, String> {
+    if asked.durability == sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
+        return Err("a service cannot be transient local".into());
+    }
     let mut qos = resolve(asked, contract, Direction::Serve)?;
     qos.history = sys::RMW_QOS_POLICY_HISTORY_KEEP_LAST;
     qos.depth = super::calls::OPEN;
@@ -314,6 +317,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_service_has_no_durability_and_its_own_depth() {
+        let contract = port(QosProfile::Default, false);
+        let of = |durability| of_service(&asked(RELIABLE, durability, LAST, 10), &contract);
+        for durability in [VOLATILE, OPEN_DURABILITY, ANY_DURABILITY] {
+            let actual = of(durability).unwrap();
+            assert_eq!((actual.durability, actual.depth), (VOLATILE, 256));
+        }
+        let refused = of(TRANSIENT).err();
+        assert_eq!(
+            refused.as_deref(),
+            Some("a service cannot be transient local")
+        );
     }
 
     #[test]

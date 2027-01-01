@@ -3,7 +3,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::sync::Arc;
 
-use super::calls::{Calls, Types, info};
+use super::calls::{Calls, Types, Way, info};
 use super::ffi::{Fail, IDENTIFIER, c_string, data, present, put, string};
 use super::module::Module;
 use super::names::{Direction, Route};
@@ -19,6 +19,8 @@ pub(crate) struct Client {
     qos: rmw_qos_profile_t,
     module: &'static Module,
     types: Types,
+    /// All clients of the node for this service share it, and its order.
+    out: Way,
     calls: Arc<Calls>,
 }
 
@@ -33,7 +35,8 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        self.calls.abandon();
+        let runtime = &self.module.runtime;
+        runtime.spawn(Arc::clone(&self.calls).abandon());
     }
 }
 
@@ -57,9 +60,9 @@ exports! {
         let qos = qos::of_service(asked, contract).map_err(because(name, port))?;
         // SAFETY: a live type support, which stays loaded as long as the node.
         let types = unsafe { Types::of(support)? };
-        let calls = module.caller(port, types)
+        let (out, calls) = module.caller(port, types)
             .map_err(|error| because(name, port)(format!("{error:#}")))?;
-        let client = Box::new(Client { name: c_string(name)?, qos, module, types, calls });
+        let client = Box::new(Client { name: c_string(name)?, qos, module, types, out, calls });
         Ok(Box::into_raw(Box::new(rmw_client_t {
             implementation_identifier: IDENTIFIER.as_ptr(),
             service_name: client.name.as_ptr(),
@@ -87,10 +90,11 @@ exports! {
         present(request, "ROS request")?;
         present(number, "sequence id")?;
         client.module.ensure_same_process()?;
-        // SAFETY: a request of the type that this client was created with.
-        let payload = unsafe { client.types.request.encode(request)? };
-        // SAFETY: not null and writable.
-        unsafe { put(number, "sequence id", client.calls.send(client.module, payload)) }
+        // SAFETY: a request of the type that this client was created with; the other is writable.
+        unsafe {
+            let payload = client.types.request.encode(request)?;
+            put(number, "sequence id", client.calls.send(&client.out, payload)?)
+        }
     }
 
     fn rmw_take_response(

@@ -105,7 +105,8 @@ exports! {
             }
         };
         // SAFETY: the slots lie in their arrays. Each holds the data of a live handle of its
-        // kind, as `of` has seen, whose state is shared here: it outlives the wait even if the handle does not.
+        // kind, as `of` has seen, whose state is shared here: it outlives the wait even if the
+        // handle does not.
         unsafe {
             for slot in subscriptions.slots() {
                 let queue = (*(*slot).cast::<Subscription>()).queue();
