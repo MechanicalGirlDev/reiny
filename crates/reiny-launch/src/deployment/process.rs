@@ -166,7 +166,7 @@ fn module_startup(
 ) -> Result<()> {
     use std::path::Path;
 
-    clear_ros_environment(command);
+    withhold_ros_module(command);
     if let Some(ros) = &node.run.ros {
         #[derive(serde::Serialize)]
         struct Settings<'a> {
@@ -214,10 +214,10 @@ fn module_startup(
     Ok(())
 }
 
-pub(in crate::deployment) fn clear_ros_environment(command: &mut Command) {
-    command
-        .env_remove(RMW_IMPLEMENTATION_ENV)
-        .env_remove(ROS_MODULE_ENV);
+/// The settings of a ROS leaf are for that process only; the owner may have been started by one.
+/// `RMW_IMPLEMENTATION` stays: it is the user's choice for modules that use ROS themselves.
+pub(in crate::deployment) fn withhold_ros_module(command: &mut Command) {
+    command.env_remove(ROS_MODULE_ENV);
 }
 
 pub(super) struct OwnedProcess {

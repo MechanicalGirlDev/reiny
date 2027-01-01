@@ -362,7 +362,7 @@ fn local_command(
 /// A host ends when its control connection does.
 fn complete(command: &mut Command, stdin: std::io::PipeReader, directory: &Path) -> Result<()> {
     super::super::lease::withhold(command);
-    super::super::process::clear_ros_environment(command);
+    super::super::process::withhold_ros_module(command);
     command
         .stdin(Stdio::from(stdin))
         .stderr(File::create(directory.join("stderr.log"))?);

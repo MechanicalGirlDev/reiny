@@ -3034,7 +3034,7 @@ fn ros_apply_keeps_arguments_and_replaces_only_the_changed_module() -> Result<()
     assert_eq!(settings["undeclared_topics"], "strict");
     let neighbour = std::fs::read_to_string(root.join("native/observed"))?;
     assert!(
-        neighbour.starts_with("\n\n--ros-args\n-p\nrate:=10\n--name\n"),
+        neighbour.starts_with("not_the_rmws_choice\n\n--ros-args\n-p\nrate:=10\n--name\n"),
         "{neighbour:?}"
     );
 
