@@ -2,14 +2,15 @@ use crate::{
     LoadError, RosLibrary,
     jazzy::{
         rcutils_allocator_t, rcutils_error_string_t, rcutils_ret_t, rcutils_string_array_t,
-        rcutils_uint8_array_t, rmw_ret_t, rmw_serialized_message_t, rosidl_message_type_support_t,
+        rcutils_uint8_array_t, rmw_discovery_options_t, rmw_init_options_t, rmw_ret_t,
+        rmw_security_options_t, rmw_serialized_message_t, rosidl_message_type_support_t,
     },
 };
 use std::ffi::{c_char, c_void};
 
 // Keep the exported pointer type and the typed lookup in one declaration.
 macro_rules! table {
-    ([$fastdds:ident, $rcutils:ident] $($(#[$doc:meta])* $name:ident: $signature:ty = $library:ident / $symbol:literal;)+) => {
+    ([$fastdds:ident, $rcutils:ident, $rmw:ident] $($(#[$doc:meta])* $name:ident: $signature:ty = $library:ident / $symbol:literal;)+) => {
         /// External functions used by a Jazzy RMW implementation. The library keeps ownership
         /// of returned pointers unless the upstream function documents a transfer.
         pub struct RosFunctions {
@@ -17,8 +18,9 @@ macro_rules! table {
         }
 
         impl RosFunctions {
-            /// Load Fast DDS serialization and the rcutils helpers from a sourced ROS 2 Jazzy
-            /// installation. No ROS context is created. Load once and reuse the table.
+            /// Load serialization from Fast DDS and helpers from `librmw` and `rcutils`.
+            /// Requires a sourced ROS 2 Jazzy installation. No ROS context is created.
+            /// Load once and reuse the table.
             ///
             /// # Safety
             /// The loader must resolve trusted Jazzy libraries for the current platform and
@@ -28,6 +30,8 @@ macro_rules! table {
                 let $fastdds = unsafe { RosLibrary::open("librmw_fastrtps_cpp.so")? };
                 // SAFETY: the caller vouches for the ROS installation and search path.
                 let $rcutils = unsafe { RosLibrary::open("librcutils.so")? };
+                // SAFETY: the caller vouches for the ROS installation and search path.
+                let $rmw = unsafe { RosLibrary::open("librmw.so")? };
                 Ok(Self {
                     $(
                         // SAFETY: this symbol and pointer type match the Jazzy header;
@@ -45,11 +49,31 @@ macro_rules! table {
 }
 
 table! {
-    [fastdds, rcutils]
+    [fastdds, rcutils, rmw]
     /// Encode a ROS message as CDR using the supplied type support.
     rmw_serialize: unsafe extern "C" fn(*const c_void, *const rosidl_message_type_support_t, *mut rmw_serialized_message_t) -> rmw_ret_t = fastdds / c"rmw_serialize";
     /// Decode CDR into an initialized ROS message using the supplied type support.
     rmw_deserialize: unsafe extern "C" fn(*const rmw_serialized_message_t, *const rosidl_message_type_support_t, *mut c_void) -> rmw_ret_t = fastdds / c"rmw_deserialize";
+    /// Obtain zero-initialized init options after finalizing their fields.
+    rmw_get_zero_initialized_init_options: unsafe extern "C" fn() -> rmw_init_options_t = rmw / c"rmw_get_zero_initialized_init_options";
+    /// Obtain zero-initialized discovery options before initialization or copying.
+    rmw_get_zero_initialized_discovery_options: unsafe extern "C" fn() -> rmw_discovery_options_t = rmw / c"rmw_get_zero_initialized_discovery_options";
+    /// Initialize discovery options with room for the given number of static peers.
+    rmw_discovery_options_init: unsafe extern "C" fn(*mut rmw_discovery_options_t, usize, *mut rcutils_allocator_t) -> rmw_ret_t = rmw / c"rmw_discovery_options_init";
+    /// Deep-copy discovery options into a zero-initialized destination.
+    rmw_discovery_options_copy: unsafe extern "C" fn(*const rmw_discovery_options_t, *mut rcutils_allocator_t, *mut rmw_discovery_options_t) -> rmw_ret_t = rmw / c"rmw_discovery_options_copy";
+    /// Finalize discovery options and free their static peers.
+    rmw_discovery_options_fini: unsafe extern "C" fn(*mut rmw_discovery_options_t) -> rmw_ret_t = rmw / c"rmw_discovery_options_fini";
+    /// Obtain the default security options for initialization.
+    rmw_get_default_security_options: unsafe extern "C" fn() -> rmw_security_options_t = rmw / c"rmw_get_default_security_options";
+    /// Obtain zero-initialized security options before copying.
+    rmw_get_zero_initialized_security_options: unsafe extern "C" fn() -> rmw_security_options_t = rmw / c"rmw_get_zero_initialized_security_options";
+    /// Deep-copy security options using the given allocator.
+    rmw_security_options_copy: unsafe extern "C" fn(*const rmw_security_options_t, *const rcutils_allocator_t, *mut rmw_security_options_t) -> rmw_ret_t = rmw / c"rmw_security_options_copy";
+    /// Finalize security options with the allocator that allocated their contents.
+    rmw_security_options_fini: unsafe extern "C" fn(*mut rmw_security_options_t, *const rcutils_allocator_t) -> rmw_ret_t = rmw / c"rmw_security_options_fini";
+    /// Copy an enclave string, or return null on failure or null input. Free the copy with the same allocator.
+    rcutils_strdup: unsafe extern "C" fn(*const c_char, rcutils_allocator_t) -> *mut c_char = rcutils / c"rcutils_strdup";
     /// Obtain the standard ROS allocator and its callbacks.
     rcutils_get_default_allocator: unsafe extern "C" fn() -> rcutils_allocator_t = rcutils / c"rcutils_get_default_allocator";
     /// Set the current thread's ROS error text and source location.

@@ -40,7 +40,8 @@ allow_rmw=$(IFS='|'; printf 'rmw_(%s)' "${rmw_exports[*]}")
   --no-prepend-enum-name --default-macro-constant-type signed --generate types,vars,functions \
   --allowlist-function "$allow_rmw" \
   --allowlist-function 'rmw_(get_zero_initialized_(context|init_options|names_and_types|topic_endpoint_info_array|event)|get_default_(publisher|subscription)_options|names_and_types_(init|fini)|topic_endpoint_info_array_(init_with_size|fini)|event_fini|validate_(full_topic_name|namespace|node_name))' \
-  --allowlist-function 'rcutils_(get_default_allocator|get_zero_initialized_uint8_array|set_error_state|get_error_(state|string)|reset_error|string_array_(init|fini)|uint8_array_(init|fini|resize))' \
+  --allowlist-function 'rmw_(discovery_options_(init|copy|fini)|security_options_(copy|fini)|get_zero_initialized_(discovery|security)_options|get_default_security_options)' \
+  --allowlist-function 'rcutils_(strdup|get_default_allocator|get_zero_initialized_uint8_array|set_error_state|get_error_(state|string)|reset_error|string_array_(init|fini)|uint8_array_(init|fini|resize))' \
   --allowlist-type 'rosidl_runtime_c__(U16)?String(__Sequence)?|rosidl_typesupport_introspection_(c__|cpp::)(MessageMember|MessageMembers|ServiceMembers)(_s)?' \
   --allowlist-var 'RMW_(RET_[A-Z0-9_]+|GID_STORAGE_SIZE|[A-Z_]+_VALID(ATION_[A-Z_]+)?)|rosidl_typesupport_introspection_(c__|cpp::)ROS_TYPE_[A-Z0-9_]+' \
   --blocklist-type '(__)?uint_least16_t|__uint16_t|rosidl_dynamic_typesupport_.*|rosidl_runtime_c__type_description__.*' \
