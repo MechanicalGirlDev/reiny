@@ -686,3 +686,180 @@ fn the_check_of_a_plan_holds_bindings_to_its_engine() {
     );
     check(&prepared.nodes, None).unwrap();
 }
+
+fn ros_fixture(leaf: &str, options: &str) -> Result<Loaded, super::super::ModuleError> {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    write(path, "a/main.yaml", &format!("version: 5\n{leaf}"));
+    write(
+        path,
+        "deployment.yaml",
+        &format!(
+            "version: 5\ndeployment: d\nengine: zenoh\nproviders: {{p: {{cargo: {{}}}}}}\n\
+             modules:\n  a: {{source: a{options}}}\n"
+        ),
+    );
+    load(path, false)
+}
+
+macro_rules! ros_refusal {
+    ($test:ident, $leaf:expr, $options:expr, $file:expr, $($piece:expr),+ $(,)?) => {
+        #[test]
+        fn $test() {
+            let Err(error) = ros_fixture($leaf, $options) else {
+                panic!("the invalid ROS manifest loaded");
+            };
+            let error = error.to_string();
+            for piece in [$file, $($piece),+] {
+                assert!(error.contains(piece), "missing {piece:?}: {error}");
+            }
+        }
+    };
+}
+
+ros_refusal!(
+    ros_unknown_port,
+    "impl: {bin: a}\nros: {/x: absent}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "unknown port `absent`"
+);
+ros_refusal!(
+    ros_missing_port,
+    "impl: {bin: a}\nout: {x: p.X}\nros: {}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "missing port `x`"
+);
+ros_refusal!(
+    ros_port_named_twice,
+    "impl: {bin: a}\nout: {x: p.X}\nros: {/x: x, /y: x}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "port `x` is named twice"
+);
+ros_refusal!(
+    ros_duplicate_topic,
+    "impl: {bin: a}\nros: {/x: x, /x: y}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "duplicate entry with key"
+);
+ros_refusal!(
+    ros_relative_topic,
+    "impl: {bin: a}\nros: {x: x}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "invalid absolute ROS name `x`"
+);
+ros_refusal!(
+    ros_invalid_topic,
+    "impl: {bin: a}\nros: {/x/2nd: x}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "invalid absolute ROS name `/x/2nd`"
+);
+ros_refusal!(
+    ros_command_qos,
+    "impl: {bin: a}\nout: {x: {type: p.X, qos: command}}\nros: {/x: x}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "incompatible with qos: command"
+);
+ros_refusal!(
+    ros_input_buffer,
+    "impl: {bin: a}\nin: {x: {type: p.X, buffer: fifo}}\nros: {/x: x}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "input `x` cannot set buffer"
+);
+ros_refusal!(
+    ros_port_in_both_directions,
+    "impl: {bin: a}\nin: {x: p.X}\nout: {x: p.X}\nros: {/x: x}\n",
+    "",
+    "a/main.yaml",
+    "ros",
+    "port `x` is both an input and an output"
+);
+ros_refusal!(
+    ros_not_a_component,
+    "impl: {component: c, revision: one}\nros: {}\n",
+    "",
+    "a/main.yaml",
+    "ros requires impl.bin"
+);
+ros_refusal!(
+    ros_no_owned_children,
+    "impl: {bin: a, owned_children: {child: {inputs: [x]}}}\nin: {x: p.X}\nros: {/x: x}\n",
+    "",
+    "a/main.yaml",
+    "ros is incompatible with impl.owned_children"
+);
+ros_refusal!(
+    ros_cannot_open_itself,
+    "impl: {bin: a}\nros: {}\nundeclared_topics: open\n",
+    "",
+    "a/main.yaml",
+    "unknown field `undeclared_topics`"
+);
+ros_refusal!(
+    ros_open_requires_ros,
+    "impl: {bin: a}\n",
+    ", undeclared_topics: open",
+    "deployment.yaml",
+    "modules.a.undeclared_topics requires a ROS leaf"
+);
+ros_refusal!(
+    ros_open_not_on_composite,
+    "modules: {}\n",
+    ", undeclared_topics: open",
+    "deployment.yaml",
+    "modules.a.undeclared_topics is not allowed",
+    "is a composite"
+);
+ros_refusal!(
+    ros_settings_are_not_module_args,
+    "impl: {bin: a}\nros: {}\n",
+    ", config: cfg.yaml",
+    "deployment.yaml",
+    "modules.a.config",
+    "ROS leaf",
+    "pass ROS parameters in args"
+);
+ros_refusal!(
+    ros_not_on_a_component_host,
+    "impl: {bin: a}\nros: {}\n",
+    ", host: remote",
+    "deployment.yaml",
+    "modules.a.host",
+    "ROS leaf"
+);
+
+#[test]
+fn ros_names_may_have_247_bytes_as_in_ros() {
+    let load = |bytes: usize| {
+        let name = format!("/{}", "a".repeat(bytes - 1));
+        ros_fixture(
+            &format!("impl: {{bin: a}}\nout: {{x: p.X}}\nros: {{{name}: x}}\n"),
+            "",
+        )
+    };
+    assert!(load(247).is_ok());
+    assert!(load(248).is_err());
+}
+
+#[test]
+fn ros_leaf_accepts_a_service_server_as_an_output() {
+    assert!(ros_fixture(
+        "impl: {bin: a}\nout: {enable: {type: p.Request, response: p.Response}}\nros: {/enable_motor: enable}\n",
+        ", undeclared_topics: open",
+    ).is_ok());
+}
