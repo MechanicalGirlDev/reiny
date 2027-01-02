@@ -12,7 +12,7 @@ use super::node::node;
 use super::publisher::{because, route};
 use super::qos;
 use super::sys::{self, rmw_client_t, rmw_node_t, rmw_qos_profile_t, rmw_ret_t};
-use super::waiting::Waitable;
+use super::waiting::{Listener, Waitable};
 
 /// Always on the bus: no service inside the process has a client here.
 pub(crate) struct Client {
@@ -37,6 +37,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        self.calls.answers.fall_silent();
         let runtime = &self.module.runtime;
         runtime.spawn(Arc::clone(&self.calls).abandon());
     }
@@ -125,6 +126,16 @@ exports! {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn rmw_client_set_on_new_response_callback(
+        client: *mut rmw_client_t,
+        call: sys::rmw_event_callback_t,
+        argument: *const c_void,
+    ) -> rmw_ret_t {
+        // SAFETY: null or a live client; the function stays callable until it is replaced.
+        unsafe { data(client)?.calls.answers.listen(Listener::new(call, argument)) };
         Ok(())
     }
 

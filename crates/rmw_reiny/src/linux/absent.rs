@@ -41,7 +41,6 @@ type ForSubscription = *mut sys::rmw_subscription_allocation_t;
 type Info = *mut sys::rmw_message_info_t;
 type Filter = sys::rmw_subscription_content_filter_options_t;
 type Flows = *mut sys::rmw_network_flow_endpoint_array_t;
-type Callback = sys::rmw_event_callback_t;
 
 unsupported! {
     "sizing a serialized message without a value":
@@ -49,14 +48,6 @@ unsupported! {
 
     "events":
     fn rmw_publisher_event_init(*mut sys::rmw_event_t, Publisher, sys::rmw_event_type_t);
-    fn rmw_event_set_callback(*mut sys::rmw_event_t, Callback, *const c_void);
-
-    "callbacks for new data":
-    fn rmw_subscription_set_on_new_message_callback(
-        *mut sys::rmw_subscription_t, Callback, *const c_void
-    );
-    fn rmw_service_set_on_new_request_callback(*mut sys::rmw_service_t, Callback, *const c_void);
-    fn rmw_client_set_on_new_response_callback(*mut sys::rmw_client_t, Callback, *const c_void);
 
     "loaned messages":
     fn rmw_borrow_loaned_message(Publisher, Message, *mut *mut c_void);

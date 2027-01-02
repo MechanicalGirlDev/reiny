@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -24,6 +25,7 @@
 #include <rcutils/error_handling.h>
 #include <rcutils/strdup.h>
 #include <rmw/error_handling.h>
+#include <rmw/event.h>
 #include <rmw/get_node_info_and_types.h>
 #include <rmw/get_service_names_and_types.h>
 #include <rmw/get_topic_endpoint_info.h>
@@ -465,6 +467,42 @@ static void counts()
   OK(rmw_destroy_publisher(node, rosout));
 }
 
+static void add(const void * sum, size_t count)
+{
+  *static_cast<std::atomic<size_t> *>(const_cast<void *>(sum)) += count;
+}
+
+static void callbacks()
+{
+  auto shallow = rmw_qos_profile_default;
+  shallow.depth = 1;
+  MADE(reader, rmw_create_subscription(node, TEXT, "/back", &shallow, &SUBSCRIPTION));
+  rmw_event_t lost = rmw_get_zero_initialized_event();
+  OK(rmw_subscription_event_init(&lost, reader, RMW_EVENT_MESSAGE_LOST));
+  std::atomic<size_t> fresh{0}, losses{0}, later{0};
+  OK(rmw_subscription_set_on_new_message_callback(reader, add, &fresh));
+  OK(rmw_event_set_callback(&lost, add, &losses));
+  const auto message = say("told");
+  for (int i = 0; i < 3; ++i) {
+    OK(rmw_publish(text, &message, nullptr));
+  }
+  check("told of each message", eventually([&]() {return fresh == 3;}));
+  check("told of each loss", losses == 2);
+  OK(rmw_subscription_set_on_new_message_callback(reader, nullptr, nullptr));
+  OK(rmw_publish(text, &message, nullptr));
+  check("told of the loss only", eventually([&]() {return losses == 3;}) && fresh == 3);
+  OK(rmw_subscription_set_on_new_message_callback(reader, add, &later));
+  check("told of what is there", later == 1);
+  OK(rmw_event_fini(&lost));
+  OK(rmw_destroy_subscription(node, reader));
+  // That one is gone, and another that goes on shows when a message has come.
+  OK(rmw_subscription_set_on_new_message_callback(back, add, &fresh));
+  const size_t before = fresh;
+  OK(rmw_publish(text, &message, nullptr));
+  check("the other is told", eventually([&]() {return fresh > before;}));
+  check("not told after the end", later == 1 && losses == 3);
+}
+
 using SetBool = std_srvs::srv::SetBool;
 static const auto * const SWITCH =
   rosidl_typesupport_cpp::get_service_type_support_handle<SetBool>();
@@ -590,6 +628,20 @@ static void services()
   hear(client, number, "to the first");
   hear(other, others, "to the other");
 
+  // Without a wait: a registered function is told of the request and of the answer.
+  std::atomic<size_t> asked{0}, answered{0};
+  OK(rmw_service_set_on_new_request_callback(service, add, &asked));
+  OK(rmw_client_set_on_new_response_callback(client, add, &answered));
+  OK(rmw_send_request(client, &request, &number));
+  check("told of the request", eventually([&]() {return asked == 1;}));
+  take(info);
+  response.message = "told";
+  OK(rmw_send_response(service, &info.request_id, &response));
+  check("told of the answer", eventually([&]() {return answered == 1;}));
+  hear(client, number, "told");
+  OK(rmw_service_set_on_new_request_callback(service, nullptr, nullptr));
+  OK(rmw_client_set_on_new_response_callback(client, nullptr, nullptr));
+
   // Answers that nobody waits for.
   check("twice", rmw_send_response(service, &info.request_id, &response) == RMW_RET_TIMEOUT);
   say_why("answered twice");
@@ -610,8 +662,10 @@ static void services()
 #endif
 
   // The client goes with its request open. The late answer harms nobody.
+  std::atomic<size_t> gone{0};
   OK(rmw_send_request(other, &request, &others));
   take(info);
+  OK(rmw_client_set_on_new_response_callback(other, add, &gone));
   OK(rmw_destroy_client(node, other));
   response.message = "late";
   OK(rmw_send_response(service, &info.request_id, &response));
@@ -619,6 +673,7 @@ static void services()
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   OK(rmw_take_response(client, &info, &response, &taken));
   check("nobody gets what was for another", !taken);
+  check("a client that is gone is not told", gone == 0);
 
   // On and off in the order of the calls: the last one decides what a motor does.
   std::mt19937 random(7);
@@ -737,6 +792,8 @@ int main(int argc, char ** argv)
     qualities();
   } else if (mode == "counts") {
     counts();
+  } else if (mode == "callbacks") {
+    callbacks();
   }
   note("done", mode);
   for (;;) {

@@ -104,6 +104,13 @@ fn endpoints_are_counted() {
     direct("counts");
 }
 
+/// What the executors that do not wait register: a function for new messages and losses.
+#[test]
+#[ignore = "needs ROS 2"]
+fn a_registered_function_is_told_of_new_data() {
+    direct("callbacks");
+}
+
 fn talker(mode: &'static str) -> Module {
     module("talker", "cpp", mode).output("text", TEXT)
 }

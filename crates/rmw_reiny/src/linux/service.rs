@@ -15,7 +15,7 @@ use super::ports::{Gid, gid};
 use super::publisher::{because, route};
 use super::qos;
 use super::sys::{self, rmw_node_t, rmw_qos_profile_t, rmw_ret_t, rmw_service_t};
-use super::waiting::Waitable;
+use super::waiting::{Listener, Waitable};
 
 pub(crate) struct Service {
     _graph: Option<Registration>,
@@ -45,6 +45,7 @@ impl Service {
 
 impl Drop for Serving {
     fn drop(&mut self) {
+        self.requests.next.fall_silent();
         self.port.leave(self.module);
     }
 }
@@ -135,6 +136,18 @@ exports! {
             put(header, "request header", info(number, bus.callers, received))?;
             put(taken, "taken", true)
         }
+    }
+
+    fn rmw_service_set_on_new_request_callback(
+        service: *mut rmw_service_t,
+        call: sys::rmw_event_callback_t,
+        argument: *const c_void,
+    ) -> rmw_ret_t {
+        // SAFETY: null or a live service; the function stays callable until it is replaced.
+        if let (Some(bus), to) = unsafe { (&data(service)?.bus, Listener::new(call, argument)) } {
+            bus.requests.next.listen(to);
+        }
+        Ok(())
     }
 
     fn rmw_send_response(
