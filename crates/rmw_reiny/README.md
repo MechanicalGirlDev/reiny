@@ -48,7 +48,7 @@ In a terminal with Jazzy sourced and `librmw_reiny.so` on its library path:
 
 ```sh
 export RMW_IMPLEMENTATION=rmw_reiny REINY_DOMAIN=demo
-# If the deployment uses a zenoh config file, point ZENOH_CONFIG at it here too.
+# If the deployment uses a router, set ZENOH_CONFIG to a connect-only config.
 ros2 node list --no-daemon
 ros2 topic list --no-daemon
 ros2 service list --no-daemon
@@ -57,15 +57,22 @@ ros2 service list --no-daemon
 Use the deployment's `domain`, or its name if `domain` is omitted. Without `REINY_DOMAIN`, a
 terminal does not join zenoh. `--no-daemon` avoids reusing a daemon started for a different bus.
 The terminal can discover names and types, not send or receive data or call services.
+If `ZENOH_CONFIG` specifies a fixed listen endpoint that is already in use, the terminal fails
+with `Address already in use`. Use a config that only connects. The terminal does not list its
+own node. A by-node query for that node reports that it does not exist.
 
 Other processes appear as `/<module namespace>` and their live ports as
-`/<module namespace>/<port>`, with hyphens shown as underscores. Invalid ROS names and types
+`/<module namespace>/<port>`, with hyphens shown as underscores. Names that differ only by
+`-` versus `_` appear as one. Invalid ROS names and types
 without a ROS mapping are omitted. A managed process sees its own live ROS handles under their
 actual names, not these aliases. Process-local undeclared endpoints are not listed.
 
 `ros2 topic info -v --no-daemon` counts advertised ports under their graph names, not wiring.
 Remote tokens do not carry the actual ROS QoS or type hash, or say which ports a subscription
 reads. RPC clients have no presence token and are only identifiable in their own process.
+For a managed node, counts on its own declared topic include the bound remote ports where
+applicable. Endpoint info for that name lists only its own endpoints. The remote endpoints
+appear under their graph names.
 
 ## Services
 

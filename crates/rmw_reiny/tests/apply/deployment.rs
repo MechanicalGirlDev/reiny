@@ -42,6 +42,7 @@ fn executables() -> &'static Path {
         // By a process of its own: this one would keep the file open for writing while it forks.
         for (program, source) in [
             ("py", sources().join("nodes/node.py")),
+            ("py-graph", sources().join("nodes/graph.py")),
             ("py-services", sources().join("nodes/services.py")),
             ("native", built().join("examples/native")),
             ("native-services", built().join("examples/native-services")),
