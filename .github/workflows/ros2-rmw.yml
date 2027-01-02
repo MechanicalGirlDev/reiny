@@ -44,10 +44,15 @@ permissions:
 
 jobs:
   nodes:
-    name: ROS 2 nodes as modules (jazzy)
+    name: ROS 2 nodes as modules (${{ matrix.distro }})
     runs-on: ubuntu-latest
-    container: ros:jazzy-ros-base
+    container: ros:${{ matrix.distro }}-ros-base
     timeout-minutes: 30
+    strategy:
+      # One distribution must not hide the result of another.
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy, lyrical]
     defaults:
       run:
         shell: bash
@@ -73,16 +78,19 @@ jobs:
           cargo --version
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+        with:
+          # The images have different C libraries and compilers.
+          key: ${{ matrix.distro }}
       - name: Build the middleware, the CLI and the test programs
         run: |
-          cargo build --locked -p rmw_reiny --features jazzy -p reiny-cli
-          cargo build --locked -p rmw_reiny --features jazzy --examples
-          cargo test --locked -p rmw_reiny --features jazzy --no-run
+          cargo build --locked -p rmw_reiny --features ${{ matrix.distro }} -p reiny-cli
+          cargo build --locked -p rmw_reiny --features ${{ matrix.distro }} --examples
+          cargo test --locked -p rmw_reiny --features ${{ matrix.distro }} --no-run
       # One after the other: the stop tests compare times within one deployment.
       - name: Run ROS nodes under reiny apply
         run: |
-          source /opt/ros/jazzy/setup.bash
-          cargo test --locked --offline -p rmw_reiny --features jazzy --lib
-          cargo test --locked --offline -p rmw_reiny --features jazzy --test apply -- \
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          cargo test --locked --offline -p rmw_reiny --features ${{ matrix.distro }} --lib
+          cargo test --locked --offline -p rmw_reiny --features ${{ matrix.distro }} --test apply -- \
             --ignored --nocapture --test-threads=1 | tee "$RUNNER_TEMP/rmw-test.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/rmw-test.log"
