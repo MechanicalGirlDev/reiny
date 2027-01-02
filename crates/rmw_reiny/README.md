@@ -74,6 +74,29 @@ For a managed node, counts on its own declared topic include the bound remote po
 applicable. Endpoint info for that name lists only its own endpoints. The remote endpoints
 appear under their graph names.
 
+## Open topics
+
+Set `undeclared_topics: open` on the module call in `deployment.yaml`. Strict is the default.
+A fetched leaf cannot enable open mode. Topics listed under `ros:` keep their declared ports and
+wiring. Only declared ports are required for readiness. Use `ros: {}` in a ROS leaf
+with no declared ports.
+
+```yaml
+modules:
+  viewer: {source: viewer, provider: ros, undeclared_topics: open}
+```
+
+An undeclared subscription hears **every source** with the matching name and type in the domain.
+For `/scan`, this includes both open publications on `.scan` and declared publications on `scan`.
+A node that drives motors must declare its command topics and stay strict. An open publication
+never enters another module's declared input. Open topics appear in the graph under their absolute
+ROS names, with the publishing or subscribing module as the node.
+
+Open mode allows only topics. Undeclared services and clients are refused. `/rosout`,
+`/parameter_events` and parameter services still stay inside the process unless declared.
+Open topics are volatile and sends drop rather than block when congested. They do not replay old
+values. An open endpoint that cannot be created fails that call, without changing readiness.
+
 ## Services
 
 A service is an RPC port, a server in `out` and a client in `in`:
@@ -110,9 +133,9 @@ ros: {/enable_motor: enable}
 
 ## Limits
 
-- `undeclared_topics: open` is refused at the start.
-- A topic or service that the leaf does not declare is refused, and the node normally ends. The
-  log names the leaf and the name. That includes a parameter client for the own node.
+- In strict mode a topic or service that the leaf does not declare is refused, and the node
+  normally ends. The log names the leaf and the name. An undeclared parameter client is refused
+  in either mode, even for the node's own parameters.
 - What is published on `/rosout` and `/parameter_events` goes
   nowhere, and a subscription to `/parameter_events` receives nothing from here (what rclcpp
   delivers inside a process by itself does not use a middleware). A node still declares,

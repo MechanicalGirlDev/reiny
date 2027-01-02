@@ -211,7 +211,11 @@ fn projected(key: &Key) -> Option<Entry> {
         });
     }
     let port = key.port()?;
-    let name = format!("{node}/{port}").replace('-', "_");
+    let name = if port.starts_with('.') {
+        super::open::ros_name(port)?
+    } else {
+        format!("{node}/{port}").replace('-', "_")
+    };
     if !names::is_full_name(&name) {
         return None;
     }

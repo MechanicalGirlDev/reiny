@@ -23,6 +23,8 @@ const NODE_SERVICES: [&str; 7] = [
 pub(crate) enum Route<'a> {
     /// A declared port of the leaf.
     Port(&'a str, &'a EndpointContract),
+    /// A volatile topic outside the leaf's declared ports.
+    Open,
     /// Nowhere: it works inside the node and never reaches the bus.
     Local,
 }
@@ -79,12 +81,13 @@ pub(crate) fn route<'a>(
         }
         return Ok(Route::Port(port, contract));
     }
+    let open = leaf.is_some_and(|(settings, _)| settings.open_topics());
     let own = name
         .strip_prefix(node)
         .and_then(|rest| rest.strip_prefix('/'));
     let inside = match direction {
         Direction::Publish => name == ROSOUT || name == PARAMETER_EVENTS,
-        Direction::Subscribe => name == PARAMETER_EVENTS,
+        Direction::Subscribe => name == PARAMETER_EVENTS || (open && name == ROSOUT),
         Direction::Serve => own.is_some_and(|own| NODE_SERVICES.contains(&own)),
         // It would wait for ever: no request arrives at a service inside the process.
         Direction::Call => false,
@@ -92,7 +95,17 @@ pub(crate) fn route<'a>(
     if inside {
         return Ok(Route::Local);
     }
-    Err(undeclared(leaf.map(|(settings, _)| settings), what, name))
+    let refused = undeclared(leaf.map(|(settings, _)| settings), what, name);
+    if open {
+        return if what == "topic" {
+            Ok(Route::Open)
+        } else {
+            Err(format!(
+                "{refused}; `undeclared_topics: open` does not allow services or clients"
+            ))
+        };
+    }
+    Err(refused)
 }
 
 fn undeclared(leaf: Option<&Settings>, what: &str, name: &str) -> String {
@@ -172,6 +185,7 @@ mod tests {
         let port = |name, direction| match topic(leaf, name, direction) {
             Ok(Route::Port(port, _)) => Ok(port),
             Ok(Route::Local) => Ok("local"),
+            Ok(Route::Open) => Ok("open"),
             Err(error) => Err(error),
         };
         assert_eq!(port("/scan", Direction::Publish), Ok("scan"));
@@ -234,6 +248,7 @@ mod tests {
         let port = |name, direction| match topic(leaf, name, direction) {
             Ok(Route::Port(port, _)) => Ok(port),
             Ok(Route::Local) => Ok("local"),
+            Ok(Route::Open) => Ok("open"),
             Err(error) => Err(error),
         };
         assert_eq!(port("/enable", Direction::Serve), Ok("enable"));

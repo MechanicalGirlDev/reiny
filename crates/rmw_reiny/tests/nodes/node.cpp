@@ -175,6 +175,17 @@ int main(int argc, char ** argv)
       wait(false);
       return 0;
     }
+  } else if (mode == "open_exchange") {
+    const auto topic = "/robot1/scan";
+    auto publisher = node->create_publisher<String>(topic, 10);
+    keep.push_back(node->create_subscription<String>(topic, 10, [](const String & message) {
+      note("heard", message.data);
+    }));
+    keep.push_back(node->create_wall_timer(50ms, [publisher]() {
+      String message;
+      message.data = name;
+      publisher->publish(message);
+    }));
   } else if (mode == "listen") {
     keep.push_back(node->create_subscription<String>("/text", 10, [](const String & message) {
       std::istringstream words(message.data);

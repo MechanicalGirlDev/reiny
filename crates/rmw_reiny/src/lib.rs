@@ -35,6 +35,7 @@ mod linux {
     mod module;
     mod names;
     mod node;
+    mod open;
     mod ports;
     mod publisher;
     mod qos;

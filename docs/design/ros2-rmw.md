@@ -160,7 +160,17 @@ Strict: the topic name stays inside the process, and the bus sees the port.
 
 The wiring in `deployment.yaml` decides who reads it, so a ROS remapping is not needed: two nodes that both say `/image` can be wired to different cameras.
 
-Open: an undeclared topic `/robot1/scan` is published as port `robot1.scan` below the node's own namespace, and subscribed with that port and type from every source. A ROS name cannot contain a dot and a manifest port cannot either (`reiny-core/src/bindings/leaf.rs`, `is_manifest_name`), so the step is reversible and uses only characters that iceoryx2 service names already have. A strict input names its exact source and therefore never hears an open node. An open node can read a strict port whose name equals its topic.
+Open: replace every slash in the absolute ROS name, including the leading slash, with a dot.
+`/scan` becomes port `.scan` and `/robot1/scan` becomes `.robot1.scan` under the publisher's own
+namespace. A ROS name cannot contain a dot, so the mapping is reversible. A manifest port cannot
+contain a dot either (`reiny-core/src/bindings/leaf.rs`, `is_manifest_name`), so open publications
+cannot match a declared input's source key. Without the leading dot, an undeclared `/scan` could
+alias the same leaf's declared port `scan`, even if the leaf gives that port the ROS name `/lidar_scan`.
+
+An undeclared subscription reads the open port and matching type from every source in the domain.
+A single-segment topic also reads the declared port with that exact basename and type from every
+source: `/scan` reads both `.scan` and `scan`. A topic listed under `ros:` still uses its declared
+port and exact wiring, even in an open leaf.
 
 ### The leaf of a ROS node
 

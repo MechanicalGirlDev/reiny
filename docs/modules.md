@@ -140,8 +140,7 @@ configuration and arguments are written at the call in the root.
 ### ROS 2 leaves (experimental)
 
 This needs [`rmw_reiny`](../crates/rmw_reiny/README.md), built from source for ROS 2
-Jazzy and on the library path of the owner. It runs on zenoh only, and does not
-support `undeclared_topics: open` yet: such a leaf fails at its start. Source the ROS
+Jazzy and on the library path of the owner. It runs on zenoh only. Source the ROS
 installation before starting the owner. Point a `bin_dir` provider at the installed
 executables; the launcher stages the executable as it does for other modules.
 
@@ -161,10 +160,11 @@ an RPC server belongs in `out` and a client in `in`. `qos: command` and explicit
 input `buffer` are not allowed. A ROS client gets no answer when a call fails, and
 needs a timeout of its own.
 
-One thing is accepted in the manifest and for later; today the node fails at its
-start: `undeclared_topics: open` at the call in the root, to opt out of strict mode
-for undeclared topics. Leave it out for strict mode. The leaf itself cannot set the
-mode.
+`undeclared_topics: open` on a module call in the root allows undeclared topics.
+The default is strict; a leaf cannot opt itself in. Declared ports still use their
+exact wiring. An undeclared subscription can hear every matching source in the domain.
+A module that drives motors must declare its command topics and stay strict.
+See [open topics](../crates/rmw_reiny/README.md#open-topics) for what can be opened.
 
 A ROS leaf is one local executable, not a component or an SSH process host. It
 cannot delegate ports to owned children. Pass ROS parameters through the call's

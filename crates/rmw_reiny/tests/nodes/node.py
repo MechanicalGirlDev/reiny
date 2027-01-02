@@ -212,6 +212,43 @@ def refusals(node):
     node.create_publisher(String, "/text", 10).publish(String(data="still here"))
 
 
+def open_exchange(node):
+    publisher = node.create_publisher(String, "/robot1/scan", 10)
+    node.create_subscription(String, "/robot1/scan", lambda msg: note("heard", msg.data), 10)
+    note("open_ready")
+    node.create_timer(0.05, lambda: publisher.publish(String(data=NAME)))
+
+
+def scans(node, *topics):
+    outputs = [(node.create_publisher(String, topic, 10), String(data=label))
+               for topic, label in topics]
+
+    def tick():
+        for publisher, message in outputs:
+            publisher.publish(message)
+
+    node.create_timer(0.05, tick)
+
+
+def scan_sink(node):
+    node.create_subscription(String, "/scan", lambda msg: note("heard", msg.data), 10)
+
+
+def open_services(node):
+    from rclpy.impl.implementation_singleton import rclpy_implementation
+    from std_srvs.srv import SetBool
+    for name, create in (
+        ("service", lambda: node.create_service(SetBool, "/unlisted", lambda _, reply: reply)),
+        ("client", lambda: node.create_client(SetBool, "/unlisted")),
+    ):
+        try:
+            create()
+        except rclpy_implementation.RCLError as error:
+            note("refused", f"{name}: {error}".replace("\n", " "))
+        else:
+            note("refused", f"{name}: accepted")
+
+
 def main():
     note("pid", str(os.getpid()))
     if MODE == "early":
@@ -248,6 +285,10 @@ def main():
         {"talk": talk, "again": talk, "gated": talk, "listen": listen, "hang": hang, "late": late,
          "slow": slow, "refusals": refusals, "flood": flood, "unspun": unspun,
          "stall": stall, "nul": nul,
+         "open_exchange": open_exchange, "scan_sink": scan_sink, "open_services": open_services,
+         "open_shadow": lambda node: scans(node, ("/scan", "open"), ("/lidar_scan", "declared")),
+         "scan_declared": lambda node: scans(node, ("/scan", "declared")),
+         "scan_open": lambda node: scans(node, ("/scan", "open")),
          "undeclared": lambda node: node.create_publisher(String, "/secret", 10),
          }[MODE](node)
     spin(node)
