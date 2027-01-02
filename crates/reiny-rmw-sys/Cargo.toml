@@ -9,7 +9,7 @@ homepage.workspace = true
 readme = "README.md"
 description = "ROS 2 RMW ABI bindings and runtime library loading"
 keywords = ["reiny", "ros2", "rmw", "ffi"]
-categories = ["external-ffi-bindings", "robotics"]
+categories = ["external-ffi-bindings", "science::robotics"]
 
 [features]
 jazzy = []

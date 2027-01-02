@@ -9,7 +9,7 @@ homepage.workspace = true
 readme = "README.md"
 description = "Map ROS message shapes between CDR and Protocol Buffers"
 keywords = ["reiny", "ros2", "cdr", "protobuf"]
-categories = ["encoding", "robotics"]
+categories = ["encoding", "science::robotics"]
 
 [dependencies]
 prost.workspace = true
