@@ -153,9 +153,10 @@ impl Reader {
             &module.bindings.endpoint_namespace,
             &open_port(topic),
             &ty.name,
-        )
-        .with_chunk(SUB_CHUNK);
-        handles.push(module.engine.declare_alive(&key)?);
+        );
+        handles.push(describe(module.engine.as_ref(), &key, ty)?);
+        let alive = key.with_chunk(SUB_CHUNK);
+        handles.push(module.engine.declare_alive(&alive)?);
         Ok(Self {
             _handles: handles,
             present,
