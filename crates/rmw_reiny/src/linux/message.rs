@@ -433,3 +433,30 @@ mod tests {
         assert!(ros_type_name("msg", "LaserScan").is_err());
     }
 }
+
+#[cfg(test)]
+mod serialized_tests {
+    use super::*;
+
+    #[test]
+    fn length_cannot_exceed_reported_capacity() {
+        // Back both claimed bytes so the deliberate guard-removal mutant is safe to run.
+        let mut allocation = [0_u8; 2];
+        let buffer = Serialized {
+            buffer: allocation.as_mut_ptr(),
+            buffer_length: 2,
+            buffer_capacity: 1,
+            // SAFETY: an unused allocator may have null function pointers and state.
+            allocator: unsafe { std::mem::zeroed() },
+        };
+        // SAFETY: both bytes exist and remain live; the metadata is deliberately inconsistent.
+        let result = unsafe { bytes(&buffer) };
+        assert!(matches!(
+            result,
+            Err(Fail {
+                code: sys::RMW_RET_INVALID_ARGUMENT,
+                ..
+            })
+        ));
+    }
+}

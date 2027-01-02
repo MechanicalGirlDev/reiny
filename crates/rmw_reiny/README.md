@@ -116,11 +116,6 @@ Run the installed `ros2` executable itself as a ROS leaf: `impl: {bin: ros2}` wi
 process. It does not run `ros2 launch` or need a wrapper. Use absolute bag paths, a new output
 directory for recording, and `--disable-keyboard-controls` for the managed process.
 
-**Playback can command a robot. A played topic reaches a declared input only when you wire that
-input to a declared output of the player. An undeclared played topic reaches only open
-subscriptions; it never reaches a declared input, even with the same ROS name and type.**
-Do not wire playback to motion inputs unless you intend to execute those commands.
-
 ### Strict recording
 
 In this example the writer module declares `text: std_msgs.msg.String` as an output. Its ROS
@@ -257,15 +252,44 @@ modules:
   player:
     source: player
     provider: bag
+    kind: task
     args: [bag, play, /absolute/path/run1, --delay, "2", --disable-keyboard-controls,
            --disable-loan-message, --remap, "/bag_demo/writer/text:=/text"]
   listener: {source: listener, provider: demo, in: {text: player.text}}
 ```
 
+**Playback can command a robot. A played topic reaches a declared input only when you wire that
+input to a declared output of the player. An undeclared played topic reaches only open
+subscriptions; it never reaches a declared input, even with the same ROS name and type.**
+Do not wire playback to motion inputs unless you intend to execute those commands.
+
+Use `kind: task` and leave `restart` at `manual`. A completed task does not replay on another
+`apply` under the same owner. If the owner is replaced (after `reiny stop`, a crash or reboot),
+the next `apply` starts the bag from the beginning. An automatic restart after a crash also starts
+at the first message. A default `service` is considered failed even on a clean exit and can replay
+on a later `apply` or loop with automatic restart.
+
+`--delay` is a timer, not a readiness check. Set it longer than the slowest receiver needs to
+start; the player can send commands while `apply` is still waiting or before it fails.
+For positive start control, add `--start-paused` and wire a controller's `Resume` client
+(`rosbag2_interfaces.srv.Resume`) to `player.resume`. Call it only after the receivers are ready.
+In the Jazzy test nothing arrived while paused; after `Resume`, the first recorded message and
+all later messages arrived in order.
+
+If a strict player skips a topic it cannot open, the rest can play and `apply` can still succeed.
+Check the module's `stderr.log` for `Ignoring a topic` before relying on the replay. `--clock`
+requires a declared `/clock` output of type `rosgraph_msgs.msg.Clock` in strict mode.
+
+Stop is not an immediate command cutoff. In a 200 Hz test the final command came 72–80 ms after
+`reiny stop` (rclcpp: 25–36 ms; native: 4–28 ms) and 81–90 ms after the owner died (17–18 more
+commands; rclcpp: 1–2 ms). During a long gap or `--delay` the player sent nothing and had to be
+killed at the 2 s limit. Use a command timeout at the receiver.
+
 Remote graph endpoints do not advertise real ROS QoS. To record retained data, set `replay: last`
 on the recorder's input, wire it to `retention: last`, and give rosbag2 a transient-local QoS
 profile for the graph alias. On playback use `retention: last` on the player's output and
-`replay: last` on the wired input. Jazzy rosbag2 resets history when adapting the recorded offer;
+`replay: last` on the wired input. Retained data is served only while the player runs.
+Jazzy rosbag2 resets history when adapting the recorded offer;
 for retained playback give it an explicit `--qos-profile-overrides-path` with **the recorded
 name, before remapping**, and `durability: transient_local`, `history: keep_last`, `depth: 1`.
 A bag does not grant permission to play back its recorded services.
@@ -313,8 +337,9 @@ ros: {/enable_motor: enable}
 
 ## Limits
 
-- In strict mode a topic or service that the leaf does not declare is refused, and the node
-  normally ends. The log names the leaf and the name. An undeclared parameter client is refused
+- In strict mode undeclared user topics and services are refused. The error names the leaf and
+  endpoint; the application can exit or handle the error (rosbag2 skips refused played topics).
+  An undeclared parameter client is refused
   in either mode, even for the node's own parameters.
 - What is published on `/rosout` and `/parameter_events` goes
   nowhere, and a subscription to `/parameter_events` receives nothing from here (what rclcpp
@@ -324,10 +349,9 @@ ros: {/enable_motor: enable}
   node as a child, such as `ros2 launch` or `ros2 run`, does not work: name the executable of the
   node itself.
 - ROS parameters go through `args`: `["--ros-args", "-p", "rate:=10"]`.
-- **The last messages after a stop are lost.** SIGINT ends the ROS context at once, with every
-  middleware, and what a node publishes after that goes nowhere. A motor therefore needs a
-  timeout of its own on the age of its commands. Do not rely on a pre-shutdown callback of rclcpp
-  either: it can still publish, but see the next point.
+- Writes after ROS context shutdown do not arrive. A pre-shutdown callback can still publish;
+  a node that handles SIGINT itself, such as the bag player, can keep publishing until its own
+  shutdown. A motor needs a timeout of its own on the age of its commands.
 - A process that ends right after a `publish` can take the message with it, and likewise a service
   request or an answer. Of 80 rclcpp processes that returned from `main` at once, 70 got their
   message out, and 60 of 64 that published in a pre-shutdown callback. Of 64 that returned right
@@ -349,9 +373,10 @@ ros: {/enable_motor: enable}
 - Who calls a service is not known: the number of its clients is 1, as for subscriptions.
 - A wait set takes any number of entries, whatever it was created for: those of rclcpp grow.
 - Loaned messages, serialized size queries without a value, content filters and wide strings are
-  not supported. The subscription message-lost event counts only drops in the rmw_reiny receive
-  queue, not losses upstream of it. Other events and event callbacks registered directly with
-  the RMW are not supported.
+  not supported. The subscription message-lost event counts drops in the rmw_reiny receive
+  queue, including normal keep-last overwrites (unlike `rmw_fastrtps_cpp`), not upstream losses.
+  `ros2 topic echo` registers that event and reports those drops if run as a module. Other events
+  and event callbacks registered directly with the RMW are not supported.
 - A reliable subscription does not make a publisher wait. Queues have the depth of the QoS
   profile (256 for `keep all`) and drop their oldest sample.
 

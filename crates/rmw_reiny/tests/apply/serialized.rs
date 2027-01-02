@@ -1,7 +1,9 @@
 //! Serialized buffers from the installed Fast DDS RMW and generic rclcpp endpoints.
 
+use std::fs;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::deployment::{Deployment, TEXT, built, module};
 
@@ -52,4 +54,44 @@ fn generic_endpoints_exchange_values_and_metadata() {
     assert!(heard.iter().all(|value| sent.contains(value)), "{heard:?}");
     let first = sent.iter().position(|value| value == &heard[0]).unwrap();
     assert_eq!(&sent[first..first + heard.len()], heard);
+}
+
+fn probe(mode: &'static str, note: &str) -> Vec<String> {
+    let deployment = Deployment::start(&[
+        module("writer", "cpp", "bag_talk").output("text", TEXT),
+        module("reader", "cpp", mode).input("text", TEXT, &["writer"]),
+    ]);
+    deployment.eventually("both readers armed", || {
+        !deployment.notes("reader", "armed").is_empty()
+    });
+    let gate = deployment
+        .graph_config()
+        .with_file_name("notes")
+        .join("writer.go");
+    fs::write(gate, "send").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let result = deployment.notes("reader", note);
+        if !result.is_empty() {
+            return result;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {note} from {mode}\n{}",
+            deployment.logs()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+#[ignore = "needs ROS 2 Jazzy"]
+fn depth_one_reports_all_nine_overwrites() {
+    assert_eq!(probe("loss", "lost"), ["9"]);
+}
+
+#[test]
+#[ignore = "needs ROS 2 Jazzy"]
+fn failed_resize_returns_bad_alloc_without_taking() {
+    assert_eq!(probe("bad_take", "take"), ["bad_alloc not taken"]);
 }

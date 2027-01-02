@@ -291,6 +291,7 @@ fn player(path: &Path, recorded_topic: &str, open: bool, profile: Option<&Path>)
         args.extend([json!("--qos-profile-overrides-path"), json!(profile)]);
     }
     let bag = control(bag_module(json!(args)), "rosbag2_player", PLAYER)
+        .call("kind", "task")
         .output("read_split", "rosbag2_interfaces.msg.ReadSplitEvent")
         .named("read_split", "/events/read_split");
     if open {
@@ -393,6 +394,104 @@ fn transient_local_playback_uses_explicit_depth_one_and_declared_wiring() {
     start(&deployment);
     expect_soon(&deployment, "transient local samples", || {
         deployment.notes("reader", "heard").len() >= values.len()
+    });
+    assert_eq!(values, deployment.notes("reader", "heard"));
+}
+
+fn module_state(deployment: &Deployment, name: &str) -> Value {
+    deployment.state()["modules"][format!("{}/{name}", deployment.name)].clone()
+}
+
+fn edit_call(deployment: &Deployment, edit: impl FnOnce(&mut Value)) {
+    let path = deployment.graph_config().with_file_name("deployment.yaml");
+    let mut manifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    edit(&mut manifest);
+    fs::write(path, manifest.to_string()).unwrap();
+}
+
+#[test]
+#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+fn completed_player_is_not_restarted_when_another_module_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bag");
+    let (topic, values) = record(&path, false);
+    let deployment = setup(&[
+        player(&path, &topic, false, None),
+        writer("other"),
+        module("reader", "cpp", "generic_listen").input("text", TEXT, &["bag"]),
+    ]);
+    start(&deployment);
+    expect_soon(&deployment, "player has exited", || {
+        let state = module_state(&deployment, "bag");
+        state["phase"] == "completed" || state["phase"] == "failed"
+    });
+    assert_eq!(values, deployment.notes("reader", "heard"));
+    let before = module_state(&deployment, "bag");
+    let owner = deployment.state()["owner_generation"].clone();
+    let other = module_state(&deployment, "other");
+    edit_call(&deployment, |manifest| {
+        manifest["modules"]["other"]["args"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("changed"));
+    });
+    start(&deployment);
+    assert_eq!(owner, deployment.state()["owner_generation"]);
+    assert_ne!(
+        other["generation"],
+        module_state(&deployment, "other")["generation"]
+    );
+    let after = module_state(&deployment, "bag");
+    if before["generation"] != after["generation"] {
+        expect_soon(&deployment, "restarted player has exited", || {
+            module_state(&deployment, "bag")["phase"] == "failed"
+        });
+    }
+    assert_eq!(
+        values,
+        deployment.notes("reader", "heard"),
+        "player emitted a second copy"
+    );
+    assert_eq!(before["generation"], after["generation"]);
+    assert_eq!(after["phase"], "completed");
+}
+
+#[test]
+#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+fn paused_player_sends_the_first_message_only_after_wired_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bag");
+    let (topic, values) = record(&path, false);
+    let resume = json!({"type": "rosbag2_interfaces.srv.Resume_Request",
+                        "response": "rosbag2_interfaces.srv.Resume_Response"});
+    let deployment = setup(&[
+        player(&path, &topic, false, None),
+        module("reader", "py", "bag_resume")
+            .input("text", TEXT, &["bag"])
+            .input("resume", resume, &["bag"])
+            .named("resume", "/rosbag2_player/resume"),
+    ]);
+    edit_call(&deployment, |manifest| {
+        manifest["modules"]["bag"]["args"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("--start-paused"));
+    });
+    start(&deployment);
+    // Outlast the player's two-second delay before authorizing playback.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        deployment.notes("reader", "heard").is_empty(),
+        "played while paused"
+    );
+    let gate = deployment
+        .graph_config()
+        .with_file_name("notes")
+        .join("reader.go");
+    fs::write(gate, "resume").unwrap();
+    expect_soon(&deployment, "resumed and all values played", || {
+        !deployment.notes("reader", "resumed").is_empty()
+            && deployment.notes("reader", "heard").len() >= values.len()
     });
     assert_eq!(values, deployment.notes("reader", "heard"));
 }

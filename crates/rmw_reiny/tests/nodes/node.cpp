@@ -16,6 +16,7 @@
 #include <thread>
 
 #include <rclcpp/rclcpp.hpp>
+#include <rmw/rmw.h>
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
@@ -211,6 +212,45 @@ int main(int argc, char ** argv)
       note("sent", message.data);
     }
     rclcpp::sleep_for(60s);
+  } else if (mode == "loss" || mode == "bad_take") {
+    rclcpp::SubscriptionOptions options;
+    if (mode == "loss") {
+      options.event_callbacks.message_lost_callback = [](const auto & status) {
+        note("lost", std::to_string(status.total_count));
+      };
+    }
+    auto target = node->create_subscription<String>("/text", 1,
+      [](const String & value) { note("last", value.data); }, options);
+    // A separate, deeper reader observes the last sample without draining the target.
+    auto fence = node->create_subscription<String>("/text", 32, [](const String &) {});
+    note("armed");
+    String value;
+    rclcpp::MessageInfo info;
+    while (rclcpp::ok()) {
+      if (fence->take(value, info) && value.data == "writer 9") {
+        break;
+      }
+      rclcpp::sleep_for(2ms);
+    }
+    if (mode == "bad_take" && rclcpp::ok()) {
+      auto serialized = rmw_get_zero_initialized_serialized_message();
+      auto allocator = rcutils_get_default_allocator();
+      allocator.reallocate = [](void *, size_t, void *) -> void * { return nullptr; };
+      if (rmw_serialized_message_init(&serialized, 1, &allocator) != RMW_RET_OK) {
+        throw std::runtime_error("cannot initialize the allocator probe");
+      }
+      bool taken = true;
+      auto handle = target->get_subscription_handle();
+      auto code = rmw_take_serialized_message(rcl_subscription_get_rmw_handle(handle.get()),
+        &serialized, &taken, nullptr);
+      note("take", std::string(code == RMW_RET_BAD_ALLOC ? "bad_alloc" : "wrong return code") +
+        (taken ? " taken" : " not taken"));
+      rmw_reset_error();
+      if (rmw_serialized_message_fini(&serialized) != RMW_RET_OK) {
+        throw std::runtime_error("cannot free the allocator probe");
+      }
+    }
+    keep.push_back(target);
   } else if (mode == "generic_talk") {
     auto pub = node->create_generic_publisher("/text", "std_msgs/msg/String", 64);
     rclcpp::Serialization<String> codec;
