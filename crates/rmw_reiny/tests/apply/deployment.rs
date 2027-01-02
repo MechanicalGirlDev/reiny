@@ -145,7 +145,7 @@ pub(crate) struct Module {
     /// Topic and port, its type with the policies, and the ports an input reads.
     ports: Vec<(&'static str, Value, Option<Vec<String>>)>,
     /// The ROS names of ports that are not called after them.
-    names: BTreeMap<&'static str, &'static str>,
+    names: BTreeMap<&'static str, String>,
     call: Value,
 }
 
@@ -186,8 +186,8 @@ impl Module {
         self
     }
 
-    pub(crate) fn named(mut self, port: &'static str, name: &'static str) -> Self {
-        self.names.insert(port, name);
+    pub(crate) fn named(mut self, port: &'static str, name: impl Into<String>) -> Self {
+        self.names.insert(port, name.into());
         self
     }
 
@@ -348,7 +348,7 @@ impl Deployment {
                 args.push(prints.join(","));
             } else {
                 let ports = module.ports.iter().map(|(port, ..)| {
-                    let name = module.names.get(port).map(|name| (*name).to_owned());
+                    let name = module.names.get(port).cloned();
                     (name.unwrap_or_else(|| format!("/{port}")), json!(port))
                 });
                 leaf["ros"] = Value::Object(ports.collect());

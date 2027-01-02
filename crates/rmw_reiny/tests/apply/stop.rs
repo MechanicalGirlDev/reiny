@@ -101,6 +101,8 @@ fn stop_while_spinning() {
             module("cpp", "cpp", "talk").talks(),
             module("native", "native", "talk").talks(),
         ]);
+        // See `stop_with_sigint_ignored`.
+        wait_for(&deployment, "spinning", &["py"]);
         compare("spinning", &deployment, end, &[("native", &["py", "cpp"])]);
         cleaned_up(&deployment, &["py", "cpp", "native"]);
     }
@@ -119,6 +121,10 @@ fn stop_with_sigint_ignored() {
             module("native", "native-ignoring", "talk").talks(),
         ]);
         let rows: [(&str, &[&str]); 1] = [("native", &["py", "cpp", "bare"])];
+        // Opening the last port reports ready before rclpy has its timer and its first wait set.
+        // A SIGINT then makes rclpy raise "context is not valid", and the node skips its cleanup.
+        // This test stops a spinning node; interrupting startup is tested separately.
+        wait_for(&deployment, "spinning", &["py"]);
         compare("SIGINT ignored", &deployment, end, &rows);
         cleaned_up(&deployment, &["py", "cpp", "native"]);
     }

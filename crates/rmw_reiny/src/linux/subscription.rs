@@ -1,11 +1,14 @@
 //! Subscriptions.
 
 use std::ffi::{CString, c_char, c_void};
-use std::sync::Arc;
+use std::sync::{
+    Arc, MutexGuard,
+    atomic::{AtomicU64, Ordering},
+};
 
-use super::ffi::{IDENTIFIER, Result, c_string, data, present, put, string};
+use super::ffi::{Fail, IDENTIFIER, Result, c_string, data, ours, present, put, string};
 use super::graph::Registration;
-use super::message::Message;
+use super::message::{Message, store};
 use super::module::Module;
 use super::names::{Direction, Route};
 use super::node::node;
@@ -16,7 +19,7 @@ use super::qos;
 use super::sys::{
     self, rmw_message_info_t, rmw_node_t, rmw_qos_profile_t, rmw_ret_t, rmw_subscription_t,
 };
-use super::waiting::Queue;
+use super::waiting::{Bell, Queue, Waitable};
 
 pub(crate) struct Subscription {
     _graph: Option<Registration>,
@@ -31,6 +34,7 @@ struct Reading {
     message: Message,
     input: Receiving,
     queue: Arc<Samples>,
+    loss: Arc<Loss>,
 }
 
 enum Receiving {
@@ -86,7 +90,7 @@ exports! {
                     _graph: node.endpoint(topic, Direction::Subscribe, &qos, gid(&node.path, topic)),
                     topic: c_string(topic)?,
                     qos,
-                    bus: Some(Reading { module, message, input: Receiving::Declared(input), queue }),
+                    bus: Some(Reading { module, message, input: Receiving::Declared(input), loss: Loss::new(&queue), queue }),
                 }
             }
             (Route::Open, Some(module)) => {
@@ -100,7 +104,7 @@ exports! {
                     _graph: node.typed_endpoint(topic, &message.ty.name, Direction::Subscribe, &qos, gid(&node.path, topic)),
                     topic: c_string(topic)?,
                     qos,
-                    bus: Some(Reading { module, message, input: Receiving::Open(input), queue }),
+                    bus: Some(Reading { module, message, input: Receiving::Open(input), loss: Loss::new(&queue), queue }),
                 }
             }
             _ => Subscription {
@@ -150,8 +154,8 @@ exports! {
         taken: *mut bool,
         _allocation: *mut sys::rmw_subscription_allocation_t,
     ) -> rmw_ret_t {
-        // SAFETY: null or live, and null or writable, as `take` asks.
-        unsafe { take(subscription, message, taken) }.map(drop)
+        // SAFETY: null or live, with a writable message of the subscription's type.
+        unsafe { take_typed(subscription, message, taken, None) }
     }
 
     fn rmw_take_with_info(
@@ -162,24 +166,30 @@ exports! {
         _allocation: *mut sys::rmw_subscription_allocation_t,
     ) -> rmw_ret_t {
         present(info, "message info")?;
-        // SAFETY: null or live, and null or writable, as `take` asks.
-        let Some(sample) = (unsafe { take(subscription, message, taken) })? else {
-            return Ok(());
-        };
-        // 0 stands for a send time that the engine does not carry.
-        let time = |time: Option<u64>| time.and_then(|time| i64::try_from(time).ok()).unwrap_or(0);
-        // SAFETY: not null and writable.
-        unsafe {
-            put(info, "message info", rmw_message_info_t {
-                source_timestamp: time(sample.sent),
-                received_timestamp: time(Some(sample.received)),
-                // RMW_MESSAGE_INFO_SEQUENCE_NUMBER_UNSUPPORTED
-                publication_sequence_number: u64::MAX,
-                reception_sequence_number: u64::MAX,
-                publisher_gid: c_gid(sample.gid),
-                from_intra_process: false,
-            })
-        }
+        // SAFETY: null or live, with writable message and info.
+        unsafe { take_typed(subscription, message, taken, Some(info)) }
+    }
+
+    fn rmw_take_serialized_message(
+        subscription: *const rmw_subscription_t,
+        message: *mut sys::rmw_serialized_message_t,
+        taken: *mut bool,
+        _allocation: *mut sys::rmw_subscription_allocation_t,
+    ) -> rmw_ret_t {
+        // SAFETY: null or live, with a writable initialized serialized message.
+        unsafe { take_serialized(subscription, message, taken, None) }
+    }
+
+    fn rmw_take_serialized_message_with_info(
+        subscription: *const rmw_subscription_t,
+        message: *mut sys::rmw_serialized_message_t,
+        taken: *mut bool,
+        info: *mut rmw_message_info_t,
+        _allocation: *mut sys::rmw_subscription_allocation_t,
+    ) -> rmw_ret_t {
+        present(info, "message info")?;
+        // SAFETY: null or live, with writable initialized serialized message and info.
+        unsafe { take_serialized(subscription, message, taken, Some(info)) }
     }
 
     fn rmw_subscription_count_matched_publishers(
@@ -207,38 +217,179 @@ exports! {
     }
 }
 
-/// Take the next sample into `message`. One that cannot be converted is skipped with a line in
-/// the log, as in every reiny subscriber: an error here would end the node for what another
-/// process sent.
-///
-/// # Safety
-/// `subscription` is null or live, `message` null or an initialized message of its type, and
-/// `taken` null or writable. Nobody else uses the last two meanwhile.
-unsafe fn take(
+// SAFETY: the arguments follow the corresponding RMW take ABI; `None` omits metadata.
+unsafe fn take_typed(
     subscription: *const rmw_subscription_t,
     message: *mut c_void,
     taken: *mut bool,
-) -> Result<Option<Arc<Sample>>> {
-    // SAFETY: null or live.
-    let subscription = unsafe { data(subscription)? };
+    info: Option<*mut rmw_message_info_t>,
+) -> Result<()> {
     present(message, "ROS message")?;
-    // SAFETY: null or writable.
+    // SAFETY: passed on by the caller; each sample uses this subscription's type.
+    unsafe {
+        take(
+            subscription,
+            taken,
+            info,
+            |ty, payload| ty.decode(payload, message),
+            |()| Ok(()),
+        )
+    }
+}
+
+// SAFETY: as in `take_typed`, but the message is an initialized rcutils array.
+unsafe fn take_serialized(
+    subscription: *const rmw_subscription_t,
+    message: *mut sys::rmw_serialized_message_t,
+    taken: *mut bool,
+    info: Option<*mut rmw_message_info_t>,
+) -> Result<()> {
+    present(message, "serialized message")?;
+    // SAFETY: passed on by the caller. Only `store` writes to the initialized buffer.
+    unsafe {
+        take(subscription, taken, info, Message::payload_to_cdr, |cdr| {
+            store(&mut *message, &cdr)
+        })
+    }
+}
+
+/// Skip bad wire samples but return errors writing to the caller's buffer.
+/// SAFETY: subscription is null or live; output pointers are null or exclusively writable.
+unsafe fn take<T>(
+    subscription: *const rmw_subscription_t,
+    taken: *mut bool,
+    info: Option<*mut rmw_message_info_t>,
+    decode: impl Fn(Message, &[u8]) -> Result<T>,
+    deliver: impl FnOnce(T) -> Result<()>,
+) -> Result<()> {
+    // SAFETY: null or live, null or writable.
+    let subscription = unsafe { data(subscription)? };
+    // SAFETY: checked by `put`.
     unsafe { put(taken, "taken", false)? };
     let Some(bus) = &subscription.bus else {
-        return Ok(None);
+        return Ok(());
     };
     while let Some(sample) = bus.queue.pop() {
-        // SAFETY: a message of the type that this subscription was created with.
-        match unsafe { bus.message.decode(&sample.payload, message) } {
-            Ok(()) => {
-                // SAFETY: not null, as written above.
-                unsafe { put(taken, "taken", true)? };
-                return Ok(Some(sample));
+        match decode(bus.message, &sample.payload) {
+            Ok(value) => {
+                deliver(value)?;
+                // SAFETY: both outputs are writable, and `taken` has been checked.
+                unsafe {
+                    if let Some(info) = info {
+                        put(info, "message info", sample_info(&sample))?;
+                    }
+                    put(taken, "taken", true)?;
+                }
+                break;
             }
             Err(fail) => {
                 tracing::warn!(topic = ?subscription.topic, "skipping a sample: {}", fail.text);
             }
         }
     }
-    Ok(None)
+    Ok(())
+}
+
+fn sample_info(sample: &Sample) -> rmw_message_info_t {
+    // 0 stands for a send time that the engine does not carry.
+    let time = |time: Option<u64>| time.and_then(|time| i64::try_from(time).ok()).unwrap_or(0);
+    rmw_message_info_t {
+        source_timestamp: time(sample.sent),
+        received_timestamp: time(Some(sample.received)),
+        // RMW_MESSAGE_INFO_SEQUENCE_NUMBER_UNSUPPORTED
+        publication_sequence_number: u64::MAX,
+        reception_sequence_number: u64::MAX,
+        publisher_gid: c_gid(sample.gid),
+        from_intra_process: false,
+    }
+}
+
+// rosbag2 explicitly requests this event. Only losses we observe (queue overflow) are counted.
+struct Loss {
+    queue: Arc<Samples>,
+    reported: AtomicU64,
+}
+
+impl Loss {
+    fn new(queue: &Arc<Samples>) -> Arc<Self> {
+        Arc::new(Self {
+            queue: Arc::clone(queue),
+            reported: 0.into(),
+        })
+    }
+}
+
+impl Waitable for Loss {
+    fn take_ready(&self) -> bool {
+        self.queue.dropped() != self.reported.load(Ordering::Relaxed)
+    }
+
+    fn bells(&self) -> MutexGuard<'_, Vec<Arc<Bell>>> {
+        self.queue.bells()
+    }
+}
+
+// SAFETY: null or live event with a live subscription, as the RMW ABI requires.
+unsafe fn event_subscription<'a>(event: *const sys::rmw_event_t) -> Result<&'a Subscription> {
+    present(event, "event")?;
+    // SAFETY: checked above and borrowed from the live event.
+    let event = unsafe { &*event };
+    ours(event.implementation_identifier, "event")?;
+    if event.event_type != sys::RMW_EVENT_MESSAGE_LOST {
+        return Err(Fail::unsupported("this event type"));
+    }
+    // SAFETY: init stored the data of the live subscription.
+    unsafe { event.data.cast::<Subscription>().as_ref() }
+        .ok_or_else(|| Fail::invalid("null event data"))
+}
+
+// SAFETY: as in `event_subscription`.
+pub(super) unsafe fn wait_event(
+    event: *const sys::rmw_event_t,
+) -> Result<Option<Arc<dyn Waitable>>> {
+    // SAFETY: passed on, and the cloned waitable owns its state.
+    Ok(unsafe { event_subscription(event)? }
+        .bus
+        .as_ref()
+        .map(|bus| Arc::clone(&bus.loss) as _))
+}
+
+exports! {
+    fn rmw_subscription_event_init(
+        event: *mut sys::rmw_event_t,
+        subscription: *const rmw_subscription_t,
+        kind: sys::rmw_event_type_t,
+    ) -> rmw_ret_t {
+        if kind != sys::RMW_EVENT_MESSAGE_LOST {
+            return Err(Fail::unsupported("this event type"));
+        }
+        // SAFETY: null or live subscription and null or writable event.
+        unsafe {
+            data(subscription)?;
+            put(event, "event", sys::rmw_event_t {
+                implementation_identifier: IDENTIFIER.as_ptr(),
+                data: (*subscription).data,
+                event_type: kind,
+            })
+        }
+    }
+
+    fn rmw_take_event(event: *const sys::rmw_event_t, status: *mut c_void, taken: *mut bool) -> rmw_ret_t {
+        // Jazzy rmw/events_statuses/message_lost.h: two size_t fields, total then change.
+        present(status, "event status")?;
+        // SAFETY: ABI pointers; a message-lost event borrows its subscription.
+        unsafe {
+            put(taken, "taken", false)?;
+            if let Some(bus) = &event_subscription(event)?.bus {
+                let total = bus.loss.queue.dropped();
+                let previous = bus.loss.reported.fetch_max(total, Ordering::Relaxed);
+                if total > previous {
+                    let count = |value| usize::try_from(value).unwrap_or(usize::MAX);
+                    put(status.cast::<[usize; 2]>(), "event status", [count(total), count(total - previous)])?;
+                    put(taken, "taken", true)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }

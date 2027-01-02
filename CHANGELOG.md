@@ -13,6 +13,11 @@
   type, so a node that drives motors must declare its command topics and stay strict, the default.
   Declared inputs never receive undeclared topics.
 
+- `rmw_reiny` (experimental, Jazzy): generic ROS publishers and subscriptions use serialized
+  messages. Run `ros2 bag record` and `ros2 bag play` as deployment modules; playback into a
+  declared input still requires explicit wiring. See the
+  [ROS bag examples](crates/rmw_reiny/README.md#record-and-play-ros-bags-jazzy).
+
 ## 0.14.0 - 2027-01-02
 
 An unchanged ROS 2 Jazzy node, rclcpp or rclpy, can run as a module of a deployment. This is

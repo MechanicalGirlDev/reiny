@@ -68,6 +68,8 @@ def talk(node):
 
     def tick():
         n = state["n"] = state["n"] + 1
+        if n == 1:
+            note("spinning")
         for topic, (_, make) in TYPES.items():
             # The image is large, and debug builds are slow.
             if topic != "image" or n % 10 == 0:
@@ -290,6 +292,24 @@ def open_qos(node):
     note("open_ready")
 
 
+def bag_resume(node):
+    from rosbag2_interfaces.srv import Resume
+
+    node.create_subscription(String, "/text", lambda msg: note("heard", msg.data), 64)
+    client = node.create_client(Resume, "/rosbag2_player/resume")
+
+    def resume():
+        if os.path.isfile(f"{DIRECTORY}/{NAME}.go") and client.service_is_ready():
+            timer.cancel()
+            client.call_async(Resume.Request()).add_done_callback(done)
+
+    def done(future):
+        future.result()
+        note("resumed")
+
+    timer = node.create_timer(0.02, resume)
+
+
 def main():
     note("pid", str(os.getpid()))
     if MODE == "early":
@@ -325,7 +345,7 @@ def main():
     else:
         {"talk": talk, "again": talk, "gated": talk, "listen": listen, "hang": hang, "late": late,
          "slow": slow, "refusals": refusals, "flood": flood, "unspun": unspun,
-         "stall": stall, "nul": nul,
+         "stall": stall, "nul": nul, "bag_resume": bag_resume,
          "declared_info": declared_info, "open_qos": open_qos,
          "open_exchange": open_exchange, "scan_sink": scan_sink, "open_services": open_services,
          "open_shadow": lambda node: scans(node, ("/scan", "open"), ("/lidar_scan", "declared")),

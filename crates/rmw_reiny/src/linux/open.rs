@@ -86,6 +86,9 @@ fn output(module: &Module, topic: &str, ty: &MessageType) -> Key {
 }
 
 pub(super) struct Reader {
+    // Drop the presence announcement before the responder that backs it.
+    _alive: Guard,
+    _schema: Guard,
     _handles: Vec<Guard>,
     present: Arc<Mutex<HashSet<Key>>>,
 }
@@ -154,10 +157,11 @@ impl Reader {
             &open_port(topic),
             &ty.name,
         );
-        handles.push(describe(module.engine.as_ref(), &key, ty)?);
-        let alive = key.with_chunk(SUB_CHUNK);
-        handles.push(module.engine.declare_alive(&alive)?);
+        let schema = describe(module.engine.as_ref(), &key, ty)?;
+        let alive = module.engine.declare_alive(&key.with_chunk(SUB_CHUNK))?;
         Ok(Self {
+            _alive: alive,
+            _schema: schema,
             _handles: handles,
             present,
         })

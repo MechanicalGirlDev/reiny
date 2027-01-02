@@ -16,6 +16,7 @@
 #include <thread>
 
 #include <rclcpp/rclcpp.hpp>
+#include <rmw/rmw.h>
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
@@ -199,6 +200,84 @@ int main(int argc, char ** argv)
       msg->data = intra ? std::to_string(*n) : "own";
       publisher->publish(std::move(msg));
     }));
+  } else if (mode == "bag_talk") {
+    auto pub = node->create_publisher<String>("/text", 10);
+    while (rclcpp::ok() && !std::ifstream(directory + "/" + name + ".go")) {
+      rclcpp::sleep_for(20ms);
+    }
+    for (int n = 0; rclcpp::ok() && n < 10; ++n) {
+      auto message = text(name, n);
+      pub->publish(message);
+      rclcpp::sleep_for(50ms);
+      note("sent", message.data);
+    }
+    rclcpp::sleep_for(60s);
+  } else if (mode == "loss" || mode == "bad_take") {
+    rclcpp::SubscriptionOptions options;
+    if (mode == "loss") {
+      options.event_callbacks.message_lost_callback = [](const auto & status) {
+        note("lost", std::to_string(status.total_count));
+      };
+    }
+    auto target = node->create_subscription<String>("/text", 1,
+      [](const String & value) { note("last", value.data); }, options);
+    // A separate, deeper reader observes the last sample without draining the target.
+    auto fence = node->create_subscription<String>("/text", 32, [](const String &) {});
+    note("armed");
+    String value;
+    rclcpp::MessageInfo info;
+    while (rclcpp::ok()) {
+      if (fence->take(value, info) && value.data == "writer 9") {
+        break;
+      }
+      rclcpp::sleep_for(2ms);
+    }
+    if (mode == "bad_take" && rclcpp::ok()) {
+      auto serialized = rmw_get_zero_initialized_serialized_message();
+      auto allocator = rcutils_get_default_allocator();
+      allocator.reallocate = [](void *, size_t, void *) -> void * { return nullptr; };
+      if (rmw_serialized_message_init(&serialized, 1, &allocator) != RMW_RET_OK) {
+        throw std::runtime_error("cannot initialize the allocator probe");
+      }
+      bool taken = true;
+      auto handle = target->get_subscription_handle();
+      auto code = rmw_take_serialized_message(rcl_subscription_get_rmw_handle(handle.get()),
+        &serialized, &taken, nullptr);
+      note("take", std::string(code == RMW_RET_BAD_ALLOC ? "bad_alloc" : "wrong return code") +
+        (taken ? " taken" : " not taken"));
+      rmw_reset_error();
+      if (rmw_serialized_message_fini(&serialized) != RMW_RET_OK) {
+        throw std::runtime_error("cannot free the allocator probe");
+      }
+    }
+    keep.push_back(target);
+  } else if (mode == "generic_talk") {
+    auto pub = node->create_generic_publisher("/text", "std_msgs/msg/String", 64);
+    rclcpp::Serialization<String> codec;
+    for (int n = 0; rclcpp::ok(); ++n) {
+      auto message = text(name, n);
+      rclcpp::SerializedMessage cdr;
+      codec.serialize_message(&message, &cdr);
+      pub->publish(cdr);
+      note("sent", message.data);
+      rclcpp::sleep_for(50ms);
+    }
+  } else if (mode == "generic_listen" || mode == "nested_listen" || mode == "latched_listen") {
+    const auto topic = mode == "nested_listen" ? "/robot/text" : "/text";
+    auto qos = rclcpp::QoS(64);
+    if (mode == "latched_listen") {
+      qos.transient_local();
+    }
+    auto sub = node->create_generic_subscription(topic, "std_msgs/msg/String", qos,
+      [](std::shared_ptr<rclcpp::SerializedMessage> cdr, const rclcpp::MessageInfo & info) {
+        rclcpp::Serialization<String> codec;
+        String value;
+        codec.deserialize_message(cdr.get(), &value);
+        const auto & meta = info.get_rmw_message_info();
+        note("heard", (meta.received_timestamp > 0 && meta.publisher_gid.implementation_identifier ?
+          "" : "BAD ") + value.data);
+      });
+    rclcpp::spin(node);
   } else if (mode == "open_exchange") {
     const auto topic = "/robot1/scan";
     auto publisher = node->create_publisher<String>(topic, 10);
