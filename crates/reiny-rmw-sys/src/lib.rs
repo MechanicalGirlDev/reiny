@@ -1,6 +1,8 @@
 //! Raw ROS 2 middleware ABI bindings and runtime loading.
 //!
-//! Enable `jazzy` on Linux x86-64 or aarch64 to use the `jazzy` bindings and `RosFunctions`.
+//! Enable exactly one of the features `humble`, `jazzy` and `lyrical` on Linux x86-64 or aarch64
+//! to use the bindings in the module of that name and `RosFunctions`. The ABI differs between
+//! the distributions, so a program is built for one of them; two features do not compile.
 //! Without a distribution feature, only the untyped library loader is available;
 //! it cannot choose or verify a ROS ABI. On other platforms loading returns an error.
 //!
@@ -21,12 +23,40 @@
 mod loader;
 pub use loader::{LoadError, RosLibrary};
 
+#[cfg(any(
+    all(feature = "humble", feature = "jazzy"),
+    all(feature = "humble", feature = "lyrical"),
+    all(feature = "jazzy", feature = "lyrical")
+))]
+compile_error!(
+    "more than one ROS 2 distribution is selected: enable exactly one of the features `humble`, \
+     `jazzy` and `lyrical`"
+);
+
 #[cfg(all(
-    feature = "jazzy",
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod opaque;
+
+/// Humble C ABI, including metadata for C and C++ message and service introspection.
+///
+/// Generated from the installed ROS headers. Their API contracts also apply here.
+/// Never call the callbacks in the C++ introspection (`_cpp`) tables: see the crate documentation.
+#[cfg(all(
+    feature = "humble",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(
+    missing_docs,
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    clippy::unreadable_literal
+)]
+pub mod humble;
 
 /// Jazzy C ABI, including metadata for C and C++ message and service introspection.
 ///
@@ -52,14 +82,32 @@ mod opaque;
 )]
 pub mod jazzy;
 
+/// Lyrical C ABI, including metadata for C and C++ message and service introspection.
+///
+/// Generated from the installed ROS headers. Their API contracts also apply here.
+/// Never call the callbacks in the C++ introspection (`_cpp`) tables: see the crate documentation.
 #[cfg(all(
-    feature = "jazzy",
+    feature = "lyrical",
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[allow(
+    missing_docs,
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    clippy::unreadable_literal
+)]
+pub mod lyrical;
+
+#[cfg(all(
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod table;
 #[cfg(all(
-    feature = "jazzy",
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]

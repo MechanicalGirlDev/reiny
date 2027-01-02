@@ -1,30 +1,40 @@
-use crate::{
-    LoadError, RosLibrary,
-    jazzy::{
-        rcutils_allocator_t, rcutils_error_string_t, rcutils_ret_t, rcutils_string_array_t,
-        rcutils_uint8_array_t, rmw_discovery_options_t, rmw_init_options_t, rmw_ret_t,
-        rmw_security_options_t, rmw_serialized_message_t, rosidl_message_type_support_t,
-    },
+// With two features only the error of `lib.rs` is to be seen.
+#[cfg(feature = "humble")]
+use crate::humble as ros;
+#[cfg(all(feature = "jazzy", not(feature = "humble")))]
+use crate::jazzy as ros;
+#[cfg(not(any(feature = "humble", feature = "jazzy")))]
+use crate::lyrical as ros;
+use crate::{LoadError, RosLibrary};
+#[cfg(not(feature = "humble"))]
+use ros::rmw_discovery_options_t;
+use ros::{
+    rcutils_allocator_t, rcutils_error_string_t, rcutils_ret_t, rcutils_string_array_t,
+    rcutils_uint8_array_t, rmw_init_options_t, rmw_ret_t, rmw_security_options_t,
+    rmw_serialized_message_t, rosidl_message_type_support_t,
 };
 use std::ffi::{c_char, c_void};
 
-// Keep the exported pointer type and the typed lookup in one declaration.
+// Keep the exported pointer type and the typed lookup in one declaration. `cfg` leaves out what
+// a distribution does not have.
 macro_rules! table {
-    ([$fastdds:ident, $rcutils:ident, $rmw:ident] $($(#[$doc:meta])* $name:ident: $signature:ty = $library:ident / $symbol:literal;)+) => {
-        /// External functions used by a Jazzy RMW implementation. The library keeps ownership
-        /// of returned pointers unless the upstream function documents a transfer.
+    ([$fastdds:ident, $rcutils:ident, $rmw:ident] $($(#[doc = $doc:literal])* $(#[cfg($has:meta)])? $name:ident: $signature:ty = $library:ident / $symbol:literal;)+) => {
+        /// External functions used by an RMW implementation for the selected distribution. The
+        /// library keeps ownership of returned pointers unless the upstream function documents
+        /// a transfer.
         pub struct RosFunctions {
-            $($(#[$doc])* pub $name: $signature,)+
+            $($(#[doc = $doc])* $(#[cfg($has)])? pub $name: $signature,)+
         }
 
         impl RosFunctions {
             /// Load serialization from Fast DDS and helpers from `librmw` and `rcutils`.
-            /// Requires a sourced ROS 2 Jazzy installation. No ROS context is created.
-            /// Load once and reuse the table.
+            /// Requires a sourced installation of the selected ROS 2 distribution. No ROS
+            /// context is created. Load once and reuse the table.
             ///
             /// # Safety
-            /// The loader must resolve trusted Jazzy libraries for the current platform and
-            /// ABI. All transitive libraries must also be trusted, including their initializers.
+            /// The loader must resolve trusted libraries of the selected distribution for the
+            /// current platform and ABI. All transitive libraries must also be trusted,
+            /// including their initializers.
             pub unsafe fn load() -> Result<Self, LoadError> {
                 // SAFETY: the caller vouches for the ROS installation and search path.
                 let $fastdds = unsafe { RosLibrary::open("librmw_fastrtps_cpp.so")? };
@@ -34,8 +44,9 @@ macro_rules! table {
                 let $rmw = unsafe { RosLibrary::open("librmw.so")? };
                 Ok(Self {
                     $(
-                        // SAFETY: this symbol and pointer type match the Jazzy header;
-                        // the caller vouches for the resolved libraries' ABI.
+                        $(#[cfg($has)])?
+                        // SAFETY: this symbol and pointer type match the header of the
+                        // distribution; the caller vouches for the resolved libraries' ABI.
                         $name: unsafe { $library.symbol::<$signature>($symbol)? },
                     )+
                 })
@@ -44,7 +55,7 @@ macro_rules! table {
 
         // Compile-time signature checks against bindgen's declarations from the headers.
         // Unused constants do not link to ROS.
-        $(const _: $signature = crate::jazzy::$name;)+
+        $($(#[cfg($has)])? const _: $signature = ros::$name;)+
     };
 }
 
@@ -57,12 +68,16 @@ table! {
     /// Obtain zero-initialized init options after finalizing their fields.
     rmw_get_zero_initialized_init_options: unsafe extern "C" fn() -> rmw_init_options_t = rmw / c"rmw_get_zero_initialized_init_options";
     /// Obtain zero-initialized discovery options before initialization or copying.
+    #[cfg(not(feature = "humble"))]
     rmw_get_zero_initialized_discovery_options: unsafe extern "C" fn() -> rmw_discovery_options_t = rmw / c"rmw_get_zero_initialized_discovery_options";
     /// Initialize discovery options with room for the given number of static peers.
+    #[cfg(not(feature = "humble"))]
     rmw_discovery_options_init: unsafe extern "C" fn(*mut rmw_discovery_options_t, usize, *mut rcutils_allocator_t) -> rmw_ret_t = rmw / c"rmw_discovery_options_init";
     /// Deep-copy discovery options into a zero-initialized destination.
+    #[cfg(not(feature = "humble"))]
     rmw_discovery_options_copy: unsafe extern "C" fn(*const rmw_discovery_options_t, *mut rcutils_allocator_t, *mut rmw_discovery_options_t) -> rmw_ret_t = rmw / c"rmw_discovery_options_copy";
     /// Finalize discovery options and free their static peers.
+    #[cfg(not(feature = "humble"))]
     rmw_discovery_options_fini: unsafe extern "C" fn(*mut rmw_discovery_options_t) -> rmw_ret_t = rmw / c"rmw_discovery_options_fini";
     /// Obtain the default security options for initialization.
     rmw_get_default_security_options: unsafe extern "C" fn() -> rmw_security_options_t = rmw / c"rmw_get_default_security_options";

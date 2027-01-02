@@ -1,6 +1,6 @@
-//! Exercise the real Jazzy Fast DDS and rcutils libraries without opening a ROS context.
+//! Exercise the real Fast DDS and rcutils libraries without opening a ROS context.
 #![cfg(all(
-    feature = "jazzy",
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
@@ -9,7 +9,8 @@
 #[path = "fixtures/build.rs"]
 mod build;
 
-use reiny_rmw_sys::{RosFunctions, RosLibrary, jazzy::*};
+use build::ros::*;
+use reiny_rmw_sys::{RosFunctions, RosLibrary};
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 
@@ -27,8 +28,8 @@ type RoundTrip =
     unsafe extern "C" fn(Serialize, Deserialize, *mut rmw_serialized_message_t) -> bool;
 
 #[test]
-#[ignore = "run in a sourced ros:jazzy-ros-base container without a network"]
-fn jazzy_string_and_laser_scan_round_trip() {
+#[ignore = "run in the sourced ros-base container of the distribution without a network"]
+fn string_and_laser_scan_round_trip() {
     let scratch = build::Scratch::new("messages");
     let library_path = scratch.0.join("messages.so");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/messages.cpp");
@@ -37,7 +38,7 @@ fn jazzy_string_and_laser_scan_round_trip() {
             .args(["-std=c++17", "-shared", "-fPIC", "-Wl,--no-undefined"])
             .arg(source)
             .args([
-                "-L/opt/ros/jazzy/lib",
+                &format!("-L{}/lib", build::PREFIX),
                 "-lstd_msgs__rosidl_typesupport_c",
                 "-lstd_msgs__rosidl_generator_c",
                 "-lrosidl_runtime_c",
@@ -46,8 +47,8 @@ fn jazzy_string_and_laser_scan_round_trip() {
             .arg("-o")
             .arg(&library_path),
     );
-    // SAFETY: the ignored test runs in a sourced, trusted Jazzy installation.
-    let functions = unsafe { RosFunctions::load() }.expect("load the Jazzy table");
+    // SAFETY: the ignored test runs in a sourced, trusted installation.
+    let functions = unsafe { RosFunctions::load() }.expect("load the table");
     // SAFETY: this is the test fixture just compiled from messages.cpp in a private directory.
     let messages = unsafe { RosLibrary::open(library_path) }.expect("open message fixture");
     // SAFETY: messages.cpp declares both functions with this signature.
@@ -60,7 +61,7 @@ fn jazzy_string_and_laser_scan_round_trip() {
         ("std_msgs/msg/String (C)", string),
         ("sensor_msgs/msg/LaserScan (C++)", scan),
     ] {
-        // SAFETY: initialization and finalization use matching Jazzy functions; the
+        // SAFETY: initialization and finalization use matching functions; the
         // allocator and buffer are live and exclusive for the whole synchronous call.
         let (equal, fini) = unsafe {
             let allocator = (functions.rcutils_get_default_allocator)();
@@ -82,10 +83,10 @@ fn jazzy_string_and_laser_scan_round_trip() {
 }
 
 #[test]
-#[ignore = "run in a sourced ros:jazzy-ros-base container without a network"]
-fn jazzy_rcutils_error_and_arrays() {
-    // SAFETY: the ignored test runs in a sourced, trusted Jazzy installation.
-    let functions = unsafe { RosFunctions::load() }.expect("load the Jazzy table");
+#[ignore = "run in the sourced ros-base container of the distribution without a network"]
+fn rcutils_error_and_arrays() {
+    // SAFETY: the ignored test runs in a sourced, trusted installation.
+    let functions = unsafe { RosFunctions::load() }.expect("load the table");
     // SAFETY: rcutils copies these live C strings into this thread's error state.
     // rcutils_get_error_string returns an owned, NUL-terminated copy by value.
     let text = unsafe {
