@@ -18,13 +18,13 @@ extern "C" bool round_trip_string(
     std_msgs__msg__String__create(), destroy);
   std::unique_ptr<std_msgs__msg__String, decltype(destroy)> output(
     std_msgs__msg__String__create(), destroy);
-  if (!input || !output || !rosidl_runtime_c__String__assign(&input->data, "hello Jazzy")) {
+  if (!input || !output || !rosidl_runtime_c__String__assign(&input->data, "hello ROS 2")) {
     return false;
   }
   const auto type = ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String);
   return type && serialize(input.get(), type, bytes) == RMW_RET_OK &&
     bytes->buffer_length > 4 && deserialize(bytes, type, output.get()) == RMW_RET_OK &&
-    output->data.size == 11 && std::memcmp(output->data.data, "hello Jazzy", 11) == 0;
+    output->data.size == 11 && std::memcmp(output->data.data, "hello ROS 2", 11) == 0;
 }
 
 extern "C" bool round_trip_scan(

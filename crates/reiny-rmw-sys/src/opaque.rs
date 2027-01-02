@@ -1,7 +1,8 @@
-//! Types that appear behind pointers but whose layout is not part of this crate's ABI.
+//! Types that appear behind pointers but whose layout is not part of this crate's ABI. Humble has
+//! neither dynamic messages nor type descriptions and uses only the first one.
 #![allow(non_camel_case_types)]
 
-/// The Linux Jazzy `uint_least16_t` used by `U16String`.
+/// The Linux `uint_least16_t` used by `U16String`.
 pub type uint_least16_t = u16;
 
 macro_rules! opaque {

@@ -91,7 +91,7 @@ Choose these for the transport, ecosystem, or language your application needs.
 | [`reiny-link`](crates/reiny-link) | Named static ports over byte transports: a `no_std` sans-I/O `Link`, serial / UDP transports, and a tokio `Host` |
 | [`reiny-engine-link`](crates/reiny-engine-link) | `Engine` on a `reiny-link` `Host` (`LinkEngine`) |
 | [`reiny-engine-iceoryx2`](crates/reiny-engine-iceoryx2) | `Engine` on iceoryx2 - launches on one host over shared memory (needs libclang to build on Windows / macOS) |
-| [`rmw_reiny`](crates/rmw_reiny) | Experimental ROS 2 Jazzy middleware (RMW): runs an unchanged rclcpp or rclpy node as a module. Built from source |
+| [`rmw_reiny`](crates/rmw_reiny) | Experimental ROS 2 middleware (RMW) for Humble, Jazzy and Lyrical: runs an unchanged rclcpp or rclpy node as a module. Built from source |
 | [`reiny-ros2`](crates/reiny-ros2) | ROS 2 bridge library on pure-Rust DDS (`ros2-client`): typed `export` / `import` of topics and services from a bridge launch, no ROS install |
 | [`reiny-ffi`](crates/reiny-ffi) | UniFFI SDK for Python, Kotlin, Swift, and Ruby; shared C ABI for C, C++, JavaScript, TypeScript, and C# |
 

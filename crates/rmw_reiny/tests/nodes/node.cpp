@@ -16,10 +16,13 @@
 #include <thread>
 
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/serialization.hpp>
 #include <rmw/rmw.h>
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
+
+#include "distribution.h"
 
 using namespace std::chrono_literals;
 using Image = sensor_msgs::msg::Image;
@@ -268,15 +271,24 @@ int main(int argc, char ** argv)
     if (mode == "latched_listen") {
       qos.transient_local();
     }
-    auto sub = node->create_generic_subscription(topic, "std_msgs/msg/String", qos,
-      [](std::shared_ptr<rclcpp::SerializedMessage> cdr, const rclcpp::MessageInfo & info) {
+    const auto decoded = [](const rclcpp::SerializedMessage & cdr) {
         rclcpp::Serialization<String> codec;
         String value;
-        codec.deserialize_message(cdr.get(), &value);
+        codec.deserialize_message(&cdr, &value);
+        return value.data;
+      };
+#ifdef HUMBLE  // its generic subscriptions do not hand over the message info
+    const auto heard = [=](std::shared_ptr<rclcpp::SerializedMessage> cdr) {
+        note("heard", decoded(*cdr));
+      };
+#else
+    const auto heard = [=](std::shared_ptr<rclcpp::SerializedMessage> cdr, const rclcpp::MessageInfo & info) {
         const auto & meta = info.get_rmw_message_info();
         note("heard", (meta.received_timestamp > 0 && meta.publisher_gid.implementation_identifier ?
-          "" : "BAD ") + value.data);
-      });
+          "" : "BAD ") + decoded(*cdr));
+      };
+#endif
+    auto sub = node->create_generic_subscription(topic, "std_msgs/msg/String", qos, heard);
     rclcpp::spin(node);
   } else if (mode == "open_exchange") {
     const auto topic = "/robot1/scan";

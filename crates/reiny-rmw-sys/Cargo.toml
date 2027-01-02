@@ -12,7 +12,10 @@ keywords = ["reiny", "ros2", "rmw", "ffi"]
 categories = ["external-ffi-bindings", "science::robotics"]
 
 [features]
+# The ROS 2 distribution: exactly one, without a default.
+humble = []
 jazzy = []
+lyrical = []
 
 [target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 libloading = "0.8.9"

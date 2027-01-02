@@ -19,7 +19,7 @@ use super::qos;
 use super::sys::{
     self, rmw_message_info_t, rmw_node_t, rmw_qos_profile_t, rmw_ret_t, rmw_subscription_t,
 };
-use super::waiting::{Bell, Queue, Waitable};
+use super::waiting::{Bell, Listener, Queue, Waitable};
 
 pub(crate) struct Subscription {
     _graph: Option<Registration>,
@@ -53,6 +53,7 @@ impl Subscription {
 
 impl Drop for Reading {
     fn drop(&mut self) {
+        self.queue.fall_silent();
         if let Receiving::Declared(input) = &self.input {
             input.leave(&self.queue);
         }
@@ -120,8 +121,8 @@ exports! {
             topic_name: subscription.topic.as_ptr(),
             data: Box::into_raw(subscription).cast(),
             options: sys::rmw_subscription_options_t { ..*options },
-            can_loan_messages: false,
-            is_cft_enabled: false,
+            // SAFETY: the rest are flags, off: no loans, no content filter.
+            ..unsafe { std::mem::zeroed() }
         })))
     }
 
@@ -190,6 +191,18 @@ exports! {
         present(info, "message info")?;
         // SAFETY: null or live, with writable initialized serialized message and info.
         unsafe { take_serialized(subscription, message, taken, Some(info)) }
+    }
+
+    fn rmw_subscription_set_on_new_message_callback(
+        subscription: *mut rmw_subscription_t,
+        call: sys::rmw_event_callback_t,
+        argument: *const c_void,
+    ) -> rmw_ret_t {
+        // SAFETY: null or live; the function stays callable until it is replaced.
+        if let (Some(bus), to) = unsafe { (&data(subscription)?.bus, Listener::new(call, argument)) } {
+            bus.queue.listen(to);
+        }
+        Ok(())
     }
 
     fn rmw_subscription_count_matched_publishers(
@@ -374,8 +387,20 @@ exports! {
         }
     }
 
+    fn rmw_event_set_callback(
+        event: *mut sys::rmw_event_t,
+        call: sys::rmw_event_callback_t,
+        argument: *const c_void,
+    ) -> rmw_ret_t {
+        // SAFETY: null or live; the function stays callable until it is replaced.
+        if let (Some(bus), to) = unsafe { (&event_subscription(event)?.bus, Listener::new(call, argument)) } {
+            bus.queue.listen_for_drops(to, bus.loss.reported.load(Ordering::Relaxed));
+        }
+        Ok(())
+    }
+
     fn rmw_take_event(event: *const sys::rmw_event_t, status: *mut c_void, taken: *mut bool) -> rmw_ret_t {
-        // Jazzy rmw/events_statuses/message_lost.h: two size_t fields, total then change.
+        // rmw/events_statuses/message_lost.h: two size_t fields, total then change.
         present(status, "event status")?;
         // SAFETY: ABI pointers; a message-lost event borrows its subscription.
         unsafe {

@@ -2,7 +2,7 @@
 //! installation, `reiny`, and `librmw_reiny.so` built with the feature of its distribution: see
 //! `tests/README.md`.
 #![cfg(all(
-    feature = "jazzy",
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]

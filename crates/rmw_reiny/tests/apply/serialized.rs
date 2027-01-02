@@ -73,13 +73,13 @@ fn probe(mode: &'static str, note: &str) -> Vec<String> {
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy"]
+#[ignore = "needs ROS 2"]
 fn depth_one_reports_all_nine_overwrites() {
     assert_eq!(probe("loss", "lost"), ["9"]);
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy"]
+#[ignore = "needs ROS 2"]
 fn failed_resize_returns_bad_alloc_without_taking() {
     assert_eq!(probe("bad_take", "take"), ["bad_alloc not taken"]);
 }

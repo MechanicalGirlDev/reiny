@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
@@ -24,7 +25,12 @@
 #include <rcutils/error_handling.h>
 #include <rcutils/strdup.h>
 #include <rmw/error_handling.h>
+#include <rmw/event.h>
 #include <rmw/get_node_info_and_types.h>
+#if __has_include(<rmw/get_service_endpoint_info.h>)
+#define LYRICAL
+#include <rmw/get_service_endpoint_info.h>
+#endif
 #include <rmw/get_service_names_and_types.h>
 #include <rmw/get_topic_endpoint_info.h>
 #include <rmw/get_topic_names_and_types.h>
@@ -38,6 +44,8 @@
 #include <std_msgs/msg/string.hpp>
 #include <rcl_interfaces/srv/get_parameters.hpp>
 #include <std_srvs/srv/set_bool.hpp>
+
+#include "distribution.h"
 
 using String = std_msgs::msg::String;
 
@@ -193,8 +201,8 @@ static void errors()
   for (const char * topic : {"/text", "/back", "/rosout", "/unknown"}) {
     OK(rmw_count_publishers(node, topic, &count));
     OK(rmw_count_subscribers(node, topic, &count));
-    OK(rmw_count_clients(node, topic, &count));
-    OK(rmw_count_services(node, topic, &count));
+    SINCE_JAZZY(OK(rmw_count_clients(node, topic, &count)));
+    SINCE_JAZZY(OK(rmw_count_services(node, topic, &count)));
   }
   auto names = rcutils_get_zero_initialized_string_array();
   auto more = rcutils_get_zero_initialized_string_array();
@@ -236,6 +244,13 @@ static void errors()
     infos.info_array[0].endpoint_type == RMW_ENDPOINT_SUBSCRIPTION);
   OK(rmw_topic_endpoint_info_array_fini(&infos, &allocator));
   MADE(graph, rmw_node_get_graph_guard_condition(node));
+#ifdef LYRICAL
+  auto ends = rmw_get_zero_initialized_service_endpoint_info_array();
+  GIVES(RMW_RET_UNSUPPORTED,
+    rmw_get_clients_info_by_service(node, &allocator, "/serve", false, &ends));
+  GIVES(RMW_RET_UNSUPPORTED,
+    rmw_get_servers_info_by_service(node, &allocator, "/serve", false, &ends));
+#endif
 
   MADE(guard, rmw_create_guard_condition(&context));
   MADE(set, rmw_create_wait_set(&context, 0));
@@ -299,7 +314,12 @@ static void refused(const char * what, rmw_ret_t ret)
 static void exceptions()
 {
   const auto nul = say(std::string("a\0b", 3));
+#ifdef HUMBLE  // its Fast CDR does not throw: the string ends at the NUL
+  OK(rmw_publish(text, &nul, nullptr));
+  hear("a");
+#else
   refused("NUL", rmw_publish(text, &nul, nullptr));
+#endif
   auto * descriptor = rcl_interfaces__msg__ParameterDescriptor__create();
   rcl_interfaces__msg__FloatingPointRange__Sequence__init(&descriptor->floating_point_range, 2);
   refused("bound", rmw_publish(limits, descriptor, nullptr));
@@ -398,11 +418,13 @@ static std::string show(const rmw_qos_profile_t & qos)
 static void qualities()
 {
   auto open = rmw_qos_profile_system_default;
-  auto best = rmw_qos_profile_best_available;
-  best.depth = 0;
-  best.history = RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT;
+  std::vector<rmw_qos_profile_t> profiles = {open};
+  SINCE_JAZZY(profiles.push_back(rmw_qos_profile_best_available));
+  profiles.back().depth = 0;
+  profiles.back().history = RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT;
   rmw_qos_profile_t actual;
-  for (const auto * asked : {&open, &best}) {
+  for (const auto & profile : profiles) {
+    const auto * asked = &profile;
     for (const char * topic : {"/rosout", "/map", "/text"}) {
       MADE(publisher, rmw_create_publisher(node, TEXT, topic, asked, &PUBLISHER));
       OK(rmw_publisher_get_actual_qos(publisher, &actual));
@@ -415,9 +437,10 @@ static void qualities()
     note("qos", "/parameter_events " + show(actual));
     OK(rmw_destroy_subscription(node, subscription));
   }
-  for (const auto durability : {RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT,
-      RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL})
-  {
+  std::vector<rmw_qos_durability_policy_t> retained = {
+    RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL};
+  SINCE_JAZZY(retained.push_back(RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE));
+  for (const auto durability : retained) {
     auto all = open;
     all.durability = durability;
     all.history = RMW_QOS_POLICY_HISTORY_KEEP_ALL;
@@ -453,6 +476,42 @@ static void counts()
   check("local", on(rmw_count_publishers, "/rosout") == 0);
   check("unknown", on(rmw_count_subscribers, "/unknown") == 0);
   OK(rmw_destroy_publisher(node, rosout));
+}
+
+static void add(const void * sum, size_t count)
+{
+  *static_cast<std::atomic<size_t> *>(const_cast<void *>(sum)) += count;
+}
+
+static void callbacks()
+{
+  auto shallow = rmw_qos_profile_default;
+  shallow.depth = 1;
+  MADE(reader, rmw_create_subscription(node, TEXT, "/back", &shallow, &SUBSCRIPTION));
+  rmw_event_t lost = rmw_get_zero_initialized_event();
+  OK(rmw_subscription_event_init(&lost, reader, RMW_EVENT_MESSAGE_LOST));
+  std::atomic<size_t> fresh{0}, losses{0}, later{0};
+  OK(rmw_subscription_set_on_new_message_callback(reader, add, &fresh));
+  OK(rmw_event_set_callback(&lost, add, &losses));
+  const auto message = say("told");
+  for (int i = 0; i < 3; ++i) {
+    OK(rmw_publish(text, &message, nullptr));
+  }
+  check("told of each message", eventually([&]() {return fresh == 3;}));
+  check("told of each loss", losses == 2);
+  OK(rmw_subscription_set_on_new_message_callback(reader, nullptr, nullptr));
+  OK(rmw_publish(text, &message, nullptr));
+  check("told of the loss only", eventually([&]() {return losses == 3;}) && fresh == 3);
+  OK(rmw_subscription_set_on_new_message_callback(reader, add, &later));
+  check("told of what is there", later == 1);
+  OK(rmw_event_fini(&lost));
+  OK(rmw_destroy_subscription(node, reader));
+  // That one is gone, and another that goes on shows when a message has come.
+  OK(rmw_subscription_set_on_new_message_callback(back, add, &fresh));
+  const size_t before = fresh;
+  OK(rmw_publish(text, &message, nullptr));
+  check("the other is told", eventually([&]() {return fresh > before;}));
+  check("not told after the end", later == 1 && losses == 3);
 }
 
 using SetBool = std_srvs::srv::SetBool;
@@ -512,10 +571,12 @@ static void services()
     {std::make_tuple("/ask", 2u, 1u), std::make_tuple("/serve", 1u, 1u),
       std::make_tuple("/text", 0u, 0u)})
   {
-    OK(rmw_count_clients(node, name, &count));
-    check(std::string("clients of ") + name + " " + std::to_string(count), count == clients);
-    OK(rmw_count_services(node, name, &count));
-    check(std::string("servers of ") + name + " " + std::to_string(count), count == servers);
+    SINCE_JAZZY(OK(rmw_count_clients(node, name, &count)));
+    SINCE_JAZZY(
+      check(std::string("clients of ") + name + " " + std::to_string(count), count == clients));
+    SINCE_JAZZY(OK(rmw_count_services(node, name, &count)));
+    SINCE_JAZZY(
+      check(std::string("servers of ") + name + " " + std::to_string(count), count == servers));
   }
   OK(rmw_count_publishers(node, "/serve", &count));
   check("a service is no topic", count == 0);
@@ -531,11 +592,11 @@ static void services()
     std::string(graph_types.names.data[0]) == "/ask" && graph_types.types[0].size == 1 &&
     std::string(graph_types.types[0].data[0]) == "std_srvs/srv/SetBool");
   OK(rmw_names_and_types_fini(&graph_types));
-  rmw_gid_t one, two;
-  OK(rmw_get_gid_for_client(client, &one));
-  OK(rmw_get_gid_for_client(other, &two));
-  OK(rmw_compare_gids_equal(&one, &two, &flag));
-  check("two clients have two gids", !flag);
+  SINCE_JAZZY(rmw_gid_t one, two);
+  SINCE_JAZZY(OK(rmw_get_gid_for_client(client, &one)));
+  SINCE_JAZZY(OK(rmw_get_gid_for_client(other, &two)));
+  SINCE_JAZZY(OK(rmw_compare_gids_equal(&one, &two, &flag)));
+  SINCE_JAZZY(check("two clients have two gids", !flag));
   rmw_qos_profile_t actual;
   OK(rmw_client_request_publisher_get_actual_qos(client, &actual));
   OK(rmw_client_response_subscription_get_actual_qos(client, &actual));
@@ -578,6 +639,20 @@ static void services()
   hear(client, number, "to the first");
   hear(other, others, "to the other");
 
+  // Without a wait: a registered function is told of the request and of the answer.
+  std::atomic<size_t> asked{0}, answered{0};
+  OK(rmw_service_set_on_new_request_callback(service, add, &asked));
+  OK(rmw_client_set_on_new_response_callback(client, add, &answered));
+  OK(rmw_send_request(client, &request, &number));
+  check("told of the request", eventually([&]() {return asked == 1;}));
+  take(info);
+  response.message = "told";
+  OK(rmw_send_response(service, &info.request_id, &response));
+  check("told of the answer", eventually([&]() {return answered == 1;}));
+  hear(client, number, "told");
+  OK(rmw_service_set_on_new_request_callback(service, nullptr, nullptr));
+  OK(rmw_client_set_on_new_response_callback(client, nullptr, nullptr));
+
   // Answers that nobody waits for.
   check("twice", rmw_send_response(service, &info.request_id, &response) == RMW_RET_TIMEOUT);
   say_why("answered twice");
@@ -589,12 +664,19 @@ static void services()
   OK(rmw_send_request(client, &request, &number));
   take(info);
   response.message = std::string("a\0b", 3);
+#ifdef HUMBLE  // as in `exceptions`
+  OK(rmw_send_response(service, &info.request_id, &response));
+  hear(client, number, "a");
+#else
   check("NUL", rmw_send_response(service, &info.request_id, &response) == RMW_RET_ERROR);
   say_why("NUL in an answer");
+#endif
 
   // The client goes with its request open. The late answer harms nobody.
+  std::atomic<size_t> gone{0};
   OK(rmw_send_request(other, &request, &others));
   take(info);
+  OK(rmw_client_set_on_new_response_callback(other, add, &gone));
   OK(rmw_destroy_client(node, other));
   response.message = "late";
   OK(rmw_send_response(service, &info.request_id, &response));
@@ -602,6 +684,7 @@ static void services()
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
   OK(rmw_take_response(client, &info, &response, &taken));
   check("nobody gets what was for another", !taken);
+  check("a client that is gone is not told", gone == 0);
 
   // On and off in the order of the calls: the last one decides what a motor does.
   std::mt19937 random(7);
@@ -643,8 +726,8 @@ static void services()
 
   // Without its service the port refuses, and a new service does not get old requests.
   OK(rmw_destroy_service(node, service));
-  OK(rmw_count_services(node, "/serve", &count));
-  check("no server", count == 0);
+  SINCE_JAZZY(OK(rmw_count_services(node, "/serve", &count)));
+  SINCE_JAZZY(check("no server", count == 0));
   OK(rmw_send_request(client, &request, &number));
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   MADE(next, rmw_create_service(node, SWITCH, "/serve", &qos));
@@ -720,6 +803,8 @@ int main(int argc, char ** argv)
     qualities();
   } else if (mode == "counts") {
     counts();
+  } else if (mode == "callbacks") {
+    callbacks();
   }
   note("done", mode);
   for (;;) {

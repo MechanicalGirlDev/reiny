@@ -7,8 +7,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::deployment::{Deployment, Module, TEXT, module};
+use crate::deployment::{Deployment, HUMBLE, Module, TEXT, module};
 
+/// What the image of each distribution has: that of Humble comes without the MCAP plugin.
+const STORAGE: &str = if HUMBLE { "sqlite3" } else { "mcap" };
 const RECORDER: &[(&str, &str)] = &[
     ("split_bagfile", "SplitBagfile"),
     ("start_discovery", "StartDiscovery"),
@@ -20,6 +22,10 @@ const RECORDER: &[(&str, &str)] = &[
     ("resume", "Resume"),
     ("is_paused", "IsPaused"),
 ];
+/// The recorder of Humble offers a service with `--snapshot-mode` only.
+const RECORDER_OF_HUMBLE: &[(&str, &str)] = &[];
+/// Those that the player of Humble does not offer.
+const PLAYER_SINCE_JAZZY: &[(&str, &str)] = &[("play", "Play"), ("stop", "Stop")];
 const PLAYER: &[(&str, &str)] = &[
     ("pause", "Pause"),
     ("resume", "Resume"),
@@ -27,11 +33,9 @@ const PLAYER: &[(&str, &str)] = &[
     ("is_paused", "IsPaused"),
     ("get_rate", "GetRate"),
     ("set_rate", "SetRate"),
-    ("play", "Play"),
     ("play_next", "PlayNext"),
     ("burst", "Burst"),
     ("seek", "Seek"),
-    ("stop", "Stop"),
 ];
 
 fn control(mut bag: Module, node: &str, services: &[(&'static str, &str)]) -> Module {
@@ -151,26 +155,31 @@ fn allow_writer(deployment: &Deployment, name: &str) {
 
 fn record(path: &Path, open: bool) -> (String, Vec<String>) {
     let select = if open { "/text" } else { "/writer/text" };
-    let bag = control(
-        bag_module(json!([
-            "bag",
-            "record",
-            "--storage",
-            "mcap",
-            "--topics",
-            select,
-            "--output",
-            path,
-            "--disable-keyboard-controls",
-            "--include-unpublished-topics",
-            "--node-name",
-            "rosbag2_recorder",
-        ])),
-        "rosbag2_recorder",
-        RECORDER,
-    )
-    .output("write_split", "rosbag2_interfaces.msg.WriteSplitEvent")
-    .named("write_split", "/events/write_split");
+    let mut args = vec![
+        json!("bag"),
+        json!("record"),
+        json!("--storage"),
+        json!(STORAGE),
+        json!("--output"),
+        json!(path),
+        json!("--include-unpublished-topics"),
+        json!("--node-name"),
+        json!("rosbag2_recorder"),
+    ];
+    // Humble has neither option: its topics are positional.
+    if !HUMBLE {
+        args.extend([json!("--disable-keyboard-controls"), json!("--topics")]);
+    }
+    args.push(json!(select));
+    let services = if HUMBLE { RECORDER_OF_HUMBLE } else { RECORDER };
+    let mut bag = control(bag_module(json!(args)), "rosbag2_recorder", services)
+        .output("write_split", "rosbag2_interfaces.msg.WriteSplitEvent")
+        .named("write_split", "/events/write_split");
+    if cfg!(feature = "lyrical") {
+        bag = bag
+            .output("lost", "rosbag2_interfaces.msg.MessagesLostEvent")
+            .named("lost", "/events/rosbag2_messages_lost");
+    }
     let (bag, writer) = if open {
         (
             bag.call("undeclared_topics", "open"),
@@ -257,6 +266,7 @@ fn read_recording(path: &Path, topic: &str) -> Vec<String> {
         ))
         .arg(path)
         .arg(topic)
+        .arg(STORAGE)
         .env("RMW_IMPLEMENTATION", "rmw_fastrtps_cpp")
         .output()
         .unwrap();
@@ -290,7 +300,11 @@ fn player(path: &Path, recorded_topic: &str, open: bool, profile: Option<&Path>)
     if let Some(profile) = profile {
         args.extend([json!("--qos-profile-overrides-path"), json!(profile)]);
     }
-    let bag = control(bag_module(json!(args)), "rosbag2_player", PLAYER)
+    let mut bag = control(bag_module(json!(args)), "rosbag2_player", PLAYER);
+    if !HUMBLE {
+        bag = control(bag, "rosbag2_player", PLAYER_SINCE_JAZZY);
+    }
+    let bag = bag
         .call("kind", "task")
         .output("read_split", "rosbag2_interfaces.msg.ReadSplitEvent")
         .named("read_split", "/events/read_split");
@@ -307,14 +321,14 @@ fn player(path: &Path, recorded_topic: &str, open: bool, profile: Option<&Path>)
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+#[ignore = "needs ROS 2 and rosbag2"]
 fn stop_during_recording_leaves_a_readable_bag() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(record(&dir.path().join("bag"), false).1.len(), 10);
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+#[ignore = "needs ROS 2 and rosbag2"]
 fn replay_delivers_the_recorded_values_to_the_wired_declared_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bag");
@@ -331,7 +345,7 @@ fn replay_delivers_the_recorded_values_to_the_wired_declared_input() {
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+#[ignore = "needs ROS 2 and rosbag2"]
 fn open_playback_cannot_reach_a_declared_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bag");
@@ -363,14 +377,14 @@ fn open_playback_cannot_reach_a_declared_input() {
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+#[ignore = "needs ROS 2 and rosbag2"]
 fn open_recording_discovers_an_open_topic() {
     let dir = tempfile::tempdir().unwrap();
     assert_eq!(record(&dir.path().join("bag"), true).1.len(), 10);
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+#[ignore = "needs ROS 2 and rosbag2"]
 fn transient_local_playback_uses_explicit_depth_one_and_declared_wiring() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bag");
@@ -410,7 +424,7 @@ fn edit_call(deployment: &Deployment, edit: impl FnOnce(&mut Value)) {
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+#[ignore = "needs ROS 2 and rosbag2"]
 fn completed_player_is_not_restarted_when_another_module_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bag");
@@ -457,7 +471,7 @@ fn completed_player_is_not_restarted_when_another_module_changes() {
 }
 
 #[test]
-#[ignore = "needs ROS 2 Jazzy and rosbag2"]
+#[ignore = "needs ROS 2 and rosbag2"]
 fn paused_player_sends_the_first_message_only_after_wired_resume() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("bag");

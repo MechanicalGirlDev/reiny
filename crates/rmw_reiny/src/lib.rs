@@ -14,10 +14,11 @@
 //!        ports, calls (one reiny port per declared topic or service), message (ROS <-> protobuf), shim (C++ calls)
 //! ```
 //!
-//! The crate is empty without a distribution feature and outside Linux.
+//! One of the features `humble`, `jazzy` and `lyrical` selects the distribution; `sys` holds all in
+//! which they differ. The crate is empty without such a feature and outside Linux.
 
 #[cfg(all(
-    feature = "jazzy",
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
@@ -25,12 +26,15 @@ mod linux {
     #[macro_use]
     mod ffi;
 
+    #[macro_use]
     mod absent;
     mod calls;
     mod client;
     mod context;
     mod graph;
+    #[macro_use]
     mod graph_ffi;
+    #[macro_use]
     mod message;
     mod module;
     mod names;
@@ -42,8 +46,7 @@ mod linux {
     mod service;
     mod shim;
     mod subscription;
+    mod sys;
     mod wait_set;
     mod waiting;
-
-    pub(crate) use reiny_rmw_sys::jazzy as sys;
 }

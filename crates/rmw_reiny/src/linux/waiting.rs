@@ -1,11 +1,15 @@
 //! Waiting for several things at once: queues of samples and guard conditions.
 //!
 //! A wait hangs its bell on everything it waits for, looks, and sleeps until the bell rings.
-//! Whoever brings a sample rings, and never waits for a reader.
+//! Whoever brings a sample rings, and never waits for a reader. An executor that does not wait
+//! registers a [`Listener`] instead.
 
 use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+use super::sys::rmw_event_callback_t;
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -109,12 +113,38 @@ impl Waitable for Guard {
     }
 }
 
+/// The function of an executor that is told how many entries came, and its argument.
+pub(crate) struct Listener(rmw_event_callback_t, *const c_void);
+
+// SAFETY: ROS has the function called from any thread of the middleware.
+unsafe impl Send for Listener {}
+
+impl Listener {
+    const NONE: Self = Self(None, std::ptr::null());
+
+    /// # Safety
+    /// `call` is null or may be called with `data` until it is replaced.
+    pub(crate) unsafe fn new(call: rmw_event_callback_t, data: *const c_void) -> Self {
+        Self(call, data)
+    }
+
+    fn tell(&self, count: usize) {
+        if let (Some(call), 1..) = (self.0, count) {
+            // SAFETY: as `new` asks. Its lock is held, so it has not been replaced.
+            unsafe { call(self.1, count) };
+        }
+    }
+}
+
 /// A bounded queue. Full, it drops its oldest entry and counts it.
 pub(crate) struct Queue<T> {
     entries: Mutex<VecDeque<T>>,
     depth: usize,
     dropped: std::sync::atomic::AtomicU64,
     bells: Mutex<Vec<Arc<Bell>>>,
+    /// Told of new and of dropped entries. Locked before the others and during the call: once one
+    /// is replaced it is not called any more, and it hears of each entry once.
+    listeners: Mutex<[Listener; 2]>,
 }
 
 impl<T: Send> Queue<T> {
@@ -124,11 +154,13 @@ impl<T: Send> Queue<T> {
             depth: depth.max(1),
             dropped: 0.into(),
             bells: Mutex::default(),
+            listeners: Mutex::new([Listener::NONE; 2]),
         }
     }
 
     /// Runs on the thread the engine receives on.
     pub(crate) fn push(&self, entry: T) {
+        let listeners = lock(&self.listeners);
         let mut entries = lock(&self.entries);
         let oldest = (entries.len() >= self.depth).then(|| entries.pop_front());
         entries.push_back(entry);
@@ -136,8 +168,32 @@ impl<T: Send> Queue<T> {
         if oldest.is_some() {
             self.dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            listeners[1].tell(1);
         }
+        listeners[0].tell(1);
+        drop(listeners);
         ring(self);
+    }
+
+    /// Tell `listener` of every new entry, and at once of those that are there.
+    pub(crate) fn listen(&self, listener: Listener) {
+        let mut listeners = lock(&self.listeners);
+        listeners[0] = listener;
+        let there = lock(&self.entries).len();
+        listeners[0].tell(there);
+    }
+
+    /// Tell `listener` of every dropped entry, and at once of those after the first `known`.
+    pub(crate) fn listen_for_drops(&self, listener: Listener, known: u64) {
+        let mut listeners = lock(&self.listeners);
+        listeners[1] = listener;
+        let missed = self.dropped().saturating_sub(known);
+        listeners[1].tell(usize::try_from(missed).unwrap_or(usize::MAX));
+    }
+
+    /// Call no listener any more: its endpoint goes.
+    pub(crate) fn fall_silent(&self) {
+        *lock(&self.listeners) = [Listener::NONE; 2];
     }
 
     pub(crate) fn pop(&self) -> Option<T> {
@@ -181,6 +237,40 @@ mod tests {
             [Some(3), Some(4), None]
         );
         assert_eq!(Queue::<u8>::new(0).depth(), 1);
+    }
+
+    #[test]
+    fn a_listener_hears_of_each_entry_once_until_it_is_replaced() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        unsafe extern "C" fn add(heard: *const c_void, count: usize) {
+            // SAFETY: the test registers one of its counters.
+            unsafe { &*heard.cast::<AtomicUsize>() }.fetch_add(count, Ordering::Relaxed);
+        }
+        let (new, lost) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        // SAFETY: the counters outlive the queue.
+        let to =
+            |heard: &AtomicUsize| unsafe { Listener::new(Some(add), (&raw const *heard).cast()) };
+        let heard = || (new.load(Ordering::Relaxed), lost.load(Ordering::Relaxed));
+        let queue = Queue::new(2);
+        for entry in 0..5 {
+            queue.push(entry);
+        }
+        queue.listen(to(&new));
+        queue.listen_for_drops(to(&lost), 1);
+        assert_eq!(heard(), (2, 2));
+        queue.push(5);
+        assert_eq!(heard(), (3, 3));
+        queue.pop();
+        queue.push(6);
+        assert_eq!(heard(), (4, 3));
+        queue.listen(Listener::NONE);
+        queue.push(7);
+        assert_eq!(heard(), (4, 4));
+        queue.listen(to(&new));
+        queue.fall_silent();
+        queue.push(8);
+        assert_eq!(heard(), (6, 4));
     }
 
     #[test]

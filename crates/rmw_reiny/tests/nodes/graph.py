@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Jazzy graph probes using the public rclpy node interface."""
+"""Graph probes using the public rclpy node interface."""
 
 import json
 from pathlib import Path

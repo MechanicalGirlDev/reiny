@@ -1,9 +1,13 @@
 //! What rcl and rclcpp rely on beyond the plain way of a message. `tests/nodes/direct.cpp` calls
 //! the middleware functions themselves and notes what is wrong.
 
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Command;
+
 use serde_json::json;
 
-use crate::deployment::{Deployment, Module, TEXT, kill, module};
+use crate::deployment::{Deployment, HUMBLE, Module, TEXT, built, kill, module};
 
 /// Run one part of `direct.cpp` and return its deployment when it is done and nothing was wrong.
 fn direct(mode: &'static str) -> Deployment {
@@ -28,19 +32,61 @@ fn direct(mode: &'static str) -> Deployment {
     deployment
 }
 
+/// The functions of the middleware interface that a library defines.
+fn functions(library: &Path) -> BTreeSet<String> {
+    let nm = Command::new("nm")
+        .args(["-D", "--defined-only"])
+        .arg(library)
+        .output()
+        .unwrap();
+    assert!(
+        nm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nm.stderr)
+    );
+    let text = String::from_utf8(nm.stdout).unwrap();
+    let names = text.lines().filter_map(|line| line.rsplit(' ').next());
+    names
+        .filter(|name| name.starts_with("rmw_") && !name.starts_with("rmw_reiny_"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `librmw_implementation` forwards each of its functions to one of the same name here. One that
+/// is missing leaves an error text behind at each start, and is an error when a node calls it.
+#[test]
+#[ignore = "needs ROS 2"]
+fn every_function_that_ros_looks_up_is_there_and_no_other() {
+    let ros = std::env::var("AMENT_PREFIX_PATH").expect("source ROS first");
+    let asked = functions(&Path::new(&ros).join("lib/librmw_implementation.so"));
+    let here = functions(&built().join("librmw_reiny.so"));
+    println!("{} functions", asked.len());
+    assert!(asked.len() > 80, "{asked:?}");
+    assert_eq!(asked, here);
+}
+
 /// What Fast CDR throws for becomes the error of `rmw_publish`, and the node goes on.
 #[test]
 #[ignore = "needs ROS 2"]
 fn an_exception_of_the_serialiser_is_an_error() {
     let refused = direct("exceptions").notes("direct", "refused");
     println!("{refused:#?}");
-    for (line, text) in refused.iter().zip([
-        "cannot serialize a std_msgs.msg.String: The string contains null characters",
+    let expected = [
+        // In Lyrical what Fast CDR throws has no text, only its type.
+        if cfg!(feature = "lyrical") {
+            "cannot serialize a std_msgs.msg.String: an exception of the type N8eprosima7fastcdr9exception17BadParamExceptionE"
+        } else {
+            "cannot serialize a std_msgs.msg.String: The string contains null characters"
+        },
         "cannot serialize a rcl_interfaces.msg.ParameterDescriptor: ROS gives no reason; a sequence",
-    ]) {
+    ];
+    // The Fast CDR of Humble does not throw for a NUL: it sends the text before it, which
+    // `direct.cpp` checks. That a throw is caught is then shown by the unit test of `shim` only.
+    let expected = &expected[usize::from(HUMBLE)..];
+    for (line, text) in refused.iter().zip(expected) {
         assert!(line.contains(text), "{line}");
     }
-    assert_eq!(refused.len(), 2);
+    assert_eq!(refused.len(), expected.len());
 }
 
 /// Every exported function that can succeed without a service or an event.
@@ -73,10 +119,13 @@ fn the_actual_qos_is_concrete() {
         format!("/text {inside}"),
         format!("/parameter_events {inside}"),
     ];
-    assert_eq!(
-        deployment.notes("direct", "qos"),
+    // "System default" and, which Humble does not have, "best available".
+    let asked = if HUMBLE {
+        of_one.to_vec()
+    } else {
         [&of_one[..], &of_one].concat()
-    );
+    };
+    assert_eq!(deployment.notes("direct", "qos"), asked);
     let refused = deployment.notes("direct", "keep-all");
     assert!(
         refused[0].contains("use keep last with depth 1"),
@@ -95,6 +144,14 @@ fn the_actual_qos_is_concrete() {
 #[ignore = "needs ROS 2"]
 fn endpoints_are_counted() {
     direct("counts");
+}
+
+/// What the executors that do not wait register, as that of the recorder and the player of
+/// Lyrical: a function for new messages, requests, answers and losses.
+#[test]
+#[ignore = "needs ROS 2"]
+fn a_registered_function_is_told_of_new_data() {
+    direct("callbacks");
 }
 
 fn talker(mode: &'static str) -> Module {
@@ -117,7 +174,13 @@ fn a_node_that_saves_work_without_readers_is_heard() {
         counts().last().is_some_and(|last| last == "1 1")
     });
     let refused = deployment.notes("talker", "refused");
-    assert!(refused[0].contains("std_msgs.msg.String"), "{refused:?}");
+    // Humble sends the text before the NUL.
+    let expected = if HUMBLE {
+        "accepted"
+    } else {
+        "std_msgs.msg.String"
+    };
+    assert!(refused[0].contains(expected), "{refused:?}");
     let before = counts().len();
     kill(deployment.pid("talker"));
     deployment.eventually("none, and one again", || {

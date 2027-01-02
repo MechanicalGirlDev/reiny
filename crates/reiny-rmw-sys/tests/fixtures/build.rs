@@ -5,6 +5,25 @@ use std::{
     process::{Command, Output},
 };
 
+#[cfg(feature = "humble")]
+pub(crate) use reiny_rmw_sys::humble as ros;
+#[cfg(feature = "jazzy")]
+pub(crate) use reiny_rmw_sys::jazzy as ros;
+#[cfg(feature = "lyrical")]
+pub(crate) use reiny_rmw_sys::lyrical as ros;
+
+/// The distribution under test, whose installation the tests need, and its bindings as text.
+macro_rules! distribution {
+    ($($name:literal)+) => {$(
+        #[cfg(feature = $name)]
+        pub(crate) const PREFIX: &str = concat!("/opt/ros/", $name);
+        #[cfg(feature = $name)]
+        #[allow(dead_code)] // used by one of the two test programs
+        pub(crate) const BINDINGS: &str = include_str!(concat!("../../src/", $name, ".rs"));
+    )+};
+}
+distribution!("humble" "jazzy" "lyrical");
+
 pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
@@ -34,7 +53,8 @@ pub(crate) fn compiler(name: &str) -> Command {
     command.args(["-Wall", "-Wextra", "-Werror"]);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     command.arg("-I").arg(root.join("tools"));
-    for package in fs::read_dir("/opt/ros/jazzy/include").expect("run in ros:jazzy-ros-base") {
+    let include = format!("{PREFIX}/include");
+    for package in fs::read_dir(include).expect("run in the ros-base image of the distribution") {
         command
             .arg("-isystem")
             .arg(package.expect("read include entry").path());

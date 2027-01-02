@@ -15,8 +15,11 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-# ROS 2 Jazzy. The binary interface differs between distributions, so there is no default.
+# The ROS 2 distribution: exactly one. The binary interface differs between them, so there is no
+# default.
+humble = ["dep:cc", "reiny-rmw-sys/humble"]
 jazzy = ["dep:cc", "reiny-rmw-sys/jazzy"]
+lyrical = ["dep:cc", "reiny-rmw-sys/lyrical"]
 
 [build-dependencies]
 # For `shim.cpp`, which is built with a distribution only.

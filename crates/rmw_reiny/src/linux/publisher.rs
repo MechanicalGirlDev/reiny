@@ -218,6 +218,6 @@ impl Publisher {
 pub(crate) fn c_gid(data: Gid) -> rmw_gid_t {
     rmw_gid_t {
         implementation_identifier: IDENTIFIER.as_ptr(),
-        data,
+        data: sys::stored(data),
     }
 }

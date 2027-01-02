@@ -105,15 +105,21 @@ pub(crate) fn ros() -> Result<&'static RosFunctions> {
     static ROS: OnceLock<std::result::Result<RosFunctions, String>> = OnceLock::new();
     ROS.get_or_init(|| {
         // SAFETY: the library path is that of the calling ROS process, whose libraries the user
-        // chose by sourcing them; this build is for its distribution.
-        unsafe { RosFunctions::load() }.map_err(|error| error.to_string())
+        // chose by sourcing them.
+        let running = unsafe { sys::running() }.map_err(|error| error.to_string())?;
+        if running != sys::BUILT_FOR {
+            let built_for = sys::BUILT_FOR;
+            return Err(format!(
+                "this rmw_reiny was built for ROS 2 {built_for}, and the installed ROS is {running}"
+            ));
+        }
+        // SAFETY: as above, and this build is for that distribution.
+        unsafe { RosFunctions::load() }.map_err(|error| {
+            format!("rmw_reiny converts messages with the installed rmw_fastrtps_cpp: {error}")
+        })
     })
     .as_ref()
-    .map_err(|error| {
-        Fail::error(format!(
-            "rmw_reiny converts messages with the installed rmw_fastrtps_cpp: {error}"
-        ))
-    })
+    .map_err(Fail::error)
 }
 
 /// What an exported function returns to C.

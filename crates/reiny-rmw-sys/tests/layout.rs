@@ -1,6 +1,6 @@
-//! Independent ABI checks against the installed Jazzy C and C++ headers.
+//! Independent ABI checks against the installed C and C++ headers of the selected distribution.
 #![cfg(all(
-    feature = "jazzy",
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
@@ -9,7 +9,7 @@
 #[path = "fixtures/build.rs"]
 mod build;
 
-use reiny_rmw_sys::jazzy::*;
+use build::ros::*;
 use std::{
     fmt::Write as _,
     fs,
@@ -35,23 +35,33 @@ macro_rules! c_field {
 }
 
 macro_rules! layout {
-    ($rust:ty, $c:path; $($field:ident $(=> $c_field:ident)?),+ $(,)?) => {
+    ($rust:ty, $c:path; $($(#[cfg($has:meta)])? $field:ident $(=> $c_field:ident)?),+ $(,)?) => {
         Layout {
             rust_name: stringify!($rust),
             c_name: stringify!($c),
             size: size_of::<$rust>(),
             align: align_of::<$rust>(),
-            offsets: &[$((c_field!($field $(=> $c_field)?), offset_of!($rust, $field))),+],
+            offsets: &[$($(#[cfg($has)])? (c_field!($field $(=> $c_field)?), offset_of!($rust, $field))),+],
         }
     };
 }
 
 include!("fixtures/layouts.rs");
 
+/// The sizes that `docs/design/ros2-rmw.md` states for the distributions, in this order:
+/// `rmw_init_options_t`, where its `enclave` is, `rmw_context_t`, `rmw_gid_t`,
+/// `rmw_message_info_t`, `rmw_subscription_options_t`, `rmw_topic_endpoint_info_t`, and
+/// `MessageMember` and `MessageMembers` of introspection.
+#[cfg(feature = "humble")]
+const SIZES: [usize; 9] = [104, 48, 136, 32, 72, 24, 144, 112, 56];
+#[cfg(feature = "jazzy")]
+const SIZES: [usize; 9] = [168, 112, 200, 24, 64, 24, 168, 112, 64];
+#[cfg(feature = "lyrical")]
+const SIZES: [usize; 9] = [160, 104, 192, 24, 64, 32, 168, 120, 64];
+
 #[test]
 fn every_complete_binding_has_a_layout_case() {
-    let source = include_str!("../src/jazzy.rs");
-    let structs: Vec<_> = source
+    let structs: Vec<_> = build::BINDINGS
         .split("\npub struct ")
         .skip(1)
         .filter_map(|item| {
@@ -108,7 +118,7 @@ fn check_layouts(layouts: &[Layout], cpp: bool) {
     };
     let scratch = build::Scratch::new(source);
     let mut program =
-        String::from("#include \"jazzy.hpp\"\n#include <stddef.h>\n#include <stdio.h>\n");
+        String::from("#include \"ros.hpp\"\n#include <stddef.h>\n#include <stdio.h>\n");
     if !cpp {
         program.push_str(include_str!("fixtures/signatures.h"));
     }
@@ -117,6 +127,12 @@ fn check_layouts(layouts: &[Layout], cpp: bool) {
     if !cpp {
         program.push_str("printf(\"%zu\\n\", (size_t)RMW_DEFAULT_DOMAIN_ID);\n");
         expected.push(("RMW_DEFAULT_DOMAIN_ID".into(), RMW_DEFAULT_DOMAIN_ID));
+        // The numbers of the events differ between all three distributions.
+        program.push_str("printf(\"%zu\\n\", (size_t)RMW_EVENT_MESSAGE_LOST);\n");
+        expected.push((
+            "RMW_EVENT_MESSAGE_LOST".into(),
+            RMW_EVENT_MESSAGE_LOST as usize,
+        ));
     }
     for case in layouts {
         let name = case.rust_name;
@@ -157,35 +173,35 @@ fn check_layouts(layouts: &[Layout], cpp: bool) {
 }
 
 #[test]
-#[ignore = "requires the installed Jazzy C headers and compiler"]
-fn jazzy_c_layout_and_signatures() {
+#[ignore = "requires the installed C headers of the distribution and a compiler"]
+fn c_layout_and_signatures() {
     check_layouts(C, false);
     assert_eq!(RMW_DEFAULT_DOMAIN_ID, usize::MAX);
-    assert_eq!(size_of::<rmw_init_options_t>(), 168);
-    assert_eq!(offset_of!(rmw_init_options_t, enclave), 112);
-    assert_eq!(size_of::<rmw_context_t>(), 200);
-    assert_eq!(size_of::<rmw_gid_t>(), 24);
-    assert_eq!(size_of::<rmw_message_info_t>(), 64);
     assert_eq!(
-        size_of::<rosidl_typesupport_introspection_c__MessageMember>(),
-        112
-    );
-    assert_eq!(
-        size_of::<rosidl_typesupport_introspection_c__MessageMembers>(),
-        64
+        [
+            size_of::<rmw_init_options_t>(),
+            offset_of!(rmw_init_options_t, enclave),
+            size_of::<rmw_context_t>(),
+            size_of::<rmw_gid_t>(),
+            size_of::<rmw_message_info_t>(),
+            size_of::<rmw_subscription_options_t>(),
+            size_of::<rmw_topic_endpoint_info_t>(),
+            size_of::<rosidl_typesupport_introspection_c__MessageMember>(),
+            size_of::<rosidl_typesupport_introspection_c__MessageMembers>(),
+        ],
+        SIZES
     );
 }
 
 #[test]
-#[ignore = "requires the installed Jazzy C++ headers and compiler"]
-fn jazzy_cpp_layout() {
+#[ignore = "requires the installed C++ headers of the distribution and a compiler"]
+fn cpp_layout() {
     check_layouts(CPP, true);
     assert_eq!(
-        size_of::<rosidl_typesupport_introspection_cpp_MessageMember>(),
-        112
-    );
-    assert_eq!(
-        size_of::<rosidl_typesupport_introspection_cpp_MessageMembers>(),
-        64
+        [
+            size_of::<rosidl_typesupport_introspection_cpp_MessageMember>(),
+            size_of::<rosidl_typesupport_introspection_cpp_MessageMembers>(),
+        ],
+        SIZES[7..]
     );
 }
