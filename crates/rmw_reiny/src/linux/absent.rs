@@ -1,11 +1,9 @@
-//! Exported functions of later parts: the graph is empty, the rest is unsupported. ROS looks up
-//! every one of them at its start, and a missing one leaves an error text behind.
+//! Unsupported functions still need exports: ROS looks up every symbol at startup.
 
 use std::ffi::{c_char, c_void};
 
-use super::ffi::{Fail, IDENTIFIER, data, present, put, string};
-use super::module::Module;
-use super::sys::{self, rmw_node_t, rmw_ret_t};
+use super::ffi::{Fail, IDENTIFIER};
+use super::sys::{self, rmw_ret_t};
 
 #[unsafe(no_mangle)]
 extern "C" fn rmw_get_implementation_identifier() -> *const c_char {
@@ -27,133 +25,6 @@ extern "C" fn rmw_event_type_is_supported(_event: sys::rmw_event_type_t) -> bool
     false
 }
 
-// The results of the graph functions arrive empty and are left so.
-macro_rules! empty {
-    ($(fn $name:ident($($before:ident: $ty:ty),*; $($result:ident: $result_ty:ty),+);)+) => {
-        exports! {$(
-            fn $name(node: *const rmw_node_t, $($before: $ty,)* $($result: $result_ty),+) -> rmw_ret_t {
-                // SAFETY: null or a live node.
-                unsafe { data(node)? };
-                $(present($before, stringify!($before))?;)*
-                $(present($result, stringify!($result))?;)+
-                Ok(())
-            }
-        )+}
-    };
-}
-
-type Allocator = *mut sys::rcutils_allocator_t;
-type Names = *mut sys::rcutils_string_array_t;
-type NamesAndTypes = *mut sys::rmw_names_and_types_t;
-
-empty! {
-    fn rmw_get_node_names(; names: Names, namespaces: Names);
-    fn rmw_get_node_names_with_enclaves(; names: Names, namespaces: Names, enclaves: Names);
-    fn rmw_get_service_names_and_types(allocator: Allocator; services: NamesAndTypes);
-    fn rmw_get_service_names_and_types_by_node(
-        allocator: Allocator, name: *const c_char, namespace: *const c_char; services: NamesAndTypes
-    );
-    fn rmw_get_client_names_and_types_by_node(
-        allocator: Allocator, name: *const c_char, namespace: *const c_char; services: NamesAndTypes
-    );
-}
-
-exports! {
-    fn rmw_get_topic_names_and_types(
-        node: *const rmw_node_t,
-        allocator: Allocator,
-        _no_demangle: bool,
-        topics: NamesAndTypes,
-    ) -> rmw_ret_t {
-        // SAFETY: null or a live node.
-        unsafe { data(node)? };
-        present(allocator, "allocator")?;
-        present(topics, "topics")
-    }
-
-    fn rmw_get_publisher_names_and_types_by_node(
-        node: *const rmw_node_t,
-        allocator: Allocator,
-        name: *const c_char,
-        namespace: *const c_char,
-        _no_demangle: bool,
-        topics: NamesAndTypes,
-    ) -> rmw_ret_t {
-        // SAFETY: null or a live node.
-        unsafe { data(node)? };
-        present(allocator, "allocator")?;
-        present(name, "node name")?;
-        present(namespace, "node namespace")?;
-        present(topics, "topics")
-    }
-
-    fn rmw_get_subscriber_names_and_types_by_node(
-        node: *const rmw_node_t,
-        allocator: Allocator,
-        name: *const c_char,
-        namespace: *const c_char,
-        _no_demangle: bool,
-        topics: NamesAndTypes,
-    ) -> rmw_ret_t {
-        // SAFETY: null or a live node.
-        unsafe { data(node)? };
-        present(allocator, "allocator")?;
-        present(name, "node name")?;
-        present(namespace, "node namespace")?;
-        present(topics, "topics")
-    }
-
-    fn rmw_get_publishers_info_by_topic(
-        node: *const rmw_node_t,
-        allocator: Allocator,
-        topic: *const c_char,
-        _no_mangle: bool,
-        infos: *mut sys::rmw_topic_endpoint_info_array_t,
-    ) -> rmw_ret_t {
-        // SAFETY: null or a live node.
-        unsafe { data(node)? };
-        present(allocator, "allocator")?;
-        present(topic, "topic name")?;
-        present(infos, "publishers")
-    }
-
-    fn rmw_get_subscriptions_info_by_topic(
-        node: *const rmw_node_t,
-        allocator: Allocator,
-        topic: *const c_char,
-        _no_mangle: bool,
-        infos: *mut sys::rmw_topic_endpoint_info_array_t,
-    ) -> rmw_ret_t {
-        // SAFETY: null or a live node.
-        unsafe { data(node)? };
-        present(allocator, "allocator")?;
-        present(topic, "topic name")?;
-        present(infos, "subscriptions")
-    }
-}
-
-macro_rules! count {
-    ($($name:ident: $count:expr;)+) => {
-        exports! {$(
-            fn $name(node: *const rmw_node_t, name: *const c_char, count: *mut usize) -> rmw_ret_t {
-                // SAFETY: null or a live node, null or a C string, and null or writable.
-                unsafe {
-                    let (node, name) = (data(node)?, string(name, "name")?);
-                    let of: fn(&Module, &str) -> usize = $count;
-                    put(count, "count", node.module.map_or(0, |module| of(module, name)))
-                }
-            }
-        )+}
-    };
-}
-
-count! {
-    rmw_count_publishers: Module::count_publishers;
-    rmw_count_subscribers: Module::count_subscriptions;
-    rmw_count_clients: Module::count_clients;
-    rmw_count_services: Module::count_servers;
-}
-
 macro_rules! unsupported {
     ($($what:literal: $(fn $name:ident($($ty:ty),*);)+)+) => {$($(
         const _: unsafe extern "C" fn($($ty),*) -> rmw_ret_t = sys::$name;
@@ -164,6 +35,7 @@ macro_rules! unsupported {
     )+)+};
 }
 
+type Allocator = *mut sys::rcutils_allocator_t;
 type Publisher = *const sys::rmw_publisher_t;
 type Subscription = *const sys::rmw_subscription_t;
 type Message = *const sys::rosidl_message_type_support_t;

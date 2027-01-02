@@ -29,6 +29,8 @@ mod linux {
     mod calls;
     mod client;
     mod context;
+    mod graph;
+    mod graph_ffi;
     mod message;
     mod module;
     mod names;

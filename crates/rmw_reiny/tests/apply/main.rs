@@ -9,6 +9,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)] // tests may fail by panicking
 
 mod deployment;
+mod graph;
 mod interface;
 mod services;
 mod stop;
@@ -287,6 +288,8 @@ fn a_process_that_reiny_did_not_start_sees_nothing_and_says_nothing() {
         let output = Command::new(program)
             .args(arguments)
             .env("RMW_IMPLEMENTATION", "rmw_reiny")
+            .env_remove("REINY_DOMAIN")
+            .env_remove("REINY_ROS_MODULE")
             .env("LD_LIBRARY_PATH", format!("{}:{path}", library.display()))
             .output()
             .unwrap();

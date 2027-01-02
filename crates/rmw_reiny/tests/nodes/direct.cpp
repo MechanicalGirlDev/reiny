@@ -202,15 +202,39 @@ static void errors()
   auto types = rmw_get_zero_initialized_names_and_types();
   auto infos = rmw_get_zero_initialized_topic_endpoint_info_array();
   OK(rmw_get_node_names(node, &names, &more));
+  check("own ROS node in graph", names.size == 1 && name == names.data[0] &&
+    more.size == 1 && std::string(more.data[0]) == "/");
+  OK(rcutils_string_array_fini(&names));
+  OK(rcutils_string_array_fini(&more));
   OK(rmw_get_node_names_with_enclaves(node, &names, &more, &enclaves));
+  check("graph enclave", enclaves.size == 1 && std::string(enclaves.data[0]) == "/");
+  OK(rcutils_string_array_fini(&names));
+  OK(rcutils_string_array_fini(&more));
+  OK(rcutils_string_array_fini(&enclaves));
   OK(rmw_get_topic_names_and_types(node, &allocator, false, &types));
+  check("only declared topics in graph", types.names.size == 4);
+  OK(rmw_names_and_types_fini(&types));
   OK(rmw_get_service_names_and_types(node, &allocator, &types));
-  OK(rmw_get_publisher_names_and_types_by_node(node, &allocator, "x", "/", false, &types));
-  OK(rmw_get_subscriber_names_and_types_by_node(node, &allocator, "x", "/", false, &types));
-  OK(rmw_get_service_names_and_types_by_node(node, &allocator, "x", "/", &types));
-  OK(rmw_get_client_names_and_types_by_node(node, &allocator, "x", "/", &types));
+  check("no undeclared services in graph", types.names.size == 0);
+  OK(rmw_get_publisher_names_and_types_by_node(node, &allocator, name.c_str(), "/", false, &types));
+  check("publishers by node", types.names.size == 3);
+  OK(rmw_names_and_types_fini(&types));
+  OK(rmw_get_subscriber_names_and_types_by_node(node, &allocator, name.c_str(), "/", false, &types));
+  check("subscribers by node", types.names.size == 1 && std::string(types.names.data[0]) == "/back");
+  OK(rmw_names_and_types_fini(&types));
+  OK(rmw_get_service_names_and_types_by_node(node, &allocator, name.c_str(), "/", &types));
+  OK(rmw_get_client_names_and_types_by_node(node, &allocator, name.c_str(), "/", &types));
+  GIVES(RMW_RET_NODE_NAME_NON_EXISTENT,
+    rmw_get_client_names_and_types_by_node(node, &allocator, "missing", "/", &types));
   OK(rmw_get_publishers_info_by_topic(node, &allocator, "/text", false, &infos));
-  OK(rmw_get_subscriptions_info_by_topic(node, &allocator, "/text", false, &infos));
+  check("publisher info per ROS handle", infos.size == 2 &&
+    std::string(infos.info_array[0].topic_type) == "std_msgs/msg/String" &&
+    infos.info_array[0].endpoint_type == RMW_ENDPOINT_PUBLISHER);
+  OK(rmw_topic_endpoint_info_array_fini(&infos, &allocator));
+  OK(rmw_get_subscriptions_info_by_topic(node, &allocator, "/back", false, &infos));
+  check("subscriber info per ROS handle", infos.size == 2 &&
+    infos.info_array[0].endpoint_type == RMW_ENDPOINT_SUBSCRIPTION);
+  OK(rmw_topic_endpoint_info_array_fini(&infos, &allocator));
   MADE(graph, rmw_node_get_graph_guard_condition(node));
 
   MADE(guard, rmw_create_guard_condition(&context));
@@ -223,6 +247,17 @@ static void errors()
   data[0] = guard->data;
   check("a timeout", rmw_wait(nullptr, &guards, nullptr, nullptr, nullptr, set, &now) ==
     RMW_RET_TIMEOUT && !rcutils_error_is_set());
+  auto graph_wait = [&]() {
+    data[0] = graph->data;
+    return rmw_wait(nullptr, &guards, nullptr, nullptr, nullptr, set, &now);
+  };
+  check("graph guard signals endpoint creation", graph_wait() == RMW_RET_OK);
+  check("graph guard consumes a notification", graph_wait() == RMW_RET_TIMEOUT);
+  MADE(extra, rmw_create_publisher(node, TEXT, "/text", &rmw_qos_profile_default, &PUBLISHER));
+  check("graph guard signals a new publisher", graph_wait() == RMW_RET_OK);
+  OK(rmw_destroy_publisher(node, extra));
+  check("graph guard signals publisher removal", graph_wait() == RMW_RET_OK);
+  check("graph guard is quiet without changes", graph_wait() == RMW_RET_TIMEOUT);
   OK(rmw_destroy_wait_set(set));
   OK(rmw_destroy_guard_condition(guard));
 
@@ -484,6 +519,18 @@ static void services()
   }
   OK(rmw_count_publishers(node, "/serve", &count));
   check("a service is no topic", count == 0);
+  auto graph_allocator = rcutils_get_default_allocator();
+  auto graph_types = rmw_get_zero_initialized_names_and_types();
+  OK(rmw_get_service_names_and_types_by_node(node, &graph_allocator, name.c_str(), "/", &graph_types));
+  check("declared server by node", graph_types.names.size == 1 &&
+    std::string(graph_types.names.data[0]) == "/serve" && graph_types.types[0].size == 1 &&
+    std::string(graph_types.types[0].data[0]) == "std_srvs/srv/SetBool");
+  OK(rmw_names_and_types_fini(&graph_types));
+  OK(rmw_get_client_names_and_types_by_node(node, &graph_allocator, name.c_str(), "/", &graph_types));
+  check("declared clients by node", graph_types.names.size == 1 &&
+    std::string(graph_types.names.data[0]) == "/ask" && graph_types.types[0].size == 1 &&
+    std::string(graph_types.types[0].data[0]) == "std_srvs/srv/SetBool");
+  OK(rmw_names_and_types_fini(&graph_types));
   rmw_gid_t one, two;
   OK(rmw_get_gid_for_client(client, &one));
   OK(rmw_get_gid_for_client(other, &two));

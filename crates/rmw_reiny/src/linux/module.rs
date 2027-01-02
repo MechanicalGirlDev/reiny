@@ -13,6 +13,7 @@ use reiny::{ModuleContext, RuntimeOptions};
 use reiny_engine_zenoh::ZenohOptions;
 use serde::Deserialize;
 
+use super::graph::Graph;
 use super::ports::Ports;
 use super::waiting::lock;
 
@@ -42,6 +43,7 @@ pub(crate) struct Module {
     pub(crate) engine: Arc<dyn Engine>,
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) ports: Ports,
+    pub(super) graph: Arc<Graph>,
     process: u32,
     /// Locked as long as the process lives: one leaf is one process.
     _settings_file: File,
@@ -130,6 +132,7 @@ fn start(path: &Path) -> anyhow::Result<&'static Module> {
 
     let module: &'static Module = Box::leak(Box::new(Module {
         ports: Ports::default(),
+        graph: Arc::new(Graph::default()),
         settings,
         bindings,
         context,
@@ -143,6 +146,7 @@ fn start(path: &Path) -> anyhow::Result<&'static Module> {
         .name("rmw_reiny-stop".into())
         .spawn(|| stop(module))?;
     module.watch_sources()?;
+    Graph::watch_managed(module);
     if module.bindings.inputs.is_empty() && module.bindings.outputs.is_empty() {
         module.announce()?;
     }

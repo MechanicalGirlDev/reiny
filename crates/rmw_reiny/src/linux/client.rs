@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::calls::{Calls, Types, Way, info};
 use super::ffi::{Fail, IDENTIFIER, c_string, data, present, put, string};
+use super::graph::Registration;
 use super::module::Module;
 use super::names::{Direction, Route};
 use super::node::node;
@@ -15,6 +16,7 @@ use super::waiting::Waitable;
 
 /// Always on the bus: no service inside the process has a client here.
 pub(crate) struct Client {
+    _graph: Option<Registration>,
     name: CString,
     qos: rmw_qos_profile_t,
     module: &'static Module,
@@ -62,7 +64,8 @@ exports! {
         let types = unsafe { Types::of(support)? };
         let (out, calls) = module.caller(port, types)
             .map_err(|error| because(name, port)(format!("{error:#}")))?;
-        let client = Box::new(Client { name: c_string(name)?, qos, module, types, out, calls });
+        let graph = node.endpoint(name, Direction::Call, &qos, calls.gid);
+        let client = Box::new(Client { _graph: graph, name: c_string(name)?, qos, module, types, out, calls });
         Ok(Box::into_raw(Box::new(rmw_client_t {
             implementation_identifier: IDENTIFIER.as_ptr(),
             service_name: client.name.as_ptr(),

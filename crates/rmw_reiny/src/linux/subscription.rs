@@ -4,6 +4,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::Arc;
 
 use super::ffi::{IDENTIFIER, Result, c_string, data, present, put, string};
+use super::graph::Registration;
 use super::message::Message;
 use super::module::Module;
 use super::names::{Direction, Route};
@@ -17,6 +18,7 @@ use super::sys::{
 use super::waiting::Queue;
 
 pub(crate) struct Subscription {
+    _graph: Option<Registration>,
     topic: CString,
     qos: rmw_qos_profile_t,
     /// `None` for a topic that stays inside the process, where nothing arrives.
@@ -73,12 +75,14 @@ exports! {
                 let input = module.read(port, contract, message.ty, &queue, ignored)
                     .map_err(|error| because(topic, port)(format!("{error:#}")))?;
                 Subscription {
+                    _graph: node.endpoint(topic, Direction::Subscribe, &qos, gid(&node.path, topic)),
                     topic: c_string(topic)?,
                     qos,
                     bus: Some(Reading { module, message, input, queue }),
                 }
             }
             _ => Subscription {
+                _graph: None,
                 topic: c_string(topic)?,
                 qos: qos::inside(asked),
                 bus: None,

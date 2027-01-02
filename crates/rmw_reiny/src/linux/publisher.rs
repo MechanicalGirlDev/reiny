@@ -4,6 +4,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::Arc;
 
 use super::ffi::{Fail, IDENTIFIER, Result, c_string, data, ours, present, put, string};
+use super::graph::Registration;
 use super::message::Message;
 use super::module::Module;
 use super::names::{self, Direction, Route};
@@ -13,6 +14,7 @@ use super::qos;
 use super::sys::{self, rmw_gid_t, rmw_node_t, rmw_publisher_t, rmw_qos_profile_t, rmw_ret_t};
 
 pub(crate) struct Publisher {
+    _graph: Option<Registration>,
     topic: CString,
     qos: rmw_qos_profile_t,
     gid: Gid,
@@ -72,6 +74,7 @@ exports! {
                 let output = module.output(port, message.ty)
                     .map_err(|error| because(topic, port)(format!("{error:#}")))?;
                 Publisher {
+                    _graph: node.endpoint(topic, Direction::Publish, &qos, output.gid),
                     topic: c_string(topic)?,
                     qos,
                     gid: output.gid,
@@ -79,6 +82,7 @@ exports! {
                 }
             }
             _ => Publisher {
+                _graph: None,
                 topic: c_string(topic)?,
                 qos: qos::inside(asked),
                 gid: gid(&node.path, topic),

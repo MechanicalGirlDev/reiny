@@ -18,7 +18,7 @@ pub(crate) const PATH: &str = "trajectory_msgs.msg.JointTrajectory";
 pub(crate) const IMAGE: &str = "sensor_msgs.msg.Image";
 
 /// The directory with `reiny`, `librmw_reiny.so` and `examples/native`.
-fn built() -> PathBuf {
+pub(crate) fn built() -> PathBuf {
     let test = std::env::current_exe().unwrap();
     test.parent().unwrap().parent().unwrap().to_owned()
 }
@@ -42,6 +42,7 @@ fn executables() -> &'static Path {
         // By a process of its own: this one would keep the file open for writing while it forks.
         for (program, source) in [
             ("py", sources().join("nodes/node.py")),
+            ("py-graph", sources().join("nodes/graph.py")),
             ("py-services", sources().join("nodes/services.py")),
             ("native", built().join("examples/native")),
             ("native-services", built().join("examples/native-services")),
@@ -377,6 +378,10 @@ impl Deployment {
             router,
             seen,
         }
+    }
+
+    pub(crate) fn graph_config(&self) -> PathBuf {
+        self.root.path().join("zenoh.json")
     }
 
     pub(crate) fn reiny(&self, arguments: &[&str]) -> Output {

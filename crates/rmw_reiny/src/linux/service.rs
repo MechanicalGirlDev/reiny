@@ -7,6 +7,7 @@ use std::sync::{Arc, Once};
 
 use super::calls::{Requests, ServerPort, Types, info};
 use super::ffi::{Fail, IDENTIFIER, c_string, data, present, put, string};
+use super::graph::Registration;
 use super::module::Module;
 use super::names::{Direction, Route};
 use super::node::node;
@@ -17,6 +18,7 @@ use super::sys::{self, rmw_node_t, rmw_qos_profile_t, rmw_ret_t, rmw_service_t};
 use super::waiting::Waitable;
 
 pub(crate) struct Service {
+    _graph: Option<Registration>,
     name: CString,
     qos: rmw_qos_profile_t,
     /// `None` for a service that stays inside the process.
@@ -84,7 +86,8 @@ exports! {
             }
             _ => (qos::inside(asked), None),
         };
-        let service = Box::new(Service { name: c_string(name)?, qos, bus });
+        let graph = bus.as_ref().and_then(|_| node.endpoint(name, Direction::Serve, &qos, gid(&node.path, name)));
+        let service = Box::new(Service { _graph: graph, name: c_string(name)?, qos, bus });
         Ok(Box::into_raw(Box::new(rmw_service_t {
             implementation_identifier: IDENTIFIER.as_ptr(),
             service_name: service.name.as_ptr(),
