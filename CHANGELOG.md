@@ -3,12 +3,13 @@
 ## 0.14.0 - 2027-01-02
 
 An unchanged ROS 2 Jazzy node, rclcpp or rclpy, can run as a module of a deployment. This is
-experimental. Nothing changes for deployments without ROS leaves.
+experimental. Manifests without ROS leaves need no change.
 
 ### Before you update
 
 Coming from 0.12.5 or before, follow the steps of 0.13.0 below instead, with this release in
-place of 0.13.0. Coming from 0.13.0, 0.13.1 or 0.13.2:
+place of 0.13.0. Its step about `ulimit -n` is then needed only if the hard limit is too low: the
+owner raises the soft one itself. Coming from 0.13.0, 0.13.1 or 0.13.2:
 
 1. Bring the robot to a safe posture, then stop every deployment with `reiny stop`.
 2. Update the CLI.
@@ -34,16 +35,18 @@ place of 0.13.0. Coming from 0.13.0, 0.13.1 or 0.13.2:
   [its README](crates/rmw_reiny/README.md).
 - The leaf key `ros:` gives the absolute ROS name of each port, and the launcher then starts the
   node with `rmw_reiny`. Versions before 0.14.0 refuse such a manifest. `undeclared_topics: open`
-  is accepted in the manifests, but `rmw_reiny` refuses it at the start of the node for now.
+  is accepted where the root manifest calls a ROS leaf, but `rmw_reiny` refuses it at the start of
+  the node for now.
 - `reiny-ros-map` maps the shapes of ROS messages and converts between CDR and protobuf without a
-  ROS installation. `cdr_buffer_to_proto` also takes the buffers of `rmw_serialize`, which go on
-  behind the message. The mapping can still change while the ROS support is experimental.
+  ROS installation. `cdr_buffer_to_proto` also takes a buffer that goes on behind the message, as
+  those of `rmw_serialize` from `rmw_fastrtps_cpp` can. The mapping can still change while the ROS
+  support is experimental.
 - `reiny-rmw-sys` has the ROS 2 Jazzy ABI bindings and loads the ROS libraries at run time.
 
 ### Fixed
 
-- `reiny apply` no longer misses the line about a leftover process that ended just before the
-  deployment became ready. It could be absent on the terminal; `.reiny/owner.log` had it.
+- After a line about a leftover process, `reiny apply` waits a moment for the last one when the
+  deployment gets ready. That line could be absent on the terminal; `.reiny/owner.log` had it.
 
 ### Known limits
 
