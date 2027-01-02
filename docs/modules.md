@@ -178,6 +178,8 @@ starts the node as a child, such as a launch wrapper, does not work.
 Changing the map or the mode replaces only the affected module if the rest of
 the deployment is unchanged. Bundles and prepared files retain both settings.
 
+For read-only discovery from a terminal, see [inspect a deployment from ROS 2](../crates/rmw_reiny/README.md#inspect-a-deployment-from-ros-2).
+
 ### Components in a host
 
 A component leaf names a factory registration and its application-defined revision:

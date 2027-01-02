@@ -42,6 +42,31 @@ manifest is described in [docs/modules.md](../../docs/modules.md#ros-2-leaves-ex
 `package/msg/Type` is `package.msg.Type` on the bus, a protobuf message in which field *k* of the
 `.msg` has number *k*, counted from 1.
 
+## Inspect a deployment from ROS 2
+
+In a terminal with Jazzy sourced and `librmw_reiny.so` on its library path:
+
+```sh
+export RMW_IMPLEMENTATION=rmw_reiny REINY_DOMAIN=demo
+# If the deployment uses a zenoh config file, point ZENOH_CONFIG at it here too.
+ros2 node list --no-daemon
+ros2 topic list --no-daemon
+ros2 service list --no-daemon
+```
+
+Use the deployment's `domain`, or its name if `domain` is omitted. Without `REINY_DOMAIN`, a
+terminal does not join zenoh. `--no-daemon` avoids reusing a daemon started for a different bus.
+The terminal can discover names and types, not send or receive data or call services.
+
+Other processes appear as `/<module namespace>` and their live ports as
+`/<module namespace>/<port>`, with hyphens shown as underscores. Invalid ROS names and types
+without a ROS mapping are omitted. A managed process sees its own live ROS handles under their
+actual names, not these aliases. Process-local undeclared endpoints are not listed.
+
+`ros2 topic info -v --no-daemon` counts advertised ports under their graph names, not wiring.
+Remote tokens do not carry the actual ROS QoS or type hash, or say which ports a subscription
+reads. RPC clients have no presence token and are only identifiable in their own process.
+
 ## Services
 
 A service is an RPC port, a server in `out` and a client in `in`:
@@ -113,8 +138,7 @@ ros: {/enable_motor: enable}
   service have the same gid too, and the number in a request is that of the server.
 - Who calls a service is not known: the number of its clients is 1, as for subscriptions.
 - A wait set takes any number of entries, whatever it was created for: those of rclcpp grow.
-- The graph is empty: `ros2 topic list` shows nothing. Use `reiny topic` instead. Events, loaned
-  and serialized messages, content filters and wide strings are not supported.
+- Events, loaned and serialized messages, content filters and wide strings are not supported.
 - A reliable subscription does not make a publisher wait. Queues have the depth of the QoS
   profile (256 for `keep all`) and drop their oldest sample.
 

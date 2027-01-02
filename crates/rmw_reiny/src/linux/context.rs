@@ -1,8 +1,10 @@
 //! Init options, contexts, and starting and shutting down.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::ffi::{Fail, IDENTIFIER, Result, ours, present, reset_error, ros};
+use super::graph::Graph;
 use super::module::{self, Module};
 use super::sys::{self, rcutils_allocator_t, rmw_context_t, rmw_init_options_t, rmw_ret_t};
 
@@ -10,6 +12,7 @@ use super::sys::{self, rcutils_allocator_t, rmw_context_t, rmw_init_options_t, r
 pub(crate) struct Context {
     /// `None` in a process that reiny did not start from a leaf.
     pub(crate) module: Option<&'static Module>,
+    pub(super) terminal_graph: Arc<Graph>,
     shut_down: AtomicBool,
 }
 
@@ -218,8 +221,10 @@ exports! {
             }
             // Before the module starts: without them no message could be converted.
             ros()?;
+            let module = module::join()?;
             let inside = Box::new(Context {
-                module: module::join()?,
+                module,
+                terminal_graph: Arc::new(if module.is_none() { Graph::terminal()? } else { Graph::default() }),
                 shut_down: AtomicBool::new(false),
             });
             context.write(rmw_context_t {

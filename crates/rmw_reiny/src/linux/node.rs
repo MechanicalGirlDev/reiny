@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::context::Context;
 use super::ffi::{Fail, IDENTIFIER, Result, c_string, data, string};
+use super::graph::{Endpoint, Graph, Registration, endpoint_type};
 use super::module::Module;
 use super::names;
 use super::sys::{rmw_context_t, rmw_guard_condition_t, rmw_node_t, rmw_ret_t};
@@ -17,8 +18,38 @@ pub(crate) struct Node {
     pub(crate) path: String,
     name: CString,
     namespace: CString,
-    /// Triggered by changes of the graph, of which there are none yet.
+    view: Arc<Graph>,
+    _registered: Option<Registration>,
+    /// Triggered by changes of the graph.
     graph: *mut rmw_guard_condition_t,
+}
+
+impl Node {
+    pub(super) fn view(&self) -> &Graph {
+        &self.view
+    }
+
+    pub(super) fn endpoint(
+        &self,
+        name: &str,
+        way: names::Direction,
+        qos: &super::sys::rmw_qos_profile_t,
+        gid: [u8; 16],
+    ) -> Option<Registration> {
+        let module = self.module?;
+        let (_, contract, _) = names::declared(Some(module.leaf()), name)?;
+        let ty = endpoint_type(&contract.type_name, way)?;
+        Some(self.view.add(
+            self.path.clone(),
+            Some(Endpoint {
+                name: name.to_owned(),
+                ty,
+                way,
+                qos: Some(Arc::new(super::qos::copy(qos))),
+                gid,
+            }),
+        ))
+    }
 }
 
 handle!(rmw_node_t, Node, "node");
@@ -61,12 +92,20 @@ exports! {
         if !names::is_node_namespace(namespace) {
             return Err(Fail::invalid(format!("invalid node namespace `{namespace}`")));
         }
+        let path = format!("{}/{name}", namespace.trim_end_matches('/'));
+        let view = running.module.map_or(&running.terminal_graph, |module| &module.graph).clone();
+        let graph = new_guard(context);
+        // SAFETY: the guard was created above and is live.
+        view.guard(unsafe { data(graph)? });
+        let registered = running.module.map(|_| view.add(path.clone(), None));
         let node = Box::new(Node {
             module: running.module,
-            path: format!("{}/{name}", namespace.trim_end_matches('/')),
+            path,
+            view,
+            _registered: registered,
             name: c_string(name)?,
             namespace: c_string(namespace)?,
-            graph: new_guard(context),
+            graph,
         });
         Ok(Box::into_raw(Box::new(rmw_node_t {
             implementation_identifier: IDENTIFIER.as_ptr(),
