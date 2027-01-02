@@ -194,6 +194,11 @@ with Fast DDS serialization after `reiny stop`.
 
 ### Strict playback
 
+**Playback can command a robot. A played topic reaches a declared input only when you wire that
+input to a declared output of the player. An undeclared played topic reaches only open
+subscriptions; it never reaches a declared input, even with the same ROS name and type.**
+Do not wire playback to motion inputs unless you intend to execute those commands.
+
 The bag contains `/bag_demo/writer/text`. Remap it to `/text` when playing; the leaf declares
 `/text` as the player's `text` output. The listener uses its normal ROS name `/chatter`.
 
@@ -258,17 +263,17 @@ modules:
   listener: {source: listener, provider: demo, in: {text: player.text}}
 ```
 
-**Playback can command a robot. A played topic reaches a declared input only when you wire that
-input to a declared output of the player. An undeclared played topic reaches only open
-subscriptions; it never reaches a declared input, even with the same ROS name and type.**
-Do not wire playback to motion inputs unless you intend to execute those commands.
+**A later `reiny apply` can send every command again. After a playback, remove the player or its
+wire to the robot before you apply anything else.** Use `kind: task` and leave `restart` at
+`manual`; then the bag is played again, always from the first message,
 
-Use `kind: task` and leave `restart` at `manual`. A completed task does not replay on another
-`apply` under the same owner. If the owner is replaced (after `reiny stop`, a crash or reboot),
-the next `apply` starts the bag from the beginning. An automatic restart after a crash also starts
-at the first message. Without `kind: task` the player counts as failed when the bag ends: the next
-`apply` sends every command again, even if it changes only another module, and with automatic
-restart the bag loops.
+- when anything about the player changed: its call, leaf or wiring, the zenoh file, or the programs
+  that the deployment uses from the same `bin_dir`, also by adding a module that runs another one;
+- when the owner is a new one: after `reiny stop`, a crash or a reboot.
+
+Without `kind: task` the player counts as failed when the bag ends, and every `apply` plays it
+again, even one that changes only another module. With automatic restart the bag loops, and a task
+that crashes starts again at the first message.
 
 `--delay` is a timer, not a readiness check. Set it longer than the slowest receiver needs to
 start; the player can send commands while `apply` is still waiting or before it fails.
@@ -282,9 +287,10 @@ Check the module's `stderr.log` for `Ignoring a topic` before relying on the rep
 requires a declared `/clock` output of type `rosgraph_msgs.msg.Clock` in strict mode.
 
 Stop is not an immediate command cutoff. In a 200 Hz test the final command came 72–80 ms after
-`reiny stop` (rclcpp: 25–36 ms; native: 4–28 ms) and 81–90 ms after the owner died (17–18 more
-commands; rclcpp: 1–2 ms). During a long gap or `--delay` the player sent nothing and had to be
-killed at the 2 s limit. Use a command timeout at the receiver.
+`reiny stop` (rclcpp: 25–36 ms; native at 20 Hz: 4–28 ms) and 81–90 ms after the owner died
+(17–18 more commands; rclcpp: 1–2 ms). In a gap of the bag or during `--delay` the player sends
+nothing and ends only after the wait; if that outlasts the 2 s limit, it is killed. Use a command
+timeout at the receiver.
 
 Remote graph endpoints do not advertise real ROS QoS. To record retained data, set `replay: last`
 on the recorder's input, wire it to `retention: last`, and give rosbag2 a transient-local QoS
@@ -354,6 +360,9 @@ ros: {/enable_motor: enable}
   timeout of its own on the age of its commands. Do not rely on a pre-shutdown callback of rclcpp
   either: it can still publish, but see the next point. A node that handles SIGINT itself, such
   as the bag player, can go on publishing until it shuts its context down.
+- A node can be stopped as soon as its ports are open, before it spins. `rclpy` then raises
+  "context is not valid" from the setup or from `spin`: put the cleanup of a node in a `finally`
+  that covers both.
 - A process that ends right after a `publish` can take the message with it, and likewise a service
   request or an answer. Of 80 rclcpp processes that returned from `main` at once, 70 got their
   message out, and 60 of 64 that published in a pre-shutdown callback. Of 64 that returned right
