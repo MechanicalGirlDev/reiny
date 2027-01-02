@@ -266,8 +266,9 @@ Do not wire playback to motion inputs unless you intend to execute those command
 Use `kind: task` and leave `restart` at `manual`. A completed task does not replay on another
 `apply` under the same owner. If the owner is replaced (after `reiny stop`, a crash or reboot),
 the next `apply` starts the bag from the beginning. An automatic restart after a crash also starts
-at the first message. A default `service` is considered failed even on a clean exit and can replay
-on a later `apply` or loop with automatic restart.
+at the first message. Without `kind: task` the player counts as failed when the bag ends: the next
+`apply` sends every command again, even if it changes only another module, and with automatic
+restart the bag loops.
 
 `--delay` is a timer, not a readiness check. Set it longer than the slowest receiver needs to
 start; the player can send commands while `apply` is still waiting or before it fails.
@@ -338,9 +339,8 @@ ros: {/enable_motor: enable}
 ## Limits
 
 - In strict mode undeclared user topics and services are refused. The error names the leaf and
-  endpoint; the application can exit or handle the error (rosbag2 skips refused played topics).
-  An undeclared parameter client is refused
-  in either mode, even for the node's own parameters.
+  endpoint. A node that does not handle the error ends; the bag player skips the topic. An
+  undeclared parameter client is refused in either mode, even for the node's own parameters.
 - What is published on `/rosout` and `/parameter_events` goes
   nowhere, and a subscription to `/parameter_events` receives nothing from here (what rclcpp
   delivers inside a process by itself does not use a middleware). A node still declares,
@@ -349,9 +349,11 @@ ros: {/enable_motor: enable}
   node as a child, such as `ros2 launch` or `ros2 run`, does not work: name the executable of the
   node itself.
 - ROS parameters go through `args`: `["--ros-args", "-p", "rate:=10"]`.
-- Writes after ROS context shutdown do not arrive. A pre-shutdown callback can still publish;
-  a node that handles SIGINT itself, such as the bag player, can keep publishing until its own
-  shutdown. A motor needs a timeout of its own on the age of its commands.
+- **The last messages after a stop are lost.** SIGINT ends the ROS context at once, with every
+  middleware, and what a node publishes after that goes nowhere. A motor therefore needs a
+  timeout of its own on the age of its commands. Do not rely on a pre-shutdown callback of rclcpp
+  either: it can still publish, but see the next point. A node that handles SIGINT itself, such
+  as the bag player, can go on publishing until it shuts its context down.
 - A process that ends right after a `publish` can take the message with it, and likewise a service
   request or an answer. Of 80 rclcpp processes that returned from `main` at once, 70 got their
   message out, and 60 of 64 that published in a pre-shutdown callback. Of 64 that returned right
