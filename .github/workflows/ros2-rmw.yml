@@ -86,6 +86,16 @@ jobs:
           cargo build --locked -p rmw_reiny --features ${{ matrix.distro }} -p reiny-cli
           cargo build --locked -p rmw_reiny --features ${{ matrix.distro }} --examples
           cargo test --locked -p rmw_reiny --features ${{ matrix.distro }} --no-run
+          cargo test --locked -p reiny-rmw-sys --features ${{ matrix.distro }} --no-run
+      # The checked-in bindings against the headers and libraries of the image.
+      - name: Compare the bindings with the installed ROS
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          cargo test --locked --offline -p reiny-rmw-sys --features ${{ matrix.distro }} -- \
+            --include-ignored | tee "$RUNNER_TEMP/sys-test.log"
+          for name in c_layout_and_signatures cpp_layout string_and_laser_scan_round_trip; do
+            grep -Eq "^test $name \.\.\. ok" "$RUNNER_TEMP/sys-test.log"
+          done
       # One after the other: the stop tests compare times within one deployment.
       - name: Run ROS nodes under reiny apply
         run: |
