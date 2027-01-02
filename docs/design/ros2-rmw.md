@@ -130,9 +130,11 @@ A `cdylib` that exports the `rmw_*` functions. Inside, it is an ordinary reiny p
 | `serialize`, `deserialize`, `get_serialization_format` (`cdr`), `publish_serialized_message`, `take_serialized_message*` | P4 (`ros2 topic hz` and rosbag2 use them) |
 | `get_topic_names_and_types`, `get_node_names`, `count_*`, `get_*_info_by_topic`, `*_by_node` | empty results first, real in P4 |
 | `publisher_event_init`, `subscription_event_init` | `UNSUPPORTED`: talker and listener ran unchanged (tried, both languages) |
-| loaned messages, dynamic messages, content filter, network flow endpoints, `set_on_new_*_callback`, allocations | `UNSUPPORTED` |
+| `set_on_new_*_callback`, `event_set_callback` | `UNSUPPORTED` first, real in P4c: the recorder and the player of Lyrical run on `EventsCBGExecutor`, which ends the process without them (tried) |
+| loaned messages, dynamic messages, content filter, network flow endpoints, allocations | `UNSUPPORTED` |
+| `get_clients_info_by_service`, `get_servers_info_by_service` (Lyrical) | `UNSUPPORTED` |
 
-Every function is exported, also the unsupported ones. With four of them missing the nodes still started, but each start left error text behind.
+Every function is exported, also the unsupported ones. With four of them missing the nodes still started, but each start left error text behind. A test in each container compares the exported functions with those of its `librmw_implementation`: 88, 95 and 97.
 
 **Wait set.** A wait set is one mutex and condition variable. Each subscription, service, client and guard condition has a queue or flag and knows the wait sets that currently wait for it. The receive callback pushes and notifies, and never waits for the reader: a full queue drops its oldest sample, as everywhere in reiny. In the three distributions both client libraries trigger guard conditions from ordinary threads and not inside the signal handler (rclpy source read, rclcpp seen in the call log), so a mutex is allowed there.
 
@@ -280,8 +282,23 @@ P1 stays in first place because it is small, needs no ROS to test, and everythin
 | introspection `MessageMember` / `MessageMembers` | 112 / 56 | 112 / 64 | 120 / 64 |
 | `RMW_EVENT_INVALID`; first event is | 7; 0 | 11; 0 | 0; 1 |
 | `rmw_qos_profile_t`, `RMW_RET_UNSUPPORTED` | 88, 3 | 88, 3 | 88, 3 |
+| "best available" in a QoS profile | no | yes | yes |
+| `MANUAL_BY_NODE` liveliness | yes | yes | no |
+| discovery options; `localhost_only` in the init options | no; yes | yes; yes | yes; no |
 
-Jazzy first, Humble and Lyrical in P4. A test in each container compares the checked-in sizes and offsets with the installed headers.
+A test in each container compares the checked-in sizes and offsets with the installed headers.
+
+A binary in the wrong distribution would write past the structs of its caller, and a build for Jazzy finds every symbol it needs in Lyrical. So `rmw_reiny` first tells the distribution by what each added to `librmw` (`rmw_discovery_options_init`, `rmw_enclave_options_copy`) and refuses to start in another. Kilted lies between Jazzy and Lyrical and is not told apart from one of them.
+
+**Where the code differs.** `src/linux/sys.rs` of `rmw_reiny` selects the bindings and holds every difference; the other files are the same for all three.
+
+| Difference | Answer |
+| --- | --- |
+| a service type support of Humble does not name those of its messages | the field lists come from its introspection handle, the handles for the serialiser from its `rosidl_typesupport_fastrtps` handle |
+| type hash and type description, not in Humble | never read: the fingerprint of section 4 takes their place |
+| `rosidl::Buffer` in Lyrical | not seen here: the serialiser of `rmw_fastrtps_cpp` reads and fills it, and only names, kinds and bounds are read from introspection |
+| a string with a NUL in rclcpp | Fast CDR throws in Jazzy and Lyrical and cuts the string in Humble. What it throws in Lyrical is no `std::exception`, so the error has the name of its type only |
+| functions added after Humble, or after Jazzy | exported only where `librmw_implementation` forwards them |
 
 ## 6. QoS
 
@@ -329,7 +346,7 @@ had A before B. `reiny-rmw-sys` therefore comes with P3b, as a PR of its own bef
 | P4b | open mode | 350 | two undeclared nodes talk; a strict module hears neither |
 | P4c | serialised messages, rosbag2, Humble and Lyrical | 300 | `ros2 bag record` and `play`; all tests on three distributions |
 
-In all about 5,000 lines. Every PR from P1 on runs in `ros:jazzy` on GitHub-hosted runners, in a workflow of its own (`ros2-rmw.yml`) beside the one for the bridge, with discovery limited to the local host.
+In all about 5,000 lines. Every PR from P1 on runs in `ros:jazzy`, from P4c on in the images of all three distributions, on GitHub-hosted runners, in a workflow of its own (`ros2-rmw.yml`) beside the one for the bridge, with discovery limited to the local host.
 
 - **First useful result, and the largest PR: P3b** (a ROS driver under `reiny apply`).
 - P3a needs nothing from P1, so both can be written at the same time.

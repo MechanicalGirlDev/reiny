@@ -13,10 +13,18 @@
   type, so a node that drives motors must declare its command topics and stay strict, the default.
   Declared inputs never receive undeclared topics.
 
-- `rmw_reiny` (experimental, Jazzy): generic ROS publishers and subscriptions use serialized
+- `rmw_reiny` (experimental): generic ROS publishers and subscriptions use serialized
   messages. Run `ros2 bag record` and `ros2 bag play` as deployment modules; playback into a
   declared input still requires explicit wiring. See the
-  [ROS bag examples](crates/rmw_reiny/README.md#record-and-play-ros-bags-jazzy).
+  [ROS bag examples](crates/rmw_reiny/README.md#record-and-play-ros-bags).
+- `rmw_reiny` (experimental) and `reiny-rmw-sys`: ROS 2 Humble and Lyrical beside Jazzy, with the
+  features `humble` and `lyrical`. Exactly one distribution is selected; a build for Jazzy stays as
+  it was. `rmw_reiny` refuses to start under another distribution than the one it was built for.
+  What rosbag2 opens differs, see the
+  [table](crates/rmw_reiny/README.md#record-and-play-ros-bags).
+- `rmw_reiny` (experimental): executors that register a function for new data instead of waiting,
+  such as the `EventsCBGExecutor` of rclcpp, get messages, requests, answers and losses. Before,
+  they failed with "not supported".
 
 ## 0.14.0 - 2027-01-02
 

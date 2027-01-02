@@ -139,8 +139,9 @@ configuration and arguments are written at the call in the root.
 
 ### ROS 2 leaves (experimental)
 
-This needs [`rmw_reiny`](../crates/rmw_reiny/README.md), built from source for ROS 2
-Jazzy and on the library path of the owner. It runs on zenoh only. Source the ROS
+This needs [`rmw_reiny`](../crates/rmw_reiny/README.md), built from source for your
+ROS 2 distribution (Humble, Jazzy or Lyrical) and on the library path of the owner. It
+runs on zenoh only. Source the ROS
 installation before starting the owner. Point a `bin_dir` provider at the installed
 executables; the launcher stages the executable as it does for other modules.
 

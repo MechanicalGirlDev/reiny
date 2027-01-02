@@ -7,8 +7,12 @@ as a module of a reiny deployment. Its declared topics and services are ports th
 and native reiny modules use. `reiny apply` waits until they are all open, and `reiny stop` reaches
 the node as SIGINT.
 
-ROS 2 Jazzy on Linux (x86-64; the AArch64 ABI is untested), over zenoh only. It is not on
-crates.io: build it from source, which also needs a C++ compiler.
+ROS 2 Humble, Jazzy or Lyrical on Linux (x86-64; the AArch64 ABI is untested), over zenoh only. It
+is not on crates.io: build it from source, which also needs a C++ compiler.
+
+**One build serves one distribution.** Select it with exactly one of the features `humble`, `jazzy`
+and `lyrical`; two do not compile. Under another ROS than it was built for, `rmw_reiny` refuses to
+start and names both.
 
 ## Use
 
@@ -44,7 +48,7 @@ manifest is described in [docs/modules.md](../../docs/modules.md#ros-2-leaves-ex
 
 ## Inspect a deployment from ROS 2
 
-In a terminal with Jazzy sourced and `librmw_reiny.so` on its library path:
+In a terminal with ROS sourced and `librmw_reiny.so` on its library path:
 
 ```sh
 export RMW_IMPLEMENTATION=rmw_reiny REINY_DOMAIN=demo
@@ -109,20 +113,36 @@ on an open topic. An intra-process subscription silently loses the messages of a
 same process without it, as soon as the process also has an intra-process publisher on that topic:
 both have the same gid. Other processes still receive everything.
 
-## Record and play ROS bags (Jazzy)
+## Record and play ROS bags
 
 Run the installed `ros2` executable itself as a ROS leaf: `impl: {bin: ros2}` with
 `bin_dir: /opt/ros/jazzy/bin`. `ros2 bag` loads the C++ recorder or player in that same Python
 process. It does not run `ros2 launch` or need a wrapper. Use absolute bag paths, a new output
 directory for recording, and `--disable-keyboard-controls` for the managed process.
 
+The examples are for Jazzy. What each rosbag2 opens and accepts differs, and a service or topic of
+the recorder that the leaf does not declare ends it:
+
+| | Humble (0.15.17) | Jazzy (0.26.11) | Lyrical (0.33.4) |
+| --- | --- | --- | --- |
+| topics to record | positional, no `--topics` | `--topics` | `--topics` |
+| `--disable-keyboard-controls` | `play` only | both | both |
+| storage in the `ros-base` image | `sqlite3` | `mcap`, `sqlite3` | `mcap`, `sqlite3` |
+| services of the recorder | none | the nine below | the nine below |
+| services of the player | no `play`, no `stop` | the eleven below | the eleven below |
+| further topic of the recorder | - | - | `/events/rosbag2_messages_lost: lost`, with `lost: rosbag2_interfaces.msg.MessagesLostEvent` in `out` |
+
+`--snapshot-mode` adds the service `/rosbag2_recorder/snapshot` in all three (not tried).
+Recording, playback, retained playback and `--start-paused` with `Resume` are tested on all three.
+The times and counts in this section were measured on Jazzy only.
+
 ### Strict recording
 
 In this example the writer module declares `text: std_msgs.msg.String` as an output. Its ROS
 name does not matter to the recorder: the recorder discovers `/bag_demo/writer/text`, the
-writer's graph alias, and its declared input is wired to `writer.text`. The Jazzy recorder also
-opens its own control services and a split-events publisher. Declare them even if nobody uses
-those outputs. The examples here use rosbag2 0.26.11 with the MCAP plugin and the
+writer's graph alias, and its declared input is wired to `writer.text`. The recorder also opens
+its own control services (not in Humble) and a split-events publisher. Declare them even if nobody
+uses those outputs. The examples here use rosbag2 0.26.11 with the MCAP plugin and the
 `demo_nodes_cpp` package for `talker` and `listener`.
 
 ```yaml
@@ -284,8 +304,8 @@ that crashes starts again at the first message.
 start; the player can send commands while `apply` is still waiting or before it fails.
 For positive start control, add `--start-paused` and wire a controller's `Resume` client
 (`rosbag2_interfaces.srv.Resume`) to `player.resume`. Call it only after the receivers are ready.
-In the Jazzy test nothing arrived while paused; after `Resume`, the first recorded message and
-all later messages arrived in order.
+In the test nothing arrived while paused; after `Resume`, the first recorded message and all later
+messages arrived in order.
 
 If a strict player skips a topic it cannot open, the rest can play and `apply` can still succeed.
 Check the module's `stderr.log` for `Ignoring a topic` before relying on the replay. `--clock`
@@ -301,7 +321,7 @@ Remote graph endpoints do not advertise real ROS QoS. To record retained data, s
 on the recorder's input, wire it to `retention: last`, and give rosbag2 a transient-local QoS
 profile for the graph alias. On playback use `retention: last` on the player's output and
 `replay: last` on the wired input. Retained data is served only while the player runs.
-Jazzy rosbag2 resets history when adapting the recorded offer;
+rosbag2 resets history when adapting the recorded offer;
 for retained playback give it an explicit `--qos-profile-overrides-path` with **the recorded
 name, before remapping**, and `durability: transient_local`, `history: keep_last`, `depth: 1`.
 A bag does not grant permission to play back its recorded services.
@@ -371,14 +391,16 @@ ros: {/enable_motor: enable}
 - A process that ends right after a `publish` can take the message with it, and likewise a service
   request or an answer. Of 80 rclcpp processes that returned from `main` at once, 70 got their
   message out, and 60 of 64 that published in a pre-shutdown callback. Of 64 that returned right
-  after a service call, 56 got the request out. Nothing logs such a loss. With 200 ms before the
-  end all arrived.
+  after a service call, 56 got the request out (all measured on Jazzy). Nothing logs such a loss.
+  With 200 ms before the end all arrived.
 - A node that does not react to SIGINT is killed 2 s after the stop, as any module. rclpy that
   was started with SIGINT ignored (in the background of a script) and sleeps outside of `spin` is
   one; it does not end under `rmw_fastrtps_cpp` either.
 - A message that Fast CDR cannot serialize makes `publish` fail with the type and the reason: a
   sequence longer than its bound, or in rclcpp a string with a NUL character. In rclpy such a
   string is cut at the NUL without an error, as under `rmw_fastrtps_cpp`.
+  **Humble also cuts the string of rclcpp at the NUL and reports nothing.** In Lyrical the reason
+  is only the name of the C++ exception.
 - A declared publisher reports one matched subscription: somebody may be listening. An open
   publisher reports one plus its local open subscriptions. Its matched count never reaches zero;
   do not use it to wait for a reader. Topics that stay inside the process report zero matches.
@@ -392,12 +414,20 @@ ros: {/enable_motor: enable}
   not supported. The subscription message-lost event counts drops in the rmw_reiny receive
   queue, including normal keep-last overwrites (unlike `rmw_fastrtps_cpp`), not upstream losses.
   `ros2 topic echo` registers that event and reports those drops if run as a module. Other events
-  and event callbacks registered directly with the RMW are not supported.
+  are not supported. rclcpp of Lyrical warns of two of them for each endpoint (`Failed to add event
+  handler`), and goes on.
+- Executors that do not wait but register a function for new data, such as `EventsCBGExecutor`, on
+  which rosbag2 of Lyrical runs, are told of messages, requests, answers and losses.
+- Lyrical: `get_clients_info_by_service` and `get_servers_info_by_service` fail as not supported.
+  A `rosidl::Buffer` is sent from and received into the memory of the CPU, whatever
+  `acceptable_buffer_backends` asks for; other backends were not tried.
 - A reliable subscription does not make a publisher wait. Queues have the depth of the QoS
   profile (256 for `keep all`) and drop their oldest sample.
 
-Measured from `reiny stop` to the end of the process (debug build, one desktop machine): native
-module 30 ms, rclcpp 30 ms, rclpy 70 ms; after the death of the owner 10, 5 and 50 ms.
+Measured from `reiny stop` to the end of the process (debug build, Jazzy, one desktop machine):
+native module 30 ms, rclcpp 30 ms, rclpy 70 ms; after the death of the owner 10, 5 and 50 ms. In one
+run on a server, spinning nodes of Humble, Jazzy and Lyrical took 31, 33 and 14 ms in rclcpp and 45,
+49 and 50 ms in rclpy.
 
 ## Development
 
