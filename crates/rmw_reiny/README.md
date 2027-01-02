@@ -264,11 +264,16 @@ modules:
 ```
 
 **A later `reiny apply` can send every command again. After a playback, remove the player or its
-wire to the robot before you apply anything else.** Use `kind: task` and leave `restart` at
-`manual`; then the bag is played again, always from the first message,
+wire to the robot before you apply anything else.** That `apply` sends no command, but it restarts
+the module that received them: a motor driver can switch the torque off, so make the robot safe
+first. An input needs a source: wire it to another output, or remove that module too.
+
+Use `kind: task` and leave `restart` at `manual`. The bag is then played again, always from the
+first message,
 
 - when anything about the player changed: its call, leaf or wiring, the zenoh file, or the programs
   that the deployment uses from the same `bin_dir`, also by adding a module that runs another one;
+- when the player had failed, for example crashed;
 - when the owner is a new one: after `reiny stop`, a crash or a reboot.
 
 Without `kind: task` the player counts as failed when the bag ends, and every `apply` plays it
