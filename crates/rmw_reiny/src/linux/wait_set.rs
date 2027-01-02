@@ -92,7 +92,9 @@ exports! {
                 timeout.as_ref().map(duration),
             )
         };
+        // All slots are read before the first one is set to null.
         let mut slots = Vec::new();
+        let mut silent = Vec::new();
         let mut all: Vec<Arc<dyn Waitable>> = Vec::new();
         let mut hang = |slot: *mut *mut c_void, waitable: Option<Arc<dyn Waitable>>| {
             if let Some(waitable) = waitable {
@@ -100,8 +102,7 @@ exports! {
                 all.push(waitable);
             } else {
                 // Nothing can arrive there.
-                // SAFETY: a slot of one of the arrays.
-                unsafe { slot.write(std::ptr::null_mut()) };
+                silent.push(slot);
             }
         };
         // SAFETY: the slots lie in their arrays. Each holds the data of a live handle of its
@@ -126,8 +127,9 @@ exports! {
             }
         }
         let ready = wait(&all, timeout);
-        for (slot, _) in slots.into_iter().zip(&ready).filter(|(_, ready)| !**ready) {
-            // SAFETY: as above.
+        let unready = slots.into_iter().zip(&ready).filter(|(_, ready)| !**ready);
+        for slot in silent.into_iter().chain(unready.map(|(slot, _)| slot)) {
+            // SAFETY: a slot of one of the arrays.
             unsafe { slot.write(std::ptr::null_mut()) };
         }
         if ready.contains(&true) {
