@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::deployment::{Deployment, Module, Router, TEXT, gone, kill, module, signal};
+use crate::deployment::{Deployment, HUMBLE, Module, Router, TEXT, gone, kill, module, signal};
 use crate::stop::{BOTH, cleaned_up, compare, wait_for};
 
 const KINDS: [&str; 3] = ["py-services", "cpp-services", "native-services"];
@@ -411,6 +411,10 @@ fn the_functions_of_services() {
         ),
         ("answered twice", "waits for an answer"),
     ] {
+        // Humble sends the text before the NUL, which `direct.cpp` checks.
+        if HUMBLE && what == "NUL in an answer" {
+            continue;
+        }
         let line = said.iter().find(|line| line.starts_with(what));
         assert!(
             line.is_some_and(|line| line.contains(text)),

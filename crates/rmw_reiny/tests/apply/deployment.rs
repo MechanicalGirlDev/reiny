@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
 
+/// For what this distribution does differently or does not have: each use says what.
+pub(crate) const HUMBLE: bool = cfg!(feature = "humble");
+
 pub(crate) const TEXT: &str = "std_msgs.msg.String";
 pub(crate) const PATH: &str = "trajectory_msgs.msg.JointTrajectory";
 pub(crate) const IMAGE: &str = "sensor_msgs.msg.Image";

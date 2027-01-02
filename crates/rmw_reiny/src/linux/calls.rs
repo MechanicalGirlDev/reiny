@@ -23,7 +23,9 @@ use super::ffi::{Fail, Result, present};
 use super::message::{Message, MessageType};
 use super::module::Module;
 use super::ports::{Gid, describe, gid, now};
-use super::sys::{rmw_request_id_t, rmw_service_info_t, rosidl_service_type_support_t};
+use super::sys::{
+    messages, rmw_request_id_t, rmw_service_info_t, rosidl_service_type_support_t, writer_guid,
+};
 use super::waiting::{Queue, lock};
 
 /// How many requests of one client or service may be open: as many as wait in a reiny server.
@@ -46,13 +48,9 @@ impl Types {
     /// loaded as long as the result is used.
     pub(crate) unsafe fn of(support: *const rosidl_service_type_support_t) -> Result<Self> {
         present(support, "type support")?;
-        // SAFETY: a live type support. It names those of its two messages, in C and in C++.
-        unsafe {
-            Ok(Self {
-                request: Message::of((*support).request_typesupport)?,
-                response: Message::of((*support).response_typesupport)?,
-            })
-        }
+        // SAFETY: not null, and a live type support by the caller's word.
+        let [request, response] = unsafe { messages(support) }?;
+        Ok(Self { request, response })
     }
 
     fn encoded(self) -> anyhow::Result<[EncodedType; 2]> {
@@ -389,6 +387,10 @@ impl Module {
 
     /// How many clients the declared `service` has. Who calls a server is not known: it is one,
     /// as for the readers of a topic.
+    #[cfg_attr(
+        feature = "humble",
+        expect(dead_code, reason = "its ROS cannot ask: see `sys`")
+    )]
     pub(crate) fn count_clients(&self, service: &str) -> usize {
         let Some((port, output)) = self.declared(service, true) else {
             return 0;
@@ -413,12 +415,12 @@ fn check(opened: &[EncodedType; 2], types: Types) -> anyhow::Result<()> {
 }
 
 /// What ROS gets to know of a request or an answer. reiny does not say when it was sent.
-pub(crate) fn info(number: i64, writer_guid: Gid, received: u64) -> rmw_service_info_t {
+pub(crate) fn info(number: i64, writer: Gid, received: u64) -> rmw_service_info_t {
     rmw_service_info_t {
         source_timestamp: 0,
         received_timestamp: i64::try_from(received).unwrap_or(0),
         request_id: rmw_request_id_t {
-            writer_guid,
+            writer_guid: writer_guid(writer),
             sequence_number: number,
         },
     }

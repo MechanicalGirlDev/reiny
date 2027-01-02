@@ -120,8 +120,8 @@ exports! {
             topic_name: subscription.topic.as_ptr(),
             data: Box::into_raw(subscription).cast(),
             options: sys::rmw_subscription_options_t { ..*options },
-            can_loan_messages: false,
-            is_cft_enabled: false,
+            // SAFETY: the rest are flags, off: no loans, no content filter.
+            ..unsafe { std::mem::zeroed() }
         })))
     }
 
@@ -375,7 +375,7 @@ exports! {
     }
 
     fn rmw_take_event(event: *const sys::rmw_event_t, status: *mut c_void, taken: *mut bool) -> rmw_ret_t {
-        // Jazzy rmw/events_statuses/message_lost.h: two size_t fields, total then change.
+        // rmw/events_statuses/message_lost.h: two size_t fields, total then change.
         present(status, "event status")?;
         // SAFETY: ABI pointers; a message-lost event borrows its subscription.
         unsafe {

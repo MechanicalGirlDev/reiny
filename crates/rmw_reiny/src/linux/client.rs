@@ -9,7 +9,7 @@ use super::graph::Registration;
 use super::module::Module;
 use super::names::{Direction, Route};
 use super::node::node;
-use super::publisher::{because, c_gid, route};
+use super::publisher::{because, route};
 use super::qos;
 use super::sys::{self, rmw_client_t, rmw_node_t, rmw_qos_profile_t, rmw_ret_t};
 use super::waiting::Waitable;
@@ -23,7 +23,7 @@ pub(crate) struct Client {
     types: Types,
     /// All clients of the node for this service share it, and its order.
     out: Way,
-    calls: Arc<Calls>,
+    pub(crate) calls: Arc<Calls>,
 }
 
 handle!(rmw_client_t, Client, "client");
@@ -141,11 +141,6 @@ exports! {
         let servers = client.module.count_servers(client.name.to_str().unwrap_or_default());
         // SAFETY: null or writable.
         unsafe { put(available, "is_available", servers > 0) }
-    }
-
-    fn rmw_get_gid_for_client(client: *const rmw_client_t, to: *mut sys::rmw_gid_t) -> rmw_ret_t {
-        // SAFETY: null or a live client, and null or writable.
-        unsafe { put(to, "gid", c_gid(data(client)?.calls.gid)) }
     }
 
     fn rmw_client_request_publisher_get_actual_qos(

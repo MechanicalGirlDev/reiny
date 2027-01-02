@@ -30,7 +30,7 @@ fn helpers() -> Result<&'static Helpers> {
     static HELPERS: OnceLock<std::result::Result<Helpers, String>> = OnceLock::new();
     HELPERS
         .get_or_init(|| {
-            // SAFETY: these Jazzy symbols have the types checked above; the calling ROS has loaded librmw.
+            // SAFETY: these symbols have the types checked above; the calling ROS has loaded librmw.
             let load = || unsafe {
                 let rmw = RosLibrary::open("librmw.so")?;
                 Ok::<_, reiny_rmw_sys::LoadError>(Helpers(
@@ -264,7 +264,7 @@ unsafe fn infos(
             slot.node_name = duplicate(name, &*allocator)?;
             slot.node_namespace = duplicate(space, &*allocator)?;
             slot.topic_type = duplicate(&e.ty, &*allocator)?;
-            slot.endpoint_gid = e.gid;
+            slot.endpoint_gid = sys::stored(e.gid);
             slot.endpoint_type = if way == Publish {
                 sys::RMW_ENDPOINT_PUBLISHER
             } else {
@@ -378,5 +378,3 @@ count!(
     Module::count_subscriptions,
     false
 );
-count!(rmw_count_clients, Call, Module::count_clients, true);
-count!(rmw_count_services, Serve, Module::count_servers, true);

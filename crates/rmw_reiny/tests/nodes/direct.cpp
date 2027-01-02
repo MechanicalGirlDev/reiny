@@ -39,6 +39,8 @@
 #include <rcl_interfaces/srv/get_parameters.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 
+#include "distribution.h"
+
 using String = std_msgs::msg::String;
 
 static std::string directory, name;
@@ -193,8 +195,8 @@ static void errors()
   for (const char * topic : {"/text", "/back", "/rosout", "/unknown"}) {
     OK(rmw_count_publishers(node, topic, &count));
     OK(rmw_count_subscribers(node, topic, &count));
-    OK(rmw_count_clients(node, topic, &count));
-    OK(rmw_count_services(node, topic, &count));
+    SINCE_JAZZY(OK(rmw_count_clients(node, topic, &count)));
+    SINCE_JAZZY(OK(rmw_count_services(node, topic, &count)));
   }
   auto names = rcutils_get_zero_initialized_string_array();
   auto more = rcutils_get_zero_initialized_string_array();
@@ -299,7 +301,12 @@ static void refused(const char * what, rmw_ret_t ret)
 static void exceptions()
 {
   const auto nul = say(std::string("a\0b", 3));
+#ifdef HUMBLE  // its Fast CDR does not throw: the string ends at the NUL
+  OK(rmw_publish(text, &nul, nullptr));
+  hear("a");
+#else
   refused("NUL", rmw_publish(text, &nul, nullptr));
+#endif
   auto * descriptor = rcl_interfaces__msg__ParameterDescriptor__create();
   rcl_interfaces__msg__FloatingPointRange__Sequence__init(&descriptor->floating_point_range, 2);
   refused("bound", rmw_publish(limits, descriptor, nullptr));
@@ -398,11 +405,13 @@ static std::string show(const rmw_qos_profile_t & qos)
 static void qualities()
 {
   auto open = rmw_qos_profile_system_default;
-  auto best = rmw_qos_profile_best_available;
-  best.depth = 0;
-  best.history = RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT;
+  std::vector<rmw_qos_profile_t> profiles = {open};
+  SINCE_JAZZY(profiles.push_back(rmw_qos_profile_best_available));
+  profiles.back().depth = 0;
+  profiles.back().history = RMW_QOS_POLICY_HISTORY_SYSTEM_DEFAULT;
   rmw_qos_profile_t actual;
-  for (const auto * asked : {&open, &best}) {
+  for (const auto & profile : profiles) {
+    const auto * asked = &profile;
     for (const char * topic : {"/rosout", "/map", "/text"}) {
       MADE(publisher, rmw_create_publisher(node, TEXT, topic, asked, &PUBLISHER));
       OK(rmw_publisher_get_actual_qos(publisher, &actual));
@@ -415,9 +424,10 @@ static void qualities()
     note("qos", "/parameter_events " + show(actual));
     OK(rmw_destroy_subscription(node, subscription));
   }
-  for (const auto durability : {RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT,
-      RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL})
-  {
+  std::vector<rmw_qos_durability_policy_t> retained = {
+    RMW_QOS_POLICY_DURABILITY_SYSTEM_DEFAULT, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL};
+  SINCE_JAZZY(retained.push_back(RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE));
+  for (const auto durability : retained) {
     auto all = open;
     all.durability = durability;
     all.history = RMW_QOS_POLICY_HISTORY_KEEP_ALL;
@@ -512,10 +522,12 @@ static void services()
     {std::make_tuple("/ask", 2u, 1u), std::make_tuple("/serve", 1u, 1u),
       std::make_tuple("/text", 0u, 0u)})
   {
-    OK(rmw_count_clients(node, name, &count));
-    check(std::string("clients of ") + name + " " + std::to_string(count), count == clients);
-    OK(rmw_count_services(node, name, &count));
-    check(std::string("servers of ") + name + " " + std::to_string(count), count == servers);
+    SINCE_JAZZY(OK(rmw_count_clients(node, name, &count)));
+    SINCE_JAZZY(
+      check(std::string("clients of ") + name + " " + std::to_string(count), count == clients));
+    SINCE_JAZZY(OK(rmw_count_services(node, name, &count)));
+    SINCE_JAZZY(
+      check(std::string("servers of ") + name + " " + std::to_string(count), count == servers));
   }
   OK(rmw_count_publishers(node, "/serve", &count));
   check("a service is no topic", count == 0);
@@ -531,11 +543,11 @@ static void services()
     std::string(graph_types.names.data[0]) == "/ask" && graph_types.types[0].size == 1 &&
     std::string(graph_types.types[0].data[0]) == "std_srvs/srv/SetBool");
   OK(rmw_names_and_types_fini(&graph_types));
-  rmw_gid_t one, two;
-  OK(rmw_get_gid_for_client(client, &one));
-  OK(rmw_get_gid_for_client(other, &two));
-  OK(rmw_compare_gids_equal(&one, &two, &flag));
-  check("two clients have two gids", !flag);
+  SINCE_JAZZY(rmw_gid_t one, two);
+  SINCE_JAZZY(OK(rmw_get_gid_for_client(client, &one)));
+  SINCE_JAZZY(OK(rmw_get_gid_for_client(other, &two)));
+  SINCE_JAZZY(OK(rmw_compare_gids_equal(&one, &two, &flag)));
+  SINCE_JAZZY(check("two clients have two gids", !flag));
   rmw_qos_profile_t actual;
   OK(rmw_client_request_publisher_get_actual_qos(client, &actual));
   OK(rmw_client_response_subscription_get_actual_qos(client, &actual));
@@ -589,8 +601,13 @@ static void services()
   OK(rmw_send_request(client, &request, &number));
   take(info);
   response.message = std::string("a\0b", 3);
+#ifdef HUMBLE  // as in `exceptions`
+  OK(rmw_send_response(service, &info.request_id, &response));
+  hear(client, number, "a");
+#else
   check("NUL", rmw_send_response(service, &info.request_id, &response) == RMW_RET_ERROR);
   say_why("NUL in an answer");
+#endif
 
   // The client goes with its request open. The late answer harms nobody.
   OK(rmw_send_request(other, &request, &others));
@@ -643,8 +660,8 @@ static void services()
 
   // Without its service the port refuses, and a new service does not get old requests.
   OK(rmw_destroy_service(node, service));
-  OK(rmw_count_services(node, "/serve", &count));
-  check("no server", count == 0);
+  SINCE_JAZZY(OK(rmw_count_services(node, "/serve", &count)));
+  SINCE_JAZZY(check("no server", count == 0));
   OK(rmw_send_request(client, &request, &number));
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   MADE(next, rmw_create_service(node, SWITCH, "/serve", &qos));

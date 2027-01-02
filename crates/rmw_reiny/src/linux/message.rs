@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
-use std::mem::{offset_of, size_of};
 use std::sync::Mutex;
 
 use reiny_ros_map::{FieldKind, FieldShape, MessageShape, cdr_buffer_to_proto, proto_to_cdr};
@@ -23,8 +22,8 @@ use sys::rosidl_typesupport_introspection_c__MessageMembers as Members;
 // C and C++ describe a message with structs of the same layout, so one reader serves both.
 macro_rules! same_layout {
     ($c:ty, $cpp:ty: $($field:ident),+) => {
-        const _: () = assert!(size_of::<$c>() == size_of::<$cpp>()
-            $(&& offset_of!($c, $field) == offset_of!($cpp, $field))+);
+        const _: () = assert!(std::mem::size_of::<$c>() == std::mem::size_of::<$cpp>()
+            $(&& std::mem::offset_of!($c, $field) == std::mem::offset_of!($cpp, $field))+);
     };
 }
 same_layout!(Members, sys::rosidl_typesupport_introspection_cpp_MessageMembers:
@@ -61,23 +60,32 @@ impl Message {
     /// `support` is null or a message type support of a loaded message library, which stays
     /// loaded as long as the result is used.
     pub(crate) unsafe fn of(support: *const TypeSupport) -> Result<Self> {
+        present(support, "type support")?;
+        // SAFETY: a live type support by the caller's word, as are those found from it.
+        unsafe {
+            look_up(support, FASTRTPS)?;
+            let members = (*look_up(support, INTROSPECTION)?).data;
+            Self::new(members.cast(), support)
+        }
+    }
+
+    /// The type with this field list and a handle that the serialiser takes.
+    ///
+    /// # Safety
+    /// Both are null or of a loaded message library, as for [`Message::of`], and of one type.
+    pub(super) unsafe fn new(members: *const Members, support: *const TypeSupport) -> Result<Self> {
         // A type stays for the life of the process: a node that opens its endpoints again and
         // again must not leak one each time.
         static KNOWN: Mutex<BTreeMap<usize, &'static MessageType>> = Mutex::new(BTreeMap::new());
 
         present(support, "type support")?;
-        // SAFETY: a live type support by the caller's word, as are those found from it.
-        let members = unsafe {
-            look_up(support, &[FASTRTPS_C, FASTRTPS_CPP])?;
-            (*look_up(support, &[INTROSPECTION_C, INTROSPECTION_CPP])?).data
-        };
         present(members, "the field list of the type support")?;
         let mut known = lock(&KNOWN);
         let ty = if let Some(ty) = known.get(&members.addr()) {
             *ty
         } else {
-            // SAFETY: the data of an introspection handle is a field list, in C and in C++.
-            let ty: &'static _ = Box::leak(Box::new(unsafe { describe(members.cast()) }?));
+            // SAFETY: a field list by the caller's word, the same in C and in C++.
+            let ty: &'static _ = Box::leak(Box::new(unsafe { describe(members) }?));
             known.insert(members.addr(), ty);
             ty
         };
@@ -259,16 +267,20 @@ impl Drop for Buffer {
     }
 }
 
-const FASTRTPS_C: &CStr = c"rosidl_typesupport_fastrtps_c";
-const FASTRTPS_CPP: &CStr = c"rosidl_typesupport_fastrtps_cpp";
-const INTROSPECTION_C: &CStr = c"rosidl_typesupport_introspection_c";
-const INTROSPECTION_CPP: &CStr = c"rosidl_typesupport_introspection_cpp";
+pub(super) const FASTRTPS: &[&CStr] = &[
+    c"rosidl_typesupport_fastrtps_c",
+    c"rosidl_typesupport_fastrtps_cpp",
+];
+pub(super) const INTROSPECTION: &[&CStr] = &[
+    c"rosidl_typesupport_introspection_c",
+    c"rosidl_typesupport_introspection_cpp",
+];
 
 /// The handle of the first of `identifiers` that the message library offers.
 ///
 /// # Safety
 /// `support` is a live type support handle.
-unsafe fn look_up(
+pub(super) unsafe fn look_up(
     support: *const TypeSupport,
     identifiers: &[&CStr],
 ) -> Result<*const TypeSupport> {

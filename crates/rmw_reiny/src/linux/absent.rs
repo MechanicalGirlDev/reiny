@@ -2,8 +2,8 @@
 
 use std::ffi::{c_char, c_void};
 
-use super::ffi::{Fail, IDENTIFIER};
-use super::sys::{self, rmw_ret_t};
+use super::ffi::IDENTIFIER;
+use super::sys;
 
 #[unsafe(no_mangle)]
 extern "C" fn rmw_get_implementation_identifier() -> *const c_char {
@@ -20,17 +20,13 @@ extern "C" fn rmw_feature_supported(_feature: sys::rmw_feature_t) -> bool {
     false
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn rmw_event_type_is_supported(event: sys::rmw_event_type_t) -> bool {
-    event == sys::RMW_EVENT_MESSAGE_LOST
-}
-
 macro_rules! unsupported {
     ($($what:literal: $(fn $name:ident($($ty:ty),*);)+)+) => {$($(
-        const _: unsafe extern "C" fn($($ty),*) -> rmw_ret_t = sys::$name;
+        const _: unsafe extern "C" fn($($ty),*) -> $crate::linux::sys::rmw_ret_t =
+            $crate::linux::sys::$name;
         #[unsafe(no_mangle)]
-        extern "C" fn $name($(_: $ty),*) -> rmw_ret_t {
-            super::ffi::run(stringify!($name), || Err(Fail::unsupported($what)))
+        extern "C" fn $name($(_: $ty),*) -> $crate::linux::sys::rmw_ret_t {
+            $crate::linux::ffi::run(stringify!($name), || Err($crate::linux::ffi::Fail::unsupported($what)))
         }
     )+)+};
 }
@@ -46,7 +42,6 @@ type Info = *mut sys::rmw_message_info_t;
 type Filter = sys::rmw_subscription_content_filter_options_t;
 type Flows = *mut sys::rmw_network_flow_endpoint_array_t;
 type Callback = sys::rmw_event_callback_t;
-type Dynamic = *mut sys::rosidl_dynamic_typesupport_dynamic_data_t;
 
 unsupported! {
     "sizing a serialized message without a value":
@@ -72,13 +67,6 @@ unsupported! {
         Subscription, *mut *mut c_void, *mut bool, Info, ForSubscription
     );
     fn rmw_return_loaned_message_from_subscription(Subscription, *mut c_void);
-
-    "dynamic messages":
-    fn rmw_take_dynamic_message(Subscription, Dynamic, *mut bool, ForSubscription);
-    fn rmw_take_dynamic_message_with_info(Subscription, Dynamic, *mut bool, Info, ForSubscription);
-    fn rmw_serialization_support_init(
-        *const c_char, Allocator, *mut sys::rosidl_dynamic_typesupport_serialization_support_t
-    );
 
     "content filters":
     fn rmw_subscription_set_content_filter(*mut sys::rmw_subscription_t, *const Filter);

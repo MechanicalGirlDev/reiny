@@ -3,7 +3,7 @@
 
 use serde_json::json;
 
-use crate::deployment::{Deployment, Module, TEXT, kill, module};
+use crate::deployment::{Deployment, HUMBLE, Module, TEXT, kill, module};
 
 /// Run one part of `direct.cpp` and return its deployment when it is done and nothing was wrong.
 fn direct(mode: &'static str) -> Deployment {
@@ -34,13 +34,17 @@ fn direct(mode: &'static str) -> Deployment {
 fn an_exception_of_the_serialiser_is_an_error() {
     let refused = direct("exceptions").notes("direct", "refused");
     println!("{refused:#?}");
-    for (line, text) in refused.iter().zip([
+    let expected = [
         "cannot serialize a std_msgs.msg.String: The string contains null characters",
         "cannot serialize a rcl_interfaces.msg.ParameterDescriptor: ROS gives no reason; a sequence",
-    ]) {
+    ];
+    // The Fast CDR of Humble does not throw for a NUL: it sends the text before it, which
+    // `direct.cpp` checks. That a throw is caught is then shown by the unit test of `shim` only.
+    let expected = &expected[usize::from(HUMBLE)..];
+    for (line, text) in refused.iter().zip(expected) {
         assert!(line.contains(text), "{line}");
     }
-    assert_eq!(refused.len(), 2);
+    assert_eq!(refused.len(), expected.len());
 }
 
 /// Every exported function that can succeed without a service or an event.
@@ -73,10 +77,13 @@ fn the_actual_qos_is_concrete() {
         format!("/text {inside}"),
         format!("/parameter_events {inside}"),
     ];
-    assert_eq!(
-        deployment.notes("direct", "qos"),
+    // "System default" and, which Humble does not have, "best available".
+    let asked = if HUMBLE {
+        of_one.to_vec()
+    } else {
         [&of_one[..], &of_one].concat()
-    );
+    };
+    assert_eq!(deployment.notes("direct", "qos"), asked);
     let refused = deployment.notes("direct", "keep-all");
     assert!(
         refused[0].contains("use keep last with depth 1"),
@@ -117,7 +124,13 @@ fn a_node_that_saves_work_without_readers_is_heard() {
         counts().last().is_some_and(|last| last == "1 1")
     });
     let refused = deployment.notes("talker", "refused");
-    assert!(refused[0].contains("std_msgs.msg.String"), "{refused:?}");
+    // Humble sends the text before the NUL.
+    let expected = if HUMBLE {
+        "accepted"
+    } else {
+        "std_msgs.msg.String"
+    };
+    assert!(refused[0].contains(expected), "{refused:?}");
     let before = counts().len();
     kill(deployment.pid("talker"));
     deployment.eventually("none, and one again", || {

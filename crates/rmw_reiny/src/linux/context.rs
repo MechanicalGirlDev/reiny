@@ -90,23 +90,21 @@ unsafe fn copy_options(from: *const rmw_init_options_t) -> Result<rmw_init_optio
         let mut allocator = copy_allocator(&(*from).allocator)?;
         let mut to = rmw_init_options_t {
             security_options: (ros.rmw_get_zero_initialized_security_options)(),
-            discovery_options: (ros.rmw_get_zero_initialized_discovery_options)(),
             enclave: std::ptr::null_mut(),
             allocator: copy_allocator(&allocator)?,
             ..from.read()
         };
         let copied = (|| {
+            // First: until then `to` has the pointers of `from` here.
+            helped(
+                sys::copy_discovery(ros, from, &raw mut allocator, &raw mut to),
+                "copy the discovery options",
+            )?;
             let security = &raw const (*from).security_options;
             let to_security = &raw mut to.security_options;
             helped(
                 (ros.rmw_security_options_copy)(security, &raw const allocator, to_security),
                 "copy the security options",
-            )?;
-            let discovery = &raw const (*from).discovery_options;
-            let to_discovery = &raw mut to.discovery_options;
-            helped(
-                (ros.rmw_discovery_options_copy)(discovery, &raw mut allocator, to_discovery),
-                "copy the discovery options",
             )?;
             if !(*from).enclave.is_null() {
                 to.enclave = (ros.rcutils_strdup)((*from).enclave, copy_allocator(&allocator)?);
@@ -136,13 +134,7 @@ unsafe fn free_options(options: *mut rmw_init_options_t) -> Result<()> {
         }
         let security = &raw mut (*options).security_options;
         let security = (ros.rmw_security_options_fini)(security, &raw const allocator);
-        // Options that were copied from none have no allocator of their own.
-        let discovery = &raw mut (*options).discovery_options;
-        let discovery = if (*discovery).static_peers.is_null() {
-            sys::RMW_RET_OK
-        } else {
-            (ros.rmw_discovery_options_fini)(discovery)
-        };
+        let discovery = sys::free_discovery(ros, options);
         options.write((ros.rmw_get_zero_initialized_init_options)());
         helped(security, "free the security options")?;
         helped(discovery, "free the discovery options")
@@ -162,20 +154,18 @@ exports! {
             if !(*options).implementation_identifier.is_null() {
                 return Err(Fail::invalid("the init options are not zero-initialized"));
             }
-            let mut discovery_options = (ros.rmw_get_zero_initialized_discovery_options)();
-            let discovery = &raw mut discovery_options;
-            helped(
-                (ros.rmw_discovery_options_init)(discovery, 0, &raw mut allocator),
-                "initialize the discovery options",
-            )?;
-            options.write(rmw_init_options_t {
+            let mut filled = rmw_init_options_t {
                 implementation_identifier: IDENTIFIER.as_ptr(),
                 domain_id: sys::RMW_DEFAULT_DOMAIN_ID,
                 security_options: (ros.rmw_get_default_security_options)(),
-                discovery_options,
-                allocator,
+                allocator: copy_allocator(&allocator)?,
                 ..(ros.rmw_get_zero_initialized_init_options)()
-            });
+            };
+            helped(
+                sys::init_discovery(ros, &raw mut filled, &raw mut allocator),
+                "initialize the discovery options",
+            )?;
+            options.write(filled);
         }
         Ok(())
     }
