@@ -86,20 +86,28 @@ modules:
   viewer: {source: viewer, provider: ros, undeclared_topics: open}
 ```
 
-An undeclared subscription hears **every source** with the matching name and type in the domain.
+**A node that drives motors must declare its command topics and stay strict.** An undeclared
+subscription hears **every source** with the matching name and type in the domain.
+
 Only a single-segment name also reads declared ports. `/scan` reads both `.scan` and `scan`.
 Graph aliases for declared ports, such as `/<namespace>/scan`, are not names you can subscribe to
 for those ports. Graph counts and endpoint info for open `/scan` do not include the declared
-`scan` ports it hears. A node that drives motors must declare its command topics and stay strict. An open publication
-never enters another module's declared input. Open topics appear in the graph under their absolute
-ROS names, with the publishing or subscribing module as the node.
+`scan` ports it hears. An open publication never enters another module's declared input. Open
+topics appear in the graph under their absolute ROS names, with the publishing or subscribing
+module as the node.
 
 Open mode allows only topics. Undeclared services and clients are refused. `/rosout`,
 `/parameter_events` and parameter services still stay inside the process unless declared.
-Open topics are volatile. A transient-local request on an undeclared topic is refused. If your
-node publishes `/tf_static`, declare it with `retention: last`. An open subscription gets no
-retained value, even from a declared output. Sends drop rather than block when congested.
+Open topics are volatile. A transient-local request on an undeclared topic is refused. A node
+that publishes `/tf_static` must declare it with `retention: last`. A node that listens to it, such
+as a viewer, must declare it with `replay: last` and be wired to that output. An open subscription
+gets no retained value, even from a declared output. Sends drop rather than block when congested.
 An open endpoint that cannot be created fails that call without changing readiness.
+
+If one process holds several rclcpp nodes, use `use_intra_process_comms` for all of them or for none
+on an open topic. An intra-process subscription silently loses the messages of a publisher in the
+same process without it, as soon as the process also has an intra-process publisher on that topic:
+both have the same gid. Other processes still receive everything.
 
 ## Services
 

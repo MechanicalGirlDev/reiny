@@ -488,11 +488,11 @@ impl Deployment {
         .collect()
     }
 
-    /// What `@schema` of `endpoint` answers for `ty`.
     pub(crate) fn router(&self) -> &zenoh::Session {
         &self.router
     }
 
+    /// What `@schema` of `endpoint` answers for `ty`.
     pub(crate) fn described(&self, endpoint: &str, ty: &str) -> Vec<u8> {
         let key = format!("reiny/v3/{0}/{0}/{endpoint}/@schema/{ty}", self.name);
         let reply = self.router.get(&key).wait().unwrap().recv();
