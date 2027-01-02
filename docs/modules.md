@@ -433,7 +433,7 @@ values instead of inferring support from the version string alone.
 For this CLI, `reiny capabilities --json` returns:
 
 ```json
-{"reiny_version":"0.13.2","prepare_protocol":1,"prepared_file":3,"apply_protocol":1,"build_kinds":["cargo"],"controlled_apply":true}
+{"reiny_version":"0.14.0","prepare_protocol":1,"prepared_file":3,"apply_protocol":1,"build_kinds":["cargo"],"controlled_apply":true}
 ```
 
 The prepared output must be new; Reiny does not replace an existing file.

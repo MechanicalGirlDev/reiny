@@ -16,9 +16,9 @@ categories = ["network-programming", "asynchronous"]
 conformance = ["reiny-engine/conformance"]
 
 [dependencies]
-reiny-core = { path = "../reiny-core", version = "0.13.2", features = ["bindings"] }
-reiny-engine = { path = "../reiny-engine", version = "0.13.2" }
-reiny-macros = { path = "../reiny-macros", version = "0.13.2" }
+reiny-core = { path = "../reiny-core", version = "0.14.0", features = ["bindings"] }
+reiny-engine = { path = "../reiny-engine", version = "0.14.0" }
+reiny-macros = { path = "../reiny-macros", version = "0.14.0" }
 prost = { workspace = true }
 # Bounded queue of an RPC server's requests.
 flume = "0.12"
