@@ -3,7 +3,6 @@
 use std::fs;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 use crate::deployment::{Deployment, TEXT, built, module};
 
@@ -69,19 +68,8 @@ fn probe(mode: &'static str, note: &str) -> Vec<String> {
         .with_file_name("notes")
         .join("writer.go");
     fs::write(gate, "send").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        let result = deployment.notes("reader", note);
-        if !result.is_empty() {
-            return result;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no {note} from {mode}\n{}",
-            deployment.logs()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    deployment.eventually(note, || !deployment.notes("reader", note).is_empty());
+    deployment.notes("reader", note)
 }
 
 #[test]
