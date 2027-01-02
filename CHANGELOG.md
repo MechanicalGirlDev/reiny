@@ -1,11 +1,66 @@
 # Changelog
 
-## Unreleased
+## 0.14.0 - 2027-01-02
+
+An unchanged ROS 2 Jazzy node, rclcpp or rclpy, can run as a module of a deployment. This is
+experimental. Manifests without ROS leaves need no change.
+
+### Before you update
+
+Coming from 0.12.5 or before, follow the steps of 0.13.0 below instead, with this release in
+place of 0.13.0. Its step about `ulimit -n` is then needed only if the hard limit is too low: the
+owner raises the soft one itself. Coming from 0.13.0, 0.13.1 or 0.13.2:
+
+1. Bring the robot to a safe posture, then stop every deployment with `reiny stop`.
+2. Update the CLI.
+3. Build every component host of the deployment again with reiny 0.14.0: write the new version in
+   its `Cargo.toml`, `cargo update` alone stays on 0.13. Those in Python need the
+   `component_process_protocol.py` of this release. An owner accepts only hosts of exactly its
+   own release. Modules built with 0.13.0 or later can stay. A program that owns component hosts
+   itself (`ProcessStepOwner`) and those hosts stay on one release: leave both, or build both
+   again.
+4. Make prepared files again with `reiny prepare`: one from an older release is refused. Make
+   bundles again with `reiny bundle`: a bundle carries its own launcher.
+5. `reiny apply`.
+
+### Breaking changes
+
+- Rust code that builds `reiny_launch::RunSpec` or `reiny_core::bindings::Leaf` itself: both have
+  a new field `ros`; write `ros: None`.
+
+### Added
+
+- `rmw_reiny` (experimental), a ROS 2 middleware for Jazzy on Linux: topics, services, readiness
+  and stop, over zenoh. It is not on crates.io: build it from the source of this release, see
+  [its README](crates/rmw_reiny/README.md).
+- The leaf key `ros:` gives the absolute ROS name of each port, and the launcher then starts the
+  node with `rmw_reiny`. Versions before 0.14.0 refuse such a manifest. `undeclared_topics: open`
+  is accepted where the root manifest calls a ROS leaf, but `rmw_reiny` refuses it at the start of
+  the node for now.
+- `reiny-ros-map` maps the shapes of ROS messages and converts between CDR and protobuf without a
+  ROS installation. `cdr_buffer_to_proto` also takes a buffer that goes on behind the message, as
+  those of `rmw_serialize` from `rmw_fastrtps_cpp` can. The mapping can still change while the ROS
+  support is experimental.
+- `reiny-rmw-sys` has the ROS 2 Jazzy ABI bindings and loads the ROS libraries at run time.
 
 ### Fixed
 
-- `reiny apply` no longer misses the line about a leftover process that ended just before the
-  deployment became ready. It could be absent on the terminal; `.reiny/owner.log` had it.
+- After a line about a leftover process, `reiny apply` waits a moment for the last one when the
+  deployment gets ready. That line could be absent on the terminal; `.reiny/owner.log` had it.
+
+### Known limits
+
+Those of 0.13.2 stay. For ROS leaves, the README of `rmw_reiny` has the whole list. Above all:
+
+- **A motor needs a timeout on the age of its commands.** What a ROS node publishes after the
+  stop is lost, and a request or message sent just before its process ends can be lost too,
+  without a log line.
+- **A request for a motor needs a deadline that the server checks.** One that waits is carried out
+  when the server gets to it, even if its caller gave up long ago.
+- A failed service call reaches the caller only as a missing answer: use a timeout of your own.
+- A new request that arrives just after a node has destroyed and created a service again can be
+  refused.
+- Not tried: a real robot, AArch64, discovery by multicast, the real `image_transport`.
 
 ## 0.13.2 - 2027-01-01
 

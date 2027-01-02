@@ -1,0 +1,14 @@
+syntax = "proto3";
+package sensor_msgs.msg;
+
+import "std_msgs.proto";
+
+message Image {
+  std_msgs.msg.Header header = 1;
+  uint32 height = 2;
+  uint32 width = 3;
+  string encoding = 4;
+  uint32 is_bigendian = 5;
+  uint32 step = 6;
+  bytes data = 7;
+}

@@ -3256,7 +3256,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "reiny"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "flume 0.12.0",
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-build"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "heck",
@@ -3295,7 +3295,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-cli"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-core"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "prost",
  "serde",
@@ -3337,7 +3337,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-engine"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "prost",
@@ -3347,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-engine-iceoryx2"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "iceoryx2",
@@ -3362,7 +3362,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-engine-link"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "prost",
@@ -3377,7 +3377,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-engine-zenoh"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "flume 0.12.0",
@@ -3396,7 +3396,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-ffi"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "prost",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-launch"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "getrandom 0.4.4",
@@ -3437,7 +3437,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-link"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "cobs 0.5.1",
  "crc",
@@ -3451,7 +3451,7 @@ dependencies = [
 
 [[package]]
 name = "reiny-macros"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3459,8 +3459,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "reiny-rmw-sys"
+version = "0.14.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
+name = "reiny-ros-map"
+version = "0.14.0"
+dependencies = [
+ "prost",
+ "prost-reflect",
+ "prost-types",
+ "protoc-bin-vendored",
+ "reiny-build",
+ "serde_json",
+]
+
+[[package]]
 name = "reiny-ros2"
-version = "0.13.2"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "prost",
@@ -3496,6 +3515,30 @@ checksum = "8d3e7aa0a681b232e7cd7f856a53b10603df88ca74b79a8d8088845185492e35"
 dependencies = [
  "array-init",
  "crossbeam",
+]
+
+[[package]]
+name = "rmw_reiny"
+version = "0.14.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "libc",
+ "prost",
+ "protoc-bin-vendored",
+ "reiny",
+ "reiny-build",
+ "reiny-core",
+ "reiny-engine-zenoh",
+ "reiny-rmw-sys",
+ "reiny-ros-map",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zenoh",
 ]
 
 [[package]]

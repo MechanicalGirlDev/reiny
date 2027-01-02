@@ -8,6 +8,9 @@ use super::{
     PreparedModule, Result, replace_json,
 };
 
+const ROS_MODULE_ENV: &str = "REINY_ROS_MODULE";
+const RMW_IMPLEMENTATION_ENV: &str = "RMW_IMPLEMENTATION";
+
 /// Read by the SDK, as `<owner>:<nanoseconds>` on the owner's monotonic clock: a stop request of
 /// this owner that is older was meant for an earlier process.
 const SPAWNED_ENV: &str = "REINY_SPAWNED";
@@ -93,12 +96,6 @@ impl ProcessLauncher {
         command
             .current_dir(&node.module_dir)
             .args(&node.run.args)
-            .arg("--name")
-            .arg(&node.namespace)
-            .arg("--domain")
-            .arg(domain)
-            .arg("--module-bindings")
-            .arg(&bindings_path)
             .env("REINY_MODULE_REPORT", &report_path)
             .env("REINY_BUNDLE_DIR", &node.bundle_dir)
             .env_remove("REINY_CONFIG_DIR")
@@ -108,15 +105,7 @@ impl ProcessLauncher {
         if let Some(directory) = &node.config_dir {
             command.env("REINY_CONFIG_DIR", directory);
         }
-        if let Some(config) = &node.run.config {
-            command.arg("--config").arg(config);
-        }
-        if let Some(engine) = engine {
-            command.arg("--engine").arg(engine);
-        }
-        if let Some(config) = &node.engine_config {
-            command.arg("--engine-config").arg(config);
-        }
+        module_startup(&mut command, node, domain, engine, &bindings_path)?;
         // The owner may itself have been started by a process that has one.
         match spawned(owner) {
             Some(spawned) => command.env(SPAWNED_ENV, spawned),
@@ -166,6 +155,69 @@ impl ProcessLauncher {
     ) -> Result<OwnedProcess> {
         OwnedProcess::spawn(command, observation, Arc::clone(&self.runtime))
     }
+}
+
+fn module_startup(
+    command: &mut Command,
+    node: &PreparedModule,
+    domain: &str,
+    engine: Option<&str>,
+    bindings: &std::path::Path,
+) -> Result<()> {
+    use std::path::Path;
+
+    withhold_ros_module(command);
+    if let Some(ros) = &node.run.ros {
+        #[derive(serde::Serialize)]
+        struct Settings<'a> {
+            version: u32,
+            domain: &'a str,
+            name: &'a str,
+            bindings: &'a Path,
+            engine: &'a str,
+            engine_config: Option<&'a Path>,
+            #[serde(flatten)]
+            ros: &'a crate::modules::RosModule,
+        }
+        let path = bindings.with_file_name("ros.json");
+        let settings = Settings {
+            version: 1,
+            domain,
+            name: &node.namespace,
+            bindings,
+            engine: engine.context("a ROS leaf needs a deployment engine")?,
+            engine_config: node.engine_config.as_deref(),
+            ros,
+        };
+        replace_json(&path, &settings)?;
+        command
+            .env(RMW_IMPLEMENTATION_ENV, "rmw_reiny")
+            .env(ROS_MODULE_ENV, path);
+        return Ok(());
+    }
+    command
+        .arg("--name")
+        .arg(&node.namespace)
+        .arg("--domain")
+        .arg(domain)
+        .arg("--module-bindings")
+        .arg(bindings);
+    if let Some(config) = &node.run.config {
+        command.arg("--config").arg(config);
+    }
+    if let Some(engine) = engine {
+        command.arg("--engine").arg(engine);
+    }
+    if let Some(config) = &node.engine_config {
+        command.arg("--engine-config").arg(config);
+    }
+    Ok(())
+}
+
+/// The settings of a ROS leaf are for that process only; the owner may have been started by one.
+/// `RMW_IMPLEMENTATION` stays: it is the user's choice for modules that use ROS themselves.
+pub(in crate::deployment) fn withhold_ros_module(command: &mut Command) {
+    command.env_remove(ROS_MODULE_ENV);
 }
 
 pub(super) struct OwnedProcess {

@@ -416,3 +416,35 @@ fn bundling_warns_if_an_earlier_bundle_is_copied_with_a_leaf() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn a_ros_leaf_keeps_its_topic_table_and_permissions_in_a_bundle_and_prepared_file() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path().join("original");
+    write(
+        &root.join("deployment.yaml"),
+        "version: 5\ndeployment: d\nengine: zenoh\nproviders: {built: {bin_dir: installed}}\n\
+         modules: {leaf: {source: leaf, undeclared_topics: open}}\n",
+    )?;
+    let worker = root.join("installed/worker");
+    write(&worker, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755))?;
+    write(
+        &root.join("leaf/main.yaml"),
+        "version: 5\nimpl: {bin: worker}\nout: {value: p.Value}\nros: {/actual/topic: value}\n",
+    )?;
+    let output = workspace.path().join("bundled");
+    bundle::bundle(&root, &output, None, false)?;
+    std::fs::rename(&root, workspace.path().join("gone"))?;
+    let prepared = DeploymentPlan::load(&output, false)?.prepare()?;
+    let file = workspace.path().join("prepared.json");
+    prepared.write_file(&file)?;
+    let loaded = reiny_launch::PreparedDeployment::load_file(&file)?;
+    let run = serde_json::to_value(&loaded.nodes[0].run)?;
+    assert_eq!(
+        run["ros"]["topics"],
+        serde_json::json!({"/actual/topic": "value"})
+    );
+    assert_eq!(run["ros"]["undeclared_topics"], "open");
+    Ok(())
+}

@@ -1,0 +1,11 @@
+syntax = "proto3";
+package std_srvs.srv;
+
+message SetBool_Request {
+  bool data = 1;
+}
+
+message SetBool_Response {
+  bool success = 1;
+  string message = 2;
+}

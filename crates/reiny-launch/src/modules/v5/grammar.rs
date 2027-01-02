@@ -93,6 +93,14 @@ pub(super) struct Call {
     pub(super) args: Option<Vec<String>>,
     #[serde(default)]
     pub(super) engine_config: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) undeclared_topics: Option<Open>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Open {
+    Open,
 }
 
 fn parse_error(path: &Path) -> impl Fn(serde_yaml::Error) -> ModuleError {

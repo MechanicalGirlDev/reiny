@@ -12,8 +12,11 @@ members = [
     "crates/reiny-link",
     "crates/reiny-engine-link",
     "crates/reiny-engine-iceoryx2",
+    "crates/reiny-rmw-sys",
     "crates/reiny-ros2",
+    "crates/reiny-ros-map",
     "crates/reiny-ffi",
+    "crates/rmw_reiny",
 ]
 # Everyday SDK, CLI, and codegen development. Supporting libraries are built as
 # dependencies; select their own tests or integrations with `-p` or `--workspace`.
@@ -30,7 +33,7 @@ default-members = [
 exclude = ["examples"]
 
 [workspace.package]
-version = "0.13.2"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
