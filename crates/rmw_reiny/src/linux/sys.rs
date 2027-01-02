@@ -11,6 +11,8 @@
 //! functions added                  -                       `jazzy`     `jazzy`, `lyrical`
 //! ```
 
+use reiny_rmw_sys::{LoadError, RosLibrary};
+
 use super::ffi::Result;
 use super::message::Message;
 use super::ports::Gid;
@@ -21,6 +23,31 @@ pub(crate) use reiny_rmw_sys::humble::*;
 pub(crate) use reiny_rmw_sys::jazzy::*;
 #[cfg(feature = "lyrical")]
 pub(crate) use reiny_rmw_sys::lyrical::*;
+
+pub(crate) const BUILT_FOR: &str = if cfg!(feature = "humble") {
+    "Humble"
+} else if cfg!(feature = "jazzy") {
+    "Jazzy"
+} else {
+    "Lyrical"
+};
+
+/// The distribution of the installed ROS, told by what each has added to `librmw`. In another than
+/// [`BUILT_FOR`] the structs have other sizes, and the first call would write past them.
+///
+/// # Safety
+/// As for [`RosLibrary::open`].
+pub(crate) unsafe fn running() -> std::result::Result<&'static str, LoadError> {
+    // SAFETY: passed on. The functions are only looked up.
+    let rmw = unsafe { RosLibrary::open("librmw.so") }?;
+    // SAFETY: as above.
+    let has = |name| unsafe { rmw.symbol::<unsafe extern "C" fn()>(name) }.is_ok();
+    Ok(match () {
+        () if has(c"rmw_enclave_options_copy") => "Lyrical",
+        () if has(c"rmw_discovery_options_init") => "Jazzy",
+        () => "Humble",
+    })
+}
 
 /// A gid as ROS stores it. What Humble has room for beyond ours stays zero.
 pub(crate) fn stored(gid: Gid) -> [u8; RMW_GID_STORAGE_SIZE as usize] {
