@@ -119,6 +119,9 @@ fn stop_with_sigint_ignored() {
             module("native", "native-ignoring", "talk").talks(),
         ]);
         let rows: [(&str, &[&str]); 1] = [("native", &["py", "cpp", "bare"])];
+        // Opening the last port can report ready before rclpy creates its timer or executor.
+        // This test stops a spinning node; interrupting startup is tested separately.
+        wait_for(&deployment, "spinning", &["py"]);
         compare("SIGINT ignored", &deployment, end, &rows);
         cleaned_up(&deployment, &["py", "cpp", "native"]);
     }

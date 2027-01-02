@@ -68,6 +68,8 @@ def talk(node):
 
     def tick():
         n = state["n"] = state["n"] + 1
+        if n == 1:
+            note("spinning")
         for topic, (_, make) in TYPES.items():
             # The image is large, and debug builds are slow.
             if topic != "image" or n % 10 == 0:
