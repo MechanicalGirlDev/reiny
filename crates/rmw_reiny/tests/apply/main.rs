@@ -8,11 +8,13 @@
 ))]
 #![allow(clippy::expect_used, clippy::unwrap_used)] // tests may fail by panicking
 
+mod bag;
 mod deployment;
 mod graph;
 mod interface;
 mod open;
 mod open_review;
+mod serialized;
 mod services;
 mod stop;
 

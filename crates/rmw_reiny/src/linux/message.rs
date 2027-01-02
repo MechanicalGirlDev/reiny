@@ -15,6 +15,7 @@ use reiny_ros_map::{FieldKind, FieldShape, MessageShape, cdr_buffer_to_proto, pr
 use super::ffi::{Fail, Result, error_text, present, reset_error, ros, string};
 use super::waiting::lock;
 use super::{shim, sys};
+use sys::rmw_serialized_message_t as Serialized;
 use sys::rosidl_message_type_support_t as TypeSupport;
 use sys::rosidl_typesupport_introspection_c__MessageMember as Member;
 use sys::rosidl_typesupport_introspection_c__MessageMembers as Members;
@@ -101,10 +102,15 @@ impl Message {
                 },
             });
             let to = (&raw mut buffer.0).cast();
-            self.convert(ros.rmw_serialize as *const c_void, message, to, "serialize")?;
-            let bytes = std::slice::from_raw_parts(buffer.0.buffer, buffer.0.buffer_length);
-            cdr_buffer_to_proto(&self.ty.shape, bytes)
-                .map_err(|error| Fail::error(error.to_string()))
+            convert(
+                ros.rmw_serialize as _,
+                message,
+                self.support,
+                to,
+                "serialize",
+                &self.ty.name,
+            )?;
+            self.cdr_to_payload(bytes(&buffer.0)?)
         }
     }
 
@@ -112,8 +118,7 @@ impl Message {
     /// `message` points to an initialized ROS message of this type that nobody else uses.
     pub(crate) unsafe fn decode(self, payload: &[u8], message: *mut c_void) -> Result<()> {
         let ros = ros()?;
-        let mut cdr = proto_to_cdr(&self.ty.shape, payload)
-            .map_err(|error| Fail::error(error.to_string()))?;
+        let mut cdr = self.payload_to_cdr(payload)?;
         // SAFETY: as in `encode`. The view of `cdr` is only read, and never given back.
         unsafe {
             let view = sys::rmw_serialized_message_t {
@@ -123,42 +128,112 @@ impl Message {
                 allocator: (ros.rcutils_get_default_allocator)(),
             };
             let from = (&raw const view).cast();
-            self.convert(
+            convert(
                 ros.rmw_deserialize as *const c_void,
                 from,
+                self.support,
                 message,
                 "deserialize",
+                &self.ty.name,
             )
         }
     }
 
-    /// # Safety
-    /// `function` is `rmw_serialize` or `rmw_deserialize`, with its arguments for this type.
-    unsafe fn convert(
-        self,
-        function: *const c_void,
-        from: *const c_void,
-        to: *mut c_void,
-        what: &str,
-    ) -> Result<()> {
-        // SAFETY: passed on.
-        let failed = match unsafe { shim::convert(function, from, self.support, to) } {
-            Ok(sys::RMW_RET_OK) => None,
-            // The C code of a message only prints that a sequence exceeds its bound.
-            Ok(_) => Some(error_text().unwrap_or_else(|| {
-                "ROS gives no reason; a sequence or string longer than its bound is one".into()
-            })),
-            Err(thrown) => Some(thrown),
-        };
-        // They leave a text behind also when they succeed: with a C++ type they look for C first.
-        reset_error();
-        match failed {
-            None => Ok(()),
-            Some(why) => Err(Fail::error(format!(
-                "cannot {what} a {}: {why}",
-                self.ty.name
-            ))),
+    pub(super) fn cdr_to_payload(self, bytes: &[u8]) -> Result<Vec<u8>> {
+        cdr_buffer_to_proto(&self.ty.shape, bytes).map_err(|error| Fail::error(error.to_string()))
+    }
+
+    pub(super) fn payload_to_cdr(self, payload: &[u8]) -> Result<Vec<u8>> {
+        proto_to_cdr(&self.ty.shape, payload).map_err(|error| Fail::error(error.to_string()))
+    }
+}
+
+/// The buffer is initialized by the caller; only the logical CDR length is read.
+/// SAFETY: `buffer` points to that many readable bytes when nonempty.
+pub(super) unsafe fn bytes(buffer: &Serialized) -> Result<&[u8]> {
+    if buffer.buffer_length > buffer.buffer_capacity || buffer.buffer_length > isize::MAX as usize {
+        return Err(Fail::invalid("serialized length exceeds buffer capacity"));
+    }
+    if buffer.buffer_length == 0 {
+        return Ok(&[]);
+    }
+    present(buffer.buffer, "serialized buffer")?;
+    // SAFETY: the caller owns this buffer; its length and non-null pointer were checked.
+    Ok(unsafe { std::slice::from_raw_parts(buffer.buffer, buffer.buffer_length) })
+}
+
+/// SAFETY: `buffer` is an initialized rcutils array, exclusively borrowed by the caller.
+pub(super) unsafe fn store(buffer: &mut Serialized, cdr: &[u8]) -> Result<()> {
+    if cdr.len() > buffer.buffer_capacity {
+        let ros = ros()?;
+        // SAFETY: rcutils owns the resize contract and uses the buffer's allocator.
+        let code = unsafe { (ros.rcutils_uint8_array_resize)(buffer, cdr.len()) };
+        if code != sys::RMW_RET_OK {
+            return Err(Fail {
+                code,
+                text: error_text().unwrap_or_else(|| "cannot grow serialized buffer".into()),
+            });
         }
+    }
+    present(buffer.buffer, "serialized buffer")?;
+    // SAFETY: the buffer has enough capacity and is disjoint from this CDR vector.
+    unsafe { std::ptr::copy_nonoverlapping(cdr.as_ptr(), buffer.buffer, cdr.len()) };
+    buffer.buffer_length = cdr.len();
+    Ok(())
+}
+
+exports! {
+    fn rmw_serialize(message: *const c_void, support: *const TypeSupport, buffer: *mut Serialized) -> sys::rmw_ret_t {
+        present(message, "ROS message")?;
+        present(support, "type support")?;
+        present(buffer, "serialized message")?;
+        // SAFETY: as specified by the RMW ABI; no context or introspection is needed.
+        unsafe { convert(ros()?.rmw_serialize as _, message, support, buffer.cast(), "serialize", "ROS message") }
+    }
+
+    fn rmw_deserialize(buffer: *const Serialized, support: *const TypeSupport, message: *mut c_void) -> sys::rmw_ret_t {
+        present(buffer, "serialized message")?;
+        present(support, "type support")?;
+        present(message, "ROS message")?;
+        // SAFETY: buffers and message follow the RMW ABI; reject malformed buffer metadata.
+        unsafe {
+            if bytes(&*buffer)?.is_empty() {
+                return Err(Fail::invalid("empty serialized message"));
+            }
+            convert(ros()?.rmw_deserialize as _, buffer.cast(), support, message, "deserialize", "ROS message")
+        }
+    }
+}
+
+/// SAFETY: `function` is Fast DDS `rmw_serialize` or `rmw_deserialize`, with its ABI arguments.
+unsafe fn convert(
+    function: *const c_void,
+    from: *const c_void,
+    support: *const TypeSupport,
+    to: *mut c_void,
+    what: &str,
+    ty: &str,
+) -> Result<()> {
+    // SAFETY: passed on to the exception boundary.
+    let failed = match unsafe { shim::convert(function, from, support, to) } {
+        Ok(sys::RMW_RET_OK) => None,
+        // The C code of a message only prints that a sequence exceeds its bound.
+        Ok(code) => Some((
+            code,
+            error_text().unwrap_or_else(|| {
+                "ROS gives no reason; a sequence or string longer than its bound is one".into()
+            }),
+        )),
+        Err(thrown) => Some((sys::RMW_RET_ERROR, thrown)),
+    };
+    // They leave a text behind also when they succeed: with a C++ type they look for C first.
+    reset_error();
+    match failed {
+        None => Ok(()),
+        Some((code, why)) => Err(Fail {
+            code,
+            text: format!("cannot {what} a {ty}: {why}"),
+        }),
     }
 }
 

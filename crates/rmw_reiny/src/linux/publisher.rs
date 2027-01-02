@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::ffi::{Fail, IDENTIFIER, Result, c_string, data, ours, present, put, string};
 use super::graph::Registration;
-use super::message::Message;
+use super::message::{Message, bytes};
 use super::module::Module;
 use super::names::{self, Direction, Route};
 use super::node::{Node, node};
@@ -135,19 +135,19 @@ exports! {
         message: *const c_void,
         _allocation: *mut sys::rmw_publisher_allocation_t,
     ) -> rmw_ret_t {
-        // SAFETY: null or a live publisher.
-        let publisher = unsafe { data(publisher)? };
         present(message, "ROS message")?;
-        if let Some((module, ty, output)) = &publisher.bus {
-            module.ensure_same_process()?;
-            // SAFETY: a message of the type that this publisher was created with.
-            let payload = unsafe { ty.encode(message)? };
-            match output {
-                Sending::Declared(output) => output.publisher.send(payload)?,
-                Sending::Open(output) => output.send(payload, ty.ty)?,
-            }
-        }
-        Ok(())
+        // SAFETY: a live publisher and a message of the type it was created with.
+        unsafe { data(publisher)?.send(|ty| ty.encode(message)) }
+    }
+
+    fn rmw_publish_serialized_message(
+        publisher: *const rmw_publisher_t,
+        message: *const sys::rmw_serialized_message_t,
+        _allocation: *mut sys::rmw_publisher_allocation_t,
+    ) -> rmw_ret_t {
+        present(message, "serialized message")?;
+        // SAFETY: a live publisher and a serialized buffer owned by the caller.
+        unsafe { data(publisher)?.send(|ty| ty.cdr_to_payload(bytes(&*message)?)) }
     }
 
     fn rmw_publisher_count_matched_subscriptions(
@@ -198,6 +198,20 @@ exports! {
             ours((*other).implementation_identifier, "gid2")?;
             put(equal, "result", (*one).data == (*other).data)
         }
+    }
+}
+
+impl Publisher {
+    fn send(&self, encode: impl FnOnce(Message) -> Result<Vec<u8>>) -> Result<()> {
+        if let Some((module, ty, output)) = &self.bus {
+            module.ensure_same_process()?;
+            let payload = encode(*ty)?;
+            match output {
+                Sending::Declared(output) => output.publisher.send(payload)?,
+                Sending::Open(output) => output.send(payload, ty.ty)?,
+            }
+        }
+        Ok(())
     }
 }
 

@@ -21,8 +21,8 @@ extern "C" fn rmw_feature_supported(_feature: sys::rmw_feature_t) -> bool {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn rmw_event_type_is_supported(_event: sys::rmw_event_type_t) -> bool {
-    false
+extern "C" fn rmw_event_type_is_supported(event: sys::rmw_event_type_t) -> bool {
+    event == sys::RMW_EVENT_MESSAGE_LOST
 }
 
 macro_rules! unsupported {
@@ -42,7 +42,6 @@ type Message = *const sys::rosidl_message_type_support_t;
 type Bounds = *const sys::rosidl_runtime_c__Sequence__bound;
 type ForPublisher = *mut sys::rmw_publisher_allocation_t;
 type ForSubscription = *mut sys::rmw_subscription_allocation_t;
-type Serialized = sys::rmw_serialized_message_t;
 type Info = *mut sys::rmw_message_info_t;
 type Filter = sys::rmw_subscription_content_filter_options_t;
 type Flows = *mut sys::rmw_network_flow_endpoint_array_t;
@@ -50,20 +49,11 @@ type Callback = sys::rmw_event_callback_t;
 type Dynamic = *mut sys::rosidl_dynamic_typesupport_dynamic_data_t;
 
 unsupported! {
-    "serialized messages yet":
-    fn rmw_serialize(*const c_void, Message, *mut Serialized);
-    fn rmw_deserialize(*const Serialized, Message, *mut c_void);
+    "sizing a serialized message without a value":
     fn rmw_get_serialized_message_size(Message, Bounds, *mut usize);
-    fn rmw_publish_serialized_message(Publisher, *const Serialized, ForPublisher);
-    fn rmw_take_serialized_message(Subscription, *mut Serialized, *mut bool, ForSubscription);
-    fn rmw_take_serialized_message_with_info(
-        Subscription, *mut Serialized, *mut bool, Info, ForSubscription
-    );
 
     "events":
     fn rmw_publisher_event_init(*mut sys::rmw_event_t, Publisher, sys::rmw_event_type_t);
-    fn rmw_subscription_event_init(*mut sys::rmw_event_t, Subscription, sys::rmw_event_type_t);
-    fn rmw_take_event(*const sys::rmw_event_t, *mut c_void, *mut bool);
     fn rmw_event_set_callback(*mut sys::rmw_event_t, Callback, *const c_void);
 
     "callbacks for new data":

@@ -199,6 +199,45 @@ int main(int argc, char ** argv)
       msg->data = intra ? std::to_string(*n) : "own";
       publisher->publish(std::move(msg));
     }));
+  } else if (mode == "bag_talk") {
+    auto pub = node->create_publisher<String>("/text", 10);
+    while (rclcpp::ok() && !std::ifstream(directory + "/" + name + ".go")) {
+      rclcpp::sleep_for(20ms);
+    }
+    for (int n = 0; rclcpp::ok() && n < 10; ++n) {
+      auto message = text(name, n);
+      pub->publish(message);
+      rclcpp::sleep_for(50ms);
+      note("sent", message.data);
+    }
+    rclcpp::sleep_for(60s);
+  } else if (mode == "generic_talk") {
+    auto pub = node->create_generic_publisher("/text", "std_msgs/msg/String", 64);
+    rclcpp::Serialization<String> codec;
+    for (int n = 0; rclcpp::ok(); ++n) {
+      auto message = text(name, n);
+      rclcpp::SerializedMessage cdr;
+      codec.serialize_message(&message, &cdr);
+      pub->publish(cdr);
+      note("sent", message.data);
+      rclcpp::sleep_for(50ms);
+    }
+  } else if (mode == "generic_listen" || mode == "nested_listen" || mode == "latched_listen") {
+    const auto topic = mode == "nested_listen" ? "/robot/text" : "/text";
+    auto qos = rclcpp::QoS(64);
+    if (mode == "latched_listen") {
+      qos.transient_local();
+    }
+    auto sub = node->create_generic_subscription(topic, "std_msgs/msg/String", qos,
+      [](std::shared_ptr<rclcpp::SerializedMessage> cdr, const rclcpp::MessageInfo & info) {
+        rclcpp::Serialization<String> codec;
+        String value;
+        codec.deserialize_message(cdr.get(), &value);
+        const auto & meta = info.get_rmw_message_info();
+        note("heard", (meta.received_timestamp > 0 && meta.publisher_gid.implementation_identifier ?
+          "" : "BAD ") + value.data);
+      });
+    rclcpp::spin(node);
   } else if (mode == "open_exchange") {
     const auto topic = "/robot1/scan";
     auto publisher = node->create_publisher<String>(topic, 10);

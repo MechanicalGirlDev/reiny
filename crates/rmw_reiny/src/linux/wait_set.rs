@@ -8,7 +8,7 @@ use super::client::Client;
 use super::context::Context;
 use super::ffi::{Fail, IDENTIFIER, Result, data};
 use super::service::Service;
-use super::subscription::Subscription;
+use super::subscription::{Subscription, wait_event};
 use super::sys::{
     self, rmw_context_t, rmw_guard_condition_t, rmw_ret_t, rmw_time_t, rmw_wait_set_t,
 };
@@ -123,7 +123,7 @@ exports! {
                 hang(slot, Some((*(*slot).cast::<Client>()).waitable()));
             }
             for slot in events.slots() {
-                hang(slot, None);
+                hang(slot, wait_event((*slot).cast())?);
             }
         }
         let ready = wait(&all, timeout);

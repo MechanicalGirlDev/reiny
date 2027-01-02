@@ -15,3 +15,9 @@ cargo test -p rmw_reiny --features jazzy --test apply -- --ignored --nocapture -
 The stop tests print their times in lines with `TIME`. Each node is compared with a native module
 that is in the same situation in the same deployment. The allowed difference is 1.5 s: whatever
 loses the SIGINT, or waits before it, costs the whole grace of 2 s, and less is the machine.
+
+The bag tests also need Jazzy `ros2bag`, `rosbag2_transport` and the MCAP plugin (present in the
+`ros:jazzy-ros-base` image with rosbag2 0.26.11). They run the installed `ros2` executable,
+read the recorded CDR with Fast DDS, and assert what generic readers actually receive. Set
+`REINY_TEST_BAG_MANIFESTS` to an output directory to keep the exact generated manifests and
+loopback router client settings. The test-only paths in them refer to the temporary deployment.

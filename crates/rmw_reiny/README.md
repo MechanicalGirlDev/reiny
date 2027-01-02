@@ -109,6 +109,174 @@ on an open topic. An intra-process subscription silently loses the messages of a
 same process without it, as soon as the process also has an intra-process publisher on that topic:
 both have the same gid. Other processes still receive everything.
 
+## Record and play ROS bags (Jazzy)
+
+Run the installed `ros2` executable itself as a ROS leaf: `impl: {bin: ros2}` with
+`bin_dir: /opt/ros/jazzy/bin`. `ros2 bag` loads the C++ recorder or player in that same Python
+process. It does not run `ros2 launch` or need a wrapper. Use absolute bag paths, a new output
+directory for recording, and `--disable-keyboard-controls` for the managed process.
+
+**Playback can command a robot. A played topic reaches a declared input only when you wire that
+input to a declared output of the player. An undeclared played topic reaches only open
+subscriptions; it never reaches a declared input, even with the same ROS name and type.**
+Do not wire playback to motion inputs unless you intend to execute those commands.
+
+### Strict recording
+
+In this example the writer module declares `text: std_msgs.msg.String` as an output. Its ROS
+name does not matter to the recorder: the recorder discovers `/bag_demo/writer/text`, the
+writer's graph alias, and its declared input is wired to `writer.text`. The Jazzy recorder also
+opens its own control services and a split-events publisher. Declare them even if nobody uses
+those outputs. The examples here use rosbag2 0.26.11 with the MCAP plugin and the
+`demo_nodes_cpp` package for `talker` and `listener`.
+
+```yaml
+# recorder/main.yaml
+version: 5
+impl: {bin: ros2}
+in: {text: std_msgs.msg.String}
+out:
+  write_split: rosbag2_interfaces.msg.WriteSplitEvent
+  split_bagfile: {type: rosbag2_interfaces.srv.SplitBagfile_Request, response: rosbag2_interfaces.srv.SplitBagfile_Response}
+  start_discovery: {type: rosbag2_interfaces.srv.StartDiscovery_Request, response: rosbag2_interfaces.srv.StartDiscovery_Response}
+  stop_discovery: {type: rosbag2_interfaces.srv.StopDiscovery_Request, response: rosbag2_interfaces.srv.StopDiscovery_Response}
+  is_discovery_running: {type: rosbag2_interfaces.srv.IsDiscoveryRunning_Request, response: rosbag2_interfaces.srv.IsDiscoveryRunning_Response}
+  record: {type: rosbag2_interfaces.srv.Record_Request, response: rosbag2_interfaces.srv.Record_Response}
+  stop: {type: rosbag2_interfaces.srv.Stop_Request, response: rosbag2_interfaces.srv.Stop_Response}
+  pause: {type: rosbag2_interfaces.srv.Pause_Request, response: rosbag2_interfaces.srv.Pause_Response}
+  resume: {type: rosbag2_interfaces.srv.Resume_Request, response: rosbag2_interfaces.srv.Resume_Response}
+  is_paused: {type: rosbag2_interfaces.srv.IsPaused_Request, response: rosbag2_interfaces.srv.IsPaused_Response}
+ros:
+  /bag_demo/writer/text: text
+  /events/write_split: write_split
+  /rosbag2_recorder/split_bagfile: split_bagfile
+  /rosbag2_recorder/start_discovery: start_discovery
+  /rosbag2_recorder/stop_discovery: stop_discovery
+  /rosbag2_recorder/is_discovery_running: is_discovery_running
+  /rosbag2_recorder/record: record
+  /rosbag2_recorder/stop: stop
+  /rosbag2_recorder/pause: pause
+  /rosbag2_recorder/resume: resume
+  /rosbag2_recorder/is_paused: is_paused
+```
+
+```yaml
+# writer/main.yaml
+version: 5
+impl: {bin: talker}
+out: {text: std_msgs.msg.String}
+ros: {/chatter: text}
+```
+
+```yaml
+# deployment.yaml (record)
+version: 5
+deployment: bag_demo
+engine: zenoh
+engine_config: zenoh.json
+providers:
+  bag: {bin_dir: /opt/ros/jazzy/bin}
+  demo: {bin_dir: /opt/ros/jazzy/lib/demo_nodes_cpp}
+modules:
+  writer: {source: writer, provider: demo}
+  recorder:
+    source: recorder
+    provider: bag
+    in: {text: writer.text}
+    args: [bag, record, --storage, mcap, --topics, /bag_demo/writer/text, --output,
+           /absolute/path/run1, --disable-keyboard-controls, --include-unpublished-topics,
+           --node-name, rosbag2_recorder]
+```
+
+Use your deployment's zenoh file (for an isolated test, connect to a loopback router with
+multicast disabled). `--include-unpublished-topics` lets the recorder select the graph alias:
+by-topic endpoint info does not list remote publishers when that name is also a declared input.
+This flag does not grant a route. `reiny stop` sends SIGINT and rosbag2 closes the bag in the
+existing 2 s grace. Check `ros2 bag info /absolute/path/run1` after stopping. A slow disk or a
+large outstanding cache can exceed the grace; an interrupted bag may be incomplete or unreadable.
+Stop does not wait longer to finish the bag. The integration test reads all ten recorded values
+with Fast DDS serialization after `reiny stop`.
+
+### Strict playback
+
+The bag contains `/bag_demo/writer/text`. Remap it to `/text` when playing; the leaf declares
+`/text` as the player's `text` output. The listener uses its normal ROS name `/chatter`.
+
+```yaml
+# player/main.yaml
+version: 5
+impl: {bin: ros2}
+out:
+  text: std_msgs.msg.String
+  read_split: rosbag2_interfaces.msg.ReadSplitEvent
+  pause: {type: rosbag2_interfaces.srv.Pause_Request, response: rosbag2_interfaces.srv.Pause_Response}
+  resume: {type: rosbag2_interfaces.srv.Resume_Request, response: rosbag2_interfaces.srv.Resume_Response}
+  toggle_paused: {type: rosbag2_interfaces.srv.TogglePaused_Request, response: rosbag2_interfaces.srv.TogglePaused_Response}
+  is_paused: {type: rosbag2_interfaces.srv.IsPaused_Request, response: rosbag2_interfaces.srv.IsPaused_Response}
+  get_rate: {type: rosbag2_interfaces.srv.GetRate_Request, response: rosbag2_interfaces.srv.GetRate_Response}
+  set_rate: {type: rosbag2_interfaces.srv.SetRate_Request, response: rosbag2_interfaces.srv.SetRate_Response}
+  play: {type: rosbag2_interfaces.srv.Play_Request, response: rosbag2_interfaces.srv.Play_Response}
+  play_next: {type: rosbag2_interfaces.srv.PlayNext_Request, response: rosbag2_interfaces.srv.PlayNext_Response}
+  burst: {type: rosbag2_interfaces.srv.Burst_Request, response: rosbag2_interfaces.srv.Burst_Response}
+  seek: {type: rosbag2_interfaces.srv.Seek_Request, response: rosbag2_interfaces.srv.Seek_Response}
+  stop: {type: rosbag2_interfaces.srv.Stop_Request, response: rosbag2_interfaces.srv.Stop_Response}
+ros:
+  /text: text
+  /events/read_split: read_split
+  /rosbag2_player/pause: pause
+  /rosbag2_player/resume: resume
+  /rosbag2_player/toggle_paused: toggle_paused
+  /rosbag2_player/is_paused: is_paused
+  /rosbag2_player/get_rate: get_rate
+  /rosbag2_player/set_rate: set_rate
+  /rosbag2_player/play: play
+  /rosbag2_player/play_next: play_next
+  /rosbag2_player/burst: burst
+  /rosbag2_player/seek: seek
+  /rosbag2_player/stop: stop
+```
+
+```yaml
+# listener/main.yaml
+version: 5
+impl: {bin: listener}
+in: {text: std_msgs.msg.String}
+ros: {/chatter: text}
+```
+
+```yaml
+# deployment.yaml (play in a separate deployment)
+version: 5
+deployment: bag_play
+engine: zenoh
+engine_config: zenoh.json
+providers:
+  bag: {bin_dir: /opt/ros/jazzy/bin}
+  demo: {bin_dir: /opt/ros/jazzy/lib/demo_nodes_cpp}
+modules:
+  player:
+    source: player
+    provider: bag
+    args: [bag, play, /absolute/path/run1, --delay, "2", --disable-keyboard-controls,
+           --disable-loan-message, --remap, "/bag_demo/writer/text:=/text"]
+  listener: {source: listener, provider: demo, in: {text: player.text}}
+```
+
+Remote graph endpoints do not advertise real ROS QoS. To record retained data, set `replay: last`
+on the recorder's input, wire it to `retention: last`, and give rosbag2 a transient-local QoS
+profile for the graph alias. On playback use `retention: last` on the player's output and
+`replay: last` on the wired input. Jazzy rosbag2 resets history when adapting the recorded offer;
+for retained playback give it an explicit `--qos-profile-overrides-path` with **the recorded
+name, before remapping**, and `durability: transient_local`, `history: keep_last`, `depth: 1`.
+A bag does not grant permission to play back its recorded services.
+
+For discovery-based recording of open topics, set `undeclared_topics: open` on the recorder
+call, omit those inputs from the leaf and select the absolute open topic names, not the graph
+aliases of declared ports. You can also play volatile topics without declaring them by setting
+`undeclared_topics: open` on the player call and omitting their outputs. The control services
+still have to be declared, and open topics cannot use transient local or replay. A terminal
+without a leaf can inspect the graph or a local bag file, not record data from the deployment.
+
 ## Services
 
 A service is an RPC port, a server in `out` and a client in `in`:
@@ -180,7 +348,10 @@ ros: {/enable_motor: enable}
   number in a request is that of the server.
 - Who calls a service is not known: the number of its clients is 1, as for subscriptions.
 - A wait set takes any number of entries, whatever it was created for: those of rclcpp grow.
-- Events, loaned and serialized messages, content filters and wide strings are not supported.
+- Loaned messages, serialized size queries without a value, content filters and wide strings are
+  not supported. The subscription message-lost event counts only drops in the rmw_reiny receive
+  queue, not losses upstream of it. Other events and event callbacks registered directly with
+  the RMW are not supported.
 - A reliable subscription does not make a publisher wait. Queues have the depth of the QoS
   profile (256 for `keep all`) and drop their oldest sample.
 
