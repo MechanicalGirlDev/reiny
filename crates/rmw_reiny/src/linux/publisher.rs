@@ -9,6 +9,7 @@ use super::message::Message;
 use super::module::Module;
 use super::names::{self, Direction, Route};
 use super::node::{Node, node};
+use super::open;
 use super::ports::{Gid, Output, gid};
 use super::qos;
 use super::sys::{self, rmw_gid_t, rmw_node_t, rmw_publisher_t, rmw_qos_profile_t, rmw_ret_t};
@@ -19,7 +20,12 @@ pub(crate) struct Publisher {
     qos: rmw_qos_profile_t,
     gid: Gid,
     /// `None` for a topic that stays inside the process.
-    bus: Option<(&'static Module, Message, Arc<Output>)>,
+    bus: Option<(&'static Module, Message, Sending)>,
+}
+
+enum Sending {
+    Declared(Arc<Output>),
+    Open(open::Writer),
 }
 
 handle!(rmw_publisher_t, Publisher, "publisher");
@@ -78,7 +84,22 @@ exports! {
                     topic: c_string(topic)?,
                     qos,
                     gid: output.gid,
-                    bus: Some((module, message, output)),
+                    bus: Some((module, message, Sending::Declared(output))),
+                }
+            }
+            (Route::Open, Some(module)) => {
+                let qos = open::qos(asked, Direction::Publish).map_err(|why| open::refusal(topic, why))?;
+                // SAFETY: a live type support, which stays loaded as long as the node.
+                let message = unsafe { Message::of(support)? };
+                let output = open::Writer::new(module, topic, message.ty)
+                    .map_err(|error| open::refusal(topic, format_args!("{error:#}")))?;
+                let gid = open::publisher_gid(module, topic);
+                Publisher {
+                    _graph: node.typed_endpoint(topic, &message.ty.name, Direction::Publish, &qos, gid),
+                    topic: c_string(topic)?,
+                    qos,
+                    gid,
+                    bus: Some((module, message, Sending::Open(output))),
                 }
             }
             _ => Publisher {
@@ -121,7 +142,10 @@ exports! {
             module.ensure_same_process()?;
             // SAFETY: a message of the type that this publisher was created with.
             let payload = unsafe { ty.encode(message)? };
-            output.publisher.send(payload)?;
+            match output {
+                Sending::Declared(output) => output.publisher.send(payload)?,
+                Sending::Open(output) => output.send(payload, ty.ty)?,
+            }
         }
         Ok(())
     }
@@ -132,8 +156,15 @@ exports! {
     ) -> rmw_ret_t {
         // SAFETY: null or a live publisher.
         let publisher = unsafe { data(publisher)? };
-        // One or none: see `Module::count_subscriptions`.
-        let matched = usize::from(publisher.bus.is_some());
+        // Always allow for a reader outside the process, including tools without a presence
+        // token. Otherwise rclcpp may publish only via its intra-process path.
+        let matched = match &publisher.bus {
+            Some((module, _, Sending::Open(_))) => {
+                1 + module.graph.local_subscriptions(publisher.topic.to_str().unwrap_or_default())
+            }
+            Some(_) => 1,
+            None => 0,
+        };
         // SAFETY: null or writable.
         unsafe { put(count, "count", matched) }
     }

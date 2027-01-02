@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `rmw_reiny` (experimental): `ros2 node list`, `topic list`, `service list` and `topic info -v` show
+  the names and types of a running deployment. Set `REINY_DOMAIN` in the terminal, see
+  [its README](crates/rmw_reiny/README.md#inspect-a-deployment-from-ros-2). A terminal only looks: it
+  cannot send, receive or call.
+- `rmw_reiny` (experimental): `undeclared_topics: open` on a module call lets that ROS node use topics
+  that its leaf does not declare. An undeclared subscription hears every source with the same name and
+  type, so a node that drives motors must declare its command topics and stay strict, the default.
+  Declared inputs never receive undeclared topics.
+
 ## 0.14.0 - 2027-01-02
 
 An unchanged ROS 2 Jazzy node, rclcpp or rclpy, can run as a module of a deployment. This is

@@ -38,7 +38,18 @@ impl Node {
     ) -> Option<Registration> {
         let module = self.module?;
         let (_, contract, _) = names::declared(Some(module.leaf()), name)?;
-        let ty = endpoint_type(&contract.type_name, way)?;
+        self.typed_endpoint(name, &contract.type_name, way, qos, gid)
+    }
+
+    pub(super) fn typed_endpoint(
+        &self,
+        name: &str,
+        type_name: &str,
+        way: names::Direction,
+        qos: &super::sys::rmw_qos_profile_t,
+        gid: [u8; 16],
+    ) -> Option<Registration> {
+        let ty = endpoint_type(type_name, way)?;
         Some(self.view.add(
             self.path.clone(),
             Some(Endpoint {

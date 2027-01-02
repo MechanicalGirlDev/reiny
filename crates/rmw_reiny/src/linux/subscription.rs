@@ -9,6 +9,7 @@ use super::message::Message;
 use super::module::Module;
 use super::names::{Direction, Route};
 use super::node::node;
+use super::open;
 use super::ports::{Input, Sample, Samples, gid};
 use super::publisher::{because, c_gid, no_unique_flow, route};
 use super::qos;
@@ -28,8 +29,13 @@ pub(crate) struct Subscription {
 struct Reading {
     module: &'static Module,
     message: Message,
-    input: Arc<Input>,
+    input: Receiving,
     queue: Arc<Samples>,
+}
+
+enum Receiving {
+    Declared(Arc<Input>),
+    Open(open::Reader),
 }
 
 handle!(rmw_subscription_t, Subscription, "subscription");
@@ -43,7 +49,9 @@ impl Subscription {
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        self.input.leave(&self.queue);
+        if let Receiving::Declared(input) = &self.input {
+            input.leave(&self.queue);
+        }
     }
 }
 
@@ -78,7 +86,21 @@ exports! {
                     _graph: node.endpoint(topic, Direction::Subscribe, &qos, gid(&node.path, topic)),
                     topic: c_string(topic)?,
                     qos,
-                    bus: Some(Reading { module, message, input, queue }),
+                    bus: Some(Reading { module, message, input: Receiving::Declared(input), queue }),
+                }
+            }
+            (Route::Open, Some(module)) => {
+                let qos = open::qos(asked, Direction::Subscribe).map_err(|why| open::refusal(topic, why))?;
+                // SAFETY: a live type support, which stays loaded as long as the node.
+                let message = unsafe { Message::of(support)? };
+                let queue = Arc::new(Queue::new(qos::queue_depth(&qos)));
+                let input = open::Reader::new(module, topic, message.ty, &queue, options.ignore_local_publications)
+                    .map_err(|error| open::refusal(topic, format_args!("{error:#}")))?;
+                Subscription {
+                    _graph: node.typed_endpoint(topic, &message.ty.name, Direction::Subscribe, &qos, gid(&node.path, topic)),
+                    topic: c_string(topic)?,
+                    qos,
+                    bus: Some(Reading { module, message, input: Receiving::Open(input), queue }),
                 }
             }
             _ => Subscription {
@@ -168,7 +190,10 @@ exports! {
         let subscription = unsafe { data(subscription)? };
         let topic = subscription.topic.to_str().unwrap_or_default();
         let bus = subscription.bus.as_ref();
-        let matched = bus.map_or(0, |bus| bus.module.count_publishers(topic));
+        let matched = bus.map_or(0, |bus| match &bus.input {
+            Receiving::Declared(_) => bus.module.count_publishers(topic),
+            Receiving::Open(input) => input.matched(),
+        });
         // SAFETY: null or writable.
         unsafe { put(count, "count", matched) }
     }

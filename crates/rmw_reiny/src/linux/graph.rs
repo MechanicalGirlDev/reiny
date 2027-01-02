@@ -145,13 +145,32 @@ impl Graph {
     }
 
     pub(super) fn entries(&self) -> Vec<Entry> {
+        self.visible_entries(false)
+    }
+
+    pub(super) fn visible_entries(&self, local_only: bool) -> Vec<Entry> {
         let state = lock(&self.state);
         state
-            .remote
+            .local
             .values()
-            .chain(state.local.values())
+            .chain(
+                (!local_only)
+                    .then_some(state.remote.values())
+                    .into_iter()
+                    .flatten(),
+            )
             .cloned()
             .collect()
+    }
+
+    /// An open publisher's topic is undeclared here, so all local subscriptions to it are open.
+    pub(super) fn local_subscriptions(&self, topic: &str) -> usize {
+        lock(&self.state)
+            .local
+            .values()
+            .filter_map(|entry| entry.endpoint.as_ref())
+            .filter(|endpoint| endpoint.way == Direction::Subscribe && endpoint.name == topic)
+            .count()
     }
 
     pub(super) fn guard(&self, guard: &Arc<Guard>) {
@@ -211,7 +230,11 @@ fn projected(key: &Key) -> Option<Entry> {
         });
     }
     let port = key.port()?;
-    let name = format!("{node}/{port}").replace('-', "_");
+    let name = if port.starts_with('.') {
+        super::open::ros_name(port)?
+    } else {
+        format!("{node}/{port}").replace('-', "_")
+    };
     if !names::is_full_name(&name) {
         return None;
     }

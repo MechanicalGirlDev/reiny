@@ -83,7 +83,7 @@ fn a_terminal_lists_the_live_deployment() {
     }
 }
 
-fn terminal(deployment: &Deployment, program: &str) -> Command {
+pub(crate) fn terminal(deployment: &Deployment, program: &str) -> Command {
     let path = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
     let mut command = Command::new(program);
     command

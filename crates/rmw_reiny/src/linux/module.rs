@@ -35,6 +35,12 @@ pub(crate) struct Settings {
     undeclared_topics: String,
 }
 
+impl Settings {
+    pub(super) fn open_topics(&self) -> bool {
+        self.undeclared_topics == "open"
+    }
+}
+
 pub(crate) struct Module {
     pub(crate) settings: Settings,
     pub(crate) bindings: ModuleBindings,
@@ -177,8 +183,8 @@ fn read(path: &Path) -> anyhow::Result<(Settings, File)> {
 fn check(settings: &Settings, bindings: &ModuleBindings) -> anyhow::Result<()> {
     let leaf = &settings.name;
     ensure!(
-        settings.undeclared_topics == "strict",
-        "leaf `{leaf}`: `undeclared_topics: {}` is not supported yet; list its topics under `ros`",
+        settings.undeclared_topics == "strict" || settings.open_topics(),
+        "leaf `{leaf}`: invalid `undeclared_topics: {}`; expected `strict` or `open`",
         settings.undeclared_topics
     );
     ensure!(

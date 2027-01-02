@@ -74,6 +74,41 @@ For a managed node, counts on its own declared topic include the bound remote po
 applicable. Endpoint info for that name lists only its own endpoints. The remote endpoints
 appear under their graph names.
 
+## Open topics
+
+Set `undeclared_topics: open` on the module call in `deployment.yaml`. Strict is the default.
+A fetched leaf cannot enable open mode. Topics listed under `ros:` keep their declared ports and
+wiring. Only declared ports are required for readiness. Use `ros: {}` in a ROS leaf
+with no declared ports.
+
+```yaml
+modules:
+  viewer: {source: viewer, provider: ros, undeclared_topics: open}
+```
+
+**A node that drives motors must declare its command topics and stay strict.** An undeclared
+subscription hears **every source** with the matching name and type in the domain.
+
+Only a single-segment name also reads declared ports. `/scan` reads both `.scan` and `scan`.
+Graph aliases for declared ports, such as `/<namespace>/scan`, are not names you can subscribe to
+for those ports. Graph counts and endpoint info for open `/scan` do not include the declared
+`scan` ports it hears. An open publication never enters another module's declared input. Open
+topics appear in the graph under their absolute ROS names, with the publishing or subscribing
+module as the node.
+
+Open mode allows only topics. Undeclared services and clients are refused. `/rosout`,
+`/parameter_events` and parameter services still stay inside the process unless declared.
+Open topics are volatile. A transient-local request on an undeclared topic is refused. A node
+that publishes `/tf_static` must declare it with `retention: last`. A node that listens to it, such
+as a viewer, must declare it with `replay: last` and be wired to that output. An open subscription
+gets no retained value, even from a declared output. Sends drop rather than block when congested.
+An open endpoint that cannot be created fails that call without changing readiness.
+
+If one process holds several rclcpp nodes, use `use_intra_process_comms` for all of them or for none
+on an open topic. An intra-process subscription silently loses the messages of a publisher in the
+same process without it, as soon as the process also has an intra-process publisher on that topic:
+both have the same gid. Other processes still receive everything.
+
 ## Services
 
 A service is an RPC port, a server in `out` and a client in `in`:
@@ -110,9 +145,9 @@ ros: {/enable_motor: enable}
 
 ## Limits
 
-- `undeclared_topics: open` is refused at the start.
-- A topic or service that the leaf does not declare is refused, and the node normally ends. The
-  log names the leaf and the name. That includes a parameter client for the own node.
+- In strict mode a topic or service that the leaf does not declare is refused, and the node
+  normally ends. The log names the leaf and the name. An undeclared parameter client is refused
+  in either mode, even for the node's own parameters.
 - What is published on `/rosout` and `/parameter_events` goes
   nowhere, and a subscription to `/parameter_events` receives nothing from here (what rclcpp
   delivers inside a process by itself does not use a middleware). A node still declares,
@@ -136,13 +171,13 @@ ros: {/enable_motor: enable}
 - A message that Fast CDR cannot serialize makes `publish` fail with the type and the reason: a
   sequence longer than its bound, or in rclcpp a string with a NUL character. In rclpy such a
   string is cut at the NUL without an error, as under `rmw_fastrtps_cpp`.
-- The number of subscriptions is 1 for every declared output, "somebody may listen": reiny does
-  not know who reads an output. Code that publishes only for readers, such as `image_transport`,
-  therefore always publishes. The number of publishers of an input is real. Topics that stay
-  inside the process have 0 of both.
-- A gid names a port, not an endpoint: all publishers of one topic in a leaf have the same. The
-  gid in a received message is never that of a publisher in the own process. All callers of a
-  service have the same gid too, and the number in a request is that of the server.
+- A declared publisher reports one matched subscription: somebody may be listening. An open
+  publisher reports one plus its local open subscriptions. Its matched count never reaches zero;
+  do not use it to wait for a reader. Topics that stay inside the process report zero matches.
+- A gid names a port, not an endpoint. Open publishers use the same gid as their received bus
+  samples, so rclcpp can discard copies already delivered intra-process. Declared publishers
+  use a distinct gid from their received samples. All callers of a service share one gid; the
+  number in a request is that of the server.
 - Who calls a service is not known: the number of its clients is 1, as for subscriptions.
 - A wait set takes any number of entries, whatever it was created for: those of rclcpp grow.
 - Events, loaned and serialized messages, content filters and wide strings are not supported.

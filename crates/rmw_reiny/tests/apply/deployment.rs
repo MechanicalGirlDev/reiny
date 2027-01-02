@@ -488,6 +488,10 @@ impl Deployment {
         .collect()
     }
 
+    pub(crate) fn router(&self) -> &zenoh::Session {
+        &self.router
+    }
+
     /// What `@schema` of `endpoint` answers for `ty`.
     pub(crate) fn described(&self, endpoint: &str, ty: &str) -> Vec<u8> {
         let key = format!("reiny/v3/{0}/{0}/{endpoint}/@schema/{ty}", self.name);

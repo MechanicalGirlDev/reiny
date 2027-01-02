@@ -11,6 +11,8 @@
 mod deployment;
 mod graph;
 mod interface;
+mod open;
+mod open_review;
 mod services;
 mod stop;
 
@@ -94,7 +96,10 @@ fn an_undeclared_topic_ends_the_node() {
             "leaf `{}/spy` does not declare topic `/secret`",
             deployment.name
         );
-        assert!(logs.contains(&leaf), "{kind}: {logs}");
+        assert!(
+            logs.contains(&leaf),
+            "{kind}: strict topic refusal was not logged: {logs}"
+        );
         assert!(deployment.ready_since("spy").is_none());
     }
 }
@@ -317,19 +322,6 @@ fn a_process_that_reiny_did_not_start_sees_nothing_and_says_nothing() {
         error.contains("was not started by reiny from a leaf"),
         "{error}"
     );
-}
-
-/// A setting that this version cannot carry out is refused at the start, by name.
-#[test]
-#[ignore = "needs ROS 2"]
-fn open_mode_is_refused_for_now() {
-    let talker = module("node", "py", "talk").talks();
-    let deployment = Deployment::new(&[talker.call("undeclared_topics", "open")]);
-    assert!(!deployment.apply().status.success());
-    let logs = deployment.logs();
-    let reason = "`undeclared_topics: open` is not supported yet";
-    assert!(logs.contains(reason), "{logs}");
-    assert_eq!(deployment.published(), Vec::<String>::new());
 }
 
 /// A node answers `@schema`, with the type that `protoc` makes of the same message.

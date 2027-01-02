@@ -120,7 +120,8 @@ int main(int argc, char ** argv)
   } else {
     rclcpp::init(argc, argv);
   }
-  auto node = std::make_shared<rclcpp::Node>(name);
+  auto node = std::make_shared<rclcpp::Node>(
+    name, rclcpp::NodeOptions().use_intra_process_comms(mode == "open_intra"));
   RCLCPP_INFO(node->get_logger(), "this line goes to /rosout");
   const auto latched = rclcpp::QoS(1).transient_local();
   std::vector<std::shared_ptr<void>> keep;
@@ -175,6 +176,40 @@ int main(int argc, char ** argv)
       wait(false);
       return 0;
     }
+  } else if (mode == "open_intra" || mode == "open_ignore") {
+    const bool intra = mode == "open_intra";
+    auto publisher = node->create_publisher<String>("/scan", 10);
+    rclcpp::SubscriptionOptions options;
+    options.ignore_local_publications = !intra;
+    keep.push_back(node->create_subscription<String>("/scan", 10, [](const String & msg) {
+      note("heard", msg.data);
+    }, options));
+    if (intra) {
+      keep.push_back(node->create_subscription<String>("/scan", 10, [](const String & msg) {
+        note("also_heard", msg.data);
+      }));
+    }
+    auto n = std::make_shared<int>(0);
+    keep.push_back(node->create_wall_timer(25ms, [publisher, n, intra]() {
+      if (*n >= (intra ? 50 : 1) || !std::ifstream(directory + "/gate.open")) {
+        return;
+      }
+      auto msg = std::make_unique<String>();
+      ++*n;
+      msg->data = intra ? std::to_string(*n) : "own";
+      publisher->publish(std::move(msg));
+    }));
+  } else if (mode == "open_exchange") {
+    const auto topic = "/robot1/scan";
+    auto publisher = node->create_publisher<String>(topic, 10);
+    keep.push_back(node->create_subscription<String>(topic, 10, [](const String & message) {
+      note("heard", message.data);
+    }));
+    keep.push_back(node->create_wall_timer(50ms, [publisher]() {
+      String message;
+      message.data = name;
+      publisher->publish(message);
+    }));
   } else if (mode == "listen") {
     keep.push_back(node->create_subscription<String>("/text", 10, [](const String & message) {
       std::istringstream words(message.data);
