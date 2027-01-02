@@ -133,11 +133,14 @@ fn open_endpoints_advertise_schema_and_both_presence_keys() {
     // The handles are announced before the application writes its marker.
     wait_for_port(&d, "peer", "@out/.robot1.scan", "");
     wait_for_port(&d, "peer", "@in/.robot1.scan", "@sub");
-    let descriptor = schema(&d, "peer", "@out/.robot1.scan");
-    assert_eq!(
-        reiny_build::message_fingerprint(&descriptor, TEXT).unwrap(),
-        Some(fingerprint(TEXT))
-    );
+    for port in ["@out/.robot1.scan", "@in/.robot1.scan"] {
+        let descriptor = schema(&d, "peer", port);
+        assert_eq!(
+            reiny_build::message_fingerprint(&descriptor, TEXT).unwrap(),
+            Some(fingerprint(TEXT)),
+            "{port}"
+        );
+    }
 }
 
 #[test]
@@ -194,7 +197,7 @@ fn schema(d: &Deployment, module: &str, port: &str) -> Vec<u8> {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "open writer did not answer schema query: {key}"
+            "open endpoint did not answer schema query: {key}"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
