@@ -27,6 +27,10 @@
 #include <rmw/error_handling.h>
 #include <rmw/event.h>
 #include <rmw/get_node_info_and_types.h>
+#if __has_include(<rmw/get_service_endpoint_info.h>)
+#define LYRICAL
+#include <rmw/get_service_endpoint_info.h>
+#endif
 #include <rmw/get_service_names_and_types.h>
 #include <rmw/get_topic_endpoint_info.h>
 #include <rmw/get_topic_names_and_types.h>
@@ -240,6 +244,13 @@ static void errors()
     infos.info_array[0].endpoint_type == RMW_ENDPOINT_SUBSCRIPTION);
   OK(rmw_topic_endpoint_info_array_fini(&infos, &allocator));
   MADE(graph, rmw_node_get_graph_guard_condition(node));
+#ifdef LYRICAL
+  auto ends = rmw_get_zero_initialized_service_endpoint_info_array();
+  GIVES(RMW_RET_UNSUPPORTED,
+    rmw_get_clients_info_by_service(node, &allocator, "/serve", false, &ends));
+  GIVES(RMW_RET_UNSUPPORTED,
+    rmw_get_servers_info_by_service(node, &allocator, "/serve", false, &ends));
+#endif
 
   MADE(guard, rmw_create_guard_condition(&context));
   MADE(set, rmw_create_wait_set(&context, 0));

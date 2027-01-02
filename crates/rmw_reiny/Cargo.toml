@@ -19,6 +19,7 @@ crate-type = ["cdylib"]
 # default.
 humble = ["dep:cc", "reiny-rmw-sys/humble"]
 jazzy = ["dep:cc", "reiny-rmw-sys/jazzy"]
+lyrical = ["dep:cc", "reiny-rmw-sys/lyrical"]
 
 [build-dependencies]
 # For `shim.cpp`, which is built with a distribution only.

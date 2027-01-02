@@ -172,9 +172,14 @@ fn record(path: &Path, open: bool) -> (String, Vec<String>) {
     }
     args.push(json!(select));
     let services = if HUMBLE { RECORDER_OF_HUMBLE } else { RECORDER };
-    let bag = control(bag_module(json!(args)), "rosbag2_recorder", services)
+    let mut bag = control(bag_module(json!(args)), "rosbag2_recorder", services)
         .output("write_split", "rosbag2_interfaces.msg.WriteSplitEvent")
         .named("write_split", "/events/write_split");
+    if cfg!(feature = "lyrical") {
+        bag = bag
+            .output("lost", "rosbag2_interfaces.msg.MessagesLostEvent")
+            .named("lost", "/events/rosbag2_messages_lost");
+    }
     let (bag, writer) = if open {
         (
             bag.call("undeclared_topics", "open"),

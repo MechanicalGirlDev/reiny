@@ -19,6 +19,8 @@ use super::ports::Gid;
 pub(crate) use reiny_rmw_sys::humble::*;
 #[cfg(feature = "jazzy")]
 pub(crate) use reiny_rmw_sys::jazzy::*;
+#[cfg(feature = "lyrical")]
+pub(crate) use reiny_rmw_sys::lyrical::*;
 
 /// A gid as ROS stores it. What Humble has room for beyond ours stays zero.
 pub(crate) fn stored(gid: Gid) -> [u8; RMW_GID_STORAGE_SIZE as usize] {
@@ -222,5 +224,42 @@ mod jazzy {
             *const c_char, *mut rcutils_allocator_t,
             *mut rosidl_dynamic_typesupport_serialization_support_t
         );
+    }
+}
+
+/// What came between Jazzy and Lyrical.
+#[cfg(feature = "lyrical")]
+mod lyrical {
+    use std::ffi::c_char;
+
+    use super::{rcutils_allocator_t, rmw_node_t, rmw_service_endpoint_info_array_t};
+
+    // The value that Lyrical removed and no node of it knows.
+    #[cfg(test)]
+    pub(crate) const RMW_QOS_POLICY_LIVELINESS_MANUAL_BY_NODE: u32 = 2;
+
+    type Node = *const rmw_node_t;
+    type Allocator = *mut rcutils_allocator_t;
+    type Infos = *mut rmw_service_endpoint_info_array_t;
+
+    unsupported! {
+        "listing the endpoints of a service":
+        fn rmw_get_clients_info_by_service(Node, Allocator, *const c_char, bool, Infos);
+        fn rmw_get_servers_info_by_service(Node, Allocator, *const c_char, bool, Infos);
+    }
+}
+#[cfg(all(feature = "lyrical", test))]
+pub(crate) use lyrical::*;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_stored_gid_is_ours_and_zeros() {
+        let gid = std::array::from_fn(|i| 240 + u8::try_from(i).unwrap_or(0));
+        let ours = super::stored(gid);
+        assert_eq!(ours[..16], gid);
+        assert!(ours[16..].iter().all(|byte| *byte == 0));
+        let writer = super::writer_guid(gid).map(|byte| byte.to_ne_bytes()[0]);
+        assert_eq!(writer, gid);
     }
 }

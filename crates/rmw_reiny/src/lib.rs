@@ -14,11 +14,11 @@
 //!        ports, calls (one reiny port per declared topic or service), message (ROS <-> protobuf), shim (C++ calls)
 //! ```
 //!
-//! One of the features `humble` and `jazzy` selects the distribution; `sys` holds all in
+//! One of the features `humble`, `jazzy` and `lyrical` selects the distribution; `sys` holds all in
 //! which they differ. The crate is empty without such a feature and outside Linux.
 
 #[cfg(all(
-    any(feature = "humble", feature = "jazzy"),
+    any(feature = "humble", feature = "jazzy", feature = "lyrical"),
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]

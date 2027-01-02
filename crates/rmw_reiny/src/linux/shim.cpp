@@ -4,10 +4,13 @@
 //
 // Nothing of ROS is included: the caller vouches for the signatures.
 
+#include <cxxabi.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <typeinfo>
 
 namespace
 {
@@ -20,7 +23,9 @@ bool caught(char * what, std::size_t size, Call call) noexcept
   } catch (const std::exception & error) {
     std::snprintf(what, size, "%s", error.what());
   } catch (...) {
-    std::snprintf(what, size, "an exception of an unknown type");
+    // Those of Fast CDR in Lyrical are no `std::exception`. The mangled name says enough.
+    const auto * type = abi::__cxa_current_exception_type();
+    std::snprintf(what, size, "an exception of the type %s", type ? type->name() : "unknown");
   }
   return true;
 }
