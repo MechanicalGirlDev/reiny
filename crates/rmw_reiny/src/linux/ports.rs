@@ -55,9 +55,9 @@ struct Opened {
 pub(crate) struct Output {
     opened: Opened,
     pub(crate) publisher: DeclaredPublisher,
-    /// What its publishers tell the node, which is not the gid that readers see. rclcpp drops a
-    /// message with the gid of a publisher in its process, as delivered inside already; but what
-    /// comes over the bus never was: a leaf does not read a topic that it publishes on.
+    /// Declared publishers use a different gid from bus samples: their wiring can loop back to a
+    /// separate ROS name in the same process. Open publishers use the bus gid so rclcpp discards
+    /// the copy it already delivered intra-process on the same ROS topic.
     pub(crate) gid: Gid,
 }
 

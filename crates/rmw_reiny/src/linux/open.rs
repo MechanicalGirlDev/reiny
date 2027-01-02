@@ -2,16 +2,18 @@
 //! with the managed context, so their lifetime and failures are independent of readiness.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use reiny::engine::{Guard, Key, Presence, RawPublisher, SUB_CHUNK, Sample as WireSample};
 use reiny_core::{CongestionControl, Qos, bindings::EndpointContract};
 
+use super::ffi::Fail;
 use super::message::MessageType;
 use super::module::Module;
 use super::names::{self, Direction};
 use super::ports::{Sample, Samples, describe, gid, now};
-use super::sys::rmw_qos_profile_t;
+use super::sys::{self, rmw_qos_profile_t};
 use super::waiting::lock;
 
 /// Include the first slash: there is no overlap with manifest port names, even for `/scan`.
@@ -24,7 +26,22 @@ pub(super) fn ros_name(port: &str) -> Option<String> {
     (port.starts_with('.') && names::is_full_name(&name)).then_some(name)
 }
 
+pub(super) fn refusal(topic: &str, why: impl std::fmt::Display) -> Fail {
+    // The ABI wrapper also logs create failures; rcl can replace the returned error text.
+    Fail::error(format!("open topic `{topic}`: {why}"))
+}
+
 pub(super) fn qos(asked: &rmw_qos_profile_t, way: Direction) -> Result<rmw_qos_profile_t, String> {
+    if asked.durability == sys::RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL {
+        let advice = if way == Direction::Publish {
+            "`retention: last`"
+        } else {
+            "`replay: last` and wire it to an output with `retention: last`"
+        };
+        return Err(format!(
+            "open topics are volatile; declare the topic with {advice} to use retained values"
+        ));
+    }
     super::qos::resolve(asked, &EndpointContract::default(), way)
 }
 
@@ -89,26 +106,34 @@ impl Reader {
             .strip_prefix('/')
             .filter(|port| reiny_core::bindings::is_manifest_name(port))
         {
-            patterns.push(Key::output(
+            let mut declared = Key::output(
                 module.context.domain(),
                 &module.bindings.endpoint_namespace,
                 port,
                 &ty.name,
-            ));
-            if let Some(declared) = patterns.last_mut() {
-                declared.source = None;
-            }
+            );
+            declared.source = None;
+            patterns.push(declared);
         }
         let mut handles = Vec::new();
         let present = Arc::new(Mutex::new(HashSet::new()));
         let own = ignore_local.then_some(module.bindings.endpoint_namespace.as_str());
+        let warned = Arc::new(AtomicBool::new(false));
+        let topic_name: Arc<str> = Arc::from(topic);
         for key in patterns {
             let queue = Arc::clone(queue);
             let fingerprint = ty.fingerprint.to_le_bytes();
-            handles.push(module.engine.subscribe(
-                &key,
-                Box::new(move |sample| receive(sample, &queue, fingerprint, own)),
-            )?);
+            let (warned, topic) = (Arc::clone(&warned), Arc::clone(&topic_name));
+            handles.push(module.engine.subscribe(&key, Box::new(move |sample| {
+                receive(sample, &queue, fingerprint, own, || {
+                    if !warned.swap(true, Ordering::Relaxed) {
+                        let topic = Arc::clone(&topic);
+                        module.runtime.spawn(async move {
+                            tracing::warn!(%topic, "dropping samples of another schema on this open topic");
+                        });
+                    }
+                });
+            }))?);
             let publishers = Arc::clone(&present);
             handles.push(module.engine.watch_alive(
                 &key,
@@ -142,11 +167,21 @@ impl Reader {
     }
 }
 
-fn receive(sample: WireSample, queue: &Samples, fingerprint: [u8; 8], ignore: Option<&str>) {
+fn receive(
+    sample: WireSample,
+    queue: &Samples,
+    fingerprint: [u8; 8],
+    ignore: Option<&str>,
+    warn_bad_schema: impl FnOnce(),
+) {
     let (Some(source), Some(port)) = (sample.key.source.as_deref(), sample.key.port()) else {
         return;
     };
-    if Some(source) == ignore || sample.attachment.as_deref() != Some(fingerprint.as_slice()) {
+    if Some(source) == ignore {
+        return;
+    }
+    if sample.attachment.as_deref() != Some(fingerprint.as_slice()) {
+        warn_bad_schema();
         return;
     }
     queue.push(Arc::new(Sample {
@@ -158,8 +193,5 @@ fn receive(sample: WireSample, queue: &Samples, fingerprint: [u8; 8], ignore: Op
 }
 
 pub(super) fn publisher_gid(module: &Module, topic: &str) -> [u8; 16] {
-    gid(
-        &module.bindings.endpoint_namespace,
-        &format!("{}/publishers", open_port(topic)),
-    )
+    gid(&module.bindings.endpoint_namespace, &open_port(topic))
 }

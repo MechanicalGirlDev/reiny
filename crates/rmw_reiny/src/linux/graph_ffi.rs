@@ -227,7 +227,12 @@ unsafe fn infos(
     way: Direction,
 ) -> Result<()> {
     // SAFETY: these pointers are null or live by the caller's contract.
-    let (entries, topic) = unsafe { (data(node)?.view().entries(), string(topic, "topic")?) };
+    let (observer, topic) = unsafe { (data(node)?, string(topic, "topic")?) };
+    // A remote open topic can share the spelling of a declared local name but is not wired to it.
+    let local_only = observer
+        .module
+        .is_some_and(|module| module.settings.topics.contains_key(topic));
+    let entries = observer.view().visible_entries(local_only);
     present(allocator, "allocator")?;
     // SAFETY: the output is null or writable.
     let output =

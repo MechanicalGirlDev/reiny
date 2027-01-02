@@ -88,11 +88,11 @@ exports! {
                 }
             }
             (Route::Open, Some(module)) => {
-                let qos = open::qos(asked, Direction::Publish).map_err(because(topic, topic))?;
+                let qos = open::qos(asked, Direction::Publish).map_err(|why| open::refusal(topic, why))?;
                 // SAFETY: a live type support, which stays loaded as long as the node.
                 let message = unsafe { Message::of(support)? };
                 let output = open::Writer::new(module, topic, message.ty)
-                    .map_err(|error| because(topic, topic)(format!("{error:#}")))?;
+                    .map_err(|error| open::refusal(topic, format_args!("{error:#}")))?;
                 let gid = open::publisher_gid(module, topic);
                 Publisher {
                     _graph: node.typed_endpoint(topic, &message.ty.name, Direction::Publish, &qos, gid),
@@ -156,8 +156,15 @@ exports! {
     ) -> rmw_ret_t {
         // SAFETY: null or a live publisher.
         let publisher = unsafe { data(publisher)? };
-        // One or none: see `Module::count_subscriptions`.
-        let matched = usize::from(publisher.bus.is_some());
+        // Always allow for a reader outside the process, including tools without a presence
+        // token. Otherwise rclcpp may publish only via its intra-process path.
+        let matched = match &publisher.bus {
+            Some((module, _, Sending::Open(_))) => {
+                1 + module.graph.local_subscriptions(publisher.topic.to_str().unwrap_or_default())
+            }
+            Some(_) => 1,
+            None => 0,
+        };
         // SAFETY: null or writable.
         unsafe { put(count, "count", matched) }
     }

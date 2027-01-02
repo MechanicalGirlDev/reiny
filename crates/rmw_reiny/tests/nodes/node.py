@@ -249,6 +249,47 @@ def open_services(node):
             note("refused", f"{name}: accepted")
 
 
+def declared_info(node):
+    import json
+
+    node.create_subscription(String, "/text", lambda _: None, 10)
+    timer = None
+
+    def inspect():
+        for peer, namespace in node.get_node_names_and_namespaces():
+            if peer != "unwired":
+                continue
+            pubs = dict(node.get_publisher_names_and_types_by_node(peer, namespace))
+            if "/text" not in pubs:
+                continue
+            report = [sorted(endpoint.node_name for endpoint in query("/text"))
+                      for query in (node.get_publishers_info_by_topic,
+                                    node.get_subscriptions_info_by_topic)]
+            note("graph_info", json.dumps(report))
+            timer.cancel()
+            return
+
+    timer = node.create_timer(0.02, inspect)
+
+
+def open_qos(node):
+    from rclpy.duration import Duration
+    from rclpy.impl.implementation_singleton import rclpy_implementation
+
+    for asked in (LATCHED, QoSProfile(depth=10, deadline=Duration(seconds=1))):
+        for create in (lambda: node.create_publisher(String, "/scan", asked),
+                       lambda: node.create_subscription(String, "/scan", lambda _: None, asked)):
+            try:
+                create()
+            except rclpy_implementation.RCLError:
+                pass
+            else:
+                raise AssertionError("open endpoint accepted an unsupported QoS policy")
+    node.create_publisher(String, "/scan", 10)
+    node.create_subscription(String, "/scan", lambda _: None, 10)
+    note("open_ready")
+
+
 def main():
     note("pid", str(os.getpid()))
     if MODE == "early":
@@ -285,6 +326,7 @@ def main():
         {"talk": talk, "again": talk, "gated": talk, "listen": listen, "hang": hang, "late": late,
          "slow": slow, "refusals": refusals, "flood": flood, "unspun": unspun,
          "stall": stall, "nul": nul,
+         "declared_info": declared_info, "open_qos": open_qos,
          "open_exchange": open_exchange, "scan_sink": scan_sink, "open_services": open_services,
          "open_shadow": lambda node: scans(node, ("/scan", "open"), ("/lidar_scan", "declared")),
          "scan_declared": lambda node: scans(node, ("/scan", "declared")),

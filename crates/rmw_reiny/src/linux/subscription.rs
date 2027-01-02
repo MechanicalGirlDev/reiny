@@ -90,12 +90,12 @@ exports! {
                 }
             }
             (Route::Open, Some(module)) => {
-                let qos = open::qos(asked, Direction::Subscribe).map_err(because(topic, topic))?;
+                let qos = open::qos(asked, Direction::Subscribe).map_err(|why| open::refusal(topic, why))?;
                 // SAFETY: a live type support, which stays loaded as long as the node.
                 let message = unsafe { Message::of(support)? };
                 let queue = Arc::new(Queue::new(qos::queue_depth(&qos)));
                 let input = open::Reader::new(module, topic, message.ty, &queue, options.ignore_local_publications)
-                    .map_err(|error| because(topic, topic)(format!("{error:#}")))?;
+                    .map_err(|error| open::refusal(topic, format_args!("{error:#}")))?;
                 Subscription {
                     _graph: node.typed_endpoint(topic, &message.ty.name, Direction::Subscribe, &qos, gid(&node.path, topic)),
                     topic: c_string(topic)?,

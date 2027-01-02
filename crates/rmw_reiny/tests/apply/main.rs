@@ -12,6 +12,7 @@ mod deployment;
 mod graph;
 mod interface;
 mod open;
+mod open_review;
 mod services;
 mod stop;
 
