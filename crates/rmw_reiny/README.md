@@ -426,8 +426,8 @@ ros: {/enable_motor: enable}
 
 Measured from `reiny stop` to the end of the process (debug build, Jazzy, one desktop machine):
 native module 30 ms, rclcpp 30 ms, rclpy 70 ms; after the death of the owner 10, 5 and 50 ms. In one
-run on a server, spinning nodes of Humble, Jazzy and Lyrical took 31, 33 and 14 ms in rclcpp and 45,
-49 and 50 ms in rclpy.
+run on a server, spinning nodes of Humble, Jazzy and Lyrical took 34, 38 and 13 ms in rclcpp and 51,
+63 and 47 ms in rclpy.
 
 ## Development
 
